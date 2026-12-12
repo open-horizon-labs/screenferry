@@ -77,6 +77,55 @@ def ave_size(width, height):
     return aligned, max(2, round(height * aligned / width / 2) * 2)
 
 
+def capture_filters(source, target, fps, apple_ave, extend):
+    # Select before scaling. Duplicating late frames to fill a constant
+    # frame rate can leave the desktop visibly behind the keyboard.
+    w, h = target
+    scaled = source != target
+    if apple_ave and fps == 60 and w * h * fps > 180_000_000:
+        fps = 30
+        print(f"Pacing Apple AVE capture at {fps} fps", flush=True)
+        limit = True
+    else:
+        limit = not extend
+    filters = []
+    if limit:
+        filters.append(f"select='isnan(prev_selected_t)+gte(t-prev_selected_t,{0.95 / fps})'")
+    if scaled:
+        filters.append(
+            f"scale={w}:{h}:flags=fast_bilinear:force_original_aspect_ratio=decrease:"
+            f"force_divisible_by=2,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2"
+        )
+    return ",".join(filters) or "null"
+
+
+def set_mode(args, m):
+    w, h = args.width, args.height
+    rule = f'hl.monitor({{output="{args.output}",mode="{w}x{h}@{args.fps}",position="{m["x"]}x{m["y"]}",scale={args.scale}}})'
+    subprocess.run(["hyprctl", "eval", rule], check=True)
+    for _ in range(30):
+        m = find(args.output)
+        if m and (m["width"], m["height"]) == (w, h):
+            break
+        time.sleep(0.1)
+    else:
+        raise RuntimeError(
+            "Compositor rejected the requested output dimensions"
+        )
+    return m
+
+
+def restore_mode(args):
+    if not args.extend:
+        return False
+    m = find(args.output)
+    if not m or (m["width"], m["height"]) == (args.width, args.height):
+        return False
+    set_mode(args, m)
+    print(f"Restored {args.output} to {args.width}x{args.height}, restarting capture", flush=True)
+    return True
+
+
 def configure(args, cleanup):
     m = find(args.output)
     if args.extend:
@@ -102,17 +151,7 @@ def configure(args, cleanup):
             round(args.scale, 4),
             args.fps,
         ):
-            rule = f'hl.monitor({{output="{args.output}",mode="{w}x{h}@{args.fps}",position="{m["x"]}x{m["y"]}",scale={args.scale}}})'
-            subprocess.run(["hyprctl", "eval", rule], check=True)
-            for _ in range(30):
-                m = find(args.output)
-                if m and (m["width"], m["height"]) == (w, h):
-                    break
-                time.sleep(0.1)
-            else:
-                raise RuntimeError(
-                    "Compositor rejected the requested output dimensions"
-                )
+            m = set_mode(args, m)
     if not m:
         raise RuntimeError("Output disappeared: " + args.output)
     sw, sh = m["width"], m["height"]
@@ -137,7 +176,6 @@ class Fanout:
         self.viewers = {}
         self.last_active = time.monotonic()
         self.started = False
-        self.error = None
 
     def serve(self, conn):
         pending = queue.Queue(maxsize=12)
@@ -154,8 +192,6 @@ class Fanout:
                     try:
                         frame = pending.get(timeout=IDLE_INTERVAL)
                     except queue.Empty:
-                        if self.error:
-                            return
                         if select.select([conn], [], [], 0)[0]:
                             if conn.recv(1) != b"H":
                                 return
@@ -235,8 +271,6 @@ def main():
             "-D",
             "-o",
             a.output,
-            "-r",
-            str(a.fps),
             "-B",
             str(a.fps),
             "-c",
@@ -254,6 +288,9 @@ def main():
             "-f",
             "pipe:1",
         ]
+        if a.encoder == "hardware":
+            # Bound pending raw frames in the V4L2 encoder (default 16).
+            cmd += ["-p", "num_output_buffers=2"]
         if a.encoder == "software":
             cmd += [
                 "-p",
@@ -263,14 +300,7 @@ def main():
                 "-p",
                 "x264-params=repeat-headers=1:keyint=30:scenecut=0",
             ]
-        # Keep normal capture timing, but skip the elapsed lock/sleep interval.
-        # Otherwise the recorder's fps filter fills it with stale frames.
-        filters = [f"setpts='if(isnan(PREV_INPTS),0,PREV_OUTPTS+clip(PTS-PREV_INPTS,0,2/({a.fps}*TB)))'"]
-        if (sw, sh) != (w, h):
-            filters.append(
-                f"scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2"
-            )
-        cmd += ["-F", ",".join(filters)]
+        cmd += ["-F", capture_filters((sw, sh), (w, h), a.fps, apple_ave, a.extend)]
         sockpath = path_for(a.output, a.legacy)
         listener = clean.enter_context(socket.socket(socket.AF_UNIX))
         sockpath.unlink(missing_ok=True)
@@ -280,7 +310,7 @@ def main():
         listener.settimeout(0.4)
         header = struct.pack(">HHff", w, h, fx, fy)
         fan = Fanout(header)
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE)
+        failures = queue.SimpleQueue()
 
         def finish():
             proc.terminate()
@@ -289,10 +319,9 @@ def main():
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait()
+            proc.stdout.close()
 
-        clean.callback(finish)
-
-        def capture():
+        def capture(proc):
             params = {}
             try:
                 for packet in read_packets(proc.stdout):
@@ -311,10 +340,27 @@ def main():
                         idr and len(params) == 2,
                     )
             except Exception as e:
-                fan.error = str(e)
+                failures.put(e)
 
-        threading.Thread(target=capture, daemon=True).start()
-        while not fan.error:
+        def start_capture():
+            process = subprocess.Popen(cmd, stdout=subprocess.PIPE)
+            threading.Thread(target=capture, args=(process,), daemon=True).start()
+            return process
+
+        proc = start_capture()
+        clean.callback(finish)
+        last_restart = -float("inf")
+        while True:
+            if not failures.empty():
+                error = failures.get()
+                finish()
+                if time.monotonic() - last_restart < 3 or not restore_mode(a):
+                    raise error
+                last_restart = time.monotonic()
+                with fan.lock:
+                    for subscriber in fan.viewers:
+                        fan.viewers[subscriber] = False
+                proc = start_capture()
             with fan.lock:
                 if not fan.viewers and time.monotonic() - fan.last_active > (
                     3 if fan.started else 12
@@ -325,7 +371,6 @@ def main():
             except socket.timeout:
                 continue
             threading.Thread(target=fan.serve, args=(conn,), daemon=True).start()
-        raise RuntimeError(fan.error)
 
 
 if __name__ == "__main__":

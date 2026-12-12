@@ -1,6 +1,6 @@
 """Physical tablet identities and ADB transports used by the launcher and sender."""
 
-import fcntl
+import json
 import hashlib
 import os
 from pathlib import Path
@@ -62,20 +62,26 @@ def tablet(adb, serial, model):
     if not physical or physical in ("unknown", "null"):
         raise RuntimeError("Android did not provide a stable device identity")
     key = digest(physical)
-    name = "DAYLIGHT-" + re.sub(r"[^A-Za-z0-9-]", "-", model)[:32] + "-" + key[:8]
-    if model == "DC_1":
-        state = (
-            Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state"))
-            / "daylight-display"
-        )
-        state.mkdir(parents=True, exist_ok=True)
-        with (state / "primary-dc1").open("a+") as f:
-            fcntl.flock(f, fcntl.LOCK_EX)
-            f.seek(0)
-            primary = f.read().strip()
-            if not primary:
-                f.write(key)
-                f.flush()
-            if not primary or primary == key:
-                name = "DAYLIGHT-DC1"
-    return key, name
+    return key, output_name(model, key)
+
+
+def output_name(model, key):
+    state = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state"))
+    primary = state / "daylight-display/primary-dc1"
+    if model == "DC_1" and primary.is_file() and primary.read_text().strip() == key:
+        return "DAYLIGHT-DC1"
+
+    suffix = re.sub(r"[^A-Za-z0-9-]", "-", model)[:32] + "-" + key[:8]
+    legacy = "DAYLIGHT-" + suffix
+    config = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+    for profile in (config / "hyprmoncfg/profiles").glob("*.json"):
+        try:
+            data = json.loads(profile.read_text())
+        except (OSError, ValueError):
+            continue
+        outputs = data.get("outputs") if isinstance(data, dict) else None
+        if isinstance(outputs, list) and any(
+            isinstance(out, dict) and out.get("name") == legacy for out in outputs
+        ):
+            return legacy
+    return "SCREENFERRY-" + suffix

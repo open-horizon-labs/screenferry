@@ -1,0 +1,9 @@
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -199,5 +199,5 @@
+ std::atomic<bool> exit_main_loop{false};
+
+-buffer_pool<wf_buffer, 16> buffers;
++buffer_pool<wf_buffer, 2> buffers;
+
+ bool buffer_copy_done = false;
