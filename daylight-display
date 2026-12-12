@@ -258,7 +258,7 @@ def session(args):
                 [*adb, "shell", "dumpsys", "package", "dev.daylight.display"], text=True, timeout=10
             )
             installed = re.search(r"^\s*versionCode=(\d+)", package_info, re.MULTILINE)
-            if not installed or int(installed.group(1)) < 3:
+            if not installed or int(installed.group(1)) < 4:
                 subprocess.run([*adb, "install", "-r", str(ROOT / "build/daylight-display.apk")],
                                check=True, timeout=90)
             port = int(

@@ -21,7 +21,16 @@ public class Viewer extends Activity implements SurfaceHolder.Callback {
     Button usb, wifi, resume;
     boolean streaming, overlaysHidden;
     Button resolutionButton;
-    int resolutionPercent;
+    int resolutionPercent, pendingPercent;
+    LinearLayout switching;
+    TextView switchLabel;
+    final Runnable switchTimeout = () -> {
+        clearSwitch();
+        screen.setKeepScreenOn(streaming);
+        updateOverlays();
+        if (streaming) Toast.makeText(this, "Resolution unchanged", Toast.LENGTH_SHORT).show();
+        else showStatus("Couldn’t resume the display", "Select a computer to reconnect.");
+    };
     ComputerPicker picker;
     LinearLayout computers;
     final String tabletName = Build.MODEL.equals("DC_1") ? "DC-1" : Build.MODEL.replace('_', ' ');
@@ -91,6 +100,24 @@ public class Viewer extends Activity implements SurfaceHolder.Callback {
         help.setBackgroundColor(Color.TRANSPARENT);
         layout.addView(help);
         onboarding = help;
+        // Keep the message near the resolution control, clear of a folding display’s hinge.
+        switching = new LinearLayout(this);
+        switching.setBackgroundColor(0xcc101417);
+        switching.setClickable(true);
+        switching.setVisibility(View.GONE);
+        LinearLayout row = new LinearLayout(this);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(pad, pad, pad, pad);
+        row.addView(new ProgressBar(this), pad * 2, pad * 2);
+        switchLabel = new TextView(this);
+        switchLabel.setTextColor(Color.WHITE);
+        switchLabel.setTextSize(18);
+        switchLabel.setPadding(pad, 0, 0, 0);
+        switchLabel.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        row.addView(switchLabel);
+        switching.setGravity(Gravity.TOP | Gravity.END);
+        switching.addView(row, -2, -2);
+        layout.addView(switching, -1, -1);
         showStatus("Choose a computer", "Open a workspace on this tablet. While sharing, tap with two fingers to show or hide overlays. Android Back opens display controls.");
         setContentView(layout);
     }
@@ -116,6 +143,19 @@ public class Viewer extends Activity implements SurfaceHolder.Callback {
         resolutionButton.setText("Resolution · " + (resolutionPercent == 100 ? "Native" : resolutionPercent + "%"));
         resolutionButton.setVisibility(streaming && !overlaysHidden ? View.VISIBLE : View.GONE);
     }
+    void clearSwitch() {
+        switching.removeCallbacks(switchTimeout);
+        pendingPercent = 0;
+        switching.setVisibility(View.GONE);
+    }
+    void beginSwitch(int percent) {
+        if (pendingPercent != 0) return;
+        pendingPercent = percent;
+        onboarding.setVisibility(View.GONE);
+        switching.setVisibility(View.VISIBLE);
+        switchLabel.setText(percent == 100 ? "Switching to native resolution…" : "Switching to " + percent + "%…");
+        switching.postDelayed(switchTimeout, 20000);
+    }
     void showDisplayMenu() {
         PopupMenu menu = new PopupMenu(this, resolutionButton);
         for (int percent : new int[]{100, 75, 50})
@@ -125,7 +165,10 @@ public class Viewer extends Activity implements SurfaceHolder.Callback {
         menu.getMenu().add(0, 1, 1, "Hide overlays");
         menu.setOnMenuItemClickListener(item -> {
             if (item.getItemId() == 1) toggleOverlays();
-            else if (item.getItemId() != resolutionPercent) touch.requestResolution(item.getItemId(), screen);
+            else if (streaming && pendingPercent == 0 && item.getItemId() != resolutionPercent) {
+                beginSwitch(item.getItemId());
+                touch.requestResolution(item.getItemId(), screen);
+            }
             return true;
         });
         menu.show();
@@ -148,6 +191,7 @@ public class Viewer extends Activity implements SurfaceHolder.Callback {
         showStatus(wireless ? "Connect over Wi-Fi" : "Connect by USB", instructions);
     }
     void showStatus(String title, String detail) {
+        if (pendingPercent != 0) return;
         android.text.SpannableString text = new android.text.SpannableString(title + "\n\n" + detail);
         text.setSpan(new android.text.style.StyleSpan(Typeface.BOLD), 0, title.length(), 0);
         text.setSpan(new android.text.style.RelativeSizeSpan(1.5f), 0, title.length(), 0);
@@ -162,6 +206,7 @@ public class Viewer extends Activity implements SurfaceHolder.Callback {
     }
     public void surfaceChanged(SurfaceHolder h, int f, int w, int height) {}
     public void surfaceDestroyed(SurfaceHolder h) {
+        clearSwitch();
         touch.attach(null);
         screen.setKeepScreenOn(false);
         streaming = false;
@@ -191,7 +236,7 @@ public class Viewer extends Activity implements SurfaceHolder.Callback {
         void message(String text) {
             runOnUiThread(() -> { if (session != this) return;
                 streaming = text.isEmpty();
-                screen.setKeepScreenOn(streaming);
+                screen.setKeepScreenOn(streaming || pendingPercent != 0);
                 updateOverlays();
                 picker.render();
                 resume.setVisibility(streaming ? View.VISIBLE : View.GONE);
@@ -303,6 +348,9 @@ public class Viewer extends Activity implements SurfaceHolder.Callback {
                             onboarding.setVisibility(View.GONE);
                             streaming = true;
                             screen.setKeepScreenOn(true);
+                            if (pendingPercent != 0 && pendingPercent != percent)
+                                Toast.makeText(Viewer.this, "Previous resolution restored", Toast.LENGTH_SHORT).show();
+                            clearSwitch();
                             resolutionPercent = percent;
                             updateOverlays();
                             resume.setVisibility(View.VISIBLE);
