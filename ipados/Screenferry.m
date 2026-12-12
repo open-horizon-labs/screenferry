@@ -1,0 +1,408 @@
+#import <UIKit/UIKit.h>
+#import <sys/resource.h>
+#import <CoreImage/CoreImage.h>
+#import <VideoToolbox/VideoToolbox.h>
+#import <Metal/Metal.h>
+#import <QuartzCore/CAMetalLayer.h>
+#import <arpa/inet.h>
+#import <sys/socket.h>
+#import <unistd.h>
+#import <fcntl.h>
+
+// Screenferry v6: one H.264 access unit per packet, then presentation ACK and touch upstream.
+static BOOL readAll(int fd, void *dst, size_t length) {
+    uint8_t *p = dst;
+    while (length) {
+        ssize_t n = recv(fd,p,length,0);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return NO;
+        p += n; length -= n;
+    }
+    return YES;
+}
+static BOOL sendAll(int fd, const void *src, size_t length) {
+    const uint8_t *p = src;
+    while (length) {
+        ssize_t n = send(fd,p,length,0);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return NO;
+        p += n; length -= n;
+    }
+    return YES;
+}
+static unsigned prefix(const uint8_t *p, NSUInteger n) {
+    if (n >= 3 && !p[0] && !p[1]) {
+        if (p[2] == 1) return 3;
+        if (n >= 4 && !p[2] && p[3] == 1) return 4;
+    }
+    return 0;
+}
+
+@interface Stream : NSObject
+@property(nonatomic,readonly) int fd;
+@property(nonatomic,strong) NSData *sps, *pps;
+@property(nonatomic,copy) void (^frame)(CIImage *);
+@property(nonatomic,copy) NSString *failure;
+- (instancetype)initWithFD:(int)fd;
+- (BOOL)decode:(NSData *)packet timestamp:(uint64_t)pts;
+@end
+
+@implementation Stream {
+    VTDecompressionSessionRef _decoder;
+    CMVideoFormatDescriptionRef _format;
+}
+- (instancetype)initWithFD:(int)fd {
+    if ((self=[super init])) _fd=fd;
+    return self;
+}
+- (void)clearDecoder {
+    if (_decoder) { VTDecompressionSessionInvalidate(_decoder); CFRelease(_decoder); _decoder=NULL; }
+    if (_format) { CFRelease(_format); _format=NULL; }
+}
+- (void)dealloc { [self clearDecoder]; close(_fd); }
+- (BOOL)decode:(NSData *)packet timestamp:(uint64_t)pts {
+    const uint8_t *p=packet.bytes;
+    NSUInteger n=packet.length, offset=0;
+    NSMutableData *avcc=[NSMutableData dataWithCapacity:n];
+    BOOL picture=NO;
+    while (offset<n) {
+        unsigned start=prefix(p+offset,n-offset);
+        if (!start) return NO;
+        NSUInteger begin=offset+start, end=begin;
+        while (end<n && !prefix(p+end,n-end)) end++;
+        if (end==begin) return NO;
+        uint8_t type=p[begin]&31;
+        if (type==7 || type==8) {
+            NSData *value=[packet subdataWithRange:NSMakeRange(begin,end-begin)];
+            NSData *old=type==7 ? self.sps : self.pps;
+            if (![value isEqual:old]) {
+                [self clearDecoder];
+                if (type==7) self.sps=value; else self.pps=value;
+            }
+        } else {
+            uint32_t length=htonl((uint32_t)(end-begin));
+            [avcc appendBytes:&length length:4]; [avcc appendBytes:p+begin length:end-begin];
+            picture |= type==1 || type==5;
+        }
+        offset=end;
+    }
+    if (!picture || !self.sps || !self.pps) return YES;
+    if (!_decoder) {
+        const uint8_t *sets[]={self.sps.bytes,self.pps.bytes};
+        size_t sizes[]={self.sps.length,self.pps.length};
+        OSStatus e=CMVideoFormatDescriptionCreateFromH264ParameterSets(NULL,2,sets,sizes,4,&_format);
+        NSDictionary *spec=@{(__bridge NSString *)kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder:@YES};
+        NSDictionary *attrs=@{(__bridge NSString *)kCVPixelBufferMetalCompatibilityKey:@YES};
+        if (!e) e=VTDecompressionSessionCreate(NULL,_format,(__bridge CFDictionaryRef)spec,
+                              (__bridge CFDictionaryRef)attrs,NULL,&_decoder);
+        if (e) { self.failure=[NSString stringWithFormat:@"Hardware decoder could not start (%d).",(int)e]; return NO; }
+    }
+    CMBlockBufferRef block=NULL; CMSampleBufferRef sample=NULL;
+    size_t len=avcc.length;
+    OSStatus e=CMBlockBufferCreateWithMemoryBlock(NULL,NULL,len,NULL,NULL,0,len,0,&block);
+    if (!e) e=CMBlockBufferReplaceDataBytes(avcc.bytes,block,0,len);
+    CMSampleTimingInfo timing={kCMTimeInvalid,CMTimeMake((int64_t)pts,1000000),kCMTimeInvalid};
+    if (!e) e=CMSampleBufferCreateReady(NULL,block,_format,1,1,&timing,1,&len,&sample);
+    __block OSStatus outputError=noErr;
+    if (!e) e=VTDecompressionSessionDecodeFrameWithOutputHandler(_decoder,sample,0,NULL,
+        ^(OSStatus err, VTDecodeInfoFlags flags, CVImageBufferRef image, CMTime t, CMTime duration) {
+            outputError=err;
+            if (!err && image) self.frame([CIImage imageWithCVPixelBuffer:image]);
+        });
+    if (sample) CFRelease(sample);
+    if (block) CFRelease(block);
+    if (e || outputError) self.failure=[NSString stringWithFormat:@"H.264 decoding failed (%d).",(int)(e ?: outputError)];
+    return !e && !outputError;
+}
+@end
+
+@interface Canvas : UIView
+@end
+@implementation Canvas
++ (Class)layerClass { return CAMetalLayer.class; }
+@end
+
+#include "WiFi.inc"
+
+@interface Viewer : UIViewController <UIGestureRecognizerDelegate>
+@end
+@implementation Viewer {
+    Canvas *_canvas;
+    UILabel *_status;
+    UIButton *_resolution;
+    NSUInteger _frames;
+    double _sampleStart, _cpuStart;
+
+    WiFi *_wifi; UIStackView *_picker;
+    dispatch_source_t _listener;
+    Stream *_stream;
+    id<MTLCommandQueue> _commands;
+    CIContext *_context;
+    CGSize _video;
+    CIImage *_pending;
+    CADisplayLink *_display;
+    BOOL _presented, _drawing, _pressed, _overlaysHidden;
+    CGFloat _scroll;
+    CGPoint _last;
+}
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor=UIColor.blackColor;
+    _canvas=[Canvas new]; [self.view addSubview:_canvas];
+    CAMetalLayer *layer=(CAMetalLayer *)_canvas.layer;
+    layer.device=MTLCreateSystemDefaultDevice(); layer.framebufferOnly=NO;
+    _commands=[layer.device newCommandQueue];
+    _context=[CIContext contextWithMTLDevice:layer.device];
+    _status=[UILabel new]; _status.numberOfLines=0; _status.textAlignment=NSTextAlignmentCenter;
+    _status.textColor=UIColor.whiteColor; _status.font=[UIFont preferredFontForTextStyle:UIFontTextStyleTitle2];
+    [self.view addSubview:_status];
+    _picker=[UIStackView new];_picker.axis=UILayoutConstraintAxisVertical;_picker.spacing=10;[self.view addSubview:_picker];
+    _overlaysHidden=[NSUserDefaults.standardUserDefaults boolForKey:@"hideStreamOverlays"];
+    _resolution=[UIButton buttonWithType:UIButtonTypeSystem];
+    _resolution.configuration=UIButtonConfiguration.tintedButtonConfiguration;
+    _resolution.showsMenuAsPrimaryAction=YES; _resolution.hidden=YES;
+    [self.view addSubview:_resolution];
+    _wifi=[WiFi new];__weak Viewer *viewer=self;
+    _wifi.changed=^{[viewer refreshPicker];};_wifi.acceptStream=^BOOL(int fd){Viewer *v=viewer;if(!v || v->_stream)return NO;[v receive:[[Stream alloc] initWithFD:fd]];return YES;};
+    _canvas.multipleTouchEnabled=YES;
+    UITapGestureRecognizer *tap=[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(tap:)];
+    [_canvas addGestureRecognizer:tap];
+    UIPanGestureRecognizer *drag=[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(drag:)];
+    drag.maximumNumberOfTouches=1; [_canvas addGestureRecognizer:drag]; [tap requireGestureRecognizerToFail:drag];
+    UIPanGestureRecognizer *scroll=[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(scroll:)];
+    scroll.minimumNumberOfTouches=2; scroll.maximumNumberOfTouches=2; [_canvas addGestureRecognizer:scroll];
+    UITapGestureRecognizer *toggle=[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(toggleOverlays)];
+    toggle.numberOfTouchesRequired=2;
+    [_canvas addGestureRecognizer:toggle];
+    [toggle requireGestureRecognizerToFail:scroll];
+    [tap requireGestureRecognizerToFail:toggle];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(listen) name:UIApplicationDidBecomeActiveNotification object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(stop) name:UIApplicationDidEnterBackgroundNotification object:nil];
+}
+- (BOOL)prefersStatusBarHidden { return _presented && _overlaysHidden; }
+- (BOOL)prefersHomeIndicatorAutoHidden { return _presented && _overlaysHidden; }
+- (void)updateOverlays {
+    _resolution.hidden=!_presented || _overlaysHidden;
+    [self setNeedsStatusBarAppearanceUpdate];
+    [self setNeedsUpdateOfHomeIndicatorAutoHidden];
+}
+- (void)toggleOverlays {
+    if (!_presented) return;
+    _overlaysHidden=!_overlaysHidden;
+    [NSUserDefaults.standardUserDefaults setBool:_overlaysHidden forKey:@"hideStreamOverlays"];
+    [self updateOverlays];
+}
+- (void)refreshPicker {
+    _picker.hidden=(_stream!=nil);if(_stream)return;
+    for(UIView *v in _picker.arrangedSubviews)[v removeFromSuperview];
+    _status.text=_wifi.message ?: (_wifi.services.count ? @"Choose a computer" : @"Looking for computers on Wi-Fi…\nYou can also connect by USB.");
+    for(NSString *host in [_wifi.services.allKeys sortedArrayUsingSelector:@selector(compare:)]){
+        UIButton *button=[UIButton buttonWithType:UIButtonTypeSystem];button.configuration=UIButtonConfiguration.tintedButtonConfiguration;
+        [button setTitle:host forState:UIControlStateNormal];[button addAction:[UIAction actionWithHandler:^(UIAction *a){[self->_wifi request:host];}] forControlEvents:UIControlEventTouchUpInside];
+        [_picker addArrangedSubview:button];
+    }
+    [self.view setNeedsLayout];
+}
+- (void)viewDidAppear:(BOOL)animated { [super viewDidAppear:animated]; [self listen]; }
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    CGRect bounds=self.view.bounds;
+    _resolution.frame=CGRectMake(bounds.size.width-self.view.safeAreaInsets.right-165,self.view.safeAreaInsets.top+6,155,44);
+    _status.frame=CGRectMake(20,CGRectGetMidY(bounds)-105,bounds.size.width-40,100);
+    _picker.frame=CGRectMake(CGRectGetMidX(bounds)-180,CGRectGetMidY(bounds)+12,360,MAX(48,_picker.arrangedSubviews.count*52));
+    CGFloat scale=_video.width ? MIN(bounds.size.width/_video.width,bounds.size.height/_video.height) : 1;
+    CGSize size=CGSizeMake(_video.width*scale,_video.height*scale);
+    _canvas.frame=CGRectMake((bounds.size.width-size.width)/2,(bounds.size.height-size.height)/2,size.width,size.height);
+    if (_video.width) ((CAMetalLayer *)_canvas.layer).drawableSize=_video;
+}
+- (void)listen {
+    [_wifi start]; [self refreshPicker];
+    if (_listener) return;
+    int fd=socket(AF_INET,SOCK_STREAM,0), yes=1;
+    if (fd<0) { _status.text=@"USB listener unavailable."; return; }
+    setsockopt(fd,SOL_SOCKET,SO_REUSEADDR,&yes,sizeof yes);
+    struct sockaddr_in addr={.sin_len=sizeof(addr),.sin_family=AF_INET,.sin_port=htons(47832),.sin_addr={htonl(INADDR_LOOPBACK)}};
+    if (bind(fd,(struct sockaddr *)&addr,sizeof addr) || listen(fd,2)) {
+        close(fd); _status.text=@"Could not open the USB receiver. Reopen Screenferry."; return;
+    }
+    fcntl(fd,F_SETFL,O_NONBLOCK);
+    [self refreshPicker];
+    _listener=dispatch_source_create(DISPATCH_SOURCE_TYPE_READ,fd,0,dispatch_get_main_queue());
+    dispatch_source_set_cancel_handler(_listener, ^{ close(fd); });
+    dispatch_source_set_event_handler(_listener, ^{
+        int peer=accept(fd,NULL,NULL);
+        if (peer<0) return;
+        if (self->_stream) { close(peer); return; }
+        fcntl(peer,F_SETFL,0);
+        setsockopt(peer,SOL_SOCKET,SO_NOSIGPIPE,&yes,sizeof yes);
+        struct timeval timeout={2,0}; setsockopt(peer,SOL_SOCKET,SO_SNDTIMEO,&timeout,sizeof timeout);
+        [self receive:[[Stream alloc] initWithFD:peer]];
+    });
+    dispatch_resume(_listener);
+}
+- (void)stop {
+    UIApplication.sharedApplication.idleTimerDisabled=NO;
+    [_wifi stop];
+    if (_listener) { dispatch_source_cancel(_listener); _listener=nil; }
+    if (_stream) shutdown(_stream.fd,SHUT_RDWR);
+}
+- (void)receive:(Stream *)stream {
+    _stream=stream; _picker.hidden=YES; _presented=NO; _status.text=@"Connecting…";
+    struct timeval startup={20,0}, writeTimeout={2,0};
+    setsockopt(stream.fd,SOL_SOCKET,SO_RCVTIMEO,&startup,sizeof startup);
+    setsockopt(stream.fd,SOL_SOCKET,SO_SNDTIMEO,&writeTimeout,sizeof writeTimeout);
+    CGSize pixels=self.view.window.screen.nativeBounds.size;
+    // Send native landscape dimensions. The host fits both axes with one scale.
+    uint16_t w=MAX(pixels.width,pixels.height), h=MIN(pixels.width,pixels.height);
+    uint8_t hello[]={6,w>>8,w&255,h>>8,h&255};
+    NSData *greeting=[NSData dataWithBytes:hello length:sizeof hello];
+    _canvas.hidden=NO;
+    __weak Stream *weakStream=stream;
+    stream.frame=^(CIImage *image) {
+        @synchronized(self) { if (weakStream) self->_pending=image; }
+    };
+    _display=[CADisplayLink displayLinkWithTarget:self selector:@selector(draw)];
+    [_display addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
+        uint8_t header[9];
+        if (sendAll(stream.fd,greeting.bytes,greeting.length) && readAll(stream.fd,header,sizeof header) && !memcmp(header,"DCS6",4)) {
+            int width=header[4]*256+header[5], height=header[6]*256+header[7];
+            BOOL valid=width>=2 && width<=4096 && height>=2 && height<=2304;
+            int headerPercent=header[8];
+            if (valid) dispatch_sync(dispatch_get_main_queue(), ^{
+                [self configureResolution:headerPercent]; self->_video=CGSizeMake(width,height); [self.view setNeedsLayout]; [self.view layoutIfNeeded];
+            });
+            if (sendAll(stream.fd,valid?"Y":"N",1) && valid) {
+                BOOL receiving=NO;
+                for (;;) { @autoreleasepool {
+                    uint32_t length; uint64_t pts;
+                    if (!readAll(stream.fd,&length,4) || !readAll(stream.fd,&pts,8)) break;
+                    if (!receiving) {
+                        struct timeval idle={10,0};
+                        setsockopt(stream.fd,SOL_SOCKET,SO_RCVTIMEO,&idle,sizeof idle);
+                        receiving=YES;
+                    }
+                    length=ntohl(length);
+                    if (!length) continue; // Heartbeat while the desktop is static.
+                    if (length>8*1024*1024) break;
+                    NSMutableData *data=[NSMutableData dataWithLength:length];
+                    if (!readAll(stream.fd,data.mutableBytes,length) || ![stream decode:data timestamp:CFSwapInt64BigToHost(pts)]) break;
+                }}
+            }
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            shutdown(stream.fd,SHUT_RDWR);
+            [self->_display invalidate]; self->_display=nil; self->_resolution.hidden=YES; self->_stream=nil; self->_canvas.hidden=YES; self->_presented=NO; self->_pressed=NO;
+            @synchronized(self) { self->_pending=nil; }
+            [self updateOverlays]; self->_wifi.message=stream.failure; [self refreshPicker];
+            UIApplication.sharedApplication.idleTimerDisabled=NO;
+        });
+    });
+}
+static double appCPU(void) {
+    struct rusage u;
+    if(getrusage(RUSAGE_SELF,&u)) return 0;
+    return u.ru_utime.tv_sec+u.ru_stime.tv_sec+(u.ru_utime.tv_usec+u.ru_stime.tv_usec)/1e6;
+}
+- (void)configureResolution:(int)percent {
+    NSString *current=percent==100 ? @"Native" : [NSString stringWithFormat:@"%d%%", percent];
+    [_resolution setTitle:[@"Resolution · " stringByAppendingString:current] forState:UIControlStateNormal];
+    NSMutableArray *items=[NSMutableArray new];
+    for(NSNumber *value in @[@100,@75,@50]){
+        NSString *label=value.intValue==100 ? @"Native" : [NSString stringWithFormat:@"%@%%",value];
+        __weak Viewer *viewer=self;
+        UIAction *action=[UIAction actionWithTitle:label image:nil identifier:nil handler:^(UIAction *unused){
+            Viewer *v=viewer;
+            if(!v || !v->_presented || value.intValue==percent)return;
+            uint8_t request[]={5,0,0,0,0,0,value.unsignedCharValue};
+            sendAll(v->_stream.fd,request,sizeof request);
+        }];
+        action.state=value.intValue==percent ? UIMenuElementStateOn : UIMenuElementStateOff;
+        [items addObject:action];
+    }
+    __weak Viewer *viewer=self;
+    UIAction *hide=[UIAction actionWithTitle:@"Hide overlays" image:[UIImage systemImageNamed:@"eye.slash"] identifier:nil handler:^(UIAction *action){
+        [viewer toggleOverlays];
+    }];
+    hide.subtitle=@"Tap with two fingers to show again";
+    UIMenu *visibility=[UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:@[hide]];
+    [items addObject:visibility];
+    _resolution.menu=[UIMenu menuWithTitle:@"Stream resolution" children:items];
+}
+- (void)draw {
+    double now=CACurrentMediaTime();
+    if(_presented && now-_sampleStart>=1){
+        double cpu=appCPU();
+        uint16_t stats[]={htons(MIN(_frames,65535)),htons(MIN(65535,lround((now-_sampleStart)*1000))),htons(MIN(65535,lround((cpu-_cpuStart)*1000)))};
+        uint8_t msg[7]={6};memcpy(msg+1,stats,sizeof stats);
+        sendAll(_stream.fd,msg,sizeof msg);
+        _sampleStart=now;_cpuStart=cpu;_frames=0;
+    }
+    if (_drawing || !_stream || !_video.width) return;
+    CIImage *image;
+    @synchronized(self) { image=_pending; _pending=nil; }
+    if (!image) return;
+    id<CAMetalDrawable> drawable=[(CAMetalLayer *)_canvas.layer nextDrawable];
+    if (!drawable) return;
+    Stream *stream=_stream;
+    id<MTLCommandBuffer> cmd=[_commands commandBuffer];
+    CGColorSpaceRef cs=CGColorSpaceCreateDeviceRGB();
+    CIImage *scaled=[image imageByApplyingTransform:CGAffineTransformMakeScale(_video.width/image.extent.size.width,_video.height/image.extent.size.height)];
+    [_context render:scaled toMTLTexture:drawable.texture commandBuffer:cmd bounds:CGRectMake(0,0,_video.width,_video.height) colorSpace:cs];
+    CGColorSpaceRelease(cs);
+    _drawing=YES;
+    [drawable addPresentedHandler:^(id<MTLDrawable> d) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (self->_stream==stream && d.presentedTime>0) self->_frames++;
+            if (self->_stream==stream && !self->_presented && d.presentedTime>0) {
+                self->_status.text=nil;
+                self->_presented=sendAll(stream.fd,"R",1);
+                UIApplication.sharedApplication.idleTimerDisabled=self->_presented && UIApplication.sharedApplication.applicationState==UIApplicationStateActive;
+                [self updateOverlays];
+                self->_sampleStart=CACurrentMediaTime(); self->_cpuStart=appCPU(); self->_frames=0;
+            }
+        });
+    }];
+    [cmd addCompletedHandler:^(id<MTLCommandBuffer> c) {
+        dispatch_async(dispatch_get_main_queue(), ^{ self->_drawing=NO; });
+    }];
+    [cmd presentDrawable:drawable]; [cmd commit];
+}
+- (void)event:(uint8_t)type point:(CGPoint)p steps:(int)steps {
+    CGSize size=_canvas.bounds.size;
+    if (!_presented || !_stream || !size.width || !size.height) return;
+    uint16_t x=lround(MAX(0,MIN(1,p.x/size.width))*65535), y=lround(MAX(0,MIN(1,p.y/size.height))*65535);
+    uint16_t s=(uint16_t)(int16_t)steps;
+    uint8_t msg[]={type,x>>8,x&255,y>>8,y&255,s>>8,s&255};
+    if (!sendAll(_stream.fd,msg,sizeof msg)) shutdown(_stream.fd,SHUT_RDWR);
+}
+- (void)tap:(UITapGestureRecognizer *)g {
+    CGPoint p=[g locationInView:_canvas]; [self event:1 point:p steps:0]; [self event:2 point:p steps:0];
+}
+- (void)drag:(UIPanGestureRecognizer *)g {
+    CGPoint p=[g locationInView:_canvas];
+    if (g.state==UIGestureRecognizerStateBegan) {
+        CGPoint delta=[g translationInView:_canvas]; [self event:1 point:CGPointMake(p.x-delta.x,p.y-delta.y) steps:0]; _pressed=YES;
+    } else if (g.state==UIGestureRecognizerStateChanged && _pressed) [self event:0 point:p steps:0];
+    else if (_pressed) { [self event:2 point:p steps:0]; _pressed=NO; }
+}
+- (void)scroll:(UIPanGestureRecognizer *)g {
+    CGPoint p=[g locationInView:_canvas];
+    if (g.state==UIGestureRecognizerStateBegan) { _scroll=0; _last=p; }
+    else if (g.state==UIGestureRecognizerStateChanged) {
+        _scroll+=_last.y-p.y; _last=p; int steps=(int)(_scroll/24);
+        if (steps) { [self event:3 point:p steps:steps]; _scroll-=steps*24; }
+    }
+}
+@end
+
+@interface App : UIResponder <UIApplicationDelegate>
+@property(nonatomic,strong) UIWindow *window;
+@end
+@implementation App
+- (BOOL)application:(UIApplication *)app didFinishLaunchingWithOptions:(NSDictionary *)opts {
+    self.window=[[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
+    self.window.rootViewController=[Viewer new]; [self.window makeKeyAndVisible]; return YES;
+}
+@end
+int main(int argc,char **argv) { @autoreleasepool { return UIApplicationMain(argc,argv,nil,NSStringFromClass(App.class)); } }

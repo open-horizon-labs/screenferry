@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+src=build/wf-recorder-src
+mkdir -p build
+if [[ ! -d $src/.git ]]; then
+    git clone --depth 1 --branch v0.6.0 https://github.com/ammen99/wf-recorder "$src"
+fi
+[[ $(git -C "$src" rev-parse HEAD) == ca103be2473db0983baf74e17b291385c3c79d79 ]]
+for patch_file in "$PWD"/host/{capture-whole-output,capture-disconnect}.patch; do
+    if ! git -C "$src" apply --reverse --check "$patch_file" 2>/dev/null; then
+        git -C "$src" apply "$patch_file"
+    fi
+done
+meson setup build/capture "$src" --buildtype=release -Dpulse=disabled -Dpipewire=disabled --reconfigure
+meson compile -C build/capture
+proto=host/wlr-virtual-pointer-unstable-v1.xml
+wayland-scanner client-header "$proto" build/virtual-pointer.h
+wayland-scanner private-code "$proto" build/virtual-pointer.c
+cc -O2 -Wall -Ibuild host/touch.c build/virtual-pointer.c -o build/daylight-touch $(pkg-config --cflags --libs wayland-client)

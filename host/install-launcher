@@ -1,0 +1,44 @@
+#!/usr/bin/env python3
+"""Install the Omarchy application entry for this checkout."""
+
+from pathlib import Path
+import os
+import subprocess
+
+control = str(Path(__file__).resolve().with_name("control"))
+escaped = (
+    control.replace("\\", "\\\\")
+    .replace('"', '\\"')
+    .replace("$", "\\$")
+    .replace("`", "\\`")
+    .replace("%", "%%")
+)
+apps = (
+    Path(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local/share")))
+    / "applications"
+)
+apps.mkdir(parents=True, exist_ok=True)
+(apps / "daylight-display.desktop").write_text(
+    "[Desktop Entry]\nType=Application\nName=Screenferry\n"
+    "Comment=Mirror or extend your desktop to Android tablets over USB or Wi-Fi\n"
+    f'Exec="{escaped}"\nIcon=video-display\nCategories=Utility;\nTerminal=false\n'
+)
+
+# The computer must be discoverable while its picker is closed.
+units = (
+    Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config")))
+    / "systemd/user"
+)
+units.mkdir(parents=True, exist_ok=True)
+service = Path(__file__).resolve().with_name("discovery.py")
+service_path = str(service).replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
+(units / "screenferry-discovery.service").write_text(
+    "[Unit]\nDescription=Screenferry computer and tablet discovery\nPartOf=graphical-session.target\n"
+    f'[Service]\nExecStart=/usr/bin/python3 "{service_path}"\nRestart=on-failure\nRestartSec=5\n'
+    "[Install]\nWantedBy=graphical-session.target\n"
+)
+subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
+subprocess.run(
+    ["systemctl", "--user", "enable", "--now", "screenferry-discovery.service"],
+    check=True,
+)

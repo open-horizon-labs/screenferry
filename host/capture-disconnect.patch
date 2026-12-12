@@ -1,0 +1,14 @@
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -1396,6 +1396,11 @@
+             // This space is intentionally left blank
+         }
+ 
++        // Only a ready event authorizes handing this buffer to the encoder.
++        if (!buffer_copy_done && !exit_main_loop) {
++            std::cerr << "Wayland connection lost during capture" << std::endl;
++            exit_main_loop = true;
++        }
+         if (exit_main_loop) {
+             break;
+         }

@@ -1,0 +1,57 @@
+diff --git i/src/frame-writer.cpp w/src/frame-writer.cpp
+index ad526f8..82c86b2 100644
+--- i/src/frame-writer.cpp
++++ w/src/frame-writer.cpp
+@@ -191,22 +191,26 @@ AVPixelFormat FrameWriter::handle_buffersink_pix_fmt(const AVCodec *codec)
+ 
+     auto in_fmt = get_input_format();
+ 
++    const void *config = nullptr;
++    avcodec_get_supported_config(nullptr, codec, AV_CODEC_CONFIG_PIX_FORMAT, 0, &config, nullptr);
++    auto formats = static_cast<const AVPixelFormat *>(config);
++
+     /* For codecs such as rawvideo no supported formats are listed */
+-    if (!codec->pix_fmts)
++    if (!formats)
+         return in_fmt;
+ 
+     /* If the codec supports getting the appropriate RGB format
+      * directly, we want to use it since we don't have to convert data */
+-    if (is_fmt_supported(in_fmt, codec->pix_fmts))
++    if (is_fmt_supported(in_fmt, formats))
+         return in_fmt;
+ 
+     /* Choose the format supported by the codec which best approximates the
+      * input fmt. */
+     AVPixelFormat best_format = AV_PIX_FMT_NONE;
+-    for (int i = 0; codec->pix_fmts[i] != AV_PIX_FMT_NONE; i++) {
++    for (int i = 0; formats[i] != AV_PIX_FMT_NONE; i++) {
+         int loss = 0;
+         best_format = av_find_best_pix_fmt_of_2(best_format,
+-            codec->pix_fmts[i], in_fmt, false, &loss);
++            formats[i], in_fmt, false, &loss);
+     }
+     return best_format;
+ }
+diff --git i/src/main.cpp w/src/main.cpp
+index 8ff65f9..ac5b241 100644
+--- i/src/main.cpp
++++ w/src/main.cpp
+@@ -1367,13 +1367,12 @@ int main(int argc, char *argv[])
+                 "inside the output\n");
+             selected_region = capture_region{};
+         }
+-    } else
+-    {
+-        selected_region = capture_region{chosen_output->x, chosen_output->y,
+-            chosen_output->width, chosen_output->height};
+     }
+ 
+-    fprintf(stderr, "selected region %d,%d %dx%d\n", selected_region.x, selected_region.y, selected_region.width, selected_region.height);
++    if (selected_region.is_selected())
++        fprintf(stderr, "selected region %d,%d %dx%d\n", selected_region.x, selected_region.y, selected_region.width, selected_region.height);
++    else
++        fprintf(stderr, "capturing whole output %s\n", chosen_output->name.c_str());
+ 
+     bool spawned_thread = false;
+     std::thread writer_thread;

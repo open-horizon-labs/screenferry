@@ -1,0 +1,398 @@
+#!/usr/bin/env python3
+"""Extend or mirror a Hyprland desktop to an Android display over USB or paired Wi-Fi."""
+
+import argparse
+import contextlib
+import fcntl
+import json
+import os
+import re
+from pathlib import Path
+import select
+import signal
+import socket
+import struct
+import threading
+import subprocess
+import sys
+import time
+
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT / "host"))
+from broker import even_size, find, path_for, runtime
+from devices import display_devices, tablet
+
+ACTIVITY = "dev.daylight.display/.Viewer"
+SCALES = {"compact": 1.25, "comfortable": 1.5625, "large": 2}
+
+
+def exact(sock, n):
+    data = bytearray()
+    while len(data) < n:
+        chunk = sock.recv(n - len(data))
+        if not chunk:
+            raise ConnectionError("Peer closed the stream")
+        data.extend(chunk)
+    return bytes(data)
+
+
+def connect(port, ipad_serial=None):
+    from ipad import connect as ipad_connect
+    for _ in range(40):
+        peer = None
+        try:
+            peer = ipad_connect(ipad_serial) if ipad_serial else socket.create_connection(("127.0.0.1", port), timeout=2)
+            version = exact(peer, 1)[0]
+            if version in (1, 2):
+                return peer, version, (1600, 1200)
+            if version in (3, 4, 5, 6):
+                w, h = struct.unpack(">HH", exact(peer, 4))
+                if 320 <= w <= 16384 and 240 <= h <= 16384:
+                    return peer, version, even_size(w, h)
+        except OSError:
+            pass
+        if peer:
+            peer.close()
+        time.sleep(0.15)
+    raise RuntimeError(
+        "Receiver did not answer. Unlock the tablet and open Screenferry."
+    )
+
+
+def subscribe(args, name, dims, legacy):
+    nodes = sorted(p.parent.name for p in Path("/sys/class/video4linux").glob("*/name")
+                   if p.read_text().strip() == "apple-ave") if args.encoder == "hardware" else []
+    if len(nodes) < 2:
+        return open_capture(args, name, dims, legacy, [])
+    with (runtime() / "encoder-launch.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return open_capture(args, name, dims, legacy, nodes)
+
+
+def open_capture(args, name, dims, legacy, nodes):
+    path = path_for(name, legacy)
+    unit = "daylight-capture-" + path.stem
+
+    def join():
+        s = socket.socket(socket.AF_UNIX)
+        try:
+            s.connect(str(path))
+            return s
+        except OSError:
+            s.close()
+            return None
+
+    s = join()
+    if s:
+        return s
+    isolation = []
+    lease = []
+    for node in nodes:
+        lock_path = runtime() / (node + ".lock")
+        with lock_path.open("a") as probe:
+            try:
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                continue
+        isolation = ["--property=InaccessiblePaths=" + " ".join("/dev/" + n for n in nodes if n != node)]
+        lease = ["flock", "--no-fork", "--nonblock", str(lock_path)]
+        break
+    if nodes and not lease:
+        raise RuntimeError("All Apple hardware encoders are in use.")
+    cmd = [
+        "systemd-run",
+        "--user",
+        "--quiet",
+        "--collect",
+        "--unit=" + unit,
+        "--setenv=WAYLAND_DISPLAY=" + os.environ["WAYLAND_DISPLAY"],
+        "--setenv=HYPRLAND_INSTANCE_SIGNATURE="
+        + os.environ["HYPRLAND_INSTANCE_SIGNATURE"],
+        *isolation,
+        *lease,
+        sys.executable,
+        str(ROOT / "host/broker.py"),
+        name,
+        *map(str, dims),
+        str(SCALES[args.scale]),
+        str(args.mbps),
+        args.encoder,
+        "--fps",
+        str(args.fps),
+    ]
+    if not legacy:
+        cmd += ["--resolution-percent", str(args.resolution_percent)]
+    if legacy:
+        cmd.append("--legacy")
+    if not args.mirror:
+        cmd.append("--extend")
+    subprocess.run(cmd, stderr=subprocess.DEVNULL)
+    for _ in range(90):
+        s = join()
+        if s:
+            return s
+        time.sleep(0.1)
+    raise RuntimeError(
+        f"Capture unavailable. Check journalctl --user -u {unit}. A second independent desktop may require --encoder software."
+    )
+
+
+def wait_for_render(peer, src, timeout=15):
+    deadline = time.monotonic() + timeout
+    sent = False
+    while True:
+        ready, _, _ = select.select(
+            [peer, src], [], [], max(0, deadline - time.monotonic())
+        )
+        if time.monotonic() >= deadline:
+            if sent:
+                raise RuntimeError("Tablet did not confirm displaying the first frame.")
+            raise RuntimeError("Encoder produced no video before the startup timeout.")
+        if peer in ready:
+            if exact(peer, 1) != b"R" or not sent:
+                raise RuntimeError("Invalid first-frame confirmation from tablet.")
+            return
+        data = src.recv(65536)
+        if not data:
+            raise RuntimeError("Encoder stopped before the first frame.")
+        peer.sendall(data)
+        sent = True
+
+
+def encoder_detail(output, legacy, since):
+    unit = "daylight-capture-" + path_for(output, legacy).stem
+    logs = subprocess.run(
+        [
+            "journalctl",
+            "--user",
+            "-u",
+            unit,
+            "--since",
+            f"@{since:.6f}",
+            "--no-pager",
+            "-o",
+            "cat",
+            "--case-sensitive=no",
+            "--grep",
+            "VIDIOC_.*failed|device or resource busy|cannot open encoder|could not open codec|no valid device|could not find a valid device|avcodec_open2 failed|can.t configure encoder|unknown encoder|error sending a frame",
+            "-n",
+            "10",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    lines = [
+        line.strip()
+        for line in logs.stdout.splitlines()
+        if line.strip() and not line.startswith("--")
+    ]
+    detail = next(
+        (line for line in lines if "VIDIOC_" in line), lines[0] if lines else ""
+    )
+    return re.sub(r"^\[[^\]]+ @ 0x[0-9a-fA-F]+\] ", "", detail)
+
+
+@contextlib.contextmanager
+def session_state(key, serial, output):
+    path = runtime() / (key + ".json")
+
+    def publish(phase, **extra):
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(
+            json.dumps(
+                dict(
+                    pid=os.getpid(), serial=serial, output=output, phase=phase, **extra
+                )
+            )
+        )
+        tmp.replace(path)
+
+    publish("connecting")
+    failed = False
+    try:
+        yield publish
+    except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+        failed = True
+        publish("error", error=str(exc))
+        raise
+    finally:
+        # Keep the last failure available after systemd collects the sender.
+        if not failed:
+            path.unlink(missing_ok=True)
+
+
+def session(args):
+    adb = [os.environ.get("ADB", "/usr/bin/adb"), "-P", args.adb_port]
+    available = display_devices(adb)
+    serial = args.serial
+    if not serial:
+        if len(available) == 1:
+            serial = next(iter(available))
+        else:
+            usb = [s for s, (_, kind) in available.items() if kind == "USB"]
+            if len(usb) == 1:
+                serial = usb[0]
+    if serial not in available:
+        raise RuntimeError(
+            "Select a connected tablet in Screenferry or pass its USB or ADB identifier with --serial"
+        )
+    key, name = tablet(adb, serial, available[serial][0])
+    output = args.mirror or name
+    adb += ["-s", serial]
+    with contextlib.ExitStack() as clean:
+        lock = clean.enter_context((runtime() / (key + ".lock")).open("a"))
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError(
+                "This tablet already has an active session on another transport"
+            )
+        publish = clean.enter_context(session_state(key, serial, output))
+        if args.mirror and not find(output):
+            raise RuntimeError("Unknown output: " + output)
+        ipad_serial = serial if serial.startswith("ipad:") else None
+        port = None
+        if not ipad_serial:
+            package_info = subprocess.check_output(
+                [*adb, "shell", "dumpsys", "package", "dev.daylight.display"], text=True, timeout=10
+            )
+            installed = re.search(r"^\s*versionCode=(\d+)", package_info, re.MULTILINE)
+            if not installed or int(installed.group(1)) < 3:
+                subprocess.run([*adb, "install", "-r", str(ROOT / "build/daylight-display.apk")],
+                               check=True, timeout=90)
+            port = int(
+                subprocess.check_output(
+                    [*adb, "forward", "tcp:0", "localabstract:daylight.display.v1"]
+                )
+            )
+            clean.callback(subprocess.run, [*adb, "forward", "--remove", f"tcp:{port}"])
+            subprocess.run([*adb, "shell", "am", "start", "-n", ACTIVITY], check=True)
+        for attempt in range(3):
+            publish("connecting")
+            since = time.time()
+            peer, version, dims = connect(port, ipad_serial)
+            with peer, contextlib.ExitStack() as stream:
+                src = stream.enter_context(subscribe(args, output, dims, version < 3))
+                src.settimeout(10)
+                w, h, fx, fy = struct.unpack(">HHff", exact(src, 12))
+                if peer.family in (socket.AF_INET, socket.AF_INET6):
+                    peer.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                peer.sendall(
+                    ("DCS%d" % version).encode()
+                    + (struct.pack(">HH", w, h) if version >= 3 else b"")
+                    + (bytes([args.resolution_percent]) if version >= 5 else b"")
+                )
+                if version >= 3 and exact(peer, 1) != b"Y":
+                    raise RuntimeError(
+                        f"Receiver cannot hardware-decode {w}×{h}; use an independent display"
+                    )
+                capture_pid, _, _ = struct.unpack(
+                    "3i", src.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+                )
+                capture_args = (
+                    Path(f"/proc/{capture_pid}/cmdline")
+                    .read_bytes()
+                    .decode()
+                    .split("\0")
+                )
+                capture_fps = (
+                    int(capture_args[capture_args.index("--fps") + 1])
+                    if "--fps" in capture_args
+                    else 60
+                )
+                metadata = dict(
+                    mode="mirror" if args.mirror else "extend",
+                    fps=capture_fps,
+                    encoder=args.encoder,
+                    resolution_percent=args.resolution_percent,
+                    native_width=dims[0],
+                    native_height=dims[1],
+                    width=w,
+                    height=h,
+                )
+                if version >= 4:
+                    try:
+                        wait_for_render(peer, src)
+                    except (RuntimeError, OSError) as exc:
+                        detail = encoder_detail(output, False, since)
+                        if detail:
+                            raise RuntimeError(
+                                f"{args.encoder.capitalize()} encoder failed: {detail}"
+                            ) from exc
+                        raise
+                    if version >= 6:
+                        # Only negotiated receivers understand empty video packets.
+                        src.sendall(b"H")
+                    publish("displaying", **metadata)
+                sent_bytes = 0
+                if version >= 2:
+                    peer.setblocking(True)
+                    touch = subprocess.Popen(
+                        [str(ROOT / "build/daylight-touch"), output, str(fx), str(fy),
+                         *(["reports"] if version >= 5 else [])],
+                        stdout=subprocess.PIPE if version >= 5 else None,
+                        stdin=peer,
+                    )
+
+                    if version >= 5:
+                        from ipad_metrics import reports
+                        threading.Thread(target=reports, args=(touch.stdout, key, lambda: sent_bytes),
+                                         daemon=True).start()
+
+                    def release():
+                        try:
+                            peer.shutdown(socket.SHUT_RD)
+                        except OSError:
+                            pass
+                        try:
+                            touch.wait(1)
+                        except subprocess.TimeoutExpired:
+                            touch.terminate()
+                            touch.wait()
+
+                    stream.callback(release)
+                print(f"{serial}: {output} {w}×{h}", flush=True)
+                announced = False
+                suspend_offset = time.clock_gettime(time.CLOCK_BOOTTIME) - time.monotonic()
+                while True:
+                    data = src.recv(65536)
+                    if not data:
+                        break
+                    # After a long suspend the viewer has already gone back to its picker.
+                    if time.clock_gettime(time.CLOCK_BOOTTIME) - time.monotonic() - suspend_offset >= 10:
+                        return
+                    peer.sendall(data)
+                    sent_bytes += len(data)
+                    if version < 4 and not announced:
+                        publish("unconfirmed", **metadata)
+                        announced = True
+            if attempt < 2:
+                time.sleep(0.6)
+        detail = encoder_detail(output, version < 3, since)
+        raise RuntimeError(
+            detail or "Capture stopped repeatedly. Check the capture unit log."
+        )
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--mirror", metavar="OUTPUT")
+    p.add_argument("--serial", help="USB serial or wireless ADB endpoint")
+    p.add_argument(
+        "--adb-port", default=os.environ.get("ANDROID_ADB_SERVER_PORT", "5037")
+    )
+    p.add_argument("--encoder", choices=("hardware", "software"), default="hardware")
+    p.add_argument("--fps", type=int, choices=(15, 30, 60), default=60)
+    p.add_argument("--resolution-percent", type=int, choices=(50, 75, 100), default=100)
+    p.add_argument("--scale", choices=SCALES, default="comfortable")
+    p.add_argument(
+        "--mbps", type=int, choices=range(1, 51), metavar="1..50", default=12
+    )
+    try:
+        session(p.parse_args())
+    except KeyboardInterrupt:
+        pass
+    except (RuntimeError, OSError, subprocess.CalledProcessError) as e:
+        sys.exit(str(e))

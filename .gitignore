@@ -1,0 +1,12 @@
+/build/
+.venv/
+__pycache__/
+.ruff_cache/
+.impeccable/
+ipados/development-signing.json
+*.mobileprovision
+*.p12
+*.ipa
+*.apk
+*.pem
+*.key

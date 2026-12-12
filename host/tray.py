@@ -1,0 +1,243 @@
+"""Screenferry status notifier menu for Omarchy."""
+
+import select
+import subprocess as sp
+import threading
+import time
+from pathlib import Path
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("AyatanaAppIndicator3", "0.1")
+from gi.repository import AyatanaAppIndicator3 as Indicator
+from gi.repository import GLib, Gtk
+
+
+class Request:
+    def __init__(self, model, route, disconnect):
+        self.model = model
+        self.route = route
+        self.action = "disconnect" if disconnect else "connect"
+        self.done = threading.Event()
+        self.accepted = False
+        self.expires = time.monotonic() + 55
+
+
+class Tray:
+    def __init__(self, change_session, set_resolution, read_status):
+        self.change_session = change_session
+        self.set_resolution = set_resolution
+        self.read_status = read_status
+        self.resizing = set()
+        self.launching = {}
+        self.tablets = {}
+        GLib.timeout_add(250, self.refresh_status)
+        self.requests = []
+        self.dimensions = {}
+        self.item = Indicator.Indicator.new(
+            "screenferry",
+            "video-display",
+            Indicator.IndicatorCategory.APPLICATION_STATUS,
+        )
+        self.item.set_title("Screenferry")
+        self.item.set_status(Indicator.IndicatorStatus.ACTIVE)
+        self.render()
+
+    def update(self, tablets):
+        for key, (_, _, status, _) in tablets.items():
+            if "native_width" in status:
+                self.dimensions[key] = (status["native_width"], status["native_height"])
+        changed = False
+        for key, (previous, started, error, serial) in list(self.launching.items()):
+            if key not in tablets or tablets[key][2] != previous:
+                self.launching.pop(key)
+                changed = True
+            elif not error and time.monotonic() - started > 30:
+                self.launching[key] = (
+                    previous,
+                    started,
+                    "Sender did not start.",
+                    serial,
+                )
+                changed = True
+        if changed or tablets != self.tablets:
+            self.tablets = tablets
+            self.render()
+        return False
+
+    def refresh_status(self):
+        self.update(
+            {
+                key: (name, routes, self.read_status(key), preference)
+                for key, (name, routes, _, preference) in self.tablets.items()
+            }
+        )
+        return True
+
+    def connect(self, key, serial):
+        self.launching[key] = (self.read_status(key), time.monotonic(), "", serial)
+        self.render()
+        self.change_session(key, serial, True)
+
+    def resize_finished(self, key, percent, error):
+        self.resizing.discard(key)
+        if key in self.tablets:
+            name, routes, status, _ = self.tablets[key]
+            self.tablets[key] = name, routes, self.read_status(key), percent
+        if error:
+            sp.Popen(["notify-send", "Screenferry resolution change", error])
+        self.render()
+        return False
+
+    def launch_failed(self, key, message):
+        self.launching[key] = (self.read_status(key), time.monotonic(), message, None)
+        self.render()
+        return False
+
+    def ask(self, model, route, disconnect, connection):
+        req = Request(model, route, disconnect)
+
+        def add():
+            self.requests.append(req)
+            self.render()
+            sp.Popen(
+                [
+                    "notify-send",
+                    "Screenferry",
+                    f"{model} wants to {req.action}. Open the Screenferry tray menu to respond.",
+                ]
+            )
+            return False
+
+        GLib.idle_add(add)
+        while time.monotonic() < req.expires and not req.done.wait(0.2):
+            if select.select([connection], [], [], 0)[0]:
+                break
+        GLib.idle_add(self.decide, req, False)
+        return req.accepted and not select.select([connection], [], [], 0)[0]
+
+    def decide(self, req, approved):
+        if req in self.requests:
+            self.requests.remove(req)
+            req.accepted = approved and time.monotonic() < req.expires
+            req.done.set()
+            self.render()
+        return False
+
+    def render(self):
+        menu = Gtk.Menu()
+
+        def entry(parent, label, callback=None, submenu=None):
+            item = Gtk.MenuItem(label=label)
+            parent.append(item)
+            if submenu is not None:
+                item.set_submenu(submenu)
+            elif callback:
+                item.connect("activate", lambda *_: callback())
+            else:
+                item.set_sensitive(False)
+            return item
+
+        for req in self.requests:
+            disconnect = req.action == "disconnect"
+            entry(menu, f"{req.model} wants to {req.action} over {req.route}")
+            entry(
+                menu,
+                f"Stop sharing with {req.model}"
+                if disconnect
+                else f"Share workspace and touch with {req.model}",
+                lambda r=req: self.decide(r, True),
+            )
+            entry(
+                menu,
+                "Keep sharing" if disconnect else "Decline request",
+                lambda r=req: self.decide(r, False),
+            )
+            menu.append(Gtk.SeparatorMenuItem())
+        if not self.tablets:
+            entry(menu, "Waiting for a tablet")
+        names = [row[0] for row in self.tablets.values()]
+        for key, (name, routes, status, preference) in self.tablets.items():
+            if names.count(name) > 1:
+                name += " · " + key[-6:]
+            sub = Gtk.Menu()
+            active = status.get("serial")
+            size = (
+                f"{status['width']} × {status['height']}" if "width" in status else ""
+            )
+            phase = status.get("phase", "unconfirmed" if active else "")
+            error = status.get("error", "")
+            if key in self.launching:
+                error, active = self.launching[key][2:]
+                phase = "error" if error else "connecting"
+            if key in self.resizing:
+                phase = "connecting"
+            if phase == "connecting":
+                size = "Connecting…"
+            elif phase == "error":
+                size = "Connection failed"
+                active = None
+            elif phase == "unconfirmed":
+                size = "Display unconfirmed"
+            summary = " · ".join(filter(None, [name, routes.get(active), size]))
+            entry(menu, summary, submenu=sub)
+            if error:
+                entry(sub, error)
+            if phase == "connecting":
+                entry(sub, "Waiting for the tablet’s first frame")
+            elif active:
+                entry(
+                    sub,
+                    "Mirror / extend, frame rate and diagnostics…",
+                    lambda k=key: sp.Popen(
+                        [str(Path(__file__).with_name("session-settings")), k]
+                    ),
+                )
+                entry(
+                    sub,
+                    "Disconnect",
+                    lambda k=key, s=active: self.change_session(k, s, False),
+                )
+            else:
+                for serial, route in routes.items():
+                    entry(
+                        sub,
+                        "Connect over " + route,
+                        lambda k=key, s=serial: self.connect(k, s),
+                    )
+            sizes = Gtk.Menu()
+            entry(sub, "Resolution", submenu=sizes).set_sensitive(key not in self.resizing and phase != "connecting")
+            group = None
+            for pct in (100, 75, 50):
+                label = "Native" if pct == 100 else f"{pct}%"
+                if key in self.dimensions:
+                    w, h = (int(v * pct / 100) // 2 * 2 for v in self.dimensions[key])
+                    label += f" · {w} × {h}"
+                choice = Gtk.RadioMenuItem.new_with_label_from_widget(group, label)
+                if group is None:
+                    group = choice
+                choice.set_active(pct == preference)
+                sizes.append(choice)
+            for choice, pct in zip(sizes.get_children(), (100, 75, 50)):
+                choice.connect(
+                    "activate",
+                    lambda item, k=key, p=pct: (
+                        self.set_resolution(k, p) if item.get_active() and k not in self.resizing else None
+                    ),
+                )
+        menu.append(Gtk.SeparatorMenuItem())
+        entry(
+            menu,
+            "Open Screenferry…",
+            lambda: sp.Popen([str(Path(__file__).with_name("control"))]),
+        )
+        menu.show_all()
+        self.item.set_menu(menu)
+        self.menu = menu
+        self.item.set_status(
+            Indicator.IndicatorStatus.ATTENTION
+            if self.requests
+            else Indicator.IndicatorStatus.ACTIVE
+        )
+        self.item.set_attention_icon_full("dialog-question", "Screenferry request")

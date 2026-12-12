@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+: "${ANDROID_JAR:?set ANDROID_JAR to a platform android.jar}" "${BUILD_TOOLS:?set BUILD_TOOLS to an Android build-tools directory}"
+out=../build
+mkdir -p "$out/classes"
+javac --release 8 -classpath "$ANDROID_JAR" -d "$out/classes" Viewer.java TouchInput.java ComputerPicker.java
+jar cf "$out/classes.jar" -C "$out/classes" .
+java -cp "$BUILD_TOOLS/lib/d8.jar" com.android.tools.r8.D8 --lib "$ANDROID_JAR" --min-api 30 --output "$out" "$out/classes.jar"
+"${AAPT2:-$BUILD_TOOLS/aapt2}" link -I "$ANDROID_JAR" --manifest AndroidManifest.xml -o "$out/unsigned.apk"
+(cd "$out" && zip -q -0 unsigned.apk classes.dex)
+key=${XDG_DATA_HOME:-$HOME/.local/share}/daylight-display/debug.p12
+mkdir -p "$(dirname "$key")"
+if [[ ! -f $key ]]; then
+    (umask 077; keytool -genkeypair -alias android -keyalg RSA -keysize 2048 -validity 3650 -dname CN=DaylightDisplay -keystore "$key" -storepass android)
+fi
+java -jar "$BUILD_TOOLS/lib/apksigner.jar" sign --ks "$key" --ks-pass pass:android --out "$out/daylight-display.apk" "$out/unsigned.apk"

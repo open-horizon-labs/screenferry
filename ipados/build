@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Build an unsigned device IPA with the selected Apple SDK.
+set -euo pipefail
+cd "$(dirname "$0")"
+out=${1:-../build/ipados}
+mkdir -p "$out"
+out=$(cd "$out" && pwd)
+stage=$(mktemp -d)
+trap 'rm -r "$stage"' EXIT
+app="$stage/Payload/Screenferry.app"
+mkdir -p "$app"
+xcrun --sdk iphoneos clang -target arm64-apple-ios17.0 -isysroot "$(xcrun --sdk iphoneos --show-sdk-path)" \
+  -fobjc-arc -O2 -framework Network -framework Security -framework UIKit -framework Foundation -framework CoreImage -framework Metal \
+  -framework QuartzCore -framework CoreMedia -framework CoreVideo -framework VideoToolbox \
+  -framework CoreGraphics Screenferry.m -o "$app/Screenferry"
+cat > "$app/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>com.muness.screenferry</string>
+<key>CFBundleName</key><string>Screenferry</string>
+<key>CFBundleExecutable</key><string>Screenferry</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+<key>NSLocalNetworkUsageDescription</key><string>Find your computer and stream its display and touch over Wi-Fi.</string>
+<key>NSBonjourServices</key><array><string>_sfr-ipad._tcp</string></array>
+<key>CFBundleVersion</key><string>6</string><key>CFBundleShortVersionString</key><string>0.1</string>
+<key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
+<key>UIDeviceFamily</key><array><integer>2</integer></array>
+<key>MinimumOSVersion</key><string>17.0</string>
+<key>LSRequiresIPhoneOS</key><true/><key>UILaunchScreen</key><dict/>
+<key>UISupportedInterfaceOrientations~ipad</key><array><string>UIInterfaceOrientationLandscapeLeft</string><string>UIInterfaceOrientationLandscapeRight</string><string>UIInterfaceOrientationPortrait</string><string>UIInterfaceOrientationPortraitUpsideDown</string></array>
+</dict></plist>
+PLIST
+plutil -lint "$app/Info.plist"
+(cd "$stage" && ditto -c -k --keepParent Payload "$out/Screenferry-unsigned.ipa")

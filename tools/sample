@@ -1,0 +1,126 @@
+#!/usr/bin/env python3
+"""Sample a running Screenferry motion test (one attached DC-1)."""
+
+import argparse
+from pathlib import Path
+import os
+import re
+import statistics
+import subprocess
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "host"))
+from devices import devices, tablet
+from broker import path_for
+import time
+
+
+def run(*args):
+    return subprocess.check_output(args, text=True).strip()
+
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--adb-port", default="5037")
+parser.add_argument("--serial", help="Choose a viewer when multiple tablets are active")
+parser.add_argument("--seconds", type=float, default=10)
+args = parser.parse_args()
+if args.serial and args.serial.startswith("ipad:"):
+    from ipad_metrics import sample as sample_ipad
+    try:
+        sample_ipad(args.serial, args.seconds)
+    except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as exc:
+        sys.exit(str(exc))
+    sys.exit(0)
+adb = ["/usr/bin/adb", "-P", args.adb_port]
+forwards = [
+    line.split()
+    for line in run(*adb, "forward", "--list").splitlines()
+    if line.endswith("localabstract:daylight.display.v1")
+    and (not args.serial or line.split()[0] == args.serial)
+]
+if len(forwards) != 1:
+    parser.error("Select one streaming tablet with --serial")
+serial, forward, _ = forwards[0]
+key, name = tablet(adb, serial, devices(adb)[serial][0])
+
+
+def main_pid(unit):
+    return Path("/proc") / run(
+        "systemctl", "--user", "show", unit, "-p", "MainPID", "--value"
+    )
+
+
+sender = main_pid("daylight-tablet-" + key)
+cmd = (sender / "cmdline").read_bytes().decode().split("\0")
+if "--mirror" in cmd:
+    name = cmd[cmd.index("--mirror") + 1]
+path = path_for(name)
+if not path.exists():
+    path = path_for(name, True)
+broker = main_pid("daylight-capture-" + path.stem)
+children = (broker / "task" / broker.name / "children").read_text().split()
+capture = next(
+    Path("/proc") / pid
+    for pid in children
+    if (Path("/proc") / pid / "comm").read_text().strip() == "wf-recorder"
+)
+adb += ["-s", serial, "shell"]
+port = forward.split(":")[1]
+receiver = run(*adb, "pidof dev.daylight.display")
+layer = next(
+    name
+    for name in run(*adb, "dumpsys SurfaceFlinger --list").splitlines()
+    if "display.Viewer](BLAST)" in name
+)
+
+
+def ticks(stat):
+    return sum(map(int, stat.split(") ", 1)[1].split()[11:13]))
+
+
+def sample():
+    timestamp = time.monotonic()
+    cpu = sum(ticks((p / "stat").read_text()) for p in (sender, broker, capture))
+    tablet = ticks(run(*adb, "cat /proc/" + receiver + "/stat"))
+    sockets = run("ss", "-tinH", "( dport = :" + port + " )")
+    acked = sum(map(int, re.findall(r"bytes_acked:(\d+)", sockets)))
+    return timestamp, cpu, tablet, acked
+
+
+def presentation_rows():
+    return run(*adb, "dumpsys SurfaceFlinger --latency '" + layer + "'").splitlines()
+
+
+def presentations():
+    rows = presentation_rows()
+    return {
+        int(row.split()[1])
+        for row in rows
+        if len(row.split()) == 3 and 0 < int(row.split()[1]) < 2**63 - 1
+    }
+
+
+host_hz = os.sysconf("SC_CLK_TCK")
+android_hz = int(run(*adb, "getconf CLK_TCK"))
+timing = presentation_rows()
+if timing and timing[0].isdigit() and int(timing[0]) > 0:
+    print(f"Android compositor refresh {1e9 / int(timing[0]):.2f} Hz")
+before = presentations()
+seen = set()
+start = sample()
+while time.monotonic() - start[0] < args.seconds:
+    time.sleep(0.4)
+    seen.update(presentations())
+duration, cpu, tablet, acked = (end - begin for end, begin in zip(sample(), start))
+frames = sorted(seen - before)
+intervals = sorted((b - a) / 1e6 for a, b in zip(frames, frames[1:]))
+print(
+    f"Sender + shared capture CPU {cpu / host_hz / duration:.1%}, Android CPU {tablet / android_hz / duration:.1%}"
+)
+print(
+    f"ADB video tunnel payload {acked * 8 / duration / 1e6:.2f} Mb/s, presented {len(frames) / duration:.2f} fps"
+)
+if intervals:
+    print(
+        f"Presentation interval median {statistics.median(intervals):.2f} ms, p95 {intervals[int(0.95 * len(intervals))]:.2f} ms"
+    )

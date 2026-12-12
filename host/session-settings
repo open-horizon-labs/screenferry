@@ -1,0 +1,171 @@
+#!/usr/bin/python3
+"""Configure a running Screenferry stream and sample its performance."""
+
+import subprocess as sp
+import sys
+import threading
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+from gi.repository import GLib, Gtk
+from broker import monitors, runtime
+from discovery import PORT, ROOT, display_status, resolution
+from reconfigure import capture_settings, switch
+
+
+class Settings(Gtk.Window):
+    def __init__(self, key):
+        super().__init__(title="Screenferry display settings")
+        self.key = key
+        self.set_default_size(450, 300)
+        self.box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=9, margin=16)
+        self.add(self.box)
+        self.info = display_status(key)
+        if not self.info.get("pid") or self.info.get("phase") == "error":
+            raise RuntimeError(
+                "Connect the tablet before opening live display settings."
+            )
+        source, fps, _ = capture_settings(self.info)
+        self.source = Gtk.ComboBoxText()
+        self.source.append("", "Extend desktop · separate workspace")
+        self.outputs = {m["name"]: m for m in monitors()}
+        for name, m in self.outputs.items():
+            if not source and name == self.info["output"]:
+                continue
+            self.source.append(
+                name,
+                "Mirror "
+                + (m.get("model") or name)
+                + (" (" + name + ")" if m.get("model") else ""),
+            )
+        self.source.set_active_id(source)
+        self.rate = Gtk.ComboBoxText()
+        for n in (15, 30, 60):
+            self.rate.append(str(n), f"{n} fps")
+        self.rate.set_active_id(str(fps))
+        self.size = Gtk.ComboBoxText()
+        for n, label in ((100, "Native"), (75, "75%"), (50, "50%")):
+            self.size.append(str(n), label)
+        self.size.set_active_id(str(self.info.get("resolution_percent", resolution(key))))
+        for name, field in [
+            ("Display mode", self.source),
+            ("Stream resolution", self.size),
+            ("Target stream frame rate", self.rate),
+        ]:
+            self.box.add(Gtk.Label(label=name, xalign=0))
+            self.box.add(field)
+        self.apply = Gtk.Button(label="Apply to tablet")
+        self.box.add(self.apply)
+        self.status = Gtk.Label(xalign=0, wrap=True)
+        self.box.add(self.status)
+        self.measure = Gtk.Button(label="Measure performance · 3 seconds")
+        self.box.add(self.measure)
+        self.stats = Gtk.Label(xalign=0, wrap=True, selectable=True)
+        self.box.add(self.stats)
+        self.apply.connect("clicked", lambda *_: self.work(True))
+        self.measure.connect("clicked", lambda *_: self.work(False))
+        self.source.connect("changed", lambda *_: self.update_rate())
+        self.update_rate()
+        self.describe()
+        self.connect("destroy", Gtk.main_quit)
+
+    def update_rate(self):
+        source = self.source.get_active_id()
+        target = source or (
+            self.info["output"] if not capture_settings(self.info)[0] else None
+        )
+        self.rate.set_sensitive(True)
+        self.rate.set_tooltip_text(
+            "Extended outputs also request this refresh rate from Hyprland."
+        )
+        if not target:
+            return
+        for path in runtime().glob("*.json"):
+            state = display_status(path.stem)
+            if (
+                path.stem != self.key
+                and state.get("output") == target
+                and state.get("phase") in ("displaying", "unconfirmed")
+            ):
+                self.rate.set_active_id(str(capture_settings(state)[1]))
+                self.rate.set_sensitive(False)
+                self.rate.set_tooltip_text(
+                    "Viewers sharing this capture use the same frame rate."
+                )
+                return
+
+    def describe(self):
+        state = self.info
+        m = self.outputs.get(state["output"], {})
+        mode, rate, _ = capture_settings(state)
+        self.status.set_text(
+            f"{'Mirroring' if mode else 'Extending'} {state['output']} · {state.get('width', '?')} × {state.get('height', '?')} · {rate} fps target\nSource monitor refresh: {m.get('refreshRate', 0):.1f} Hz"
+        )
+
+    def work(self, apply):
+        source = self.source.get_active_id()
+        rate = int(self.rate.get_active_id())
+        percent = int(self.size.get_active_id())
+        info = self.info
+        self.box.set_sensitive(False)
+        self.stats.set_text(
+            "Reconnecting the tablet…" if apply else "Sampling the active stream…"
+        )
+
+        def worker():
+            try:
+                if apply:
+                    switch(self.key, info, source, rate, percent if percent != info.get("resolution_percent", resolution(self.key)) else None)
+                    message = "Settings applied."
+                else:
+                    proc = sp.run(
+                        [
+                            str(ROOT / "tools/sample"),
+                            "--adb-port",
+                            PORT,
+                            "--serial",
+                            info["serial"],
+                            "--seconds",
+                            "3",
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=18,
+                    )
+                    if proc.returncode:
+                        raise RuntimeError(
+                            proc.stderr.strip() or "No performance sample received."
+                        )
+                    message = proc.stdout.strip()
+            except (ValueError, OSError, RuntimeError, sp.SubprocessError) as exc:
+                message = str(exc)
+
+            def done():
+                self.box.set_sensitive(True)
+                self.stats.set_text(message)
+                state = display_status(self.key)
+                if state.get("phase") in ("displaying", "unconfirmed"):
+                    self.info = state
+                    self.outputs = {m["name"]: m for m in monitors()}
+                    current_source, current_rate, _ = capture_settings(state)
+                    self.source.set_active_id(current_source)
+                    self.rate.set_active_id(str(current_rate))
+                    self.size.set_active_id(str(state.get("resolution_percent", resolution(self.key))))
+                    self.update_rate()
+                    self.describe()
+                return False
+
+            GLib.idle_add(done)
+
+        threading.Thread(target=worker, daemon=False).start()
+
+
+if __name__ == "__main__":
+    try:
+        window = Settings(sys.argv[1])
+        window.show_all()
+        Gtk.main()
+    except (KeyError, ValueError, OSError, RuntimeError, sp.SubprocessError) as exc:
+        dlg = Gtk.MessageDialog(text=str(exc), buttons=Gtk.ButtonsType.CLOSE)
+        dlg.run()

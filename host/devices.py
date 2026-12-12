@@ -1,0 +1,81 @@
+"""Physical tablet identities and ADB transports used by the launcher and sender."""
+
+import fcntl
+import hashlib
+import os
+from pathlib import Path
+import re
+import subprocess
+
+
+def digest(value):
+    return hashlib.sha256(value.encode()).hexdigest()[:16]
+
+
+def devices(adb):
+    rows = subprocess.check_output([*adb, "devices", "-l"], text=True, timeout=5)
+    result = {}
+    for line in rows.splitlines()[1:]:
+        fields = line.split()
+        if len(fields) < 2 or fields[1] != "device":
+            continue
+        props = dict(f.split(":", 1) for f in fields[2:] if ":" in f)
+        serial = fields[0]
+        result[serial] = (
+            props.get("model", "Android"),
+            "USB"
+            if "usb" in props
+            else "Wi-Fi"
+            if ":" in serial or "_tcp" in serial
+            else "ADB"
+            if serial.startswith("emulator-")
+            else "USB",
+        )
+    return result
+
+
+def display_devices(adb):
+    from ipad import attached
+    try:
+        rows = devices(adb)
+    except (OSError, subprocess.SubprocessError):
+        rows = {}
+    from ipad_wifi import wireless_rows
+    rows.update(attached())
+    rows.update(wireless_rows())
+    return rows
+
+
+def tablet(adb, serial, model):
+    if serial.startswith("ipad:"):
+        key = serial.split(":")[2] if serial.startswith("ipad:wifi:") else digest(serial)
+        return key, "SCREENFERRY-IPAD-" + key[:8]
+    physical = subprocess.check_output(
+        [*adb, "-s", serial, "shell", "getprop", "ro.serialno"], text=True, timeout=5
+    ).strip()
+    if not physical or physical == "unknown":
+        physical = subprocess.check_output(
+            [*adb, "-s", serial, "shell", "settings", "get", "secure", "android_id"],
+            text=True,
+            timeout=5,
+        ).strip()
+    if not physical or physical in ("unknown", "null"):
+        raise RuntimeError("Android did not provide a stable device identity")
+    key = digest(physical)
+    name = "DAYLIGHT-" + re.sub(r"[^A-Za-z0-9-]", "-", model)[:32] + "-" + key[:8]
+    if model == "DC_1":
+        state = (
+            Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state"))
+            / "daylight-display"
+        )
+        state.mkdir(parents=True, exist_ok=True)
+        with (state / "primary-dc1").open("a+") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            f.seek(0)
+            primary = f.read().strip()
+            if not primary:
+                f.write(key)
+                f.flush()
+            if not primary or primary == key:
+                name = "DAYLIGHT-DC1"
+    return key, name
