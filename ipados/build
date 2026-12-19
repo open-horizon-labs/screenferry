@@ -1,19 +1,41 @@
 #!/usr/bin/env bash
-# Build an unsigned device IPA with the selected Apple SDK.
+# Build an unsigned device IPA with the selected Apple SDK. PLATFORM=visionos builds for Apple Vision Pro.
 set -euo pipefail
 cd "$(dirname "$0")"
-out=${1:-../build/ipados}
+platform=${PLATFORM:-ipados}
+case $platform in
+ipados)
+  sdk=iphoneos target=arm64-apple-ios17.0
+  keys='<key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
+<key>UIDeviceFamily</key><array><integer>2</integer></array>
+<key>MinimumOSVersion</key><string>17.0</string>
+<key>LSRequiresIPhoneOS</key><true/><key>UILaunchScreen</key><dict/>
+<key>UISupportedInterfaceOrientations~ipad</key><array><string>UIInterfaceOrientationLandscapeLeft</string><string>UIInterfaceOrientationLandscapeRight</string><string>UIInterfaceOrientationPortrait</string><string>UIInterfaceOrientationPortraitUpsideDown</string></array>'
+  ;;
+visionos)
+  sdk=xros target=arm64-apple-xros2.0
+  keys='<key>CFBundleSupportedPlatforms</key><array><string>XROS</string></array>
+<key>UIDeviceFamily</key><array><integer>7</integer></array>
+<key>MinimumOSVersion</key><string>2.0</string>
+<key>UIApplicationSceneManifest</key><dict><key>UISceneConfigurations</key><dict><key>UIWindowSceneSessionRoleApplication</key><array><dict><key>UISceneConfigurationName</key><string>Default</string><key>UISceneDelegateClassName</key><string>Scene</string></dict></array></dict></dict>'
+  ;;
+*)
+  echo "PLATFORM must be ipados or visionos" >&2
+  exit 2
+  ;;
+esac
+out=${1:-../build/$platform}
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
 stage=$(mktemp -d)
 trap 'rm -r "$stage"' EXIT
 app="$stage/Payload/Screenferry.app"
 mkdir -p "$app"
-xcrun --sdk iphoneos clang -target arm64-apple-ios17.0 -isysroot "$(xcrun --sdk iphoneos --show-sdk-path)" \
+xcrun --sdk "$sdk" clang -target "$target" -isysroot "$(xcrun --sdk "$sdk" --show-sdk-path)" \
   -fobjc-arc -O2 -framework Network -framework Security -framework UIKit -framework Foundation -framework CoreImage -framework Metal \
   -framework QuartzCore -framework CoreMedia -framework CoreVideo -framework VideoToolbox \
   -framework CoreGraphics Screenferry.m -o "$app/Screenferry"
-cat > "$app/Info.plist" <<'PLIST'
+cat > "$app/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
 <key>CFBundleIdentifier</key><string>com.muness.screenferry</string>
@@ -24,11 +46,7 @@ cat > "$app/Info.plist" <<'PLIST'
 <key>NSLocalNetworkUsageDescription</key><string>Find your computer and stream its display and touch over Wi-Fi.</string>
 <key>NSBonjourServices</key><array><string>_sfr-ipad._tcp</string></array>
 <key>CFBundleVersion</key><string>6</string><key>CFBundleShortVersionString</key><string>0.1</string>
-<key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
-<key>UIDeviceFamily</key><array><integer>2</integer></array>
-<key>MinimumOSVersion</key><string>17.0</string>
-<key>LSRequiresIPhoneOS</key><true/><key>UILaunchScreen</key><dict/>
-<key>UISupportedInterfaceOrientations~ipad</key><array><string>UIInterfaceOrientationLandscapeLeft</string><string>UIInterfaceOrientationLandscapeRight</string><string>UIInterfaceOrientationPortrait</string><string>UIInterfaceOrientationPortraitUpsideDown</string></array>
+$keys
 </dict></plist>
 PLIST
 plutil -lint "$app/Info.plist"

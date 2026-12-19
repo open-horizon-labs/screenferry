@@ -1,4 +1,4 @@
-"""USB-only iPad discovery and direct connections via the paired host's usbmuxd."""
+"""USB-only iPad and Apple Vision Pro discovery and direct connections via the paired host's usbmuxd."""
 import ctypes as C
 import ctypes.util
 import socket
@@ -22,7 +22,7 @@ def attached():
             def info(key):
                 return subprocess.check_output(["ideviceinfo", "-s", "-u", udid, "-k", key],
                                                text=True, timeout=3).strip()
-            if info("ProductType").startswith("iPad"):
+            if info("ProductType").startswith(("iPad", "RealityDevice")):
                 rows["ipad:" + udid] = (info("DeviceName") or "iPad", "USB")
         except (OSError, subprocess.SubprocessError):
             continue

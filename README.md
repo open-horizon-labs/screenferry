@@ -6,7 +6,7 @@ Extend a Hyprland desktop onto Android tablets and iPads, or mirror an existing 
 
 Open **Screenferry** on Omarchy. Each tablet appears once. Select it, then choose **Extend desktop · separate workspace** and click **Extend desktop**, or choose **Mirror** an existing output and click **Mirror display**. If the tablet is available over both USB and Wi-Fi, use the connection selector to choose one. Disconnect its running session before switching transports. Other tablets keep streaming.
 
-**Start from the tablet.** Open Screenferry and tap a computer marked **USB** or **Wi-Fi**. Approve the connect request in that computer’s Screenferry tray menu. Its launcher can be closed. USB needs a data cable and authorization of the computer in Android’s USB debugging prompt.
+**Start from the tablet.** Open Screenferry and tap a computer marked **USB** or **Wi-Fi**. Approve the connect request in the window that opens on that computer, or in its Screenferry tray menu. Its launcher can be closed. USB needs a data cable and authorization of the computer in Android’s USB debugging prompt.
 
 **First Wi-Fi connection.** Put both devices on the same local network and enable **Developer options → Wireless debugging** on Android. From the tablet, tap the computer marked **Pair over Wi-Fi**, or start on the computer with **Find Wi-Fi tablet…**. On Android choose **Pair device with pairing code**. In the desktop picker select the **Pair** entry and enter the six-digit code, then select the tablet’s **Connect** entry. Screenferry discovers both ports. Return to the app to pick the computer. Previously seen wireless services reconnect when they reappear.
 
@@ -54,6 +54,14 @@ The iPadOS 17+ receiver uses VideoToolbox for H.264 decoding and sends touch eve
 On Linux, install libimobiledevice and libusbmuxd and pair the iPad over USB. After installing the signed app, open Screenferry on the iPad and select it in the Linux tray or launcher. The sender waits for the iPad to present its first frame before showing the session as connected. For Wi-Fi, keep Screenferry open during the first trusted USB connection and allow Local Network access on the iPad. The Linux discovery service provisions a per-iPad credential and its TLS certificate fingerprint over USB. After pairing, the cable is optional.
 
 On the same LAN, open Screenferry on the iPad. Select the host under **Choose a computer** and approve the request in the Linux tray, or select **iPad → Connect over Wi-Fi** directly in the tray. To switch an active USB session to Wi-Fi, disconnect it first. Both routes share the iPad’s output and layout. Bonjour advertises the computer as `_sfr-ipad._tcp`; the host listens on TCP 47834. If the host firewall filters inbound connections, allow that port from the tablet’s LAN.
+
+### Apple Vision Pro over USB
+
+The visionOS 2+ receiver is the iPad receiver built for Apple Vision Pro with `PLATFORM=visionos ipados/build`. Sign it with a development profile for `com.muness.screenferry` that includes the headset, and turn on Developer Mode on the headset before installing.
+
+The desktop appears in a resizable 16:9 window. The **Resolution** menu sits in a strip below the picture, so it never covers the desktop. Native is 2240×1260. Use the computer's own keyboard and pointer. **Pinch to click** in the Resolution menu lets look-and-pinch click and drag on the desktop; it is off by default so that typing cannot click.
+
+USB needs the Developer Strap and a usbmuxd newer than release 1.1.1, which does not recognize Apple Vision Pro. The headset is only visible over USB while it is awake. Once it is paired with the computer and Screenferry is open, it appears in the tray and launcher like an iPad.
 
 ### Host sleep
 

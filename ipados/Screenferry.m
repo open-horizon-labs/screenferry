@@ -144,7 +144,7 @@ static unsigned prefix(const uint8_t *p, NSUInteger n) {
     CGSize _video;
     CIImage *_pending;
     CADisplayLink *_display;
-    BOOL _presented, _drawing, _pressed, _overlaysHidden;
+    BOOL _presented, _drawing, _pressed, _overlaysHidden, _pointer;
     CGFloat _scroll;
     CGPoint _last;
 }
@@ -163,7 +163,13 @@ static unsigned prefix(const uint8_t *p, NSUInteger n) {
     _switching.color=UIColor.whiteColor;
     [self.view addSubview:_switching];
     _picker=[UIStackView new];_picker.axis=UILayoutConstraintAxisVertical;_picker.spacing=10;[self.view addSubview:_picker];
+#if TARGET_OS_VISION
+    // The computer's own keyboard and pointer drive the desktop; stray pinches while typing must not click.
+    _pointer=[NSUserDefaults.standardUserDefaults boolForKey:@"pinchPointer"];
+#else
+    _pointer=YES;
     _overlaysHidden=[NSUserDefaults.standardUserDefaults boolForKey:@"hideStreamOverlays"];
+#endif
     _resolution=[UIButton buttonWithType:UIButtonTypeSystem];
     _resolution.configuration=UIButtonConfiguration.tintedButtonConfiguration;
     _resolution.showsMenuAsPrimaryAction=YES; _resolution.hidden=YES;
@@ -177,11 +183,13 @@ static unsigned prefix(const uint8_t *p, NSUInteger n) {
     drag.maximumNumberOfTouches=1; [_canvas addGestureRecognizer:drag]; [tap requireGestureRecognizerToFail:drag];
     UIPanGestureRecognizer *scroll=[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(scroll:)];
     scroll.minimumNumberOfTouches=2; scroll.maximumNumberOfTouches=2; [_canvas addGestureRecognizer:scroll];
+#if !TARGET_OS_VISION
     UITapGestureRecognizer *toggle=[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(toggleOverlays)];
     toggle.numberOfTouchesRequired=2;
     [_canvas addGestureRecognizer:toggle];
     [toggle requireGestureRecognizerToFail:scroll];
     [tap requireGestureRecognizerToFail:toggle];
+#endif
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(listen) name:UIApplicationDidBecomeActiveNotification object:nil];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(stop) name:UIApplicationDidEnterBackgroundNotification object:nil];
 }
@@ -189,8 +197,10 @@ static unsigned prefix(const uint8_t *p, NSUInteger n) {
 - (BOOL)prefersHomeIndicatorAutoHidden { return _presented && _overlaysHidden; }
 - (void)updateOverlays {
     _resolution.hidden=!_presented || _overlaysHidden || _pendingPercent;
+#if !TARGET_OS_VISION
     [self setNeedsStatusBarAppearanceUpdate];
     [self setNeedsUpdateOfHomeIndicatorAutoHidden];
+#endif
 }
 - (void)toggleOverlays {
     if (!_presented) return;
@@ -248,7 +258,14 @@ static unsigned prefix(const uint8_t *p, NSUInteger n) {
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
     CGRect bounds=self.view.bounds;
+#if TARGET_OS_VISION
+    // The window is the video plus a control strip below it, so the controls never cover the desktop.
+    CGFloat bar=bounds.size.height*52/772;
+    bounds.size.height-=bar;
+    _resolution.frame=CGRectMake(CGRectGetMidX(bounds)-110,CGRectGetMaxY(bounds)+bar*0.1,220,bar*0.8);
+#else
     _resolution.frame=CGRectMake(bounds.size.width-self.view.safeAreaInsets.right-165,self.view.safeAreaInsets.top+6,155,44);
+#endif
     _status.frame=CGRectMake(20,CGRectGetMidY(bounds)-105,bounds.size.width-40,100);
     _switching.center=CGPointMake(CGRectGetMidX(bounds),CGRectGetMidY(bounds));
     _picker.frame=CGRectMake(CGRectGetMidX(bounds)-180,CGRectGetMidY(bounds)+12,360,MAX(48,_picker.arrangedSubviews.count*52));
@@ -294,7 +311,12 @@ static unsigned prefix(const uint8_t *p, NSUInteger n) {
     struct timeval startup={20,0}, writeTimeout={2,0};
     setsockopt(stream.fd,SOL_SOCKET,SO_RCVTIMEO,&startup,sizeof startup);
     setsockopt(stream.fd,SOL_SOCKET,SO_SNDTIMEO,&writeTimeout,sizeof writeTimeout);
+#if TARGET_OS_VISION
+    // A window has no native pixels. 2240×1260 is the largest 16:9 size one Apple encoder keeps at 60 fps.
+    CGSize pixels=CGSizeMake(2240,1260);
+#else
     CGSize pixels=self.view.window.screen.nativeBounds.size;
+#endif
     // Send native landscape dimensions. The host fits both axes with one scale.
     uint16_t w=MAX(pixels.width,pixels.height), h=MIN(pixels.width,pixels.height);
     uint8_t hello[]={6,w>>8,w&255,h>>8,h&255};
@@ -367,13 +389,38 @@ static double appCPU(void) {
         [items addObject:action];
     }
     __weak Viewer *viewer=self;
-    UIAction *hide=[UIAction actionWithTitle:@"Hide overlays" image:[UIImage systemImageNamed:@"eye.slash"] identifier:nil handler:^(UIAction *action){
+#if TARGET_OS_VISION
+    UIAction *option=[UIAction actionWithTitle:@"Pinch to click" image:[UIImage systemImageNamed:@"hand.pinch"] identifier:nil handler:^(UIAction *action){
+        Viewer *v=viewer;
+        if(!v)return;
+        v->_pointer=!v->_pointer;
+        [NSUserDefaults.standardUserDefaults setBool:v->_pointer forKey:@"pinchPointer"];
+        [v configureResolution:percent];
+    }];
+    option.state=_pointer ? UIMenuElementStateOn : UIMenuElementStateOff;
+#else
+    UIAction *option=[UIAction actionWithTitle:@"Hide overlays" image:[UIImage systemImageNamed:@"eye.slash"] identifier:nil handler:^(UIAction *action){
         [viewer toggleOverlays];
     }];
-    hide.subtitle=@"Tap with two fingers to show again";
-    UIMenu *visibility=[UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:@[hide]];
+    option.subtitle=@"Tap with two fingers to show again";
+#endif
+    UIMenu *visibility=[UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:@[option]];
     [items addObject:visibility];
     _resolution.menu=[UIMenu menuWithTitle:@"Stream resolution" children:items];
+}
+- (void)shown:(Stream *)stream {
+    if (_stream!=stream) return;
+    _frames++;
+    if (_presented) return;
+    _presented=sendAll(stream.fd,"R",1);
+    if (_presented) {
+        BOOL restored=_pendingPercent && _pendingPercent!=_resolutionPercent;
+        [self clearSwitch];
+        if (restored) [self resolutionNotice:@"Previous resolution restored"];
+    }
+    UIApplication.sharedApplication.idleTimerDisabled=_presented && UIApplication.sharedApplication.applicationState==UIApplicationStateActive;
+    [self updateOverlays];
+    _sampleStart=CACurrentMediaTime(); _cpuStart=appCPU(); _frames=0;
 }
 - (void)draw {
     double now=CACurrentMediaTime();
@@ -394,33 +441,31 @@ static double appCPU(void) {
     id<MTLCommandBuffer> cmd=[_commands commandBuffer];
     CGColorSpaceRef cs=CGColorSpaceCreateDeviceRGB();
     CIImage *scaled=[image imageByApplyingTransform:CGAffineTransformMakeScale(_video.width/image.extent.size.width,_video.height/image.extent.size.height)];
+#if TARGET_OS_VISION
+    // The same render lands upside down in a visionOS window.
+    scaled=[scaled imageByApplyingTransform:CGAffineTransformMake(1,0,0,-1,0,_video.height)];
+#endif
     [_context render:scaled toMTLTexture:drawable.texture commandBuffer:cmd bounds:CGRectMake(0,0,_video.width,_video.height) colorSpace:cs];
     CGColorSpaceRelease(cs);
     _drawing=YES;
+#if TARGET_OS_VISION
+    // A visionOS window's drawable never reports a presentation time, so the finished render confirms the frame.
+    [cmd addCompletedHandler:^(id<MTLCommandBuffer> c) {
+        dispatch_async(dispatch_get_main_queue(), ^{ self->_drawing=NO; [self shown:stream]; });
+    }];
+#else
     [drawable addPresentedHandler:^(id<MTLDrawable> d) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (self->_stream==stream && d.presentedTime>0) self->_frames++;
-            if (self->_stream==stream && !self->_presented && d.presentedTime>0) {
-                self->_presented=sendAll(stream.fd,"R",1);
-                if (self->_presented) {
-                    BOOL restored=self->_pendingPercent && self->_pendingPercent!=self->_resolutionPercent;
-                    [self clearSwitch];
-                    if (restored) [self resolutionNotice:@"Previous resolution restored"];
-                }
-                UIApplication.sharedApplication.idleTimerDisabled=self->_presented && UIApplication.sharedApplication.applicationState==UIApplicationStateActive;
-                [self updateOverlays];
-                self->_sampleStart=CACurrentMediaTime(); self->_cpuStart=appCPU(); self->_frames=0;
-            }
-        });
+        dispatch_async(dispatch_get_main_queue(), ^{ if (d.presentedTime>0) [self shown:stream]; });
     }];
     [cmd addCompletedHandler:^(id<MTLCommandBuffer> c) {
         dispatch_async(dispatch_get_main_queue(), ^{ self->_drawing=NO; });
     }];
+#endif
     [cmd presentDrawable:drawable]; [cmd commit];
 }
 - (void)event:(uint8_t)type point:(CGPoint)p steps:(int)steps {
     CGSize size=_canvas.bounds.size;
-    if (!_presented || _pendingPercent || !_stream || !size.width || !size.height) return;
+    if (!_pointer || !_presented || _pendingPercent || !_stream || !size.width || !size.height) return;
     uint16_t x=lround(MAX(0,MIN(1,p.x/size.width))*65535), y=lround(MAX(0,MIN(1,p.y/size.height))*65535);
     uint16_t s=(uint16_t)(int16_t)steps;
     uint8_t msg[]={type,x>>8,x&255,y>>8,y&255,s>>8,s&255};
@@ -446,13 +491,32 @@ static double appCPU(void) {
 }
 @end
 
+#if TARGET_OS_VISION
+@interface Scene : UIResponder <UIWindowSceneDelegate>
+@property(nonatomic,strong) UIWindow *window;
+@end
+@implementation Scene
+- (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session options:(UISceneConnectionOptions *)options {
+    UIWindowScene *windowScene=(UIWindowScene *)scene;
+    UIWindowSceneGeometryPreferencesVision *geometry=[[UIWindowSceneGeometryPreferencesVision alloc] initWithSize:CGSizeMake(1280,772)];
+    geometry.resizingRestrictions=UIWindowSceneResizingRestrictionsUniform;
+    [windowScene requestGeometryUpdateWithPreferences:geometry errorHandler:nil];
+    self.window=[[UIWindow alloc] initWithWindowScene:windowScene];
+    self.window.rootViewController=[Viewer new]; [self.window makeKeyAndVisible];
+}
+@end
+#endif
+
 @interface App : UIResponder <UIApplicationDelegate>
 @property(nonatomic,strong) UIWindow *window;
 @end
 @implementation App
 - (BOOL)application:(UIApplication *)app didFinishLaunchingWithOptions:(NSDictionary *)opts {
+#if !TARGET_OS_VISION
     self.window=[[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
-    self.window.rootViewController=[Viewer new]; [self.window makeKeyAndVisible]; return YES;
+    self.window.rootViewController=[Viewer new]; [self.window makeKeyAndVisible];
+#endif
+    return YES;
 }
 @end
 int main(int argc,char **argv) { @autoreleasepool { return UIApplicationMain(argc,argv,nil,NSStringFromClass(App.class)); } }
