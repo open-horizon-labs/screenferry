@@ -8,6 +8,9 @@ import re
 import subprocess
 
 
+SCALES = {"native": 1, "compact": 1.25, "comfortable": 1.5625, "large": 2}
+
+
 def digest(value):
     return hashlib.sha256(value.encode()).hexdigest()[:16]
 

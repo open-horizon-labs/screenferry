@@ -26,10 +26,12 @@ class Request:
 
 
 class Tray:
-    def __init__(self, change_session, set_resolution, read_status):
+    def __init__(self, change_session, set_resolution, read_status, read_only, set_only):
         self.change_session = change_session
         self.set_resolution = set_resolution
         self.read_status = read_status
+        self.read_only = read_only
+        self.set_only = set_only
         self.resizing = set()
         self.launching = {}
         self.tablets = {}
@@ -227,6 +229,10 @@ class Tray:
                         "Connect over " + route,
                         lambda k=key, s=serial: self.connect(k, s),
                     )
+            only = Gtk.CheckMenuItem(label="Turn off other displays while extending")
+            only.set_active(self.read_only(key))
+            only.connect("toggled", lambda item, k=key: self.set_only(k, item.get_active()))
+            sub.append(only)
             sizes = Gtk.Menu()
             entry(sub, "Resolution", submenu=sizes).set_sensitive(key not in self.resizing and phase != "connecting")
             group = None

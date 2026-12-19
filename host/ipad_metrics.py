@@ -8,7 +8,7 @@ import time
 from broker import path_for, runtime
 
 
-def reports(pipe, key, sent):
+def reports(pipe, key, sent, seen):
     frames = elapsed = cpu = 0
     pid = os.getpid()
     stream = time.monotonic_ns()
@@ -25,6 +25,7 @@ def reports(pipe, key, sent):
                                     "/usr/bin/python3", str(Path(__file__).with_name("reconfigure.py")),
                                     key, str(pid), str(percent)], check=False)
             elif fields[0] == b"metrics":
+                seen()
                 n, milliseconds, cpu_ms = map(int, fields[1:])
                 frames += n
                 elapsed += milliseconds

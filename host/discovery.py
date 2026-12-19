@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 
 from broker import runtime
-from devices import display_devices, digest, tablet
+from devices import SCALES, display_devices, digest, tablet
 
 ROOT = Path(__file__).resolve().parents[1]
 PORT = os.environ.get("ANDROID_ADB_SERVER_PORT", "5049")
@@ -82,18 +82,37 @@ def remember(name, model=None):
         path.touch(mode=0o600)
 
 
-def resolution(key):
+def setting(name, key):
     try:
-        value = int((KNOWN.parent / "resolution" / key).read_text())
-        return value if value in (50, 75, 100) else 100
-    except (OSError, ValueError):
-        return 100
+        return (KNOWN.parent / name / key).read_text().strip()
+    except OSError:
+        return ""
+
+
+def save_setting(name, key, value):
+    path = KNOWN.parent / name / key
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(str(value))
+
+
+def resolution(key):
+    value = setting("resolution", key)
+    return int(value) if value in ("50", "75", "100") else 100
 
 
 def save_resolution(key, pct):
-    path = KNOWN.parent / "resolution" / key
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(str(pct))
+    save_setting("resolution", key, pct)
+
+
+def only_screen(key):
+    return setting("only", key) == "1"
+
+
+def headset_defaults(key):
+    # A headset shows a window, not a dense panel, and stands in for the computer's own screen.
+    for name, value in (("scale", "native"), ("only", "1")):
+        if not setting(name, key):
+            save_setting(name, key, value)
 
 
 def display_status(key):
@@ -112,6 +131,8 @@ def session_status(key):
 
 
 def start_command(unit, serial, encoder="hardware", mirror=None, fps=60):
+    key = unit.removeprefix("daylight-tablet-").removesuffix(".service")
+    restore = str(ROOT / "host/only.py").replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
     cmd = [
         "systemd-run",
         "--user",
@@ -120,6 +141,8 @@ def start_command(unit, serial, encoder="hardware", mirror=None, fps=60):
         "--unit=" + unit,
         "--setenv=WAYLAND_DISPLAY",
         "--setenv=HYPRLAND_INSTANCE_SIGNATURE",
+        # However the sender ends, the displays it turned off come back.
+        f'--property=ExecStopPost=/usr/bin/python3 "{restore}" leave {key}',
         str(ROOT / "screenferry"),
         "--adb-port",
         PORT,
@@ -128,10 +151,13 @@ def start_command(unit, serial, encoder="hardware", mirror=None, fps=60):
         "--encoder",
         encoder,
     ]
-    key = unit.removeprefix("daylight-tablet-").removesuffix(".service")
     cmd += ["--resolution-percent", str(resolution(key)), "--fps", str(fps)]
+    if setting("scale", key) in SCALES:
+        cmd += ["--scale", setting("scale", key)]
     if mirror:
         cmd += ["--mirror", mirror]
+    elif only_screen(key):
+        cmd.append("--only-screen")
     return cmd
 
 
@@ -231,6 +257,7 @@ def serve(tray, quitting):
     from gi.repository import GLib
 
     import ipad_wifi
+    from ipad import vision as ipad_vision
     ipad_wifi.launch(HOST, tray, quitting, start_command)
     identities = {}
     workers = {}
@@ -265,6 +292,8 @@ def serve(tray, quitting):
                     for serial, (model, transport) in rows.items():
                         if serial not in identities:
                             identities[serial] = tablet(ADB, serial, model)[0]
+                            if serial.startswith("ipad:") and ipad_vision(serial):
+                                headset_defaults(identities[serial])
                         key = identities[serial]
                         label = "DC-1" if model == "DC_1" else model.replace("_", " ")
                         if key not in tablets:
@@ -380,7 +409,14 @@ if __name__ == "__main__":
         tray.render()
         threading.Thread(target=work, daemon=True).start()
 
-    tray = Tray(change, resize, display_status)
+    def only(key, enabled):
+        save_setting("only", key, "1" if enabled else "0")
+        status = session_status(key)
+        if status.get("mode") == "extend" and status.get("phase") == "displaying":
+            action = ["enter", key, status["output"]] if enabled else ["leave", key]
+            sp.Popen(["/usr/bin/python3", str(ROOT / "host/only.py"), *action])
+
+    tray = Tray(change, resize, display_status, only_screen, only)
     worker = threading.Thread(target=serve, args=(tray, quitting), daemon=True)
     worker.start()
 
