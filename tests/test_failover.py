@@ -1,0 +1,84 @@
+import runpy
+import socket
+import struct
+import sys
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "host"))
+import ipad
+from devices import digest
+
+sender = runpy.run_path(str(ROOT / "daylight-display"))
+USB, WIFI = "ipad:00008112-AAAA", "ipad:wifi:key"
+
+
+def packet(payload, pts=7):
+    return struct.pack(">IQ", len(payload), pts) + payload
+
+
+class LinkChoiceTests(unittest.TestCase):
+    def test_usb_is_preferred_until_it_fails_and_again_once_rested(self):
+        choose = sender["next_link"]
+        self.assertEqual(choose([USB, WIFI], {}, 100), USB)
+        self.assertEqual(choose([USB, WIFI], {USB: 220}, 100), WIFI)
+        self.assertEqual(choose([USB, WIFI], {USB: 220}, 220), USB)
+
+    def test_the_only_link_is_retried_even_while_resting(self):
+        choose = sender["next_link"]
+        self.assertEqual(choose([USB], {USB: 500}, 100), USB)
+        self.assertEqual(choose([USB, WIFI], {USB: 500, WIFI: 300}, 100), WIFI)
+
+    def test_a_device_is_found_on_usb_by_its_identity(self):
+        key = digest(USB)
+        with patch("subprocess.check_output", return_value="00008112-BBBB\n00008112-AAAA\n"):
+            self.assertEqual(ipad.usb_serial(key), USB)
+            self.assertIsNone(ipad.usb_serial(digest("ipad:absent")))
+
+
+class FarewellTests(unittest.TestCase):
+    def setUp(self):
+        self.peer, self.tablet = socket.socketpair()
+        self.source, self.capture = socket.socketpair()
+        self.tablet.settimeout(2)
+        for sock in (self.peer, self.tablet, self.source, self.capture):
+            self.addCleanup(sock.close)
+        self.framing = sender["Framing"]()
+
+    def relay(self, data):
+        self.peer.sendall(data)
+        self.framing.feed(data)
+
+    def received(self):
+        self.peer.shutdown(socket.SHUT_WR)
+        data = b""
+        while chunk := self.tablet.recv(65536):
+            data += chunk
+        return data
+
+    def test_goodbye_follows_a_whole_packet_however_the_stream_was_chunked(self):
+        stream = packet(b"a" * 40) + packet(b"") + packet(b"b" * 9)
+        for cut in range(1, len(stream)):
+            with self.subTest(cut=cut):
+                self.setUp()
+                self.relay(stream[:cut])
+                self.capture.sendall(stream[cut:] + packet(b"later"))
+                sender["farewell"](self.peer, self.source, self.framing)
+                got = self.received()
+                self.assertEqual(got[-12:], sender["BYE"])
+                self.assertTrue(stream.startswith(got[:-12]))
+                self.assertIn(len(got) - 12, (52, 64, 85))  # the three packet ends
+
+    def test_no_goodbye_is_written_into_a_packet_that_cannot_be_finished(self):
+        self.relay(packet(b"a" * 40)[:20])
+        self.capture.close()
+        sender["farewell"](self.peer, self.source, self.framing)
+        self.assertEqual(self.received(), packet(b"a" * 40)[:20])
+
+    def test_no_goodbye_after_an_interrupted_write(self):
+        self.relay(packet(b"a" * 4))
+        self.framing.torn = True
+        sender["farewell"](self.peer, self.source, self.framing)
+        self.assertEqual(self.received(), packet(b"a" * 4))

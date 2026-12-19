@@ -8,7 +8,7 @@ import time
 from broker import path_for, runtime
 
 
-def reports(pipe, key, sent, seen):
+def reports(pipe, key, sent, seen, left):
     frames = elapsed = cpu = 0
     pid = os.getpid()
     stream = time.monotonic_ns()
@@ -19,7 +19,10 @@ def reports(pipe, key, sent, seen):
             fields = row.split()
             if fields[0] == b"resolution":
                 percent = int(fields[1])
-                if percent in (50, 75, 100):
+                if not percent:
+                    # A request for no picture is the receiver saying goodbye.
+                    left()
+                elif percent in (50, 75, 100):
                     subprocess.run(["systemd-run", "--user", "--quiet", "--collect",
                                     "--unit=screenferry-resize-" + key,
                                     "/usr/bin/python3", str(Path(__file__).with_name("reconfigure.py")),

@@ -15,6 +15,8 @@ static void lineNW(nw_connection_t conn, NSString *line) {
 @property(nonatomic,copy) void (^changed)(void);
 @property(nonatomic,copy) BOOL (^acceptStream)(int);
 @property(nonatomic,strong) NSMutableDictionary<NSString *,NSNetService *> *services;
+// A computer is announced once per network it shares with this device, a USB cable's included.
+@property(nonatomic,strong) NSMutableDictionary<NSString *,NSMutableArray<NSNetService *> *> *sightings;
 @property(nonatomic,strong) NSMutableDictionary<NSString *,nw_connection_t> *controls;
 @property(nonatomic,strong) NSMutableSet<NSString *> *ready;
 @property(nonatomic,strong) NSMutableDictionary<NSString *,NSNumber *> *retryDelays;
@@ -26,7 +28,7 @@ static void lineNW(nw_connection_t conn, NSString *line) {
 @implementation WiFi
 - (instancetype)init {
     if ((self=[super init])) {
-        _services=[NSMutableDictionary new]; _controls=[NSMutableDictionary new]; _ready=[NSMutableSet new]; _retryDelays=[NSMutableDictionary new];
+        _services=[NSMutableDictionary new]; _sightings=[NSMutableDictionary new]; _controls=[NSMutableDictionary new]; _ready=[NSMutableSet new]; _retryDelays=[NSMutableDictionary new];
     }
     return self;
 }
@@ -72,16 +74,29 @@ static void lineNW(nw_connection_t conn, NSString *line) {
     [_browser stop]; _browser=nil;
     if(_pairing){dispatch_source_cancel(_pairing);_pairing=nil;}
     for(nw_connection_t c in _controls.allValues) nw_connection_cancel(c);
-    [_retryDelays removeAllObjects];[_services removeAllObjects];[_controls removeAllObjects];[_ready removeAllObjects];
+    [_retryDelays removeAllObjects];[_services removeAllObjects];[_sightings removeAllObjects];[_controls removeAllObjects];[_ready removeAllObjects];
 }
 - (void)netServiceBrowser:(NSNetServiceBrowser *)b didFindService:(NSNetService *)s moreComing:(BOOL)more {
-    _services[s.name]=s;s.delegate=self;[s resolveWithTimeout:8];self.changed();
+    if(!_sightings[s.name])_sightings[s.name]=[NSMutableArray new];
+    [_sightings[s.name] addObject:s];
+    if(!_services[s.name])_services[s.name]=s;
+    s.delegate=self;[s resolveWithTimeout:8];self.changed();
 }
 - (void)netServiceBrowser:(NSNetServiceBrowser *)b didRemoveService:(NSNetService *)s moreComing:(BOOL)more {
+    [_sightings[s.name] removeObject:s];
+    if(_sightings[s.name].count){
+        // Still reachable on another network, so the link to the computer stays up.
+        if(_services[s.name]==s){
+            _services[s.name]=_sightings[s.name].firstObject;
+            for(NSNetService *other in _sightings[s.name])if(other.hostName){_services[s.name]=other;break;}
+        }
+        return;
+    }
+    [_sightings removeObjectForKey:s.name];
     [_retryDelays removeObjectForKey:s.name];
     [_services removeObjectForKey:s.name];nw_connection_t c=_controls[s.name];if(c)nw_connection_cancel(c);self.changed();
 }
-- (void)netServiceDidResolveAddress:(NSNetService *)s { [self connectHost:s.name]; }
+- (void)netServiceDidResolveAddress:(NSNetService *)s { _services[s.name]=s;[self connectHost:s.name]; }
 - (void)netServiceBrowser:(NSNetServiceBrowser *)b didNotSearch:(NSDictionary *)error {
     self.message=@"Allow Local Network access in Settings to find computers.";self.changed();
 }
@@ -99,13 +114,12 @@ static void lineNW(nw_connection_t conn, NSString *line) {
             complete(cert && [hex isEqual:auth[@"pin"]]);
         },dispatch_get_global_queue(0,0));
     },NW_PARAMETERS_DEFAULT_CONFIGURATION);
-    char ip[INET_ADDRSTRLEN]={0};
-    for(NSData *a in s.addresses){
-        const struct sockaddr *sa=a.bytes;
-        if(sa->sa_family==AF_INET && inet_ntop(AF_INET,&((const struct sockaddr_in *)sa)->sin_addr,ip,sizeof ip))break;
-    }
-    if(!ip[0])return nil;
-    nw_connection_t c=nw_connection_create(nw_endpoint_create_host(ip,[@(s.port).stringValue UTF8String]),params);
+    // The computer listens on IPv4. Its name is looked up on every network, so a sighting over a
+    // USB cable's IPv6-only link still leads to its Wi-Fi address.
+    nw_protocol_stack_t stack=nw_parameters_copy_default_protocol_stack(params);
+    nw_protocol_options_t internet=nw_protocol_stack_copy_internet_protocol(stack);
+    nw_ip_options_set_version(internet,nw_ip_version_4);
+    nw_connection_t c=nw_connection_create(nw_endpoint_create_host(s.hostName.UTF8String,[@(s.port).stringValue UTF8String]),params);
     nw_connection_set_queue(c,dispatch_get_main_queue());return c;
 }
 - (void)connectHost:(NSString *)name {
@@ -119,12 +133,11 @@ static void lineNW(nw_connection_t conn, NSString *line) {
         } else if(state==nw_connection_state_failed || state==nw_connection_state_cancelled) {
             if(self.controls[name]!=c)return;
             [self.controls removeObjectForKey:name];[self.ready removeObject:name];self.changed();
-            NSNetService *service=self.services[name];
-            if (!service) return;
+            if (!self.services[name]) return;
             NSInteger delay=MIN(60,MAX(5,self.retryDelays[name].integerValue*2));
             self.retryDelays[name]=@(delay);
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW,delay*NSEC_PER_SEC),dispatch_get_main_queue(),^{
-                if (self.services[name]==service) [self connectHost:name];
+                if (self.services[name]) [self connectHost:name];
             });
         }
     });nw_connection_start(c);
@@ -173,7 +186,8 @@ static void lineNW(nw_connection_t conn, NSString *line) {
             while((n=recv(fd,buf,sizeof buf,0))>0){
                 sendNW(c,[NSData dataWithBytes:buf length:n],^(nw_error_t error){if(error)nw_connection_cancel(c);});
             }
-            close(fd);nw_connection_cancel(c);
+            // Let what was just written reach the computer before closing.
+            close(fd);nw_connection_send(c,NULL,NW_CONNECTION_FINAL_MESSAGE_CONTEXT,true,^(nw_error_t error){nw_connection_cancel(c);});
         });
     });nw_connection_start(c);
 }

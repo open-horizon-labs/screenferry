@@ -13,7 +13,7 @@ class Device(C.Structure):
 
 def attached():
     try:
-        ids = subprocess.check_output(["idevice_id", "-l"], text=True, timeout=3)
+        ids = subprocess.check_output(["idevice_id", "-l"], text=True, timeout=3, stderr=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError):
         return {}
     rows = {}
@@ -40,6 +40,16 @@ def vision(serial):
     except (OSError, subprocess.SubprocessError):
         return False
     return kind.startswith("RealityDevice")
+
+
+def usb_serial(key):
+    """The USB identifier of the paired device with this identity, while it is attached."""
+    from devices import digest
+    try:
+        ids = subprocess.check_output(["idevice_id", "-l"], text=True, timeout=3, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return next(("ipad:" + udid for udid in ids.split() if digest("ipad:" + udid) == key), None)
 
 
 def connect(serial, port=47832):
