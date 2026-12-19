@@ -21,6 +21,7 @@ class Request:
         self.action = "disconnect" if disconnect else "connect"
         self.done = threading.Event()
         self.accepted = False
+        self.window = None
         self.expires = time.monotonic() + 55
 
 
@@ -101,13 +102,7 @@ class Tray:
         def add():
             self.requests.append(req)
             self.render()
-            sp.Popen(
-                [
-                    "notify-send",
-                    "Screenferry",
-                    f"{model} wants to {req.action}. Open the Screenferry tray menu to respond.",
-                ]
-            )
+            self.prompt(req)
             return False
 
         GLib.idle_add(add)
@@ -117,7 +112,33 @@ class Tray:
         GLib.idle_add(self.decide, req, False)
         return req.accepted and not select.select([connection], [], [], 0)[0]
 
+    def prompt(self, req):
+        disconnect = req.action == "disconnect"
+        req.window = Gtk.MessageDialog(
+            message_type=Gtk.MessageType.QUESTION,
+            text=f"{req.model} wants to {req.action} over {req.route}",
+        )
+        req.window.set_title("Screenferry")
+        req.window.add_button(
+            "Keep sharing" if disconnect else "Decline", Gtk.ResponseType.REJECT
+        )
+        req.window.add_button(
+            "Stop sharing" if disconnect else "Share workspace and touch",
+            Gtk.ResponseType.ACCEPT,
+        )
+        # The window can appear mid-typing; a stray Enter must not approve.
+        req.window.set_default_response(Gtk.ResponseType.REJECT)
+        req.window.set_keep_above(True)
+        req.window.connect(
+            "response",
+            lambda _, response: self.decide(req, response == Gtk.ResponseType.ACCEPT),
+        )
+        req.window.show_all()
+
     def decide(self, req, approved):
+        if req.window:
+            req.window.destroy()
+            req.window = None
         if req in self.requests:
             self.requests.remove(req)
             req.accepted = approved and time.monotonic() < req.expires

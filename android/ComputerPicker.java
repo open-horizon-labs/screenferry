@@ -87,7 +87,7 @@ final class ComputerPicker {
                 if (link.pending) return;
                 link.pending = true;
                 render();
-                viewer.showStatus(link.active ? "Requesting disconnect" : "Requesting a workspace", "Approve the request in the Screenferry tray on " + link.name + ".");
+                viewer.showStatus(link.active ? "Requesting disconnect" : "Requesting a workspace", "Approve the request on " + link.name + ".");
                 synchronized (link) { link.request = link.active ? "STOP" : "START"; link.notifyAll(); }
             });
         }

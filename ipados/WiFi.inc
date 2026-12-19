@@ -146,7 +146,7 @@ static void lineNW(nw_connection_t conn, NSString *line) {
 }
 - (void)request:(NSString *)name {
     if(![_ready containsObject:name]){self.message=@"Connect by USB once to pair this computer for Wi-Fi.";self.changed();return;}
-    lineNW(_controls[name],@"REQUEST\n");self.message=@"Waiting for approval in the Screenferry tray…";self.changed();
+    lineNW(_controls[name],@"REQUEST\n");self.message=@"Waiting for approval on the computer…";self.changed();
 }
 - (void)readData:(nw_connection_t)c fd:(int)fd {
     nw_connection_receive(c,1,128*1024,^(dispatch_data_t data,nw_content_context_t ctx,bool end,nw_error_t err){
