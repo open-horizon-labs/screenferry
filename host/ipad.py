@@ -29,6 +29,19 @@ def attached():
     return rows
 
 
+def vision(serial):
+    """Whether a USB-attached device is an Apple Vision Pro."""
+    if serial.startswith("ipad:wifi:"):
+        return False
+    try:
+        kind = subprocess.check_output(
+            ["ideviceinfo", "-s", "-u", serial.removeprefix("ipad:"), "-k", "ProductType"],
+            text=True, timeout=3)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return kind.startswith("RealityDevice")
+
+
 def connect(serial, port=47832):
     if serial.startswith("ipad:wifi:"):
         from broker import runtime

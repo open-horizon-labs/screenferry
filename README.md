@@ -59,7 +59,13 @@ On the same LAN, open Screenferry on the iPad. Select the host under **Choose a 
 
 The visionOS 2+ receiver is the iPad receiver built for Apple Vision Pro with `PLATFORM=visionos ipados/build`. Sign it with a development profile for `com.muness.screenferry` that includes the headset, and turn on Developer Mode on the headset before installing.
 
-The desktop appears in a resizable 16:9 window. The **Resolution** menu sits in a strip below the picture, so it never covers the desktop. Native is 2240×1260. Use the computer's own keyboard and pointer. **Pinch to click** in the Resolution menu lets look-and-pinch click and drag on the desktop; it is off by default so that typing cannot click.
+The desktop appears in a resizable window that takes the stream's shape. The picture is inset so the window's rounded corners do not cut it off. The controls sit in a strip beside the picture, so they never cover the desktop: the sliders button opens the **Resolution** menu and the ✕ button disconnects. Native is 2240×1260, shown unscaled. Use the computer's own keyboard and pointer. Pinch and drag to scroll what you are looking at. **Pinch to click** in the Resolution menu lets a look-and-pinch click; it is off by default so that typing cannot click.
+
+**Only screen.** While a headset shows an extended desktop, the computer's other displays turn off and everything moves to the headset. They come back when the session ends for any reason: the ✕ button, taking the headset off, the tray's **Disconnect**, a lost connection, or the sender stopping. Clear **Turn off other displays while extending** in the headset's tray submenu to keep them on; the same switch turns this on for a tablet. With hyprmoncfg managing the layout, Screenferry applies a temporary profile and returns to yours afterwards. To bring the displays back from the keyboard at any time, bind a key to `host/only.py panic`, for example in `~/.config/hypr/bindings.lua` on Omarchy:
+
+```lua
+o.bind("SUPER + CTRL + ALT + BACKSPACE", "Screenferry: turn displays back on", "/usr/bin/python3 /path/to/screenferry/host/only.py panic")
+```
 
 USB needs the Developer Strap and a usbmuxd newer than release 1.1.1, which does not recognize Apple Vision Pro. The headset is only visible over USB while it is awake. Once it is paired with the computer and Screenferry is open, it appears in the tray and launcher like an iPad.
 

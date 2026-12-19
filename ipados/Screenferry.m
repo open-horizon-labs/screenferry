@@ -124,12 +124,17 @@ static unsigned prefix(const uint8_t *p, NSUInteger n) {
 
 #include "WiFi.inc"
 
+#if TARGET_OS_VISION
+// Points the picture keeps clear of the window's rounded corners, and the width of the control strip beside it.
+static const CGFloat kCorner=14, kStrip=64;
+#endif
+
 @interface Viewer : UIViewController <UIGestureRecognizerDelegate>
 @end
 @implementation Viewer {
     Canvas *_canvas;
     UILabel *_status;
-    UIButton *_resolution;
+    UIButton *_resolution, *_disconnect;
     UIActivityIndicatorView *_switching;
     NSTimer *_switchTimeout;
     int _pendingPercent, _resolutionPercent;
@@ -179,7 +184,22 @@ static unsigned prefix(const uint8_t *p, NSUInteger n) {
     _canvas.multipleTouchEnabled=YES;
     UITapGestureRecognizer *tap=[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(tap:)];
     [_canvas addGestureRecognizer:tap];
+#if TARGET_OS_VISION
+    [_resolution setImage:[UIImage systemImageNamed:@"slider.horizontal.3"] forState:UIControlStateNormal];
+    _disconnect=[UIButton buttonWithType:UIButtonTypeSystem];
+    _disconnect.configuration=UIButtonConfiguration.tintedButtonConfiguration;
+    [_disconnect setImage:[UIImage systemImageNamed:@"xmark"] forState:UIControlStateNormal];
+    _disconnect.accessibilityLabel=@"Disconnect"; _disconnect.hidden=YES;
+    [_disconnect addAction:[UIAction actionWithHandler:^(UIAction *action){
+        Viewer *v=viewer;
+        if (v && v->_stream) shutdown(v->_stream.fd,SHUT_RDWR);
+    }] forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:_disconnect];
+    // A pinch and drag scrolls, as it does everywhere on visionOS; the computer's pointer does the dragging.
+    UIPanGestureRecognizer *drag=[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(scroll:)];
+#else
     UIPanGestureRecognizer *drag=[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(drag:)];
+#endif
     drag.maximumNumberOfTouches=1; [_canvas addGestureRecognizer:drag]; [tap requireGestureRecognizerToFail:drag];
     UIPanGestureRecognizer *scroll=[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(scroll:)];
     scroll.minimumNumberOfTouches=2; scroll.maximumNumberOfTouches=2; [_canvas addGestureRecognizer:scroll];
@@ -197,6 +217,7 @@ static unsigned prefix(const uint8_t *p, NSUInteger n) {
 - (BOOL)prefersHomeIndicatorAutoHidden { return _presented && _overlaysHidden; }
 - (void)updateOverlays {
     _resolution.hidden=!_presented || _overlaysHidden || _pendingPercent;
+    _disconnect.hidden=_resolution.hidden;
 #if !TARGET_OS_VISION
     [self setNeedsStatusBarAppearanceUpdate];
     [self setNeedsUpdateOfHomeIndicatorAutoHidden];
@@ -259,19 +280,20 @@ static unsigned prefix(const uint8_t *p, NSUInteger n) {
     [super viewDidLayoutSubviews];
     CGRect bounds=self.view.bounds;
 #if TARGET_OS_VISION
-    // The window is the video plus a control strip below it, so the controls never cover the desktop.
-    CGFloat bar=bounds.size.height*52/772;
-    bounds.size.height-=bar;
-    _resolution.frame=CGRectMake(CGRectGetMidX(bounds)-110,CGRectGetMaxY(bounds)+bar*0.1,220,bar*0.8);
+    // The controls sit in a strip beside the picture, and the picture stays inside the window's rounded corners.
+    CGFloat strip=CGRectGetMaxX(bounds)-kStrip;
+    _resolution.frame=CGRectMake(strip+10,kCorner+8,44,44);
+    _disconnect.frame=CGRectMake(strip+10,kCorner+60,44,44);
+    bounds=CGRectMake(kCorner,kCorner,strip-kCorner,bounds.size.height-2*kCorner);
 #else
     _resolution.frame=CGRectMake(bounds.size.width-self.view.safeAreaInsets.right-165,self.view.safeAreaInsets.top+6,155,44);
 #endif
-    _status.frame=CGRectMake(20,CGRectGetMidY(bounds)-105,bounds.size.width-40,100);
+    _status.frame=CGRectMake(bounds.origin.x+20,CGRectGetMidY(bounds)-105,bounds.size.width-40,100);
     _switching.center=CGPointMake(CGRectGetMidX(bounds),CGRectGetMidY(bounds));
     _picker.frame=CGRectMake(CGRectGetMidX(bounds)-180,CGRectGetMidY(bounds)+12,360,MAX(48,_picker.arrangedSubviews.count*52));
     CGFloat scale=_video.width ? MIN(bounds.size.width/_video.width,bounds.size.height/_video.height) : 1;
     CGSize size=CGSizeMake(_video.width*scale,_video.height*scale);
-    _canvas.frame=CGRectMake((bounds.size.width-size.width)/2,(bounds.size.height-size.height)/2,size.width,size.height);
+    _canvas.frame=CGRectMake(bounds.origin.x+(bounds.size.width-size.width)/2,bounds.origin.y+(bounds.size.height-size.height)/2,size.width,size.height);
     if (_video.width) ((CAMetalLayer *)_canvas.layer).drawableSize=_video;
 }
 - (void)listen {
@@ -335,7 +357,16 @@ static unsigned prefix(const uint8_t *p, NSUInteger n) {
             BOOL valid=width>=2 && width<=4096 && height>=2 && height<=2304;
             int headerPercent=header[8];
             if (valid) dispatch_sync(dispatch_get_main_queue(), ^{
-                [self configureResolution:headerPercent]; self->_video=CGSizeMake(width,height); [self.view setNeedsLayout]; [self.view layoutIfNeeded];
+                [self configureResolution:headerPercent]; self->_video=CGSizeMake(width,height);
+#if TARGET_OS_VISION
+                // Give the window the stream's shape at the height it already has.
+                CGFloat tall=self.view.bounds.size.height;
+                UIWindowSceneGeometryPreferencesVision *geometry=[[UIWindowSceneGeometryPreferencesVision alloc] initWithSize:
+                    CGSizeMake(kCorner+(tall-2*kCorner)*width/height+kStrip,tall)];
+                geometry.resizingRestrictions=UIWindowSceneResizingRestrictionsUniform;
+                [self.view.window.windowScene requestGeometryUpdateWithPreferences:geometry errorHandler:nil];
+#endif
+                [self.view setNeedsLayout]; [self.view layoutIfNeeded];
             });
             if (sendAll(stream.fd,valid?"Y":"N",1) && valid) {
                 BOOL receiving=NO;
@@ -372,7 +403,11 @@ static double appCPU(void) {
 - (void)configureResolution:(int)percent {
     _resolutionPercent=percent;
     NSString *current=percent==100 ? @"Native" : [NSString stringWithFormat:@"%d%%", percent];
+#if TARGET_OS_VISION
+    _resolution.accessibilityLabel=[@"Resolution · " stringByAppendingString:current];
+#else
     [_resolution setTitle:[@"Resolution · " stringByAppendingString:current] forState:UIControlStateNormal];
+#endif
     NSMutableArray *items=[NSMutableArray new];
     for(NSNumber *value in @[@100,@75,@50]){
         NSString *label=value.intValue==100 ? @"Native" : [NSString stringWithFormat:@"%@%%",value];
@@ -465,7 +500,7 @@ static double appCPU(void) {
 }
 - (void)event:(uint8_t)type point:(CGPoint)p steps:(int)steps {
     CGSize size=_canvas.bounds.size;
-    if (!_pointer || !_presented || _pendingPercent || !_stream || !size.width || !size.height) return;
+    if ((!_pointer && type!=3) || !_presented || _pendingPercent || !_stream || !size.width || !size.height) return;
     uint16_t x=lround(MAX(0,MIN(1,p.x/size.width))*65535), y=lround(MAX(0,MIN(1,p.y/size.height))*65535);
     uint16_t s=(uint16_t)(int16_t)steps;
     uint8_t msg[]={type,x>>8,x&255,y>>8,y&255,s>>8,s&255};
@@ -498,7 +533,7 @@ static double appCPU(void) {
 @implementation Scene
 - (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session options:(UISceneConnectionOptions *)options {
     UIWindowScene *windowScene=(UIWindowScene *)scene;
-    UIWindowSceneGeometryPreferencesVision *geometry=[[UIWindowSceneGeometryPreferencesVision alloc] initWithSize:CGSizeMake(1280,772)];
+    UIWindowSceneGeometryPreferencesVision *geometry=[[UIWindowSceneGeometryPreferencesVision alloc] initWithSize:CGSizeMake(kCorner+1280+kStrip,720+2*kCorner)];
     geometry.resizingRestrictions=UIWindowSceneResizingRestrictionsUniform;
     [windowScene requestGeometryUpdateWithPreferences:geometry errorHandler:nil];
     self.window=[[UIWindow alloc] initWithWindowScene:windowScene];

@@ -20,10 +20,9 @@ import time
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "host"))
 from broker import even_size, find, path_for, runtime
-from devices import display_devices, tablet
+from devices import SCALES, display_devices, tablet
 
 ACTIVITY = "dev.daylight.display/.Viewer"
-SCALES = {"compact": 1.25, "comfortable": 1.5625, "large": 2}
 
 
 def exact(sock, n):
@@ -325,7 +324,12 @@ def session(args):
                         # Only negotiated receivers understand empty video packets.
                         src.sendall(b"H")
                     publish("displaying", **metadata)
+                    if args.only_screen and not args.mirror:
+                        import only
+                        only.enter(key, output)
+                        clean.callback(only.leave, key)
                 sent_bytes = 0
+                heard = [0]  # when the receiver last reported; 0 until it has
                 if version >= 2:
                     peer.setblocking(True)
                     touch = subprocess.Popen(
@@ -337,8 +341,9 @@ def session(args):
 
                     if version >= 5:
                         from ipad_metrics import reports
-                        threading.Thread(target=reports, args=(touch.stdout, key, lambda: sent_bytes),
-                                         daemon=True).start()
+                        threading.Thread(target=reports, daemon=True,
+                                         args=(touch.stdout, key, lambda: sent_bytes,
+                                               lambda: heard.__setitem__(0, time.monotonic()))).start()
 
                     def release():
                         try:
@@ -356,6 +361,14 @@ def session(args):
                 announced = False
                 suspend_offset = time.clock_gettime(time.CLOCK_BOOTTIME) - time.monotonic()
                 while True:
+                    if ipad_serial and version >= 6:
+                        # An iPad or headset that left or stalled ends the session at once, so its display
+                        # and anything turned off for it are released without waiting for a failed write.
+                        waiting = not select.select([src], [], [], 0.5)[0]
+                        if touch.poll() is not None or heard[0] and time.monotonic() - heard[0] > 5:
+                            return
+                        if waiting:
+                            continue
                     data = src.recv(65536)
                     if not data:
                         break
@@ -387,6 +400,8 @@ if __name__ == "__main__":
     p.add_argument("--fps", type=int, choices=(15, 30, 60), default=60)
     p.add_argument("--resolution-percent", type=int, choices=(50, 75, 100), default=100)
     p.add_argument("--scale", choices=SCALES, default="comfortable")
+    p.add_argument("--only-screen", action="store_true",
+                   help="turn off the other displays while this one is extended")
     p.add_argument(
         "--mbps", type=int, choices=range(1, 51), metavar="1..50", default=12
     )
