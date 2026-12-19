@@ -35,9 +35,100 @@ def exact(sock, n):
     return bytes(data)
 
 
-def connect(port, ipad_serial=None):
+class Lost(Exception):
+    """An iPad's or headset's link dropped, or a better one appeared. The session carries on over another."""
+
+    def __init__(self, reason, to=None):
+        super().__init__(reason)
+        self.to = to
+
+
+class Framing:
+    """Follows the relayed stream's packets, so a message can go between two of them."""
+
+    def __init__(self):
+        self.header = b""
+        self.body = 0
+        self.torn = False  # a write may have stopped partway
+
+    @property
+    def aligned(self):
+        return not self.body and not self.header
+
+    @property
+    def missing(self):
+        return self.body or 12 - len(self.header)
+
+    def feed(self, data):
+        view = memoryview(data)
+        while view:
+            if self.body:
+                n = min(self.body, len(view))
+                self.body -= n
+            else:
+                n = min(12 - len(self.header), len(view))
+                self.header += bytes(view[:n])
+                if len(self.header) == 12:
+                    self.body = struct.unpack(">IQ", self.header)[0]
+                    self.header = b""
+            view = view[n:]
+        self.torn = False
+
+
+BYE = struct.pack(">IQ", 0, 1)
+
+
+def farewell(peer, src, framing):
+    """Tell the receiver the computer ended the session, so it does not wait for a reconnection."""
+    with contextlib.suppress(OSError):
+        if framing.torn:
+            return
+        src.settimeout(0.5)
+        while not framing.aligned:
+            data = src.recv(framing.missing)
+            if not data:
+                return
+            peer.sendall(data)
+            framing.feed(data)
+        peer.sendall(BYE)
+
+
+class Hold:
+    """Keeps a capture and its display alive while the tablet's link is replaced."""
+
+    def __init__(self, path):
+        self.sock = socket.socket(socket.AF_UNIX)
+        self.sock.connect(str(path))
+        threading.Thread(target=self.drain, daemon=True).start()
+
+    def drain(self):
+        with contextlib.suppress(OSError):
+            while self.sock.recv(65536):
+                pass
+
+    def close(self):
+        with contextlib.suppress(OSError):
+            self.sock.shutdown(socket.SHUT_RDWR)
+        self.sock.close()
+
+
+def links(key):
+    """An iPad's or headset's usable links, USB first."""
+    from ipad import usb_serial
+    usb = usb_serial(key)
+    wifi = (runtime() / f"wifi-{key}.sock").is_socket()
+    return ([usb] if usb else []) + (["ipad:wifi:" + key] if wifi else [])
+
+
+def next_link(options, resting, now):
+    """The first link that is not resting after a failure, else the one whose rest ends soonest."""
+    ready = [link for link in options if now >= resting.get(link, 0)]
+    return (ready or sorted(options, key=lambda link: resting[link]))[0]
+
+
+def connect(port, ipad_serial=None, tries=40):
     from ipad import connect as ipad_connect
-    for _ in range(40):
+    for _ in range(tries):
         peer = None
         try:
             peer = ipad_connect(ipad_serial) if ipad_serial else socket.create_connection(("127.0.0.1", port), timeout=2)
@@ -136,7 +227,7 @@ def open_capture(args, name, dims, legacy, nodes):
     )
 
 
-def wait_for_render(peer, src, timeout=15):
+def wait_for_render(peer, src, timeout=15, relayed=None):
     deadline = time.monotonic() + timeout
     sent = False
     while True:
@@ -155,6 +246,8 @@ def wait_for_render(peer, src, timeout=15):
         if not data:
             raise RuntimeError("Encoder stopped before the first frame.")
         peer.sendall(data)
+        if relayed:
+            relayed(data)
         sent = True
 
 
@@ -201,7 +294,7 @@ def session_state(key, serial, output):
         tmp.write_text(
             json.dumps(
                 dict(
-                    pid=os.getpid(), serial=serial, output=output, phase=phase, **extra
+                    pid=os.getpid(), output=output, phase=phase, **{"serial": serial, **extra}
                 )
             )
         )
@@ -267,125 +360,197 @@ def session(args):
             )
             clean.callback(subprocess.run, [*adb, "forward", "--remove", f"tcp:{port}"])
             subprocess.run([*adb, "shell", "am", "start", "-n", ACTIVITY], check=True)
-        for attempt in range(3):
-            publish("connecting")
+        link = ipad_serial  # the link in use; an iPad or headset can move between USB and Wi-Fi
+        attempts = 0
+        hold = None  # the capture, kept alive while a lost link is replaced
+        lost_at = None  # when that link was lost
+        resting = {}  # link -> when it may be tried again after failing
+        while True:
+            publish("connecting", serial=link or serial)
             since = time.time()
-            peer, version, dims = connect(port, ipad_serial)
-            with peer, contextlib.ExitStack() as stream:
-                src = stream.enter_context(subscribe(args, output, dims, version < 3))
-                src.settimeout(10)
-                w, h, fx, fy = struct.unpack(">HHff", exact(src, 12))
-                if peer.family in (socket.AF_INET, socket.AF_INET6):
-                    peer.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                peer.sendall(
-                    ("DCS%d" % version).encode()
-                    + (struct.pack(">HH", w, h) if version >= 3 else b"")
-                    + (bytes([args.resolution_percent]) if version >= 5 else b"")
-                )
-                if version >= 3 and exact(peer, 1) != b"Y":
-                    raise RuntimeError(
-                        f"Receiver cannot hardware-decode {w}×{h}; use an independent display"
+            moved = None
+            try:
+                peer, version, dims = connect(
+                    port, link, 40 if lost_at is None else 1 if link.startswith("ipad:wifi:") else 4)
+                with peer, contextlib.ExitStack() as stream:
+                    src = stream.enter_context(subscribe(args, output, dims, version < 3))
+                    src.settimeout(10)
+                    w, h, fx, fy = struct.unpack(">HHff", exact(src, 12))
+                    if peer.family in (socket.AF_INET, socket.AF_INET6):
+                        peer.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    peer.sendall(
+                        ("DCS%d" % version).encode()
+                        + (struct.pack(">HH", w, h) if version >= 3 else b"")
+                        + (bytes([args.resolution_percent]) if version >= 5 else b"")
                     )
-                capture_pid, _, _ = struct.unpack(
-                    "3i", src.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
-                )
-                capture_args = (
-                    Path(f"/proc/{capture_pid}/cmdline")
-                    .read_bytes()
-                    .decode()
-                    .split("\0")
-                )
-                capture_fps = (
-                    int(capture_args[capture_args.index("--fps") + 1])
-                    if "--fps" in capture_args
-                    else 60
-                )
-                metadata = dict(
-                    mode="mirror" if args.mirror else "extend",
-                    fps=capture_fps,
-                    encoder=args.encoder,
-                    resolution_percent=args.resolution_percent,
-                    native_width=dims[0],
-                    native_height=dims[1],
-                    width=w,
-                    height=h,
-                )
-                if version >= 4:
+                    if version >= 3 and exact(peer, 1) != b"Y":
+                        raise RuntimeError(
+                            f"Receiver cannot hardware-decode {w}×{h}; use an independent display"
+                        )
+                    capture_pid, _, _ = struct.unpack(
+                        "3i", src.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+                    )
+                    capture_args = (
+                        Path(f"/proc/{capture_pid}/cmdline")
+                        .read_bytes()
+                        .decode()
+                        .split("\0")
+                    )
+                    capture_fps = (
+                        int(capture_args[capture_args.index("--fps") + 1])
+                        if "--fps" in capture_args
+                        else 60
+                    )
+                    metadata = dict(
+                        mode="mirror" if args.mirror else "extend",
+                        fps=capture_fps,
+                        encoder=args.encoder,
+                        resolution_percent=args.resolution_percent,
+                        native_width=dims[0],
+                        native_height=dims[1],
+                        width=w,
+                        height=h,
+                    )
+                    framing = Framing()
+                    if version >= 4:
+                        try:
+                            wait_for_render(peer, src, relayed=framing.feed)
+                        except (RuntimeError, OSError) as exc:
+                            detail = encoder_detail(output, False, since)
+                            if detail:
+                                raise RuntimeError(
+                                    f"{args.encoder.capitalize()} encoder failed: {detail}"
+                                ) from exc
+                            raise
+                        if version >= 6:
+                            # Only negotiated receivers understand empty video packets.
+                            src.sendall(b"H")
+                        publish("displaying", serial=link or serial, **metadata)
+                        if hold:
+                            hold.close()
+                            hold = None
+                        lost_at = None
+                        if args.only_screen and not args.mirror:
+                            import only
+                            only.enter(key, output)
+                            clean.callback(only.leave, key)
+                    sent_bytes = 0
+                    heard = [0]  # when the receiver last reported; 0 until it has
+                    left = [False]  # the receiver said goodbye
+                    if version >= 2:
+                        peer.setblocking(True)
+                        touch = subprocess.Popen(
+                            [str(ROOT / "build/daylight-touch"), output, str(fx), str(fy),
+                             *(["reports"] if version >= 5 else [])],
+                            stdout=subprocess.PIPE if version >= 5 else None,
+                            stdin=peer,
+                        )
+
+                        if version >= 5:
+                            from ipad_metrics import reports
+                            reader = threading.Thread(target=reports, daemon=True,
+                                                      args=(touch.stdout, key, lambda: sent_bytes,
+                                                            lambda: heard.__setitem__(0, time.monotonic()),
+                                                            lambda: left.__setitem__(0, True)))
+                            reader.start()
+
+                        def release():
+                            try:
+                                peer.shutdown(socket.SHUT_RD)
+                            except OSError:
+                                pass
+                            try:
+                                touch.wait(1)
+                            except subprocess.TimeoutExpired:
+                                touch.terminate()
+                                touch.wait()
+
+                        stream.callback(release)
+                    print(f"{link or serial}: {output} {w}×{h}", flush=True)
+                    announced = False
+                    suspend_offset = time.clock_gettime(time.CLOCK_BOOTTIME) - time.monotonic()
+                    movable = link and version >= 6
+                    checked = time.monotonic()
                     try:
-                        wait_for_render(peer, src)
-                    except (RuntimeError, OSError) as exc:
-                        detail = encoder_detail(output, False, since)
-                        if detail:
-                            raise RuntimeError(
-                                f"{args.encoder.capitalize()} encoder failed: {detail}"
-                            ) from exc
+                        while True:
+                            if movable:
+                                # An iPad or headset that left ends the session at once, so its display and
+                                # anything turned off for it are released. One that only lost its link is
+                                # reached again over the other one.
+                                waiting = not select.select([src], [], [], 0.5)[0]
+                                now = time.monotonic()
+                                if touch.poll() is not None:
+                                    reader.join(1)
+                                    if left[0]:
+                                        return
+                                    raise Lost("The connection closed.")
+                                if heard[0] and now - heard[0] > 5:
+                                    raise Lost("The receiver stopped responding.")
+                                if now - checked > 5:
+                                    checked = now
+                                    options = links(key)
+                                    best = next_link(options, resting, now) if options else link
+                                    if best != link and not best.startswith("ipad:wifi:"):
+                                        raise Lost("USB is available.", best)
+                                if waiting:
+                                    continue
+                            data = src.recv(65536)
+                            if not data:
+                                break
+                            # After a long suspend the viewer has already gone back to its picker.
+                            if time.clock_gettime(time.CLOCK_BOOTTIME) - time.monotonic() - suspend_offset >= 10:
+                                return
+                            framing.torn = True
+                            try:
+                                peer.sendall(data)
+                            except OSError as exc:
+                                if not movable:
+                                    raise
+                                raise Lost(str(exc)) from exc
+                            framing.feed(data)
+                            sent_bytes += len(data)
+                            if version < 4 and not announced:
+                                publish("unconfirmed", **metadata)
+                                announced = True
+                    except SystemExit:
+                        if movable:
+                            farewell(peer, src, framing)
                         raise
-                    if version >= 6:
-                        # Only negotiated receivers understand empty video packets.
-                        src.sendall(b"H")
-                    publish("displaying", **metadata)
-                    if args.only_screen and not args.mirror:
-                        import only
-                        only.enter(key, output)
-                        clean.callback(only.leave, key)
-                sent_bytes = 0
-                heard = [0]  # when the receiver last reported; 0 until it has
-                if version >= 2:
-                    peer.setblocking(True)
-                    touch = subprocess.Popen(
-                        [str(ROOT / "build/daylight-touch"), output, str(fx), str(fy),
-                         *(["reports"] if version >= 5 else [])],
-                        stdout=subprocess.PIPE if version >= 5 else None,
-                        stdin=peer,
+            except Lost as loss:
+                print(f"{link}: {loss}", flush=True)
+                now = time.monotonic()
+                if loss.to is None:
+                    resting[link] = now + 120
+                if lost_at is None:
+                    lost_at = now
+                    with contextlib.suppress(OSError):
+                        hold = Hold(path_for(output))
+                moved = loss.to
+            except (OSError, RuntimeError):
+                if lost_at is None:
+                    raise
+                # A link that could not be reached while another works is left alone for longer.
+                resting[link] = time.monotonic() + 600
+            else:
+                attempts += 1
+                if attempts == 3:
+                    detail = encoder_detail(output, version < 3, since)
+                    raise RuntimeError(
+                        detail or "Capture stopped repeatedly. Check the capture unit log."
                     )
-
-                    if version >= 5:
-                        from ipad_metrics import reports
-                        threading.Thread(target=reports, daemon=True,
-                                         args=(touch.stdout, key, lambda: sent_bytes,
-                                               lambda: heard.__setitem__(0, time.monotonic()))).start()
-
-                    def release():
-                        try:
-                            peer.shutdown(socket.SHUT_RD)
-                        except OSError:
-                            pass
-                        try:
-                            touch.wait(1)
-                        except subprocess.TimeoutExpired:
-                            touch.terminate()
-                            touch.wait()
-
-                    stream.callback(release)
-                print(f"{serial}: {output} {w}×{h}", flush=True)
-                announced = False
-                suspend_offset = time.clock_gettime(time.CLOCK_BOOTTIME) - time.monotonic()
-                while True:
-                    if ipad_serial and version >= 6:
-                        # An iPad or headset that left or stalled ends the session at once, so its display
-                        # and anything turned off for it are released without waiting for a failed write.
-                        waiting = not select.select([src], [], [], 0.5)[0]
-                        if touch.poll() is not None or heard[0] and time.monotonic() - heard[0] > 5:
-                            return
-                        if waiting:
-                            continue
-                    data = src.recv(65536)
-                    if not data:
-                        break
-                    # After a long suspend the viewer has already gone back to its picker.
-                    if time.clock_gettime(time.CLOCK_BOOTTIME) - time.monotonic() - suspend_offset >= 10:
-                        return
-                    peer.sendall(data)
-                    sent_bytes += len(data)
-                    if version < 4 and not announced:
-                        publish("unconfirmed", **metadata)
-                        announced = True
-            if attempt < 2:
                 time.sleep(0.6)
-        detail = encoder_detail(output, version < 3, since)
-        raise RuntimeError(
-            detail or "Capture stopped repeatedly. Check the capture unit log."
-        )
+                continue
+            while True:
+                options = links(key)
+                # Without Wi-Fi to fall back on, a receiver that stays unreachable has gone.
+                patience = 20 if "ipad:wifi:" + key in options else 4
+                if time.monotonic() - lost_at > patience:
+                    raise RuntimeError("The tablet's connection was lost.")
+                if options:
+                    break
+                time.sleep(0.5)
+            link = moved if moved in options else next_link(options, resting, time.monotonic())
+            time.sleep(0.3)
 
 
 if __name__ == "__main__":

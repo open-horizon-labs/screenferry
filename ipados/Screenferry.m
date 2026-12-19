@@ -43,6 +43,9 @@ static unsigned prefix(const uint8_t *p, NSUInteger n) {
 @property(nonatomic,strong) NSData *sps, *pps;
 @property(nonatomic,copy) void (^frame)(CIImage *);
 @property(nonatomic,copy) NSString *failure;
+@property(nonatomic) BOOL ended; // one side said goodbye, so this is not a lost link
+@property(nonatomic,copy) NSString *link; // "USB" or "Wi-Fi"
+@property(atomic) uint64_t received; // bytes of video so far
 - (instancetype)initWithFD:(int)fd;
 - (BOOL)decode:(NSData *)packet timestamp:(uint64_t)pts;
 @end
@@ -133,8 +136,9 @@ static const CGFloat kCorner=14, kStrip=64;
 @end
 @implementation Viewer {
     Canvas *_canvas;
-    UILabel *_status;
+    UILabel *_status, *_stats;
     UIButton *_resolution, *_disconnect;
+    uint64_t _receivedStart;
     UIActivityIndicatorView *_switching;
     NSTimer *_switchTimeout;
     int _pendingPercent, _resolutionPercent;
@@ -149,7 +153,7 @@ static const CGFloat kCorner=14, kStrip=64;
     CGSize _video;
     CIImage *_pending;
     CADisplayLink *_display;
-    BOOL _presented, _drawing, _pressed, _overlaysHidden, _pointer;
+    BOOL _presented, _drawing, _pressed, _overlaysHidden, _pointer, _scrolls, _showStats;
     CGFloat _scroll;
     CGPoint _last;
 }
@@ -171,8 +175,10 @@ static const CGFloat kCorner=14, kStrip=64;
 #if TARGET_OS_VISION
     // The computer's own keyboard and pointer drive the desktop; stray pinches while typing must not click.
     _pointer=[NSUserDefaults.standardUserDefaults boolForKey:@"pinchPointer"];
+    [NSUserDefaults.standardUserDefaults registerDefaults:@{@"pinchScroll":@YES}];
+    _scrolls=[NSUserDefaults.standardUserDefaults boolForKey:@"pinchScroll"];
 #else
-    _pointer=YES;
+    _pointer=_scrolls=YES;
     _overlaysHidden=[NSUserDefaults.standardUserDefaults boolForKey:@"hideStreamOverlays"];
 #endif
     _resolution=[UIButton buttonWithType:UIButtonTypeSystem];
@@ -180,7 +186,19 @@ static const CGFloat kCorner=14, kStrip=64;
     _resolution.showsMenuAsPrimaryAction=YES; _resolution.hidden=YES;
     [self.view addSubview:_resolution];
     _wifi=[WiFi new];__weak Viewer *viewer=self;
-    _wifi.changed=^{[viewer refreshPicker];};_wifi.acceptStream=^BOOL(int fd){Viewer *v=viewer;if(!v || v->_stream)return NO;[v receive:[[Stream alloc] initWithFD:fd]];return YES;};
+    _wifi.changed=^{[viewer refreshPicker];};_wifi.acceptStream=^BOOL(int fd){Viewer *v=viewer;if(!v)return NO;Stream *s=[[Stream alloc] initWithFD:fd];s.link=@"Wi-Fi";[v receive:s];return YES;};
+    // Which link carries the picture, and how much of it is arriving.
+    _stats=[UILabel new]; _stats.numberOfLines=0; _stats.textAlignment=NSTextAlignmentCenter; _stats.hidden=YES;
+    _stats.font=[UIFont monospacedDigitSystemFontOfSize:11 weight:UIFontWeightMedium];
+#if TARGET_OS_VISION
+    _stats.textColor=UIColor.secondaryLabelColor;
+    [NSUserDefaults.standardUserDefaults registerDefaults:@{@"showStats":@YES}]; // The strip has room for it.
+#else
+    _stats.textColor=UIColor.whiteColor; _stats.backgroundColor=[UIColor colorWithWhite:0 alpha:0.55];
+    _stats.layer.cornerRadius=6; _stats.clipsToBounds=YES;
+#endif
+    _showStats=[NSUserDefaults.standardUserDefaults boolForKey:@"showStats"];
+    [self.view addSubview:_stats];
     _canvas.multipleTouchEnabled=YES;
     UITapGestureRecognizer *tap=[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(tap:)];
     [_canvas addGestureRecognizer:tap];
@@ -190,10 +208,7 @@ static const CGFloat kCorner=14, kStrip=64;
     _disconnect.configuration=UIButtonConfiguration.tintedButtonConfiguration;
     [_disconnect setImage:[UIImage systemImageNamed:@"xmark"] forState:UIControlStateNormal];
     _disconnect.accessibilityLabel=@"Disconnect"; _disconnect.hidden=YES;
-    [_disconnect addAction:[UIAction actionWithHandler:^(UIAction *action){
-        Viewer *v=viewer;
-        if (v && v->_stream) shutdown(v->_stream.fd,SHUT_RDWR);
-    }] forControlEvents:UIControlEventTouchUpInside];
+    [_disconnect addAction:[UIAction actionWithHandler:^(UIAction *action){ [viewer leave]; }] forControlEvents:UIControlEventTouchUpInside];
     [self.view addSubview:_disconnect];
     // A pinch and drag scrolls, as it does everywhere on visionOS; the computer's pointer does the dragging.
     UIPanGestureRecognizer *drag=[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(scroll:)];
@@ -218,6 +233,7 @@ static const CGFloat kCorner=14, kStrip=64;
 - (void)updateOverlays {
     _resolution.hidden=!_presented || _overlaysHidden || _pendingPercent;
     _disconnect.hidden=_resolution.hidden;
+    _stats.hidden=_resolution.hidden || !_showStats;
 #if !TARGET_OS_VISION
     [self setNeedsStatusBarAppearanceUpdate];
     [self setNeedsUpdateOfHomeIndicatorAutoHidden];
@@ -237,10 +253,10 @@ static const CGFloat kCorner=14, kStrip=64;
     _status.text=nil;
     [self updateOverlays];
 }
-- (void)beginSwitch:(int)percent label:(NSString *)label {
+- (void)beginSwitch:(int)percent status:(NSString *)status {
     _pendingPercent=percent;
     _canvas.alpha=0.2;
-    _status.text=[NSString stringWithFormat:@"Switching to %@…",label];
+    _status.text=status;
     [_switching startAnimating];
     [self updateOverlays];
     __weak Viewer *viewer=self;
@@ -249,6 +265,7 @@ static const CGFloat kCorner=14, kStrip=64;
         if (!v || v->_switchTimeout!=timer) return;
         [v clearSwitch];
         if (!v->_stream) {
+            v->_canvas.hidden=YES;
             v->_wifi.message=@"Couldn’t resume the display. Select a computer to reconnect.";
             [v refreshPicker];
         } else if (!v->_presented) {
@@ -284,9 +301,11 @@ static const CGFloat kCorner=14, kStrip=64;
     CGFloat strip=CGRectGetMaxX(bounds)-kStrip;
     _resolution.frame=CGRectMake(strip+10,kCorner+8,44,44);
     _disconnect.frame=CGRectMake(strip+10,kCorner+60,44,44);
+    _stats.frame=CGRectMake(strip+2,kCorner+112,kStrip-4,64);
     bounds=CGRectMake(kCorner,kCorner,strip-kCorner,bounds.size.height-2*kCorner);
 #else
     _resolution.frame=CGRectMake(bounds.size.width-self.view.safeAreaInsets.right-165,self.view.safeAreaInsets.top+6,155,44);
+    _stats.frame=CGRectMake(CGRectGetMaxX(_resolution.frame)-250,CGRectGetMaxY(_resolution.frame)+6,250,20);
 #endif
     _status.frame=CGRectMake(bounds.origin.x+20,CGRectGetMidY(bounds)-105,bounds.size.width-40,100);
     _switching.center=CGPointMake(CGRectGetMidX(bounds),CGRectGetMidY(bounds));
@@ -313,11 +332,11 @@ static const CGFloat kCorner=14, kStrip=64;
     dispatch_source_set_event_handler(_listener, ^{
         int peer=accept(fd,NULL,NULL);
         if (peer<0) return;
-        if (self->_stream) { close(peer); return; }
         fcntl(peer,F_SETFL,0);
         setsockopt(peer,SOL_SOCKET,SO_NOSIGPIPE,&yes,sizeof yes);
         struct timeval timeout={2,0}; setsockopt(peer,SOL_SOCKET,SO_SNDTIMEO,&timeout,sizeof timeout);
-        [self receive:[[Stream alloc] initWithFD:peer]];
+        Stream *stream=[[Stream alloc] initWithFD:peer]; stream.link=@"USB";
+        [self receive:stream];
     });
     dispatch_resume(_listener);
 }
@@ -326,10 +345,24 @@ static const CGFloat kCorner=14, kStrip=64;
     UIApplication.sharedApplication.idleTimerDisabled=NO;
     [_wifi stop];
     if (_listener) { dispatch_source_cancel(_listener); _listener=nil; }
-    if (_stream) shutdown(_stream.fd,SHUT_RDWR);
+    [self leave];
+}
+// End the stream on purpose. A request for no picture tells the computer not to reconnect.
+- (void)leave {
+    if (!_stream) return;
+    uint8_t request[]={5,0,0,0,0,0,0};
+    if (_presented) sendAll(_stream.fd,request,sizeof request);
+    _stream.ended=YES;
+    shutdown(_stream.fd,SHUT_RDWR);
 }
 - (void)receive:(Stream *)stream {
-    _stream=stream; _picker.hidden=YES; _presented=NO; if (!_pendingPercent) _status.text=@"Connecting…";
+    // The computer reconnects when a link drops, sometimes before this side notices: the new stream takes over.
+    BOOL replacing=_stream && _presented;
+    if (_stream) shutdown(_stream.fd,SHUT_RDWR);
+    [_display invalidate];
+    _stream=stream; _picker.hidden=YES; _presented=NO; _pressed=NO;
+    if (replacing && !_pendingPercent) [self beginSwitch:_resolutionPercent status:@"Reconnecting…"];
+    else if (!_pendingPercent) _status.text=@"Connecting…";
     struct timeval startup={20,0}, writeTimeout={2,0};
     setsockopt(stream.fd,SOL_SOCKET,SO_RCVTIMEO,&startup,sizeof startup);
     setsockopt(stream.fd,SOL_SOCKET,SO_SNDTIMEO,&writeTimeout,sizeof writeTimeout);
@@ -379,8 +412,13 @@ static const CGFloat kCorner=14, kStrip=64;
                         receiving=YES;
                     }
                     length=ntohl(length);
-                    if (!length) continue; // Heartbeat while the desktop is static.
+                    if (!length) {
+                        if (CFSwapInt64BigToHost(pts)!=1) continue; // Heartbeat while the desktop is static.
+                        stream.ended=YES; // The computer ended the session.
+                        break;
+                    }
                     if (length>8*1024*1024) break;
+                    stream.received+=length;
                     NSMutableData *data=[NSMutableData dataWithLength:length];
                     if (!readAll(stream.fd,data.mutableBytes,length) || ![stream decode:data timestamp:CFSwapInt64BigToHost(pts)]) break;
                 }}
@@ -388,8 +426,12 @@ static const CGFloat kCorner=14, kStrip=64;
         }
         dispatch_async(dispatch_get_main_queue(), ^{
             shutdown(stream.fd,SHUT_RDWR);
-            [self->_display invalidate]; self->_display=nil; self->_resolution.hidden=YES; self->_stream=nil; self->_canvas.hidden=YES; self->_presented=NO; self->_pressed=NO;
+            if (self->_stream!=stream) return; // A newer connection took over.
+            // A stream that ended without a goodbye lost its link. The computer reconnects over the other one, so keep the picture.
+            BOOL resume=self->_presented && !stream.ended && !stream.failure && !self->_pendingPercent && UIApplication.sharedApplication.applicationState==UIApplicationStateActive;
+            [self->_display invalidate]; self->_display=nil; self->_resolution.hidden=YES; self->_stream=nil; self->_canvas.hidden=!resume; self->_presented=NO; self->_pressed=NO;
             @synchronized(self) { self->_pending=nil; }
+            if (resume) [self beginSwitch:self->_resolutionPercent status:@"Reconnecting…"];
             [self updateOverlays]; self->_wifi.message=stream.failure; [self refreshPicker];
             UIApplication.sharedApplication.idleTimerDisabled=NO;
         });
@@ -417,13 +459,21 @@ static double appCPU(void) {
             if(!v || !v->_presented || v->_pendingPercent || value.intValue==percent)return;
             uint8_t request[]={5,0,0,0,0,0,value.unsignedCharValue};
             if (sendAll(v->_stream.fd,request,sizeof request))
-                [v beginSwitch:value.intValue label:label];
+                [v beginSwitch:value.intValue status:[NSString stringWithFormat:@"Switching to %@…",label]];
             else [v resolutionNotice:@"Couldn’t request resolution change"];
         }];
         action.state=value.intValue==percent ? UIMenuElementStateOn : UIMenuElementStateOff;
         [items addObject:action];
     }
     __weak Viewer *viewer=self;
+    UIAction *stats=[UIAction actionWithTitle:@"Connection stats" image:[UIImage systemImageNamed:@"chart.bar"] identifier:nil handler:^(UIAction *action){
+        Viewer *v=viewer;
+        if(!v)return;
+        v->_showStats=!v->_showStats;
+        [NSUserDefaults.standardUserDefaults setBool:v->_showStats forKey:@"showStats"];
+        [v configureResolution:percent]; [v updateOverlays];
+    }];
+    stats.state=_showStats ? UIMenuElementStateOn : UIMenuElementStateOff;
 #if TARGET_OS_VISION
     UIAction *option=[UIAction actionWithTitle:@"Pinch to click" image:[UIImage systemImageNamed:@"hand.pinch"] identifier:nil handler:^(UIAction *action){
         Viewer *v=viewer;
@@ -433,13 +483,23 @@ static double appCPU(void) {
         [v configureResolution:percent];
     }];
     option.state=_pointer ? UIMenuElementStateOn : UIMenuElementStateOff;
+    UIAction *scrolling=[UIAction actionWithTitle:@"Pinch and drag to scroll" image:[UIImage systemImageNamed:@"arrow.up.and.down"] identifier:nil handler:^(UIAction *action){
+        Viewer *v=viewer;
+        if(!v)return;
+        v->_scrolls=!v->_scrolls;
+        [NSUserDefaults.standardUserDefaults setBool:v->_scrolls forKey:@"pinchScroll"];
+        [v configureResolution:percent];
+    }];
+    scrolling.state=_scrolls ? UIMenuElementStateOn : UIMenuElementStateOff;
+    NSArray *options=@[option,scrolling,stats];
 #else
     UIAction *option=[UIAction actionWithTitle:@"Hide overlays" image:[UIImage systemImageNamed:@"eye.slash"] identifier:nil handler:^(UIAction *action){
         [viewer toggleOverlays];
     }];
     option.subtitle=@"Tap with two fingers to show again";
+    NSArray *options=@[option,stats];
 #endif
-    UIMenu *visibility=[UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:@[option]];
+    UIMenu *visibility=[UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:options];
     [items addObject:visibility];
     _resolution.menu=[UIMenu menuWithTitle:@"Stream resolution" children:items];
 }
@@ -454,6 +514,7 @@ static double appCPU(void) {
         if (restored) [self resolutionNotice:@"Previous resolution restored"];
     }
     UIApplication.sharedApplication.idleTimerDisabled=_presented && UIApplication.sharedApplication.applicationState==UIApplicationStateActive;
+    _stats.text=stream.link; _receivedStart=stream.received;
     [self updateOverlays];
     _sampleStart=CACurrentMediaTime(); _cpuStart=appCPU(); _frames=0;
 }
@@ -464,6 +525,14 @@ static double appCPU(void) {
         uint16_t stats[]={htons(MIN(_frames,65535)),htons(MIN(65535,lround((now-_sampleStart)*1000))),htons(MIN(65535,lround((cpu-_cpuStart)*1000)))};
         uint8_t msg[7]={6};memcpy(msg+1,stats,sizeof stats);
         sendAll(_stream.fd,msg,sizeof msg);
+        uint64_t received=_stream.received;
+#if TARGET_OS_VISION
+        NSString *layout=@"%@\n%.0f fps\n%.1f Mb/s\n%d×%d";
+#else
+        NSString *layout=@"%@ · %.0f fps · %.1f Mb/s · %d×%d";
+#endif
+        _stats.text=[NSString stringWithFormat:layout,_stream.link,_frames/(now-_sampleStart),(received-_receivedStart)*8/(now-_sampleStart)/1e6,(int)_video.width,(int)_video.height];
+        _receivedStart=received;
         _sampleStart=now;_cpuStart=cpu;_frames=0;
     }
     if (_drawing || !_stream || !_video.width) return;
@@ -500,7 +569,7 @@ static double appCPU(void) {
 }
 - (void)event:(uint8_t)type point:(CGPoint)p steps:(int)steps {
     CGSize size=_canvas.bounds.size;
-    if ((!_pointer && type!=3) || !_presented || _pendingPercent || !_stream || !size.width || !size.height) return;
+    if (!(type==3 ? _scrolls : _pointer) || !_presented || _pendingPercent || !_stream || !size.width || !size.height) return;
     uint16_t x=lround(MAX(0,MIN(1,p.x/size.width))*65535), y=lround(MAX(0,MIN(1,p.y/size.height))*65535);
     uint16_t s=(uint16_t)(int16_t)steps;
     uint8_t msg[]={type,x>>8,x&255,y>>8,y&255,s>>8,s&255};
