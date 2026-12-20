@@ -6,6 +6,7 @@
 #include <hyprland/src/state/MonitorState.hpp>
 #include <hyprland/src/output/Monitor.hpp>
 #include <hyprland/src/desktop/state/FocusState.hpp>
+#include <hyprland/src/desktop/view/LayerSurface.hpp>
 #include <hyprland/src/desktop/view/window/WindowBackend.hpp>
 #include <hyprland/src/event/EventBus.hpp>
 #include <hyprland/src/hotkeys/Manager.hpp>
@@ -197,6 +198,30 @@ struct Surface {
         return output && monitor && monitor->m_output == output && monitor->enabled() && !monitor->isMirror() &&
                output->state->state().enabled;
     }
+
+    // A shell can map its bar after the window went fullscreen. Hyprland
+    // can also raise it again on unrelated workspace transitions. Only
+    // suppress shell chrome on the private app output, never notifications,
+    // lock surfaces, the primary display or another compositor output.
+    bool hideAppChrome() const {
+        if (!id) return false;
+        bool changed = false;
+        for (const auto& layers : monitor->m_layerSurfaceLayers) {
+            for (const auto& ref : layers) {
+                const auto layer = ref.lock();
+                if (!layer || !layer->mapped() || layer->m_monitor != monitor) continue;
+                const auto& name = layer->m_namespace;
+                if (name != "omarchy-bar" && name != "omarchy-bar-mist" && name != "omarchy-dock") continue;
+                layer->m_flags &= ~Desktop::View::LAYER_FLAG_ABOVE_FULLSCREEN;
+                auto& fade = layer->alpha()[Desktop::View::LS_ALPHA_FADE];
+                if (fade && (fade->goal() != 0 || fade->value() != 0)) {
+                    fade->setValueAndWarp(0.F);
+                    changed = true;
+                }
+            }
+        }
+        return changed;
+    }
 };
 
 struct Display;
@@ -376,6 +401,12 @@ struct Display {
                 if (modeChanged && !nextPaint) return;
             }
             checkLock();
+            if (!locked && s.hideAppChrome()) {
+                // Keep the last clean frame until the compositor redraws.
+                s.monitor->addDamage(CBox{{}, s.monitor->m_pixelSize});
+                s.output->scheduleFrame(IOutput::AQ_SCHEDULE_NEW_MONITOR);
+                return;
+            }
             // Retain the latest committed swapchain member, not its fd. All
             // draws and replacement commits are ordered on Hyprland's GL
             // thread; the reader only ever owns the private copies.
