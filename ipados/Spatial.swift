@@ -43,7 +43,7 @@ private struct MainWindow: SwiftUI.Scene {
     var body: some SwiftUI.Scene {
         WindowGroup(id: "desktop", for: DesktopScene.self) { _ in
             DesktopWindow(desktop: desktop, workspace: desktop.workspace)
-                .background { DesktopSizing(workspace: desktop.workspace) }
+                .background { DesktopSizing(desktop: desktop, workspace: desktop.workspace) }
                 .background { WorkspaceAnchor(workspace: desktop.workspace) }
                 .background {
                     if #available(visionOS 26, *) {
@@ -97,20 +97,18 @@ private struct SecondaryWindows: SwiftUI.Scene {
 private struct DesktopWindow: View {
     @ObservedObject var desktop: Desktop
     @ObservedObject var workspace: Workspace
-    @AppStorage("curveDegrees") private var bend = 90
-
     var body: some View {
         DesktopController(desktop: desktop)
             .overlay {
                 if workspace.curved {
                     let mode = workspace.model.desktopSize.map { CGSize(width: $0[0], height: $0[1]) }
-                    CurvedSurface(renderer: desktop, viewer: desktop.viewer, app: 0, bend: bend, mode: mode)
+                    CurvedSurface(renderer: desktop, viewer: desktop.viewer, app: 0, bend: workspace.desktopBend, mode: mode)
                         .padding(SFDesktopInset())
                 }
             }
             .ornament(attachmentAnchor: .scene(.top), contentAlignment: .bottom) {
                 if desktop.toolsVisible {
-                    DesktopTools(desktop: desktop, curved: workspace.curved)
+                    DesktopTools(desktop: desktop, workspace: workspace)
                 }
             }
             .ornament(attachmentAnchor: .scene(.trailing), contentAlignment: .leading) {
@@ -155,18 +153,26 @@ private final class Desktop: CurveRenderer, SpatialDisplay {
     override func renderFailed(_ reason: String) { closeCurve() }
 
     func openCurve() {
-        guard !workspace.curved else { return }
-        guard !workspace.model.connected || workspace.desktopVisible else { return }
-        if viewer.beginCurve() {
-            workspace.curved = true
-        }
+        let saved = UserDefaults.standard.integer(forKey: "curveDegrees")
+        workspace.desktopCurve = .degrees(saved == 0 ? 90 : saved)
     }
 
     func closeCurve() {
-        guard workspace.curved else { return }
-        workspace.curved = false
-        viewer.returnToFlat(failure)
-        reset()
+        workspace.desktopCurve = .flat
+        applyCurve(0)
+    }
+
+    func applyCurve(_ angle: Int) {
+        guard angle != workspace.desktopBend else { return }
+        if angle == 0 {
+            workspace.desktopBend = 0
+            viewer.returnToFlat(failure)
+            reset()
+        } else if workspace.curved || viewer.beginCurve() {
+            workspace.desktopBend = angle
+        } else {
+            workspace.desktopCurve = .flat
+        }
     }
 }
 
@@ -337,7 +343,7 @@ struct CurvedSurface: View {
 // This toolbar belongs to its own window, not to the Apps panel. Only the
 // session menu model is shared; a UIView cannot be mounted in two windows.
 struct WindowTools: View {
-    @Binding var bend: Int
+    @Binding var choice: WindowCurve
     var showApps = true
     var settings: (() -> Void)? = nil
     let apps: () -> Void
@@ -347,16 +353,16 @@ struct WindowTools: View {
         HStack(spacing: 6) {
             if choosing {
                 // Swap in place so a menu can't open behind the curve.
-                ForEach([0] + CurveGeometry.bends, id: \.self) { value in
+                ForEach(WindowCurve.choices, id: \.self) { value in
                     Button {
                         choosing = false
-                        bend = value
+                        choice = value
                     } label: {
-                        Text(value == 0 ? "Flat" : "\(value)°")
-                            .fontWeight(bend == value ? .bold : .regular)
+                        Text(value.label)
+                            .fontWeight(choice == value ? .bold : .regular)
                             .frame(width: 68, height: 48).contentShape(Rectangle())
                     }
-                    .accessibilityAddTraits(value == bend ? .isSelected : [])
+                    .accessibilityAddTraits(value == choice ? .isSelected : [])
                 }
             } else {
                 if showApps {
@@ -369,10 +375,10 @@ struct WindowTools: View {
                 Button { choosing = true } label: {
                     VStack(spacing: 1) {
                         Image(systemName: "visionpro")
-                        Text(bend == 0 ? "Curve" : "\(bend)°").font(.caption2).lineLimit(1)
+                        Text(choice == .flat ? "Curve" : choice.label).font(.caption2).lineLimit(1)
                     }.frame(width: 68, height: 54).contentShape(Rectangle())
                 }
-                .accessibilityLabel(bend == 0 ? "Curve, currently flat" : "Curve, \(bend) degrees")
+                .accessibilityLabel("Curve, currently \(choice.label)")
                 .help("Change curvature")
                 if let settings {
                     Button(action: settings) {
@@ -380,8 +386,8 @@ struct WindowTools: View {
                             .contentShape(Rectangle())
                     }
                     .accessibilityLabel("Desktop settings").help("Desktop settings")
-                    if bend != 0 {
-                        Button { bend = 0 } label: {
+                    if choice != .flat {
+                        Button { choice = .flat } label: {
                             Text("Flat").frame(width: 68, height: 48).contentShape(Rectangle())
                         }.accessibilityLabel("Return to flat desktop")
                     }
@@ -396,27 +402,16 @@ struct WindowTools: View {
 
 private struct DesktopTools: View {
     @ObservedObject var desktop: Desktop
-    let curved: Bool
-    @AppStorage("curveDegrees") private var angle = 90
+    @ObservedObject var workspace: Workspace
     @State private var settings = false
 
-    private var bend: Binding<Int> {
-        Binding(get: { curved ? angle : 0 }, set: { value in
-            if value == 0 {
-                if curved { desktop.closeCurve() }
-            } else {
-                angle = value
-                if !curved { desktop.openCurve() }
-            }
-        })
-    }
-
     var body: some View {
-        WindowTools(bend: bend, showApps: desktop.appsAvailable, settings: { settings = true }) {
-            desktop.workspace.openPalette()
+        let selection = Binding(get: { workspace.desktopCurve }, set: workspace.selectDesktopCurve)
+        WindowTools(choice: selection, showApps: desktop.appsAvailable, settings: { settings = true }) {
+            workspace.openPalette()
         }
         .popover(isPresented: $settings) {
-            DesktopSettings(workspace: desktop.workspace, bend: $angle)
+            DesktopSettings(workspace: workspace)
         }
     }
 }
@@ -429,7 +424,7 @@ private struct StreamMenu: UIViewRepresentable {
 
 private struct DesktopSettings: View {
     @ObservedObject var workspace: Workspace
-    @Binding var bend: Int
+    @AppStorage("curveDegrees") private var manual = 90
     @AppStorage("fitDesktop") private var fit = false
     @Environment(\.dismiss) private var dismiss
 
@@ -447,15 +442,20 @@ private struct DesktopSettings: View {
                      : "Resizing changes magnification, not the Linux layout."))
                     .font(.callout).foregroundStyle(.secondary)
             }
+            let automatic = workspace.desktopCurve == .auto
+            let angle = automatic ? workspace.desktopBend : manual
             HStack {
                 Text("Curve depth")
                 Spacer()
-                Text("\(bend)°").monospacedDigit()
+                Text(automatic ? "Auto · \(angle)°" : "\(angle)°").monospacedDigit()
             }
-            Slider(value: Binding(get: { Double(bend) }, set: { bend = Int($0.rounded()) }),
-                   in: 30...120, step: 5)
-                .accessibilityLabel("Curve depth").accessibilityValue("\(bend) degrees")
-            if !workspace.curved {
+            Slider(value: Binding(get: { Double(max(30, angle)) }, set: { value in
+                let degrees = Int(value.rounded())
+                if workspace.desktopCurve == .flat { manual = degrees }
+                else { workspace.selectDesktopCurve(.degrees(degrees)) }
+            }), in: 30...120, step: 5)
+                .accessibilityLabel("Curve depth").accessibilityValue("\(angle) degrees")
+            if workspace.desktopCurve == .flat {
                 Button("Curve Desktop") {
                     dismiss()
                     workspace.viewer.spatial?.openCurve()
@@ -469,28 +469,39 @@ private struct DesktopSettings: View {
 }
 
 private struct DesktopSizing: View {
+    let desktop: Desktop
     @ObservedObject var workspace: Workspace
     @AppStorage("fitDesktop") private var fit = false
     @Environment(\.scenePhase) private var phase
 
     private struct Request: Equatable {
         let size: CGSize
+        let choice: WindowCurve
         let fit, visible, supported: Bool
         let session: UUID
     }
 
     var body: some View {
         GeometryReader { proxy in
-            let request = Request(size: proxy.size, fit: fit,
-                                  visible: phase != .background && workspace.desktopVisible,
+            let request = Request(size: proxy.size, choice: workspace.desktopCurve, fit: fit,
+                                  visible: phase != .background && (!workspace.model.connected || workspace.desktopVisible),
                                   supported: workspace.model.desktopSize != nil,
                                   session: workspace.model.session)
             Color.clear.task(id: request) {
                 guard request.visible else { return }
-                workspace.viewer.fitDesktop(fit && request.supported)
-                guard fit, request.supported else { return }
-                do { try await Task.sleep(for: .milliseconds(320)) } catch { return }
-                workspace.resizeDesktop(workspace.viewer.desktopViewport(), fit: true)
+                let flexible = fit && request.supported
+                if flexible || request.choice == .auto {
+                    do { try await Task.sleep(for: .milliseconds(320)) } catch { return }
+                }
+                let size = workspace.viewer.desktopViewport()
+                // A fixed desktop changes its native width to fit the chord.
+                // Measure its unbent width or Auto will chase its own resize.
+                let width = flexible ? size.width : size.height * workspace.viewer.desktopAspect()
+                let angle = request.choice.angle(width: width, previous: workspace.desktopBend)
+                desktop.applyCurve(angle)
+                let content = WorkspaceViewport(size: size, bend: workspace.desktopBend)
+                workspace.viewer.fitDesktop(flexible, chord: flexible ? 1 : content.chordFraction)
+                if flexible { workspace.resizeDesktop(content.unfolded, fit: true) }
             }
             .onChange(of: fit) {
                 if !fit && request.visible { workspace.resizeDesktop(.zero, fit: false) }

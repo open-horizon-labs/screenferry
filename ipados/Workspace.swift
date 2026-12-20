@@ -5,7 +5,9 @@ final class Workspace: ObservableObject {
     let viewer: Viewer
     @Published private(set) var model = WorkspaceModel()
     @Published var notice: String?
-    @Published var curved = false
+    @Published var desktopCurve: WindowCurve = .flat
+    @Published var desktopBend = 0
+    var curved: Bool { desktopBend != 0 }
     @Published var desktopMounted = false
     var desktopVisible: Bool { desktopMounted && model.desktopRequested }
 
@@ -31,6 +33,13 @@ final class Workspace: ObservableObject {
         apply(model.disconnect())
     }
     func openPalette() { apply([model.requestPalette()]) }
+
+    func selectDesktopCurve(_ choice: WindowCurve) {
+        if case .degrees(let angle) = choice {
+            UserDefaults.standard.set(angle, forKey: "curveDegrees")
+        }
+        desktopCurve = choice
+    }
 
     func desktopAppeared() {
         desktopMounted = true
@@ -232,33 +241,37 @@ private struct AppWindow: View {
     let key: WorkspaceScene
     let owner: UUID
     @State private var resize = WorkspaceResize()
+    @State private var choice: WindowCurve = .flat
     @State private var bend = 0
     @State private var failure: String?
 
     var body: some View {
         GeometryReader { geometry in
             let size = geometry.size
+            let viewport = WorkspaceViewport(size: size, bend: choice.angle(width: size.width, previous: bend))
             Group {
                 if bend == 0 {
                     AppSurface(viewer: workspace.viewer, id: key.id)
                         .glassBackgroundEffect()
                 } else {
                     CurvedApp(viewer: workspace.viewer, id: key.id, bend: bend) { reason in
+                        choice = .flat
                         bend = 0
                         failure = reason
                     }
                 }
             }
             .frame(width: size.width, height: size.height)
-            .task(id: size) {
+            .task(id: viewport) {
                 do { try await Task.sleep(for: .milliseconds(280)) } catch { return }
+                bend = viewport.bend
                 guard let app = workspace.model.apps.first(where: { $0.id == key.id }),
-                      let request = resize.settle(size, app: app) else { return }
+                      let request = resize.settle(viewport, app: app) else { return }
                 workspace.perform(request, from: key, owner: owner)
             }
         }
         .ornament(attachmentAnchor: .scene(.top), contentAlignment: .bottom) {
-            WindowTools(bend: $bend, apps: workspace.openPalette)
+            WindowTools(choice: $choice, apps: workspace.openPalette)
         }
         .overlay {
             if let failure {
@@ -310,7 +323,6 @@ private struct DesktopActions: View {
 private struct Palette: View {
     @ObservedObject var workspace: Workspace
     private var model: WorkspaceModel { workspace.model }
-    @AppStorage("curveDegrees") private var bend = 90
     @Environment(\.dismissWindow) private var dismissWindow
     let send: (WorkspaceCommand) -> Void
     @State private var query = ""
@@ -328,14 +340,10 @@ private struct Palette: View {
                 Spacer()
                 if workspace.desktopVisible {
                     Menu {
-                        Button("Flat") { workspace.viewer.spatial?.closeCurve() }
-                        ForEach(CurveGeometry.bends, id: \.self) { angle in
-                            Button("\(angle)°") {
-                                bend = angle
-                                if !workspace.curved { workspace.viewer.spatial?.openCurve() }
-                            }
+                        ForEach(WindowCurve.choices, id: \.self) { choice in
+                            Button(choice.label) { workspace.selectDesktopCurve(choice) }
                         }
-                    } label: { Text(workspace.curved ? "\(bend)°" : "Curve") }
+                    } label: { Text(workspace.desktopCurve == .flat ? "Curve" : workspace.desktopCurve.label) }
                     .accessibilityLabel("Desktop curvature")
                 }
                 DesktopActions(visible: model.desktopRequested) {

@@ -108,15 +108,40 @@ import Foundation
         _ = desktop.receive(state(one))
         precondition(desktop.desktopSize == nil)
 
+        let auto = WindowCurve.auto
+        precondition(auto.angle(width: 750, previous: 60) == 0)
+        precondition(auto.angle(width: 780, previous: 0) == 0)
+        precondition(auto.angle(width: 780, previous: 30) == 30)
+        for (width, bend): (CGFloat,Int) in [(800,30),(1200,60),(1600,90),(2000,120),(2730,120)] {
+            precondition(auto.angle(width: width, previous: 0) == bend)
+            precondition(WindowCurve.flat.angle(width: width, previous: 120) == 0)
+            precondition(WindowCurve.degrees(60).angle(width: width, previous: 0) == 60)
+        }
         var resize = WorkspaceResize()
         let app = model.apps[0]
-        precondition(resize.settle(.zero, app: app) == nil)
-        precondition(resize.settle(CGSize(width: 812, height: 650), app: app) == nil)
-        precondition(resize.settle(CGSize(width: 960, height: 600), app: app) == nil)
-        let resized = CGSize(width: 1001, height: 801)
+        func window(_ w: CGFloat, _ h: CGFloat, _ angle: Int = 0) -> WorkspaceViewport {
+            WorkspaceViewport(size: CGSize(width: w, height: h), bend: angle)
+        }
+        precondition(resize.settle(window(0,0), app: app) == nil)
+        precondition(resize.settle(window(812,650), app: app) == nil)
+        precondition(resize.settle(window(960,600), app: app) == nil)
+        let resized = window(1001,801)
         precondition(resize.settle(resized, app: app) == WorkspaceCommand(op: "resize", id: 2, width: 1502, height: 1202))
         precondition(resize.settle(resized, app: app) == nil)
-        let request = resize.settle(CGSize(width: 3200, height: 100), app: app)
+        for angle in [60,90,120] {
+            let view = window(3224/1.5,576,angle)
+            let command = resize.settle(view, app: app)!
+            precondition(command.height == 864 && command.width! > 3224)
+            precondition(abs(CGFloat(command.width!) * view.chordFraction - 3224) < 1)
+            precondition(resize.settle(view, app: app) == nil)
+        }
+        precondition(resize.settle(window(3224/1.5,576), app: app)?.width == 3224)
+        let wide = window(2730,900,120)
+        let capped = resize.settle(wide, app: app)!
+        precondition(capped.width == 4096 && abs(CGFloat(capped.height!) * 2730 / 900 - 4096 * wide.chordFraction) < 4)
+        var immediate = WorkspaceResize()
+        precondition(immediate.settle(window(960,600,120), app: app)?.width == 1742)
+        let request = resize.settle(window(3200,100), app: app)
         let encoded = try JSONEncoder().encode(request)
         let decoded = try JSONSerialization.jsonObject(with: encoded) as! NSDictionary
         precondition(decoded == ["op": "resize", "id": 2, "width": 4096, "height": 360])

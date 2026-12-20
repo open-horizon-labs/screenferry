@@ -458,6 +458,7 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
     CGSize _desktopMode;
     __weak UIButton *_settingsMenu;
     BOOL _fitDesktop;
+    CGFloat _desktopChord;
     uint16_t _epoch;
     BOOL _reshaping, _reshapeTried; // a shape was asked for; the computer has connected again since
 #endif
@@ -533,6 +534,7 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
     [_canvas setupPointer:^(uint8_t action,CGPoint point,int steps){ [viewer event:action point:point steps:steps]; }];
     [self setupClipboard];
     _appSurfaces=[NSHashTable weakObjectsHashTable];
+    _desktopChord=1;
 #else
     UITapGestureRecognizer *toggle=[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(toggleOverlays)];
     toggle.numberOfTouchesRequired=2;
@@ -547,14 +549,18 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
 - (CGSize)desktopMode {
     return _desktopMode.width ? _desktopMode : _video;
 }
-- (void)sizeFlatWindow {
-    if (self.view.window && _video.width)
-        sizeWindow(self.view.window.windowScene,self.view.window.bounds.size,_video.width/_video.height,_fitDesktop);
+- (CGFloat)desktopAspect {
+    return _video.height ? _video.width/_video.height : 0;
 }
-- (void)fitDesktop:(BOOL)enabled {
-    if (_fitDesktop==enabled) return;
+- (void)sizeDesktopWindow {
+    if (self.view.window && _video.width)
+        sizeWindow(self.view.window.windowScene,self.view.window.bounds.size,_desktopChord*self.desktopAspect,_fitDesktop);
+}
+- (void)fitDesktop:(BOOL)enabled chord:(CGFloat)fraction {
+    if (_fitDesktop==enabled && _desktopChord==fraction) return;
     _fitDesktop=enabled;
-    [self sizeFlatWindow];
+    _desktopChord=fraction;
+    [self sizeDesktopWindow];
 }
 - (CGSize)desktopViewport {
     CGSize size=self.view.bounds.size;
@@ -767,7 +773,7 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
 #if TARGET_OS_VISION
     _repaint=YES; // A reopened desktop needs its own drawable even when idle.
     [self updateOverlays];
-    if (_presented && (!_workspaceData || self.spatial.desktopRequested)) [self sizeFlatWindow];
+    if (_presented && (!_workspaceData || self.spatial.desktopRequested)) [self sizeDesktopWindow];
 #endif
     [self listen];
 }
@@ -1206,7 +1212,7 @@ static double appCPU(void) {
     id<CAMetalDrawable> drawable=nil;
     id<MTLTexture> target=nil;
     if (desktop && _canvas.window) {
-        if (!_presented) [self sizeFlatWindow];
+        if (!_presented) [self sizeDesktopWindow];
         if (_curved) target=[self.spatial target:_video using:cmd];
         else {
             if (_canvas.hidden) {

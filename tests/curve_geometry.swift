@@ -32,7 +32,7 @@ import Foundation
                             let hit = CGPoint(x: CGFloat(u), y: 0.25)
                             let video = arc.videoPoint(hit)
                             let target = arc.point(Float(video.x), Float(video.y))
-                            let z = arc.radius + arc.front
+                            let z = 2.5 * arc.radius + arc.front
                             let projection = (z-p.z)/(z-target.z)
                             precondition(abs(target.x*projection-p.x)*width/arc.width < 0.1, "pointer drift")
                             precondition(abs(target.y*projection/arc.height+0.25)*height < 0.1)
@@ -93,21 +93,24 @@ import Foundation
         for (w,h): (Float,Float) in [(3006,714),(1386,840),(4096,1152),(960,600)] {
             for back: Float in [0, 66, 128, 2000] {
                 var previous: Float = 1
-                for bend in CurveGeometry.bends {
+                for bend in [60,90,120] {
                     let arc = CurveGeometry(window: [w*metre,h*metre,0], metresPerPoint: metre,
                                             backPoints: back, aspect: w/h, degrees: bend)!
                     let mesh = arc.vertices()
                     let top = mesh.positions[CurveGeometry.segments+1]
                     let rim = mesh.positions[1]
-                    let center = top.y / rim.y / (1 + (rim.z - top.z) / arc.radius)
-                    precondition(previous - center > 0.08, "angle change looks flat")
+                    let center = top.y / rim.y / (1 + (rim.z - top.z) / (2.5 * arc.radius))
+                    precondition(previous - center > 0.045, "angle change looks flat")
                     previous = center
-                    if back == 0 { precondition(top.y < 0.92 * rim.y, "flat under depth clamp") }
+                    if back == 0 {
+                        precondition(top.y < 0.96 * rim.y, "flat under depth clamp")
+                        precondition(top.y > 0.83 * rim.y, "excess gap above move bar")
+                    }
                     if back == 2000 { precondition(top.y == rim.y, "double curvature") }
                     for (p,uv) in zip(mesh.positions,mesh.uv) {
                         let a = (uv.x - 0.5) * arc.angle
-                        let d = 1 + cos(a) - cos(arc.angle/2)
-                        let z = 1 + (rim.z - p.z) / arc.radius
+                        let d = 2.5 + cos(a) - cos(arc.angle/2)
+                        let z = 2.5 + (rim.z - p.z) / arc.radius
                         precondition(abs(p.x/z - arc.radius*sin(a)/d) < 0.00001)
                         precondition(abs(p.y/z - (uv.y-0.5)*arc.height/d) < 0.00001)
                         let source = CGPoint(x: CGFloat(uv.x), y: CGFloat(uv.y))

@@ -32,8 +32,9 @@ NS_SWIFT_UI_ACTOR
 @interface Viewer : UIViewController <UIGestureRecognizerDelegate>
 @property(nonatomic,weak,nullable) id<SpatialDisplay> spatial;
 - (BOOL)beginCurve;
-- (void)fitDesktop:(BOOL)enabled;
+- (void)fitDesktop:(BOOL)enabled chord:(CGFloat)fraction;
 - (CGSize)desktopViewport;
+- (CGFloat)desktopAspect;
 - (UIButton *)settingsMenu;
 - (void)mountSessionControls:(UIStackView *)bar;
 - (void)unmountSessionControls:(UIStackView *)bar;

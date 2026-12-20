@@ -239,16 +239,64 @@ struct WorkspaceModel {
     }
 }
 
+enum WindowCurve: Hashable {
+    case flat, auto, degrees(Int)
+
+    static let choices: [WindowCurve] = [.flat, .auto, .degrees(60), .degrees(90), .degrees(120)]
+
+    var label: String {
+        switch self {
+        case .flat: "Flat"
+        case .auto: "Auto"
+        case .degrees(let value): "\(value)°"
+        }
+    }
+
+    // Shared Space gives us points, not the wearer's eye position. Use the
+    // settled width, with a dead band around the flat ↔ curved transition.
+    func angle(width: CGFloat, previous: Int) -> Int {
+        switch self {
+        case .flat: return 0
+        case .degrees(let value): return value
+        case .auto:
+            guard width >= (previous == 0 ? 800 : 752) else { return 0 }
+            return min(120, max(30, Int(((width - 400) / 400 * 6).rounded()) * 5))
+        }
+    }
+}
+
+// visionOS measures the straight line between the resize corners. Linux
+// measures the length of the video along the cylinder, not that chord.
+struct WorkspaceViewport: Equatable {
+    let size: CGSize
+    let bend: Int
+
+    var chordFraction: CGFloat {
+        guard bend != 0 else { return 1 }
+        let half = CGFloat(bend) * .pi / 360
+        return sin(half) / half
+    }
+
+    var unfolded: CGSize {
+        guard bend != 0, size.width > 0 else { return size }
+        let width = size.width / chordFraction
+        // Scale both axes at the host's width limit, rather than squeezing
+        // only the width and bringing the side gaps back on large windows.
+        let scale = min(1, 4096 / (1.5 * width))
+        return CGSize(width: width * scale, height: size.height * scale)
+    }
+}
+
 struct WorkspaceResize {
-    private var settled: CGSize?
+    private var settled: WorkspaceViewport?
 
     // Ignore initial layout (including restoration), and never derive native
     // geometry from an incoming mode change: that would create a feedback loop.
-    mutating func settle(_ points: CGSize, app: WorkspaceModel.App) -> WorkspaceCommand? {
-        guard points.width > 0, points.height > 0 else { return nil }
-        defer { settled = points }
-        guard let previous = settled, previous != points else { return nil }
-        return Self.resize(points, id: app.id, current: [app.width, app.height])
+    mutating func settle(_ viewport: WorkspaceViewport, app: WorkspaceModel.App) -> WorkspaceCommand? {
+        guard viewport.size.width > 0, viewport.size.height > 0 else { return nil }
+        defer { settled = viewport }
+        guard settled != viewport, settled != nil || viewport.bend != 0 else { return nil }
+        return Self.resize(viewport.unfolded, id: app.id, current: [app.width, app.height])
     }
 
     static func desktop(_ points: CGSize, current: [Int]?, fit: Bool) -> WorkspaceCommand? {
