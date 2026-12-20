@@ -276,7 +276,9 @@ class WorkspaceService:
         owner = previous = None
         profile_epoch = 0
         position_requested = False
-        catalog = False
+        # Apps can stay mounted while USB and Wi-Fi replace the socket. Its
+        # subscription belongs to the viewer, not the current transport.
+        catalog_viewer = None
         palette = 0
         palette_query = 'screenferry:palette1 ' + self.atlas.output
         query = palette_query
@@ -296,14 +298,15 @@ class WorkspaceService:
                     if owner is not None and owner.closed:
                         self.pointer.close()
                         owner = previous = None
-                        catalog = False
                         if query != palette_query:
                             query = palette_query
                             compositor(query)
                     if client is not None and not client.closed:
                         if record is None:
                             self.pointer.close()
-                            owner, previous, catalog = client, None, False
+                            owner, previous = client, None
+                            if client.path != catalog_viewer:
+                                catalog_viewer = None
                             desktop = -1
                             query = palette_query
                             next_tick = 0
@@ -325,10 +328,14 @@ class WorkspaceService:
                                     desktop = 0
                                     next_tick = 0
                                 elif op in ('palette', 'refresh', 'hide'):
-                                    catalog = op != 'hide'
+                                    catalog_viewer = None if op == 'hide' else owner.path
                                 else:
                                     self.workspace.command(request)
-                                    if op == 'arrange':
+                                    if op in ('bring', 'launch'):
+                                        # A successful picker action must also
+                                        # publish the updated desktop list.
+                                        catalog_viewer = owner.path
+                                    elif op == 'arrange':
                                         position_requested = True
                                 previous = None
                                 dirty = True
@@ -346,7 +353,7 @@ class WorkspaceService:
                                     count = compositor(query)
                             if count.isdecimal() and int(count) > palette:
                                 palette = int(count)
-                                catalog = True
+                                catalog_viewer = owner.path
                             try:
                                 self.workspace.tick()
                             except CompositorBusy:
@@ -361,7 +368,7 @@ class WorkspaceService:
                 if owner is None or not (dirty or error):
                     continue
                 try:
-                    snapshot = self.workspace.snapshot(catalog)
+                    snapshot = self.workspace.snapshot(catalog_viewer is not None)
                     state = self.atlas.state(snapshot, palette, error)
                     state['focusDesktop'] = desktop
                     # The sender owns the temporary monitor profile. Notify

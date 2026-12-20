@@ -1,11 +1,15 @@
+import json
 from pathlib import Path
+import queue
+import struct
 import sys
 import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'host'))
 import spatial_workspace as spatial
-from spatial import Atlas
+from delivery import Viewer
+from spatial import Atlas, WorkspaceService
 
 
 DESKTOP = 'SCREENFERRY-IPAD-0abc1234'
@@ -143,6 +147,58 @@ class SpatialTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.command('bring', window=key)
         self.assertFalse(self.wm.sizes)
+
+    def test_open_picker_tracks_bring_and_put_across_link_changes(self):
+        self.wm.add('1')
+        self.wm.add('2')  # Same app and title, different Linux windows.
+        sent = queue.Queue()
+
+        def plugin(query):
+            if not query.startswith('screenferry:layout1 '):
+                return '0'
+            tiles = list(map(int, query.split()[7:]))
+            self.wm.layout({tiles[n]: tuple(tiles[n+1:n+5]) for n in range(0, len(tiles), 5)})
+            return 'ok'
+
+        self.enterContext(patch('spatial.compositor', side_effect=plugin))
+        self.enterContext(patch('only.layout_changed'))
+        service = WorkspaceService(DESKTOP, 2240, 1260,
+                                   lambda owner, packet: sent.put(json.loads(packet[12:])))
+        self.addCleanup(service.close)
+
+        def attach(key='0abc123456789abc'):
+            viewer = Viewer()
+            viewer.path = Path(key + '.flow')
+            service.post(viewer, None)
+            return viewer, sent.get(timeout=2)
+
+        def send(op, **fields):
+            data = json.dumps(dict(op=op, **fields)).encode()
+            service.post(viewer, struct.pack('>BHHH', 14, 0, 0, len(data)) + data)
+            return sent.get(timeout=2)
+
+        viewer, initial = attach()
+        self.assertNotIn('windows', initial)
+        first, second = send('palette')['windows']
+        viewer.closed = True
+        viewer, resumed = attach()
+        self.assertEqual(resumed['windows'], [first, second])
+        moved = send('bring', window=first['id'])
+        self.assertEqual(moved['windows'], [second])
+        returned = send('put', id=moved['apps'][0]['id'])
+        self.assertEqual(returned['apps'], [])
+        self.assertEqual(len(returned['windows']), 2)
+        self.assertIn(second, returned['windows'])
+        self.assertNotIn(first, returned['windows'])  # A returned window gets a fresh token.
+
+        self.assertNotIn('windows', send('hide'))
+        viewer, hidden = attach()
+        self.assertNotIn('windows', hidden)
+        self.assertEqual(send('bring', window=second['id'])['windows'],
+                         [w for w in returned['windows'] if w != second])
+        viewer, other = attach('0abc123400000000')
+        self.assertNotIn('windows', other)
+        self.assertNotIn('catalog', other)
 
     def test_only_allowlisted_desktop_actions_launch_and_no_injected_fields(self):
         self.picker()
