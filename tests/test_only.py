@@ -2,6 +2,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -82,6 +83,43 @@ class OnlyScreenTests(unittest.TestCase):
         self.assertEqual(self.dark(), [])
         self.assertIn(("apply", "desk", "--confirm-timeout", "0"), self.calls)
         self.assertFalse((self.root / "hyprmoncfg/profiles/screenferry-only.json").exists())
+
+    def test_spatial_hotplug_renews_manual_selection_not_the_restore_snapshot(self):
+        self.profile = "desk"
+        only.enter("key", VIRTUAL["name"])
+        snapshot = only.state("key").read_bytes()
+        self.calls.clear()
+        events = ["monitoradded>>SCREENFERRY-APP-2-1\n", "monitoradded>>HDMI-A-1\n",
+                  "monitorremoved>>SCREENFERRY-APP-10-1\n", "monitoraddedv2>>3,SCREENFERRY-APP-1-1,\n"]
+        only._follow_apps(events, "key", VIRTUAL["name"], threading.Event())
+        self.assertEqual(self.calls, [])
+        for event in ("monitoradded", "monitorremoved"):
+            self.screens[0]["disabled"] = False  # The normal laptop layout took over.
+            only._follow_apps([event + ">>SCREENFERRY-APP-1-1\n"], "key", VIRTUAL["name"], threading.Event())
+            self.assertEqual(self.dark(), ["eDP-1"])
+        self.assertEqual(self.calls, [("apply", "screenferry-only", "--confirm-timeout", "0")] * 2)
+        self.assertEqual(only.state("key").read_bytes(), snapshot)
+        only.leave("key")
+        self.assertEqual(self.dark(), [])
+        self.assertIn(("apply", "desk", "--confirm-timeout", "0"), self.calls)
+
+    def test_teardown_never_reapplies_dark_profile_without_live_primary(self):
+        self.profile = "desk"
+        only.enter("key", VIRTUAL["name"])
+        event = ["monitorremoved>>SCREENFERRY-APP-1-1\n"]
+        self.calls.clear()
+        stopped = threading.Event()
+        stopped.set()
+        only._follow_apps(event, "key", VIRTUAL["name"], stopped)
+        self.screens.remove(VIRTUAL)
+        only._follow_apps(event, "key", VIRTUAL["name"], threading.Event())
+        self.assertEqual(self.calls, [])
+        only.leave("key")
+        self.screens.append(dict(VIRTUAL))
+        self.calls.clear()
+        only._follow_apps(event, "key", VIRTUAL["name"], threading.Event())
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.dark(), [])
 
     def test_a_display_the_daemon_left_dark_is_still_turned_back_on(self):
         self.profile = "desk"

@@ -6,11 +6,14 @@
     only.py panic              leave for every tablet and stop those sessions
 """
 
+import contextlib
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess as sp
 import sys
+import threading
 
 from broker import runtime
 
@@ -87,6 +90,51 @@ def enter(key, output):
             path.write_text(json.dumps(dict(profile=None, monitors=others)))
     for m in others:
         rule(f'output="{m["name"]}",disabled=true')
+
+
+def _follow_apps(events, key, output, stopping):
+    # hyprmoncfg's confirmed selection lasts for one connected monitor set.
+    # An app output changes that set, even though no hardware was plugged in.
+    prefix = "SCREENFERRY-APP-" + output.removeprefix("SCREENFERRY-IPAD-") + "-"
+    for row in events:
+        event, _, name = row.rstrip("\n").partition(">>")
+        if event not in ("monitoradded", "monitorremoved") or not name.startswith(prefix):
+            continue
+        if stopping.is_set() or not state(key).exists():
+            return
+        try:
+            # Never darken the laptop during the broker's output teardown.
+            if not any(m["name"] == output and not m["disabled"] for m in monitors()):
+                return
+            if stopping.is_set():
+                return
+            if manager("apply", PROFILE, "--confirm-timeout", "0").returncode:
+                print("Could not restore the only-screen profile after app hotplug.", file=sys.stderr)
+        except (OSError, ValueError, sp.SubprocessError) as exc:
+            print(f"Only-screen profile unavailable: {exc}", file=sys.stderr)
+
+
+@contextlib.contextmanager
+def follow_apps(key, output):
+    path = state(key)
+    if not path.exists() or not json.loads(path.read_text()).get("profile"):
+        yield
+        return
+    ipc = Path(os.environ["XDG_RUNTIME_DIR"]) / "hypr" / os.environ["HYPRLAND_INSTANCE_SIGNATURE"] / ".socket2.sock"
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.connect(str(ipc))
+        with sock.makefile("r", errors="replace") as events:
+            stopping = threading.Event()
+            worker = threading.Thread(target=_follow_apps, args=(events, key, output, stopping), daemon=True)
+            worker.start()
+            try:
+                yield
+            finally:
+                stopping.set()
+                with contextlib.suppress(OSError):
+                    sock.shutdown(socket.SHUT_RDWR)
+                # Finish any in-flight apply before leave restores the original layout.
+                worker.join()
 
 
 def leave(key):

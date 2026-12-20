@@ -418,6 +418,7 @@ def session(args):
         link = ipad_serial  # the link in use; an iPad or headset can move between USB and Wi-Fi
         attempts = 0
         hold = None  # the capture, kept alive while a lost link is replaced
+        only_started = False
         lost_at = None  # when that link was lost
         resting = {}  # link -> when it may be tried again after failing
         while True:
@@ -511,10 +512,13 @@ def session(args):
                             hold.close()
                             hold = None
                         lost_at = None
-                        if args.only_screen and not args.mirror:
+                        if args.only_screen and not args.mirror and not only_started:
                             import only
                             only.enter(key, output)
                             clean.callback(only.leave, key)
+                            if args.spatial:
+                                clean.enter_context(only.follow_apps(key, output))
+                            only_started = True
                     sent_bytes = 0
                     heard = [0]  # when the receiver last reported; 0 until it has
                     left = [False]  # the receiver said goodbye
