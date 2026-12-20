@@ -30,7 +30,7 @@ Start with one big Linux desktop. Open the **sliders** in the sidebar and choose
 - Pick a running window to bring it over, or launch an app. Launch it again for a second window if the app supports it. In spatial mode, your usual Linux launch shortcuts work too.
 - Move and resize each window in visionOS. **×** puts it back on Linux. **Super+W** on Omarchy closes the Linux window. Choose **Desktop** to put them all back.
 
-The desktop and up to eight app windows share the stream. Open fewer windows for sharper text.
+The desktop and up to eight app windows share the stream. When you resize a window, Linux lays out the app to fit the pixels available. Beyond that limit, making the window bigger enlarges its contents. Put other windows away to give it more room.
 
 ### Which would I use in the headset?
 

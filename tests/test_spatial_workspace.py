@@ -5,6 +5,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'host'))
 import spatial_workspace as spatial
+from spatial import Atlas
 
 
 DESKTOP = 'SCREENFERRY-IPAD-0abc1234'
@@ -26,6 +27,7 @@ class Compositor(spatial._Hyprland):
         self.relations = {}
         self.focused = None
         self.sizes = {}
+        self.modes = {}
         self.reject_layout = False
         self.reject_mode = False
 
@@ -49,7 +51,8 @@ class Compositor(spatial._Hyprland):
             return self.relations
         raise AssertionError(query)
 
-    def layout(self, sizes):
+    def layout(self, rects):
+        sizes = {i: rect[2:] for i, rect in rects.items() if i}
         if self.reject_layout:
             raise RuntimeError('layout failed')
         for i in self.sizes.keys() - sizes.keys():
@@ -65,6 +68,7 @@ class Compositor(spatial._Hyprland):
         if self.reject_mode:
             self.reject_mode = False
             raise RuntimeError('mode failed')
+        self.modes[name] = size
 
     def host(self, w, name, child=False):
         self.clients[w.key].update(monitor=self.outputs[name], workspace=dict(address='100'),
@@ -89,7 +93,7 @@ class SpatialTest(unittest.TestCase):
         self.browser.list_actions.return_value = ['new-private-window', 'new-window']
         self.catalog = self.enterContext(patch.object(spatial, '_applications', return_value={'browser.desktop': self.browser}))
         self.enterContext(patch.object(spatial, '_Hyprland', return_value=self.wm))
-        self.space = spatial.SpatialWorkspace(DESKTOP, self.wm.layout)
+        self.space = spatial.SpatialWorkspace(DESKTOP, Atlas(DESKTOP, 2240, 1260).plan, self.wm.layout)
 
     def command(self, op, **fields):
         self.space.command(dict(op=op, **fields))
@@ -224,14 +228,54 @@ class SpatialTest(unittest.TestCase):
         self.wm.add('1')
         self.space.tick()
         self.command('resize', id=1, width=1920, height=1080)
+        previous = self.wm.sizes.copy()
         for width, height in [(639, 500), (4098, 2304), (1920, 2306), (1921, 1080), (1920.0, 1080)]:
             with self.assertRaises(ValueError):
                 self.command('resize', id=1, width=width, height=height)
         self.wm.reject_mode = True
         with self.assertRaises(RuntimeError):
             self.command('resize', id=1, width=1280, height=720)
-        self.assertEqual(self.wm.sizes, {1: (1920, 1080)})
+        self.assertEqual(self.wm.sizes, previous)
+        self.assertEqual(self.wm.modes[output(1)], previous[1])
         self.assertEqual(self.apps()[0]['width'], 1920)
+
+    def test_large_browser_resize_renders_at_crop_and_recovers_after_put(self):
+        self.command('enter')
+        self.wm.add('1')
+        self.space.tick()
+        self.wm.add('2')
+        self.space.tick()
+        original = self.wm.sizes.copy()
+        self.command('resize', id=1, width=3286, height=1774)
+        large = self.wm.sizes.copy()
+        self.assertGreater(large[1][0], 1450)
+        self.assertGreater(large[1][1], 780)
+        for i in (1, 2):
+            self.assertEqual(self.wm.modes[output(i)], large[i])
+        self.assertEqual(self.apps()[0]['width'], 3286)
+        self.wm.reject_layout = True
+        with self.assertRaises(RuntimeError):
+            self.command('resize', id=1, width=1440, height=900)
+        self.assertEqual(self.wm.sizes, large)
+        for i in (1, 2):
+            self.assertEqual(self.wm.modes[output(i)], large[i])
+        self.wm.reject_layout = False
+        self.command('resize', id=1, width=1440, height=900)
+        self.assertEqual(self.wm.sizes, original)
+        self.command('resize', id=1, width=3286, height=1774)
+        self.command('put', id=2)
+        self.assertGreater(self.wm.sizes[1][0], large[1][0])
+        self.assertEqual(self.wm.modes[output(1)], self.wm.sizes[1])
+        self.assertEqual(self.apps()[0]['width'], 3286)
+
+    def test_small_crops_keep_a_usable_viewport_without_stretching(self):
+        self.command('enter')
+        for i in range(8):
+            self.wm.add(str(i))
+        self.space.tick()
+        self.command('resize', id=1, width=900, height=1800)
+        w, h = self.wm.modes[output(1)]
+        self.assertEqual((w, h), (640, 1280))
 
     def test_capacity_never_launches_an_unhostable_window(self):
         self.picker()

@@ -14,6 +14,8 @@ import sys
 import time
 
 
+_Size = tuple[int, int]
+_Rects = dict[int, tuple[int, int, int, int]]
 _DEFAULT = (1440, 900)
 _MAX_APPS = 8
 _SYSTEM = re.compile(
@@ -92,6 +94,7 @@ class _App:
     home: _Window
     title: str
     size: tuple[int, int] = _DEFAULT
+    raster: tuple[int, int] = _DEFAULT
 
 
 def _quote(value):
@@ -268,11 +271,12 @@ hl.dispatch(d.set_prop({{window=w,prop="sync_fullscreen",value="unset"}}))''')
 
 
 class SpatialWorkspace:
-    def __init__(self, output: str, layout: Callable[[dict[int, tuple[int, int]]], int]):
+    def __init__(self, output: str, plan: Callable[[dict[int, _Size]], _Rects], layout: Callable[[_Rects], None]):
         if not re.fullmatch(r'SCREENFERRY-IPAD-[0-9a-f]{8}', output):
             raise ValueError('Spatial Workspace needs a dedicated extension.')
         self._primary = output
         self._hypr = _Hyprland(output)
+        self._plan = plan
         self._layout = layout
         self._active = False
         self._apps: dict[int, _App] = {}
@@ -287,6 +291,40 @@ class SpatialWorkspace:
 
     def _sizes(self):
         return {i: app.size for i, app in self._apps.items()}
+
+    def _arrange(self, sizes):
+        # The requested size describes the visionOS window. Rasterize at the
+        # actual crop instead of throwing away glyph strokes in a GPU downscale.
+        # Never feed these reduced sizes back into the next layout calculation.
+        rects = self._plan(sizes)
+        modes = {}
+        for i, size in sizes.items():
+            w, h = rects[i][2:]
+            if w < 640 or h < 360:
+                # On crowded displays preserve a usable minimum viewport,
+                # scaling both axes together to avoid stretching the app.
+                scale = max(640 / size[0], 360 / size[1])
+                w, h = (2 * math.ceil(n * scale / 2) for n in size)
+            modes[i] = w, h
+
+        # Existing outputs must accept their new modes before the compositor
+        # retires any IDs. On failure the original layout is still usable.
+        changed = []
+        try:
+            for i, mode in modes.items():
+                app = self._apps.get(i)
+                if app and app.raster != mode:
+                    changed.append(app)
+                    self._hypr.mode(app.output, mode)
+            self._layout(rects)
+        except RuntimeError:
+            for app in reversed(changed):
+                self._hypr.mode(app.output, app.raster)
+            raise
+        for i, mode in modes.items():
+            if i in self._apps:
+                self._apps[i].raster = mode
+        return modes
 
     def _app(self, i):
         if type(i) is not int or i not in self._apps:
@@ -351,10 +389,10 @@ class SpatialWorkspace:
         home = (replace(w, output=self._primary, workspace='', at=None)
                 if w.output != self._primary and self._local(w) else w)
         app = _App(f'SCREENFERRY-APP-{self._primary[-8:]}-{i}', home, w.title)
-        self._layout({**self._sizes(), i: app.size})
+        app.raster = self._arrange({**self._sizes(), i: app.size})[i]
         self._apps[i] = app
         try:
-            self._hypr.mode(app.output, app.size)
+            self._hypr.mode(app.output, app.raster)
             self._place(app, w, windows)
             if focus or w.rank == 0 or any(c.rank == 0 for c in self._children(w, windows)):
                 self._focus(app, self._hypr.windows())
@@ -398,7 +436,7 @@ class SpatialWorkspace:
                         # Teardown is final. Try every remaining window before
                         # the broker releases the extension.
                         failure = e
-            self._layout({i: a.size for i, a in self._apps.items() if i not in ids})
+            self._arrange({i: a.size for i, a in self._apps.items() if i not in ids})
         except RuntimeError:
             if moved and not closing:
                 current = self._hypr.windows()
@@ -419,13 +457,7 @@ class SpatialWorkspace:
         size = width, height
         if size == app.size:
             return
-        self._layout({**self._sizes(), i: size})
-        try:
-            self._hypr.mode(app.output, size)
-        except RuntimeError:
-            self._layout(self._sizes())
-            self._hypr.mode(app.output, app.size)
-            raise
+        self._arrange({**self._sizes(), i: size})
         app.size = size
 
     def command(self, request: dict) -> None:

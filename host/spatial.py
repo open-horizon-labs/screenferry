@@ -29,21 +29,8 @@ def _fit(w, h, width, height):
     return w * height // (2 * h) * 2, height
 
 
-def _app_row(width, height, sizes):
-    """Fit apps across the top. Use the largest remaining gap for the desktop."""
-    fitted = {i: _fit(w, h, width, height) for i, (w, h) in sizes.items()}
-    total = sum(w for w, _ in fitted.values())
-    if total > width:
-        # Absorb small overruns in a window already being resampled rather
-        # than blurring a second window for the sake of a couple of pixels.
-        native = sum(w for i, (w, h) in fitted.items() if (w, h) == sizes[i])
-        preserve = native and 2 * (width - native) >= total - native
-        fixed = native if preserve else 0
-        for i, (w, h) in fitted.items():
-            if preserve and (w, h) == sizes[i]:
-                continue
-            available = w * (width - fixed) // (2 * (total - fixed)) * 2
-            fitted[i] = _fit(*sizes[i], available, height)
+def _app_row(width, height, fitted):
+    """Use the largest remaining gap for the desktop."""
     # Shortest first: at each right edge the whole strip below is empty.
     rects = {}
     x = 0
@@ -73,14 +60,43 @@ def pack(width, height, sizes):
     if not sizes:
         return {0: (0, 0, width, height)}
     sources = {0: (width, height), **sizes}
+    requested = {i: w * h for i, (w, h) in sizes.items()}
+    total_area = sum(requested.values())
 
     def quality(rects):
-        # A large desktop must not make a layout with tiny app windows win.
-        areas = [rects[i][2] * rects[i][3] for i in sizes]
-        return sum(areas) + min(areas) * len(areas) + rects[0][2] * rects[0][3]
+        # Compare pixel density, not raw area. Equal cells can discard nearly
+        # every pixel of the window the user just enlarged.
+        areas = {i: rects[i][2] * rects[i][3] for i in sizes}
+        worst = min(area / requested[i] for i, area in areas.items())
+        return sum(areas.values()) + worst * total_area + rects[0][2] * rects[0][3] / 4
 
-    best = _app_row(width, height, sizes)
+    # Keep exact-size windows when the others can absorb the overrun.
+    fitted = {i: _fit(w, h, width, height) for i, (w, h) in sizes.items()}
+    total = sum(w for w, _ in fitted.values())
+    if total > width:
+        native = sum(w for i, (w, h) in fitted.items() if (w, h) == sizes[i])
+        if native < width:
+            for i, (w, h) in fitted.items():
+                if (w, h) != sizes[i]:
+                    available = w * (width - native) // (2 * (total - native)) * 2
+                    fitted[i] = _fit(*sizes[i], available, height)
+        else:
+            fitted = {}
+    best = _app_row(width, height, fitted) if fitted else None
     score = quality(best) if best else -1
+
+    # Try proportional widths at full height first: the desktop can often
+    # fit beneath a shorter neighbor. Reserve a strip only when necessary.
+    total_width = sum(w for w, _ in sizes.values())
+    for limit in (height, height * 3 // 8 * 2):
+        row = _app_row(width, height, {
+            i: _fit(w, h, width * w // (2 * total_width) * 2, limit)
+            for i, (w, h) in sizes.items()
+        })
+        if row:
+            if (candidate := quality(row)) > score:
+                best, score = row, candidate
+            break
     for cols in range(1, len(sources) + 1):
         rows = (len(sources) + cols - 1) // cols
         cw, ch = width // (2 * cols) * 2, height // (2 * rows) * 2
@@ -118,14 +134,17 @@ class Atlas:
         self.epoch = 0
         self.rects = pack(width, height, {})
 
-    def layout(self, sizes):
-        rects = pack(self.width, self.height, sizes)
+    def plan(self, sizes):
+        return pack(self.width, self.height, sizes)
+
+    def apply(self, rects):
         if self.epoch == 65535:
             raise RuntimeError('Reconnect to start a new spatial session.')
         epoch = self.epoch + 1
         fields = ['screenferry:layout1', self.output, epoch, *rects[0]]
-        for identifier in sizes:
-            fields.extend((identifier, *rects[identifier]))
+        for identifier, rect in rects.items():
+            if identifier:
+                fields.extend((identifier, *rect))
         result = compositor(' '.join(map(str, fields)))
         if result != 'ok':
             raise RuntimeError(result or 'The compositor rejected this layout.')
@@ -188,16 +207,17 @@ class WorkspaceService:
         from spatial_workspace import SpatialWorkspace
         self.atlas = Atlas(output, width, height)
         self.pointer = AppPointer(self.atlas)
-        self.workspace = SpatialWorkspace(output, self.layout)
+        self.workspace = SpatialWorkspace(output, self.atlas.plan, self.layout)
         self.publish = publish
         self.inbox = queue.Queue(maxsize=128)
         self.stopping = threading.Event()
         self.thread = threading.Thread(target=self.run, name='spatial-workspace', daemon=True)
         self.thread.start()
 
-    def layout(self, sizes):
-        self.pointer.close()
-        return self.atlas.layout(sizes)
+    def layout(self, rects):
+        if rects != self.atlas.rects:
+            self.pointer.close()
+            self.atlas.apply(rects)
 
     def post(self, owner, record):
         # Never block capture on a client flooding requests. Drop the link rather

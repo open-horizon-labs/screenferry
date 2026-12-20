@@ -54,11 +54,11 @@ class AtlasTests(unittest.TestCase):
     def test_failed_layout_and_retired_pointer_cannot_retarget_input(self):
         atlas = Atlas('SCREENFERRY-IPAD-abcdef01', 2240, 1260)
         with patch('spatial.compositor', side_effect=['ok', 'rejected', 'ok']):
-            epoch = atlas.layout({1: (1440, 900)})
+            epoch = atlas.apply(atlas.plan({1: (1440, 900)}))
             with self.assertRaises(RuntimeError):
-                atlas.layout({2: (1440, 900)})
+                atlas.apply(atlas.plan({2: (1440, 900)}))
             self.assertEqual((atlas.epoch, set(atlas.rects)), (epoch, {0, 1}))
-            atlas.layout({2: (1440, 900)})
+            atlas.apply(atlas.plan({2: (1440, 900)}))
         pointer = AppPointer(atlas)
         # No workspace is supplied: dispatching even a focus call would fail.
         for target, generation in [(1, epoch), (2, epoch), (1, epoch+1), (0, epoch+1)]:
