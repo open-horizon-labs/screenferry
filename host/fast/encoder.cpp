@@ -25,6 +25,9 @@
 #include <system_error>
 #include <thread>
 #include <unistd.h>
+extern "C" {
+#include <libavcodec/bsf.h>
+}
 
 namespace {
 constexpr auto raw = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
@@ -132,6 +135,47 @@ class Engine {
     bool streaming = false;
     unsigned stride = 0, payload = 0, packet_index = 0;
     Mapping input[2], output[2];
+    AVBSFContext *metadata = nullptr;
+    AVPacket *tagged = nullptr;
+    std::vector<uint8_t> headers;
+
+    // AVE repeats the same SPS/PPS even on P pictures. An untagged copy
+    // would undo the range fix and reset the client's decoder mid-GOP.
+    // Rewrite only a changed header; leave the slice in the mapped buffer.
+    size_t tag_headers(uint8_t *data, size_t size, iovec *parts) {
+        if (headers.empty() || size < headers.size() ||
+            std::memcmp(data, headers.data(), headers.size())) {
+            bool sps = false;
+            size_t end = 0;
+            for (size_t i = 2; i + 1 < size; ++i) {
+                if (data[i] != 1 || data[i-1] || data[i-2])
+                    continue;
+                unsigned type = data[i+1] & 31;
+                if (type == 7)
+                    sps = true;
+                if (type == 1 || type == 5) {
+                    end = i >= 3 && !data[i-3] ? i-3 : i-2;
+                    break;
+                }
+            }
+            if (!sps) {
+                parts[1] = {data, size};
+                return size;
+            }
+            if (!end)
+                throw std::runtime_error("Missing H.264 picture after headers");
+            headers.assign(data, data + end);
+            av_packet_unref(tagged);
+            if (av_new_packet(tagged, end) < 0)
+                throw std::bad_alloc();
+            std::memcpy(tagged->data, data, end);
+            if (av_bsf_send_packet(metadata, tagged) < 0 || av_bsf_receive_packet(metadata, tagged) < 0)
+                throw std::runtime_error("Cannot tag H.264 headers");
+        }
+        parts[0] = {tagged->data, static_cast<size_t>(tagged->size)};
+        parts[1] = {data + headers.size(), size - headers.size()};
+        return parts[0].iov_len + parts[1].iov_len;
+    }
 
     int call(unsigned long op, void *arg) {
         int rc;
@@ -225,6 +269,8 @@ class Engine {
 
 public:
     ~Engine() {
+        av_packet_free(&tagged);
+        av_bsf_free(&metadata);
         if (streaming) {
             ioctl(fd, VIDIOC_STREAMOFF, &raw);
             ioctl(fd, VIDIOC_STREAMOFF, &coded);
@@ -245,6 +291,18 @@ public:
             fail(device);
         format(raw, V4L2_PIX_FMT_NV12, width, height);
         format(coded, V4L2_PIX_FMT_H264, width, height);
+        // AVE accepts full-range NV12 but can omit VUI entirely. Describe the
+        // desktop's sRGB transfer and both converters' full-range 601 matrix.
+        tagged = av_packet_alloc();
+        if (!tagged || av_bsf_list_parse_str(
+                "h264_metadata=video_full_range_flag=1:colour_primaries=1:"
+                "transfer_characteristics=13:matrix_coefficients=6", &metadata) < 0)
+            throw std::runtime_error("H.264 color metadata filter unavailable");
+        metadata->par_in->codec_type = AVMEDIA_TYPE_VIDEO;
+        metadata->par_in->codec_id = AV_CODEC_ID_H264;
+        metadata->time_base_in = {1, 1000000};
+        if (av_bsf_init(metadata) < 0)
+            throw std::runtime_error("Cannot initialize H.264 color metadata");
         control(V4L2_CID_MPEG_VIDEO_B_FRAMES, 0, "B frames");
         control(V4L2_CID_MPEG_VIDEO_GOP_SIZE, 30, "GOP");
         control(V4L2_CID_MPEG_VIDEO_BITRATE_MODE, V4L2_MPEG_VIDEO_BITRATE_MODE_VBR, "VBR");
@@ -282,7 +340,7 @@ public:
         }
     }
 
-    iovec receive(unsigned slot, uint64_t pts, bool& keyframe) {
+    size_t receive(unsigned slot, uint64_t pts, bool& keyframe, iovec *parts) {
         Buffer packet(coded), picture(raw);
         dequeue(packet, pts + timeout_us);
         dequeue(picture, pts + timeout_us);
@@ -293,7 +351,7 @@ public:
             plane.bytesused <= plane.data_offset || plane.bytesused > output[packet_index].size)
             throw std::runtime_error(path + ": missing or mismatched AVE picture");
         keyframe = packet.buf.flags & V4L2_BUF_FLAG_KEYFRAME;
-        return {output[packet_index].data + plane.data_offset, plane.bytesused - plane.data_offset};
+        return tag_headers(output[packet_index].data + plane.data_offset, plane.bytesused - plane.data_offset, parts);
     }
 
     void release() { queue_output(packet_index); }
@@ -372,24 +430,23 @@ class Recorder final : public sf::Consumer {
                 Job job = pending;
                 lock.unlock();
                 uint32_t lengths[3]{0, 0, htonl(job.epoch)};
-                iovec parts[3]{{lengths, spatial ? 12u : 8u}};
+                iovec parts[5]{{lengths, spatial ? 12u : 8u}};
                 uint64_t bytes = 0, delta_bytes = 0;
                 unsigned deltas = 0;
                 for (unsigned i = 0; i < count; ++i) {
                     if (!(job.mask & (1u << i)))
                         continue;
                     bool keyframe;
-                    auto& part = parts[i + 1];
-                    part = engines[i].receive((job.slots >> i) & 1, job.pts, keyframe);
-                    lengths[i] = htonl(part.iov_len);
-                    bytes += part.iov_len;
+                    size_t size = engines[i].receive((job.slots >> i) & 1, job.pts, keyframe, parts + 1 + 2*i);
+                    lengths[i] = htonl(size);
+                    bytes += size;
                     if (!keyframe) {
-                        delta_bytes += part.iov_len;
+                        delta_bytes += size;
                         ++deltas;
                     }
                 }
                 uint64_t elapsed = now_us() - job.pts;
-                sink.write(parts, count + 1);
+                sink.write(parts, 2 * count + 1);
                 for (unsigned i = 0; i < count; ++i)
                     if (job.mask & (1u << i))
                         engines[i].release();

@@ -72,10 +72,15 @@ class Feedback:
         # Bound outstanding work by propagation delay, not by congestion delay.
         # Otherwise queue growth would reward itself with a larger window.
         budget = min(10, 2 + math.ceil(base / interval))
-        age = sorted(self.ages)[int(0.95 * len(self.ages))] if self.ages else None
+        self.ages.sort()
+        age = self.ages[int(0.95 * len(self.ages))] if self.ages else None
         decode = sum(self.decodes) / len(self.decodes) if self.decodes else None
-        pressure = (self.drops or rtt > base + max(20, interval * 1.5) or
-                    (age is not None and age > base + 3 * interval) or
+        # Keep p95 for diagnostics. A single slow resize IDR (or an idle
+        # heartbeat) isn't a backlog. Back off when late frames persist.
+        late = (len(self.ages) >= 4 and
+                self.ages[3 * (len(self.ages) - 1) // 4] > base + 3 * interval)
+        busy = bool(self.ages or self.peak or self.outstanding)
+        pressure = (self.drops or late or (busy and rtt > base + max(20, interval * 1.5)) or
                     (decode is not None and decode > interval))
         if pressure:
             self.good = 0

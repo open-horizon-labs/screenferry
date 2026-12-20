@@ -55,6 +55,39 @@ class ControlTests(unittest.TestCase):
                 self.assertLess(sample['target_bps'], 5_000_000)
         self.assertEqual(f.rate, f.maximum)
 
+    def test_isolated_slow_resize_does_not_ratchet_down_the_rate(self):
+        f = Feedback(60, 12_000_000, 0.)
+        for n in range(1, 6):
+            for i in range(10):
+                pts = n * 1_000_000 + i * 50_000
+                f.sent(pts, pts / 1e6)
+                f.receive(13, pts, 3000, pts / 1e6 + (.100 if i == 9 else .025))
+            report = f.sample(n + .75, 1)
+            self.assertAlmostEqual(report['age_ms'], 100)
+            self.assertEqual(f.rate, f.maximum)
+
+    def test_sustained_late_presentations_and_drops_still_reduce_quality(self):
+        f = Feedback(60, 12_000_000, 0.)
+        for n in (1, 2):
+            for i in range(10):
+                pts = n * 1_000_000 + i * 50_000
+                f.sent(pts, pts / 1e6)
+                f.receive(13, pts, 3000, pts / 1e6 + .080)
+            f.sample(n + .75, 1)
+        self.assertLess(f.rate, f.maximum)
+        before = f.rate
+        f.drops = 1
+        f.sample(4., 0)
+        self.assertLess(f.rate, before)
+
+    def test_idle_ping_jitter_does_not_degrade_next_picture(self):
+        f = Feedback(60, 12_000_000, 0.)
+        for n, delay in enumerate((.005, .250, .250, .250), 1):
+            token = struct.unpack_from('>I', f.ping(n), 12)[0]
+            f.receive(12, token, 0, n + delay)
+            f.sample(n + .5, 0)
+        self.assertEqual(f.rate, f.maximum)
+
     def test_jitter_and_window_use_matched_probes_not_receiver_clock(self):
         f = Feedback(60, 8_000_000, 0.)
         for now, delay in [(1, .02), (2, .05)]:

@@ -22,7 +22,7 @@ read -ra wayland_libs <<<"$(pkg-config --libs wayland-client)"
 cc -O2 -Wall -Ibuild "${wayland_flags[@]}" host/touch.c build/virtual-pointer.c -o build/daylight-touch "${wayland_libs[@]}"
 
 # The Apple encoder path consumes Wayland buffers directly, without the AVI muxer.
-deps=(wayland-client libdrm gbm egl glesv2 libswscale libavutil libxxhash)
+deps=(wayland-client libdrm gbm egl glesv2 libswscale libavcodec libavutil libxxhash)
 protocols=$(pkg-config --variable=pkgdatadir wayland-protocols)
 xml=(host/wlr-screencopy-unstable-v1.xml
      "$protocols"/stable/linux-dmabuf/linux-dmabuf-v1.xml
