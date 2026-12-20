@@ -1,4 +1,4 @@
-# Screenferry
+# <img src="assets/screenferry.svg" width="56" align="center" alt=""> Screenferry
 
 Use a tablet as a second monitor, or put your Linux windows around you in Apple Vision Pro. Screenferry currently targets **Hyprland on Apple silicon Macs running Linux**. It uses the Mac’s hardware video encoder when available and connects over USB or local Wi-Fi. Audio stays on the computer.
 
@@ -36,6 +36,8 @@ Open the **gear** above Desktop and choose **Stream and input settings → Wide*
 Select the **grid** above any Linux window or press **Super+P** to open **Apps**. Choose **Bring Here** to move a running window into space, or **Put Away** to send it back without quitting.
 
 When you disconnect, Screenferry returns windows to their original Linux workspaces. New apps go to the workspace you were using when you connected.
+
+Inactive windows tuck their controls into a **…** button above the picture. Select it to show the controls without clicking inside the Linux window.
 
 Select **Curve → Auto** above an app or Desktop to keep small windows flat and bend wider ones as you resize. Or pick **Flat**, **60°**, **90°** or **120°**. Desktop also has a **Curve depth** slider under the gear. Curved apps reflow to keep the picture close to the resize corners.
 
@@ -94,7 +96,7 @@ To skip the Linux prompt on future requests, check **Always allow this device to
 
 - **Linux:** Python 3, systemd user services, GTK 3, PyGObject, Ayatana AppIndicator, ADB and the [wf-recorder build dependencies](https://github.com/ammen99/wf-recorder). Enable Avahi for Wi-Fi discovery.
 - **Android:** Set `ANDROID_JAR` to a platform 33+ `android.jar` and `BUILD_TOOLS` to the SDK build-tools directory. On ARM Linux, point `AAPT2` at a native `aapt2`.
-- **Direct hardware capture:** Recent Wayland protocols, GBM, EGL, OpenGL ES, libdrm, libswscale and xxHash. `host/build` reports if direct capture is unavailable.
+- **Direct hardware capture:** Recent Wayland protocols, GBM, EGL, OpenGL ES, libdrm, libswscale, libavcodec and xxHash. `host/build` reports if direct capture is unavailable.
 
 </details>
 

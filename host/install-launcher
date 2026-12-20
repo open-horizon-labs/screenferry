@@ -18,10 +18,11 @@ apps = (
     / "applications"
 )
 apps.mkdir(parents=True, exist_ok=True)
+icon = Path(__file__).resolve().parents[1] / "assets/screenferry.svg"
 (apps / "daylight-display.desktop").write_text(
     "[Desktop Entry]\nType=Application\nName=Screenferry\n"
     "Comment=Mirror or extend your desktop to Android tablets over USB or Wi-Fi\n"
-    f'Exec="{escaped}"\nIcon=video-display\nCategories=Utility;\nTerminal=false\n'
+    f'Exec="{escaped}"\nIcon={icon}\nCategories=Utility;\nTerminal=false\n'
 )
 
 # The computer must be discoverable while its picker is closed.

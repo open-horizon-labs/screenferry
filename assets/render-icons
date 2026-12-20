@@ -1,0 +1,39 @@
+#!/usr/bin/env python3
+"""Regenerate the native launcher artwork from screenferry.svg with librsvg."""
+
+from pathlib import Path
+import subprocess
+import xml.etree.ElementTree as ET
+
+root = Path(__file__).resolve().parents[1]
+svg = root / 'assets/screenferry.svg'
+apple = root / 'ipados/Icons.xcassets'
+android = root / 'android/res/drawable-xxxhdpi'
+ET.register_namespace('', 'http://www.w3.org/2000/svg')
+
+
+def export(path, layers, size=1024, scale=1):
+    icon = ET.parse(svg).getroot()
+    for node in list(icon):
+        layer = node.get('id')
+        if not layer:
+            continue
+        if layer not in layers:
+            icon.remove(node)
+        elif scale != 1:
+            node.set('transform', f'translate(128 128) scale({scale}) translate(-128 -128) ' + node.get('transform', ''))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Only platform icons get an opaque plate. Native masks supply the corners.
+    background = ['-b', '#e4edf3'] if 'background' in layers else []
+    subprocess.run(['rsvg-convert', *background, '-w', str(size), '-o', path], input=ET.tostring(icon), check=True)
+
+
+layers = ['background', 'screen', 'ferry']
+export(apple / 'AppIcon.appiconset/Screenferry.png', layers)
+for layer in layers:
+    name = layer.title()
+    export(apple / 'SpatialIcon.solidimagestack' / f'{name}.solidimagestacklayer/Content.imageset/{name}.png',
+           [layer], scale=0.88)
+# Adaptive icons have a 66dp safe circle inside the 108dp canvas.
+export(android / 'sea.png', ['background'], size=432)
+export(android / 'ferry.png', ['screen', 'ferry'], size=432, scale=0.64)

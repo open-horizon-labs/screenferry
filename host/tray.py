@@ -43,10 +43,11 @@ class Tray:
         GLib.timeout_add(250, self.refresh_status)
         self.requests = []
         self.dimensions = {}
-        self.item = Indicator.Indicator.new(
+        self.item = Indicator.Indicator.new_with_path(
             "screenferry",
-            "video-display",
+            "screenferry",
             Indicator.IndicatorCategory.APPLICATION_STATUS,
+            str(Path(__file__).resolve().parents[1] / "assets"),
         )
         self.item.set_title("Screenferry")
         self.item.set_status(Indicator.IndicatorStatus.ACTIVE)

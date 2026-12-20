@@ -97,6 +97,8 @@ private struct SecondaryWindows: SwiftUI.Scene {
 private struct DesktopWindow: View {
     @ObservedObject var desktop: Desktop
     @ObservedObject var workspace: Workspace
+    @Environment(\.appearsActive) private var active
+    @State private var revealed = false
     var body: some View {
         DesktopController(desktop: desktop)
             .overlay {
@@ -108,16 +110,17 @@ private struct DesktopWindow: View {
             }
             .ornament(attachmentAnchor: .scene(.top), contentAlignment: .bottom) {
                 if desktop.toolsVisible {
-                    DesktopTools(desktop: desktop, workspace: workspace)
+                    DesktopTools(desktop: desktop, workspace: workspace, active: active, revealed: $revealed)
                 }
             }
             .ornament(attachmentAnchor: .scene(.trailing), contentAlignment: .leading) {
-                if desktop.toolsVisible && !workspace.model.paletteMounted {
+                if desktop.toolsVisible && (active || revealed) && !workspace.model.paletteMounted {
                     SessionControls(viewer: desktop.viewer, vertical: true)
                         .frame(width: 88, height: 196).padding(8)
                         .glassBackgroundEffect(in: RoundedRectangle(cornerRadius: 32))
                 }
             }
+            .onChange(of: active) { revealed = false }
             .onDisappear { desktop.closeCurve() }
     }
 }
@@ -344,6 +347,8 @@ struct CurvedSurface: View {
 // session menu model is shared; a UIView cannot be mounted in two windows.
 struct WindowTools: View {
     @Binding var choice: WindowCurve
+    let active: Bool
+    @Binding var revealed: Bool
     var showApps = true
     var settings: (() -> Void)? = nil
     let apps: () -> Void
@@ -351,7 +356,13 @@ struct WindowTools: View {
 
     var body: some View {
         HStack(spacing: 6) {
-            if choosing {
+            if !active && !revealed {
+                Button { revealed = true } label: {
+                    Image(systemName: "ellipsis").frame(width: 48, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel("Show window controls").help("Show window controls")
+            } else if choosing {
                 // Swap in place so a menu can't open behind the curve.
                 ForEach(WindowCurve.choices, id: \.self) { value in
                     Button {
@@ -397,17 +408,21 @@ struct WindowTools: View {
         .buttonStyle(.plain)
         .padding(8)
         .glassBackgroundEffect(in: Capsule())
+        .onChange(of: active) { if !active { choosing = false } }
     }
 }
 
 private struct DesktopTools: View {
     @ObservedObject var desktop: Desktop
     @ObservedObject var workspace: Workspace
+    let active: Bool
+    @Binding var revealed: Bool
     @State private var settings = false
 
     var body: some View {
         let selection = Binding(get: { workspace.desktopCurve }, set: workspace.selectDesktopCurve)
-        WindowTools(choice: selection, showApps: desktop.appsAvailable, settings: { settings = true }) {
+        WindowTools(choice: selection, active: active, revealed: $revealed,
+                    showApps: desktop.appsAvailable, settings: { settings = true }) {
             workspace.openPalette()
         }
         .popover(isPresented: $settings) {

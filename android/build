@@ -7,7 +7,9 @@ mkdir -p "$out/classes"
 javac --release 8 -classpath "$ANDROID_JAR" -d "$out/classes" Viewer.java TouchInput.java ComputerPicker.java
 jar cf "$out/classes.jar" -C "$out/classes" .
 java -cp "$BUILD_TOOLS/lib/d8.jar" com.android.tools.r8.D8 --lib "$ANDROID_JAR" --min-api 30 --output "$out" "$out/classes.jar"
-"${AAPT2:-$BUILD_TOOLS/aapt2}" link -I "$ANDROID_JAR" --manifest AndroidManifest.xml -o "$out/unsigned.apk"
+aapt=${AAPT2:-$BUILD_TOOLS/aapt2}
+"$aapt" compile --dir res -o "$out/res.zip"
+"$aapt" link -I "$ANDROID_JAR" --manifest AndroidManifest.xml -o "$out/unsigned.apk" "$out/res.zip"
 (cd "$out" && zip -q -0 unsigned.apk classes.dex)
 key=${XDG_DATA_HOME:-$HOME/.local/share}/daylight-display/debug.p12
 mkdir -p "$(dirname "$key")"

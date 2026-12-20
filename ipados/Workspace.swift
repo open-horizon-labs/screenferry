@@ -241,6 +241,8 @@ private struct AppWindow: View {
     let key: WorkspaceScene
     let owner: UUID
     @State private var resize = WorkspaceResize()
+    @Environment(\.appearsActive) private var active
+    @State private var revealed = false
     @State private var choice: WindowCurve = .flat
     @State private var bend = 0
     @State private var failure: String?
@@ -271,8 +273,9 @@ private struct AppWindow: View {
             }
         }
         .ornament(attachmentAnchor: .scene(.top), contentAlignment: .bottom) {
-            WindowTools(choice: $choice, apps: workspace.openPalette)
+            WindowTools(choice: $choice, active: active, revealed: $revealed, apps: workspace.openPalette)
         }
+        .onChange(of: active) { revealed = false }
         .overlay {
             if let failure {
                 Text(failure).padding().glassBackgroundEffect()

@@ -1,0 +1,17 @@
+{
+  "layers": [
+    {
+      "filename": "Ferry.solidimagestacklayer"
+    },
+    {
+      "filename": "Screen.solidimagestacklayer"
+    },
+    {
+      "filename": "Background.solidimagestacklayer"
+    }
+  ],
+  "info": {
+    "author": "xcode",
+    "version": 1
+  }
+}

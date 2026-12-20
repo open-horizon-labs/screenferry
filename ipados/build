@@ -5,7 +5,7 @@ cd "$(dirname "$0")"
 platform=${PLATFORM:-ipados}
 case $platform in
 ipados)
-  sdk=iphoneos target=arm64-apple-ios17.0
+  sdk=iphoneos target=arm64-apple-ios17.0 device=ipad icon=AppIcon minimum=17.0
   keys='<key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
 <key>UIDeviceFamily</key><array><integer>2</integer></array>
 <key>MinimumOSVersion</key><string>17.0</string>
@@ -13,7 +13,7 @@ ipados)
 <key>UISupportedInterfaceOrientations~ipad</key><array><string>UIInterfaceOrientationLandscapeLeft</string><string>UIInterfaceOrientationLandscapeRight</string><string>UIInterfaceOrientationPortrait</string><string>UIInterfaceOrientationPortraitUpsideDown</string></array>'
   ;;
 visionos)
-  sdk=xros target=arm64-apple-xros2.0
+  sdk=xros target=arm64-apple-xros2.0 device=vision icon=SpatialIcon minimum=2.0
   keys='<key>CFBundleSupportedPlatforms</key><array><string>XROS</string></array>
 <key>UIDeviceFamily</key><array><integer>7</integer></array>
 <key>MinimumOSVersion</key><string>2.0</string>
@@ -55,9 +55,14 @@ cat > "$app/Info.plist" <<PLIST
 <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
 <key>NSLocalNetworkUsageDescription</key><string>Find your computer and stream its display and touch over Wi-Fi.</string>
 <key>NSBonjourServices</key><array><string>_sfr-ipad._tcp</string></array>
-<key>CFBundleVersion</key><string>18</string><key>CFBundleShortVersionString</key><string>0.1</string>
+<key>CFBundleVersion</key><string>19</string><key>CFBundleShortVersionString</key><string>0.1</string>
 $keys
 </dict></plist>
 PLIST
+xcrun actool Icons.xcassets --compile "$app" --platform "$sdk" --target-device "$device" \
+  --minimum-deployment-target "$minimum" --app-icon "$icon" --output-partial-info-plist "$stage/icons.plist" \
+  --output-format human-readable-text --errors --warnings
+test -s "$app/Assets.car"
+/usr/libexec/PlistBuddy -c "Merge $stage/icons.plist" "$app/Info.plist"
 plutil -lint "$app/Info.plist"
 (cd "$stage" && ditto -c -k --keepParent Payload "$out/Screenferry-unsigned.ipa")
