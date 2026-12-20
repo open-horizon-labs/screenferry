@@ -25,7 +25,8 @@ Start with one big Linux desktop. Open the **sliders** in the sidebar and choose
 
 **Spatial Workspace** is experimental. Instead of fitting everything into one rectangle, put a terminal beside a visionOS app and a browser above it. The apps still run on Linux.
 
-- Open **Apps** in the sidebar or press **Super+P** if it’s free. **Super+Space** stays your normal launcher.
+- When you connect, **Apps** opens alongside the desktop. Reopen it from the sidebar or press **Super+P**. **Super+Space** stays your normal launcher.
+- Lost the window with the sidebar? **Super+Shift+P** or **Apps → Focus Desktop** brings it back without moving your apps. Both shortcuts work while a Screenferry display has focus and the keys are available. If disconnected, open Screenferry from Home View to reconnect.
 - Pick a running window to bring it over, or launch an app. Launch it again for a second window if the app supports it. In spatial mode, your usual Linux launch shortcuts work too.
 - Move and resize each window in visionOS. **×** puts it back on Linux. **Super+W** on Omarchy closes the Linux window. Choose **Desktop** to put them all back.
 

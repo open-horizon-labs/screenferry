@@ -680,6 +680,7 @@ static void sizeWindow(UIWindowScene *scene, CGFloat height, CGFloat aspect) {
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
 #if TARGET_OS_VISION
+    _repaint=YES; // A reopened desktop needs its own drawable even when idle.
     [self sizeFlatWindow];
 #endif
     [self listen];
@@ -1112,10 +1113,19 @@ static double appCPU(void) {
     else
 #endif
     {
-        drawable=[(CAMetalLayer *)_canvas.layer nextDrawable];
+#if TARGET_OS_VISION
+        if (_canvas.window)
+#endif
+            drawable=[(CAMetalLayer *)_canvas.layer nextDrawable];
         target=drawable.texture;
     }
+#if TARGET_OS_VISION
+    // Spatial panels have their own drawables. Closing the desktop must
+    // not stop consuming their frames or stall the stream's feedback.
+    if (!target && (_volumeControls || !_workspaceData || !_crops.count)) return;
+#else
     if (!target) return;
+#endif
     CIImage *image;
 #if TARGET_OS_VISION
     FrameReport report;
@@ -1140,7 +1150,8 @@ static double appCPU(void) {
     scaled=[scaled imageByApplyingTransform:CGAffineTransformMake(1,0,0,-1,0,_video.height)];
     if (_workspaceData) scaled=[self drawWorkspace:scaled command:cmd colorSpace:cs];
 #endif
-    [_context render:scaled toMTLTexture:target commandBuffer:cmd bounds:CGRectMake(0,0,_video.width,_video.height) colorSpace:cs];
+    if (target)
+        [_context render:scaled toMTLTexture:target commandBuffer:cmd bounds:CGRectMake(0,0,_video.width,_video.height) colorSpace:cs];
     CGColorSpaceRelease(cs);
     _drawing=YES;
 #if TARGET_OS_VISION

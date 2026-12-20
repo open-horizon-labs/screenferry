@@ -14,7 +14,13 @@ final class Workspace: ObservableObject {
     }
     fileprivate var flat: Host?
     fileprivate var curve: Host?
-    private var host: Host? { curve?.anchor?.window != nil ? curve : flat }
+    fileprivate var children: [UUID: Host] = [:]
+    private var host: Host? {
+        if curve?.anchor?.window != nil { return curve }
+        if flat?.anchor?.window != nil { return flat }
+        // A native close can remove the desktop before its app windows.
+        return children.values.first { $0.anchor?.window != nil }
+    }
 
     init(viewer: Viewer) { self.viewer = viewer }
 
@@ -22,12 +28,30 @@ final class Workspace: ObservableObject {
     func disconnect() { apply(model.disconnect()) }
     func openPalette() { apply([model.requestPalette()]) }
 
+    func desktopAppeared() {
+        if model.connected { openPalette() }
+    }
+
+    fileprivate func showDesktop(_ open: OpenWindowAction) {
+        if let session = curve?.anchor?.window?.windowScene?.session {
+            UIApplication.shared.activateSceneSession(for: UISceneSessionActivationRequest(session: session))
+        } else {
+            // The same value reactivates the existing group member, or makes
+            // a new one if its scene session was discarded.
+            open(id: "desktop", value: DesktopScene.main)
+        }
+    }
+
     private func apply(_ changes: [WorkspaceModel.Change]) {
         guard let host else { return }
         for change in changes {
             switch change {
             case .open(let key): host.open(id: key.group, value: key)
             case .dismiss(let key): host.dismiss(id: key.group, value: key)
+            case .enableShortcuts: send(WorkspaceCommand(op: "shortcuts"))
+            case .desktop:
+                if model.connected { send(WorkspaceCommand(op: "focus", id: 0)) }
+                if UIApplication.shared.applicationState != .background { showDesktop(host.open) }
             }
         }
     }
@@ -62,8 +86,8 @@ final class Workspace: ObservableObject {
         guard command.op == "focus", let id = command.id else { return }
         if id != 0 {
             apply([.open(model.scene(id))])
-        } else if let session = host?.anchor?.window?.windowScene?.session {
-            UIApplication.shared.activateSceneSession(for: UISceneSessionActivationRequest(session: session))
+        } else if let host {
+            showDesktop(host.open)
         }
     }
 }
@@ -79,6 +103,7 @@ struct WorkspaceAnchor: UIViewRepresentable {
 
     final class Marker: UIView {
         var focus: (() -> Void)?
+        var detach: (() -> Void)?
         @objc func becameKey(_ note: Notification) {
             if let window, window === note.object as? UIWindow { focus?() }
         }
@@ -87,23 +112,29 @@ struct WorkspaceAnchor: UIViewRepresentable {
     func makeUIView(context: Context) -> Marker {
         let marker = Marker()
         marker.isUserInteractionEnabled = false
-        marker.focus = { [weak workspace, app] in workspace?.becameKey(app) }
+        if app?.0.id != 0 {
+            marker.focus = { [weak workspace, app] in workspace?.becameKey(app) }
+        }
         NotificationCenter.default.addObserver(marker, selector: #selector(Marker.becameKey(_:)),
                                                name: UIWindow.didBecomeKeyNotification, object: nil)
-        if app == nil {
-            let host = Workspace.Host(anchor: marker, open: open, dismiss: dismiss)
-            if curved { workspace.curve = host } else { workspace.flat = host }
-        }
+        let host = Workspace.Host(anchor: marker, open: open, dismiss: dismiss)
+        if let (_, owner) = app {
+            workspace.children[owner] = host
+            marker.detach = { [weak workspace] in workspace?.children[owner] = nil }
+        } else if curved { workspace.curve = host }
+        else { workspace.flat = host }
         return marker
     }
 
     func updateUIView(_ marker: Marker, context: Context) {}
+    static func dismantleUIView(_ marker: Marker, coordinator: ()) { marker.detach?() }
 }
 
 struct WorkspaceWindow: View {
     @ObservedObject var workspace: Workspace
     let key: WorkspaceScene?
     @State private var owner = UUID()
+    @Environment(\.openWindow) private var open
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -118,12 +149,24 @@ struct WorkspaceWindow: View {
                 }
             }
             .id(key)
+            .background { WorkspaceAnchor(workspace: workspace, app: (key, owner)) }
             .onAppear { workspace.appeared(key, owner: owner) }
-            .onDisappear { workspace.disappeared(key, owner: owner) }
+            .onDisappear {
+                if workspace.model.owns(key, owner), workspace.flat?.anchor?.window == nil,
+                   workspace.curve?.anchor?.window == nil, workspace.children.count <= 1,
+                   UIApplication.shared.applicationState == .active {
+                    workspace.showDesktop(open)
+                }
+                workspace.disappeared(key, owner: owner)
+            }
         } else {
-            // Includes delayed opens after a disconnect and OS restoration
-            // of a scene belonging to an entirely different Linux session.
-            Color.clear.onAppear { dismiss() }
+            // visionOS can decline to dismiss the last scene. A delayed open
+            // or restored scene must still provide a way back to the picker.
+            Button("Open Screenferry", systemImage: "desktopcomputer") {
+                workspace.showDesktop(open)
+                dismiss()
+            }
+            .onAppear { dismiss() }
         }
     }
 }
@@ -146,7 +189,6 @@ private struct AppWindow: View {
             let size = geometry.size
             AppSurface(viewer: workspace.viewer, id: key.id)
                 .frame(width: size.width, height: size.height)
-                .background { WorkspaceAnchor(workspace: workspace, app: (key, owner)) }
                 .task(id: size) {
                     do { try await Task.sleep(for: .milliseconds(280)) } catch { return }
                     guard let app = workspace.model.apps.first(where: { $0.id == key.id }),

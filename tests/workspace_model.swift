@@ -47,15 +47,35 @@ import Foundation
 
         // Reused numeric IDs and late disappearances after a reconnect must
         // not change the new stream, including its picker subscription.
-        precondition(model.disconnect() == [.dismiss(second), .dismiss(palette)])
+        precondition(model.disconnect() == [.desktop, .dismiss(second), .dismiss(palette)])
+        precondition(model.disconnect().isEmpty)
         precondition(model.error == nil && !model.active && !model.contains(second))
         let restored = model.scene(2), newPalette = model.scene(0)
-        precondition(restored != second && model.receive(state(two)) == [.open(restored)])
+        precondition(restored != second && model.receive(state(two)) == [.open(restored), .open(newPalette)])
         precondition(model.requestPalette() == .open(newPalette))
         precondition(model.appeared(restored, owner: owner) == nil)
         precondition(model.appeared(newPalette, owner: owner) == WorkspaceCommand(op: "palette"))
         precondition(model.disappeared(second, owner: owner) == nil && model.owns(restored, owner))
         precondition(model.disappeared(palette, owner: owner) == nil && model.owns(newPalette, owner))
+
+        var recovery = WorkspaceModel()
+        let controls = recovery.scene(0)
+        precondition(recovery.receive(state("", extra: #", "focusDesktop":-1"#)) ==
+                     [.enableShortcuts, .open(controls)])
+        precondition(recovery.receive(state("", extra: #", "focusDesktop":0"#)).isEmpty)
+        precondition(recovery.appeared(controls, owner: owner) == WorkspaceCommand(op: "palette"))
+        precondition(recovery.disappeared(controls, owner: owner) == WorkspaceCommand(op: "hide"))
+        let child = recovery.scene(1)
+        precondition(recovery.receive(state(one)) == [.open(child)])
+        precondition(recovery.appeared(child, owner: owner) == nil)
+        let focus = state(one, extra: #", "focusDesktop":1"#)
+        precondition(recovery.receive(focus) == [.desktop])
+        precondition(recovery.receive(focus).isEmpty && recovery.owns(child, owner))
+        precondition(recovery.active && !recovery.paletteRequested)
+        precondition(recovery.receive(state("", extra: #", "focusDesktop":1"#)) == [.desktop, .dismiss(child)])
+        precondition(recovery.receive(state("")).isEmpty)
+        precondition(recovery.disconnect() == [.desktop])
+        precondition(!recovery.connected)
 
         var resize = WorkspaceResize()
         let app = model.apps[0]

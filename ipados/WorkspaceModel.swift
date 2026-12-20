@@ -1,8 +1,10 @@
 import Foundation
 import CoreGraphics
 
-// Only this key goes through SwiftUI's scene restoration, never a title, a
-// catalog entry or a Linux address. Zero names the palette, not an app.
+enum DesktopScene: String, Codable { case main }
+
+// Use an opaque key, never a title, catalog entry or Linux address.
+// Zero names the palette, not an app.
 struct WorkspaceScene: Codable, Hashable {
     let session: UUID
     let id: Int
@@ -39,6 +41,7 @@ struct WorkspaceModel {
         let active: Bool
         let apps: [App]
         let palette: Int
+        let focusDesktop: Int?
         let error: String?
         let windows: [Window]?
         let catalog: [Launcher]?
@@ -47,6 +50,8 @@ struct WorkspaceModel {
     enum Change: Equatable {
         case open(WorkspaceScene)
         case dismiss(WorkspaceScene)
+        case desktop
+        case enableShortcuts
     }
 
     static let capacity = 8
@@ -59,6 +64,8 @@ struct WorkspaceModel {
     private(set) var searchRequest = 0
     var error: String?
     private var shortcut = 0
+    private var desktopShortcut = 0
+    private(set) var connected = false
     private var owners: [Int: UUID] = [:]
     private var returning = Set<Int>()
 
@@ -85,6 +92,17 @@ struct WorkspaceModel {
               Set(next.apps.map(\.id)).count == next.apps.count else { return [] }
 
         var changes: [Change] = []
+        let first = !connected
+        connected = true
+        let lastClosed = !apps.isEmpty && next.apps.isEmpty
+        if let count = next.focusDesktop, count == -1 {
+            desktopShortcut = 0
+            changes.append(.enableShortcuts)
+        }
+        if lastClosed || (next.focusDesktop ?? 0) > desktopShortcut {
+            changes.append(.desktop)
+            desktopShortcut = max(desktopShortcut, next.focusDesktop ?? 0)
+        }
         for app in apps where !next.apps.contains(where: { $0.id == app.id }) {
             owners[app.id] = nil
             returning.remove(app.id)
@@ -101,7 +119,7 @@ struct WorkspaceModel {
             for id in returning { changes.append(.open(scene(id))) }
             returning.removeAll()
         }
-        if next.palette > shortcut || (error != nil && !paletteRequested) {
+        if first || next.palette > shortcut || (error != nil && !paletteRequested) {
             shortcut = max(shortcut, next.palette)
             changes.append(requestPalette())
         }
@@ -135,7 +153,8 @@ struct WorkspaceModel {
     }
 
     mutating func disconnect() -> [Change] {
-        var changes = apps.map { Change.dismiss(scene($0.id)) }
+        var changes: [Change] = connected ? [.desktop] : []
+        changes += apps.map { Change.dismiss(scene($0.id)) }
         if paletteRequested { changes.append(.dismiss(scene(0))) }
         self = WorkspaceModel()
         return changes

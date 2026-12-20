@@ -2,18 +2,55 @@ import SwiftUI
 import RealityKit
 import Metal
 
+// SceneBuilder doesn't support availability branches. Keep the same groups
+// on visionOS 2, where the first scene is the default launch destination.
 @main
-struct ScreenferryApp: App {
+enum Screenferry {
+    @MainActor static func main() {
+        if #available(visionOS 26, *) { ScreenferryApp.main() }
+        else { LegacyApp.main() }
+    }
+}
+
+@available(visionOS 26, *)
+private struct ScreenferryApp: App {
     @StateObject private var desktop = Desktop()
 
     var body: some SwiftUI.Scene {
-        WindowGroup(id: "desktop") {
+        MainWindow(desktop: desktop).defaultLaunchBehavior(.presented)
+        SecondaryWindows(desktop: desktop)
+            .defaultLaunchBehavior(.suppressed)
+            .restorationBehavior(.disabled)
+    }
+}
+
+private struct LegacyApp: App {
+    @StateObject private var desktop = Desktop()
+
+    var body: some SwiftUI.Scene {
+        MainWindow(desktop: desktop)
+        SecondaryWindows(desktop: desktop)
+    }
+}
+
+private struct MainWindow: SwiftUI.Scene {
+    let desktop: Desktop
+
+    var body: some SwiftUI.Scene {
+        WindowGroup(id: "desktop", for: DesktopScene.self) { _ in
             FlatWindow(desktop: desktop)
                 .background { WorkspaceAnchor(workspace: desktop.workspace) }
-        }
+                .onAppear { desktop.workspace.desktopAppeared() }
+        } defaultValue: { .main }
         .windowStyle(.plain)
         .defaultSize(width: 1358, height: 748)
+    }
+}
 
+private struct SecondaryWindows: SwiftUI.Scene {
+    let desktop: Desktop
+
+    var body: some SwiftUI.Scene {
         WindowGroup(id: "curve") {
             CurvedWindow(desktop: desktop)
                 .background { WorkspaceAnchor(workspace: desktop.workspace, curved: true) }
