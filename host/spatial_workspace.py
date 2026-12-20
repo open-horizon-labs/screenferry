@@ -203,10 +203,23 @@ local d=hl.dsp.window
 {code}''')
 
     def focus(self, w=None):
+        # A window can already have keyboard focus after moving to an output
+        # while the seat is still pointing at the old monitor. Don't synthesize
+        # a click or recenter the pointer on repeated key-window notifications.
+        move = '''
+local under=hl.get_monitor_at_cursor()
+if not under or under.name~=target.name then
+    hl.dispatch(hl.dsp.cursor.move({x=target.x+math.floor(target.width/(2*target.scale)),
+                                   y=target.y+math.floor(target.height/(2*target.scale))}))
+end'''
         if w is None:
-            self._eval(f'hl.dispatch(hl.dsp.focus({{monitor="{self.primary}"}}))')
+            self._eval(f'''
+local target=assert(hl.get_monitor("{self.primary}"))
+hl.dispatch(hl.dsp.focus({{monitor=target.name}}))''' + move)
         else:
-            self._window(w, 'if not w.active then hl.dispatch(hl.dsp.focus({window=w})) end')
+            self._window(w, '''
+local target=w.monitor
+if not w.active then hl.dispatch(hl.dsp.focus({window=w})) end''' + move)
 
     def host(self, w, output, child=False):
         # The new monitor owns its own active workspace. Never calculate a
