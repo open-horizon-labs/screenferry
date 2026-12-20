@@ -53,12 +53,31 @@ def _app_row(width, height, fitted):
     return rects
 
 
-def pack(width, height, sizes):
-    """Keep even, disjoint NV12 crops and prioritize the individual windows."""
+def _beside_desktop(width, height, sizes, desktop):
+    """Stack the apps in a column beside a reserved desktop."""
+    dw, dh = desktop
+    available = width - dw
+    fitted = {i: _fit(w, h, available, height) for i, (w, h) in sizes.items()}
+    total = sum(h for _, h in fitted.values())
+    rects = {0: (0, 0, dw, dh)}
+    y = 0
+    for i, (w, h) in fitted.items():
+        if total > height:
+            w, h = _fit(*sizes[i], available, h * height // (2 * total) * 2)
+        if not w or not h:
+            return None
+        rects[i] = (dw, y, w, h)
+        y += h
+    return rects
+
+
+def pack(width, height, sizes, desktop=None):
+    """Keep the desktop and apps legible in even, disjoint NV12 crops."""
     if len(sizes) > MAX_APPS:
         raise ValueError('Put a window away before opening another.')
     if not sizes:
         return {0: (0, 0, width, height)}
+    desktop = desktop or (width, height)
     sources = {0: (width, height), **sizes}
     requested = {i: w * h for i, (w, h) in sizes.items()}
     total_area = sum(requested.values())
@@ -68,7 +87,17 @@ def pack(width, height, sizes):
         # every pixel of the window the user just enlarged.
         areas = {i: rects[i][2] * rects[i][3] for i in sizes}
         worst = min(area / requested[i] for i, area in areas.items())
-        return sum(areas.values()) + worst * total_area + rects[0][2] * rects[0][3] / 4
+        dw, dh = rects[0][2:]
+        # Below half resolution a desktop glyph loses more than three of
+        # every four pixels. Count that shortfall alongside app density.
+        worst = min(worst, (2 * dw / desktop[0]) ** 2)
+        # Reward exact fits, particularly for the desktop which cannot
+        # reflow. Don't reward squeezing neighbors into tiny slivers.
+        app_pixels = sum(areas.values())
+        native = sum(area for i, area in areas.items() if area == requested[i]) / 2
+        if (dw, dh) == desktop:
+            native += min(dw * dh, 2 * app_pixels)
+        return app_pixels + worst * total_area + dw * dh + native * min(1, 4 * worst)
 
     # Keep exact-size windows when the others can absorb the overrun.
     fitted = {i: _fit(w, h, width, height) for i, (w, h) in sizes.items()}
@@ -85,18 +114,33 @@ def pack(width, height, sizes):
     best = _app_row(width, height, fitted) if fitted else None
     score = quality(best) if best else -1
 
-    # Try proportional widths at full height first: the desktop can often
-    # fit beneath a shorter neighbor. Reserve a strip only when necessary.
+    # Try proportional widths with either a gap under a short neighbor
+    # or a dedicated desktop strip.
     total_width = sum(w for w, _ in sizes.values())
-    for limit in (height, height * 3 // 8 * 2):
+    for limit in (height, height * 3 // 8 * 2, height // 4 * 2):
         row = _app_row(width, height, {
             i: _fit(w, h, width * w // (2 * total_width) * 2, limit)
             for i, (w, h) in sizes.items()
         })
-        if row:
-            if (candidate := quality(row)) > score:
-                best, score = row, candidate
-            break
+        if row and (candidate := quality(row)) > score:
+            best, score = row, candidate
+
+    for reserve in (desktop, (width // 4 * 2, height // 4 * 2)):
+        if 0 < reserve[0] < width and 0 < reserve[1] <= height:
+            column = _beside_desktop(width, height, sizes, reserve)
+            if column and (candidate := quality(column)) > score:
+                best, score = column, candidate
+            # With two apps, use the empty corner under the desktop for
+            # one of them so the taller neighbor can use the full height.
+            if len(sizes) == 2:
+                dw, dh = reserve
+                for i, j in (tuple(sizes), tuple(reversed(sizes))):
+                    w, h = _fit(*sizes[i], dw, height - dh)
+                    a, b = _fit(*sizes[j], width - dw, height)
+                    if min(w, h, a, b) > 0:
+                        split = {0: (0, 0, dw, dh), i: (0, dh, w, h), j: (dw, 0, a, b)}
+                        if (candidate := quality(split)) > score:
+                            best, score = split, candidate
     for cols in range(1, len(sources) + 1):
         rows = (len(sources) + cols - 1) // cols
         cw, ch = width // (2 * cols) * 2, height // (2 * rows) * 2
@@ -128,14 +172,15 @@ def compositor(request):
 
 
 class Atlas:
-    def __init__(self, output, width, height):
+    def __init__(self, output, width, height, desktop=None):
         self.output = output
+        self.desktop = desktop
         self.width, self.height = width, height
         self.epoch = 0
         self.rects = pack(width, height, {})
 
     def plan(self, sizes):
-        return pack(self.width, self.height, sizes)
+        return pack(self.width, self.height, sizes, self.desktop)
 
     def apply(self, rects):
         if self.epoch == 65535:
@@ -203,9 +248,9 @@ class AppPointer:
 
 class WorkspaceService:
     """Serialize compositor state and launch requests off the video/feedback threads."""
-    def __init__(self, output, width, height, publish):
+    def __init__(self, output, width, height, publish, desktop=None):
         from spatial_workspace import SpatialWorkspace
-        self.atlas = Atlas(output, width, height)
+        self.atlas = Atlas(output, width, height, desktop)
         self.pointer = AppPointer(self.atlas)
         self.workspace = SpatialWorkspace(output, self.atlas.plan, self.layout)
         self.publish = publish

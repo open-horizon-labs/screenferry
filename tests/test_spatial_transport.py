@@ -34,6 +34,26 @@ class AtlasTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 pack(width, height, {**sizes, 17: (900, 900)})
 
+    def test_desktop_is_not_the_leftover_below_a_tall_app(self):
+        apps = {2: (1440, 900), 5: (1012, 1114)}
+        desktop = (2240, 1260)
+        atlas = Atlas('SCREENFERRY-IPAD-abcdef01', 3136, 1764, desktop)
+        rects = atlas.plan(apps)
+        self.assertEqual(rects[0][2:], desktop)
+        for i, (w, h) in apps.items():
+            self.assertGreaterEqual(rects[i][2], w * .6)
+            self.assertGreaterEqual(rects[i][3], h * .6)
+        self.assertEqual(atlas.plan({}), {0: (0, 0, 3136, 1764)})
+        # Even a host without spare encoder capacity should share the frame.
+        self.assertGreaterEqual(pack(*desktop, apps)[0][2], 1120)
+
+    def test_extra_capacity_does_not_shrink_two_native_wide_apps(self):
+        apps = {4: (1440, 900), 9: (1440, 900)}
+        rects = pack(3680, 1574, apps, (2944, 1260))
+        for i in apps:
+            self.assertEqual(rects[i][2:], apps[i])
+        self.assertGreaterEqual(rects[0][3], 630)
+
     def test_wide_preserves_two_native_windows_and_keeps_desktop_usable(self):
         for sizes in ({4: (1440, 900)}, {4: (1440, 900), 9: (1440, 900)}):
             rects = pack(2944, 1260, sizes)

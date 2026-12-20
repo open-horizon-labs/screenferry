@@ -50,6 +50,25 @@ class VirtualOutputTests(unittest.TestCase):
         self.assertEqual(rate(2944, 1260, 30, 350e6), 30)
         self.assertEqual(rate(4096, 2176, 15, 100e6), 15)
 
+    def test_spatial_headroom_must_hold_at_the_actual_frame_size(self):
+        with patch.object(broker, 'ave_budget', return_value=350e6) as timed:
+            w, h = broker.spatial_frame(2240, 1260, 60, 350e6)
+            self.assertGreater(w, 3000)
+            self.assertEqual(w * 9, h * 16)
+            self.assertLessEqual(w * h * 60, 350e6)
+            timed.assert_called_once_with(w, h, fallback=0)
+            timed.return_value = 250e6
+            self.assertEqual(broker.spatial_frame(2240, 1260, 60, 350e6), (2240, 1260))
+            timed.reset_mock()
+            self.assertEqual(broker.spatial_frame(2240, 1260, 60, 175e6), (2240, 1260))
+            self.assertEqual(broker.spatial_frame(4096, 1152, 60, 500e6), (4096, 1152))
+            timed.assert_not_called()
+
+    def test_unknown_speed_does_not_authorize_a_larger_frame(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, XDG_RUNTIME_DIR=tmp), \
+                patch('broker.encoder_speed', return_value=None):
+            self.assertEqual(broker.spatial_frame(2240, 1260, 30, broker.AVE_FALLBACK), (2240, 1260))
+
     def test_encoder_is_timed_once_per_size_and_a_tenth_is_kept_back(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, XDG_RUNTIME_DIR=tmp), \
                 patch("broker.encoder_speed", return_value=150e6) as timed:

@@ -248,7 +248,7 @@ def encoder_speed(width, height):
     return (marks[-1][1] - marks[0][1]) * width * height / (marks[-1][0] - marks[0][0])
 
 
-def ave_budget(width, height):
+def ave_budget(width, height, fallback=AVE_FALLBACK):
     """Pixels per second this machine's Apple encoder sustains at this size, with headroom.
 
     That depends on the machine, its kernel and the picture, so the encoder is
@@ -272,7 +272,7 @@ def ave_budget(width, height):
         print(f"Apple encoder at {width}x{height}{' beside the other encoder' if shared else ''}: "
               + (f"{speed / 1e6:.0f} Mpx/s" if speed else "could not be timed"), flush=True)
         if not speed:
-            return AVE_FALLBACK
+            return fallback
         cache.write_text(str(HEADROOM * speed))
         return HEADROOM * speed
 
@@ -280,6 +280,24 @@ def ave_budget(width, height):
 def ave_rate(width, height, fps, budget):
     """The highest refresh rate up to fps at which the encoder keeps up with this size."""
     return next((rate for rate in (60, 45, 30) if rate <= fps and width * height * rate <= budget), min(fps, 30))
+
+
+def spatial_frame(width, height, fps, budget):
+    """Buy room for apps without changing the Linux desktop or slowing it down."""
+    # The receiver uses the frame aspect ratio even when showing only a crop.
+    # Try at most twice the pixel area, in coarse steps so slightly different
+    # encoder timings don't require a new probe on every connection.
+    for percent in range(140, 100, -5):
+        w = width * percent // 1600 * 16
+        h = round(height * w / (2 * width)) * 2
+        if w > 4096 or h > 2304 or w * h * fps > budget:
+            continue
+        # A measurement at the desktop size isn't proof at the larger size.
+        # Try one alternate size only; the viewer is waiting for a first frame.
+        if w * h * fps <= ave_budget(w, h, fallback=0):
+            return w, h
+        break
+    return width, height
 
 
 def capture_filters(source, target, fps, apple_ave, extend, budget=AVE_FALLBACK):
@@ -440,9 +458,11 @@ def main():
                                       a.height * a.resolution_percent / 100)
         if apple_ave:
             a.width, a.height = ave_size(a.width, a.height)
-            # Refresh the desktop only as fast as the encoder keeps up, so every frame it draws is sent.
-            a.fps = ave_rate(a.width, a.height, a.fps, ave_budget(a.width, a.height))
+            budget = ave_budget(a.width, a.height)
+            a.fps = ave_rate(a.width, a.height, a.fps, budget)
         stream_size = (a.width, a.height)
+        if apple_ave and a.spatial and a.resolution_percent == 100:
+            stream_size = spatial_frame(a.width, a.height, a.fps, budget)
         geometry = runtime() / (a.output.removeprefix("SCREENFERRY-IPAD-") + ".desktop")
         if geometry.exists():
             a.width, a.height, a.scale = json.loads(geometry.read_text())
@@ -570,7 +590,7 @@ def main():
         clean.callback(finish)
         if a.spatial:
             from spatial import WorkspaceService
-            fan.workspace = WorkspaceService(a.output, w, h, fan.workspace_state)
+            fan.workspace = WorkspaceService(a.output, w, h, fan.workspace_state, (sw, sh))
             clean.callback(fan.workspace.close)
         last_restart = -float("inf")
         while True:
