@@ -77,6 +77,19 @@ import Foundation
         precondition(recovery.disconnect() == [.desktop])
         precondition(!recovery.connected)
 
+        var desktop = WorkspaceModel()
+        let viewport = CGSize(width: 1101, height: 751)
+        precondition(WorkspaceResize.desktop(viewport, current: nil, fit: true) == nil)
+        _ = desktop.receive(state(one, extra: #", "desktopSize":[2240,1260]"#))
+        precondition(WorkspaceResize.desktop(viewport, current: desktop.desktopSize, fit: true)
+                     == WorkspaceCommand(op: "resize", id: 0, width: 1652, height: 1126))
+        precondition(WorkspaceResize.desktop(.zero, current: desktop.desktopSize, fit: true) == nil)
+        precondition(WorkspaceResize.desktop(.zero, current: desktop.desktopSize, fit: false)
+                     == WorkspaceCommand(op: "resize", id: 0, width: 0, height: 0))
+        precondition(WorkspaceResize.desktop(viewport, current: [1652,1126], fit: true) == nil)
+        _ = desktop.receive(state(one))
+        precondition(desktop.desktopSize == nil)
+
         var resize = WorkspaceResize()
         let app = model.apps[0]
         precondition(resize.settle(.zero, app: app) == nil)

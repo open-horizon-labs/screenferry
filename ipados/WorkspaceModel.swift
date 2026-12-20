@@ -87,6 +87,7 @@ struct WorkspaceModel {
         let apps: [App]
         let palette: Int
         let focusDesktop: Int?
+        let desktopSize: [Int]?
         let epoch: Int?
         let monitors: [Monitor]?
         let arrangementError: String?
@@ -106,6 +107,7 @@ struct WorkspaceModel {
     let session = UUID()
     private(set) var active = false
     private(set) var layoutEpoch: Int?
+    private(set) var desktopSize: [Int]?
     private(set) var monitors: [Monitor] = []
     private(set) var arrangementError: String?
     private(set) var apps: [App] = []
@@ -166,6 +168,7 @@ struct WorkspaceModel {
         apps = next.apps
         // Older hosts have an atlas epoch but no monitor map or arrange command.
         layoutEpoch = next.monitors == nil ? nil : next.epoch
+        desktopSize = next.desktopSize
         monitors = next.monitors ?? []
         arrangementError = next.arrangementError
         if let message = next.error, !message.isEmpty {
@@ -225,13 +228,24 @@ struct WorkspaceResize {
         guard points.width > 0, points.height > 0 else { return nil }
         defer { settled = points }
         guard let previous = settled, previous != points else { return nil }
+        return Self.resize(points, id: app.id, current: [app.width, app.height])
+    }
+
+    static func desktop(_ points: CGSize, current: [Int]?, fit: Bool) -> WorkspaceCommand? {
+        guard let current, current.count == 2 else { return nil }
+        if !fit { return WorkspaceCommand(op: "resize", id: 0, width: 0, height: 0) }
+        guard points.width > 0, points.height > 0 else { return nil }
+        return resize(points, id: 0, current: current)
+    }
+
+    private static func resize(_ points: CGSize, id: Int, current: [Int]) -> WorkspaceCommand? {
         func pixels(_ length: CGFloat, _ limits: ClosedRange<Int>) -> Int {
             let even = Int((length * 0.75).rounded()) * 2
             return min(limits.upperBound, max(limits.lowerBound, even))
         }
         let width = pixels(points.width, 640...4096)
         let height = pixels(points.height, 360...2304)
-        guard width != app.width || height != app.height else { return nil }
-        return WorkspaceCommand(op: "resize", id: app.id, width: width, height: height)
+        guard width != current[0] || height != current[1] else { return nil }
+        return WorkspaceCommand(op: "resize", id: id, width: width, height: height)
     }
 }

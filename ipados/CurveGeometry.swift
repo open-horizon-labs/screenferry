@@ -13,14 +13,18 @@ struct CurveGeometry: Equatable {
     let width: Float
     let rail: Float
 
-    init?(bounds: SIMD3<Float>, aspect: Float, degrees: Int) {
-        guard bounds.x > 0, bounds.y > 0, bounds.z > 0, aspect > 0, Self.bends.contains(degrees) else { return nil }
+    init?(bounds: SIMD3<Float>, aspect: Float, degrees: Int, desktop: Bool = true) {
+        guard bounds.x > 0, bounds.y > 0, bounds.z > 0, aspect > 0, (30...120).contains(degrees) else { return nil }
         let arc = Float(degrees) * .pi / 180
-        let side = min(0.13, bounds.x * 0.13)
+        let side = desktop ? min(0.16, bounds.x * 0.16) : 0
         let half = arc / 2
-        let r = min((bounds.x * 0.98 - side) / (2 * sin(half)),
-                    bounds.y * 0.98 * aspect / arc,
-                    bounds.z * 0.90 / (1 - cos(half)))
+        // The ends project farther out than the chord. From the cylinder
+        // center the mid-depth plane is r·(1 + cos(half))/2 away.
+        // Fit both projected edges there before allocating the rail.
+        let projectedWidth = (1 + cos(half)) * tan(half)
+        let r = min((bounds.x * 0.96 - side) / projectedWidth,
+                    bounds.y * 0.96 * aspect / arc,
+                    bounds.z * 0.86 / (1 - cos(half)))
         radius = r
         angle = arc
         rail = side

@@ -72,6 +72,7 @@ struct LayoutSampler: View {
     @ObservedObject var workspace: Workspace
     let window: Int
     let owner: UUID?
+    var curved = false
 
     private struct Tracking: Equatable {
         let epoch: Int
@@ -80,8 +81,8 @@ struct LayoutSampler: View {
 
     var body: some View {
         let model = workspace.model
-        let desktop = workspace.desktopVisible && !workspace.curved
-        let mounted = owner.map { model.owns(model.scene(window), $0) } ?? desktop
+        let desktop = workspace.curved || workspace.desktopVisible
+        let mounted = owner.map { model.owns(model.scene(window), $0) } ?? (desktop && curved == workspace.curved)
         let leader = mounted && follow && phase != .background && (desktop || model.apps.count > 1)
             && model.apps.map(\.id).min() == window
         let tracking = leader ? model.layoutEpoch.map { Tracking(epoch: $0, desktop: desktop) } : nil
@@ -103,7 +104,7 @@ struct LayoutSampler: View {
         .allowsHitTesting(false)
         .onChange(of: phase) {
             // A closed scene can stay in memory in the background.
-            if window == 0 { workspace.desktopVisible = phase != .background }
+            if window == 0 && !curved { workspace.desktopVisible = phase != .background }
         }
         .task(id: tracking) {
             if let tracking { await probe.follow(workspace, epoch: tracking.epoch, desktop: tracking.desktop) }

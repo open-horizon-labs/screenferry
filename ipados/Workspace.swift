@@ -91,6 +91,10 @@ final class Workspace: ObservableObject {
         }
     }
 
+    func resizeDesktop(_ points: CGSize, fit: Bool) {
+        send(WorkspaceResize.desktop(points, current: model.desktopSize, fit: fit))
+    }
+
     func arrange(_ command: WorkspaceCommand) {
         guard command.epoch == model.layoutEpoch else { return }
         send(command)
@@ -219,8 +223,24 @@ struct WorkspaceWindow: View {
 private struct AppSurface: UIViewRepresentable {
     let viewer: Viewer
     let id: Int
-    func makeUIView(context: Context) -> UIView { viewer.appSurface(id) }
+    var curve: CurveRenderer? = nil
+    func makeUIView(context: Context) -> UIView { viewer.appSurface(id, curve: curve) }
     func updateUIView(_ view: UIView, context: Context) {}
+}
+
+private struct CurvedApp: View {
+    let viewer: Viewer
+    let id: Int
+    let bend: Int
+    let failed: (String) -> Void
+    @StateObject private var renderer = CurveRenderer()
+
+    var body: some View {
+        CurvedSurface(renderer: renderer, viewer: viewer, app: id, bend: bend) { EmptyView() }
+            .background { AppSurface(viewer: viewer, id: id, curve: renderer).allowsHitTesting(false) }
+            .onAppear { renderer.onFailure = failed }
+            .onDisappear { renderer.onFailure = nil }
+    }
 }
 
 private struct AppWindow: View {
@@ -228,18 +248,40 @@ private struct AppWindow: View {
     let key: WorkspaceScene
     let owner: UUID
     @State private var resize = WorkspaceResize()
+    @State private var bend = 0
+    @State private var failure: String?
 
     var body: some View {
         GeometryReader { geometry in
             let size = geometry.size
-            AppSurface(viewer: workspace.viewer, id: key.id)
-                .frame(width: size.width, height: size.height)
-                .task(id: size) {
-                    do { try await Task.sleep(for: .milliseconds(280)) } catch { return }
-                    guard let app = workspace.model.apps.first(where: { $0.id == key.id }),
-                          let request = resize.settle(size, app: app) else { return }
-                    workspace.perform(request, from: key, owner: owner)
+            Group {
+                if bend == 0 {
+                    AppSurface(viewer: workspace.viewer, id: key.id)
+                        .glassBackgroundEffect()
+                } else {
+                    CurvedApp(viewer: workspace.viewer, id: key.id, bend: bend) { reason in
+                        bend = 0
+                        failure = reason
+                    }
                 }
+            }
+            .frame(width: size.width, height: size.height)
+            .task(id: size) {
+                do { try await Task.sleep(for: .milliseconds(280)) } catch { return }
+                guard let app = workspace.model.apps.first(where: { $0.id == key.id }),
+                      let request = resize.settle(size, app: app) else { return }
+                workspace.perform(request, from: key, owner: owner)
+            }
+        }
+        .ornament(attachmentAnchor: .scene(.trailing)) {
+            WindowTools(bend: $bend, apps: workspace.openPalette)
+                .padding(8).glassBackgroundEffect(in: Capsule()).offset(x: 48)
+        }
+        .overlay {
+            if let failure {
+                Text(failure).padding().glassBackgroundEffect()
+                    .task { try? await Task.sleep(for: .seconds(4)); self.failure = nil }
+            }
         }
     }
 }
@@ -278,16 +320,16 @@ private struct Palette: View {
             HStack {
                 Text("Apps").font(.title)
                 Spacer()
-                if workspace.curved {
-                    Menu {
-                        Picker("Curvature", selection: $bend) {
-                            ForEach(CurveGeometry.bends, id: \.self) { angle in
-                                Text("\(angle)°").tag(angle)
-                            }
+                Menu {
+                    Button("Flat") { if workspace.curved { workspace.viewer.spatial?.closeCurve() } }
+                    ForEach(CurveGeometry.bends, id: \.self) { angle in
+                        Button("\(angle)°") {
+                            bend = angle
+                            if !workspace.curved { workspace.viewer.spatial?.openCurve() }
                         }
-                    } label: { Text("\(bend)°") }
-                    .accessibilityLabel("Curvature, \(bend) degrees")
-                }
+                    }
+                } label: { Text(workspace.curved ? "\(bend)°" : "Curve") }
+                .accessibilityLabel("Desktop curvature")
                 Button { send(WorkspaceCommand(op: "focus", id: 0)) } label: {
                     Label("Focus Desktop", systemImage: "desktopcomputer")
                 }

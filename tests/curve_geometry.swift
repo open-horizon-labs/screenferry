@@ -39,6 +39,31 @@ import Foundation
                 }
             }
         }
-        print("PASS: 4 shapes × 3 bends × 3 volume sizes; input and mesh geometry")
+        for degree in stride(from: 30, through: 120, by: 5) {
+            for (w,h) in shapes + [(640,1200), (1500,1000)] {
+                for bounds in volumes {
+                    for desktop in [true,false] {
+                        let arc = CurveGeometry(bounds: bounds, aspect: w/h, degrees: degree, desktop: desktop)!
+                        precondition((arc.rail > 0) == desktop)
+                        precondition(arc.radius * arc.angle + arc.rail < bounds.x)
+                        let eye = arc.radius - arc.depth / 2
+                        for u: Float in [0,1] {
+                            let end = arc.point(u, 0.5)
+                            let projected = (end.x + arc.rail / 2) * eye / (eye - end.z)
+                            precondition(2 * abs(projected) + arc.rail < bounds.x, "projected edge clipped")
+                        }
+                        for p in arc.vertices().positions {
+                            precondition(abs(p.x) < bounds.x / 2 && abs(p.y) < bounds.y / 2)
+                            precondition(abs(p.z) + 0.0005 < bounds.z / 2)
+                        }
+                        for index in [0, CurveGeometry.strips - 1] {
+                            let strip = arc.strip(index)
+                            precondition(abs(strip.center.x) + strip.width / 2 < bounds.x / 2)
+                        }
+                    }
+                }
+            }
+        }
+        print("PASS: Desktop and app bounds, 30–120°, including 4096 and 5120 ultrawide; input seams and mesh geometry")
     }
 }
