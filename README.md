@@ -33,11 +33,11 @@ Start with one big Linux desktop. Open the **gear** beside Desktop and choose **
 
 Select the **grid** beside any Linux window or press **Super+P** to open **Apps**. Choose **Bring Here** to move a running window into space, or **Put Away** to send it back without quitting.
 
-Use **Curve** beside a window to wrap just that window around you. Choose **Flat** from the same menu to straighten it. Desktop has its own curve and a **Curve depth** slider under the gear.
+Select **Curve** beside a window, then choose an angle in the same strip. Choose **Flat** to straighten it. Desktop has its own **Curve depth** slider under the gear.
 
 ![Illustration: Browser and Terminal are in space with Put Away buttons. Editor is on the desktop with a Bring Here button.](assets/spatial-workspace.svg)
 
-- **Apps** opens alongside the desktop when you connect. Search for an app to launch it. Launch it again for a second window if the app supports it. **Super+Space** stays your normal Linux launcher.
+- **Apps** opens alongside the desktop without bringing up the keyboard. Select **Search** to type. Launch an app again for a second window if it supports it. **Super+Space** stays your normal Linux launcher.
 - **Settings** controls resolution, display shape, pinch gestures, pointer sharing and clipboard sync. Use **Send** or **Receive** to copy text once. **Disconnect** is inside Settings.
 - **×** puts a window back on the desktop. **Super+W** on Omarchy closes the Linux window. Choose **Desktop** to put them all back.
 

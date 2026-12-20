@@ -9,18 +9,15 @@ final class Workspace: ObservableObject {
     @Published var desktopVisible = false
     private var curveRequested = false
 
-    // pushWindow hides the flat scene. Use actions from the visible scene,
-    // without ever opening a second copy of the desktop's view controller.
+    // Use a mounted host even if the user closed the desktop.
     fileprivate struct Host {
         weak var anchor: UIView?
         let open: OpenWindowAction
         let dismiss: DismissWindowAction
     }
     fileprivate var flat: Host?
-    fileprivate var curve: Host?
     fileprivate var children: [UUID: Host] = [:]
     private var host: Host? {
-        if curve?.anchor?.window != nil { return curve }
         if flat?.anchor?.window != nil { return flat }
         // A native close can remove the desktop before its app windows.
         return children.values.first { $0.anchor?.window != nil }
@@ -39,7 +36,8 @@ final class Workspace: ObservableObject {
     func desktopAppeared() {
         desktopVisible = true
         if curveRequested {
-            flatReady()
+            curveRequested = false
+            viewer.spatial?.openCurve()
         } else if model.connected {
             openPalette()
         }
@@ -48,7 +46,7 @@ final class Workspace: ObservableObject {
     // A replacement broker has no app crops. Give its first frame a drawable
     // before the normal post-presentation workspace handshake can run.
     func restoreForFirstFrame() {
-        guard !curved, let host else { return }
+        guard let host else { return }
         showDesktop(host.open)
     }
 
@@ -58,23 +56,8 @@ final class Workspace: ObservableObject {
         showDesktop(host.open)
     }
 
-    func flatReady() {
-        guard curveRequested else { return }
-        DispatchQueue.main.async { [weak self] in
-            guard let self, curveRequested, model.connected, viewer.viewIfLoaded?.window != nil else { return }
-            curveRequested = false
-            viewer.spatial?.openCurve()
-        }
-    }
-
     fileprivate func showDesktop(_ open: OpenWindowAction) {
-        if let session = curve?.anchor?.window?.windowScene?.session {
-            UIApplication.shared.activateSceneSession(for: UISceneSessionActivationRequest(session: session))
-        } else {
-            // The same value reactivates the existing group member, or makes
-            // a new one if its scene session was discarded.
-            open(id: "desktop", value: DesktopScene.main)
-        }
+        open(id: "desktop", value: DesktopScene.main)
     }
 
     private func apply(_ changes: [WorkspaceModel.Change]) {
@@ -140,7 +123,6 @@ final class Workspace: ObservableObject {
 // foreground scene becoming active together when the headset wakes up.
 struct WorkspaceAnchor: UIViewRepresentable {
     let workspace: Workspace
-    var curved = false
     var app: (WorkspaceScene, UUID)?
     @Environment(\.openWindow) private var open
     @Environment(\.dismissWindow) private var dismiss
@@ -165,8 +147,7 @@ struct WorkspaceAnchor: UIViewRepresentable {
         if let (_, owner) = app {
             workspace.children[owner] = host
             marker.detach = { [weak workspace] in workspace?.children[owner] = nil }
-        } else if curved { workspace.curve = host }
-        else { workspace.flat = host }
+        } else { workspace.flat = host }
         return marker
     }
 
@@ -202,7 +183,7 @@ struct WorkspaceWindow: View {
             .onAppear { workspace.appeared(key, owner: owner) }
             .onDisappear {
                 if workspace.model.owns(key, owner), workspace.flat?.anchor?.window == nil,
-                   workspace.curve?.anchor?.window == nil, workspace.children.count <= 1,
+                   workspace.children.count <= 1,
                    UIApplication.shared.applicationState == .active {
                     workspace.showDesktop(open)
                 }
@@ -236,7 +217,7 @@ private struct CurvedApp: View {
     @StateObject private var renderer = CurveRenderer()
 
     var body: some View {
-        CurvedSurface(renderer: renderer, viewer: viewer, app: id, bend: bend) { EmptyView() }
+        CurvedSurface(renderer: renderer, viewer: viewer, app: id, bend: bend)
             .background { AppSurface(viewer: viewer, id: id, curve: renderer).allowsHitTesting(false) }
             .onAppear { renderer.onFailure = failed }
             .onDisappear { renderer.onFailure = nil }
@@ -273,9 +254,9 @@ private struct AppWindow: View {
                 workspace.perform(request, from: key, owner: owner)
             }
         }
-        .ornament(attachmentAnchor: .scene(.trailing)) {
+        .padding(.trailing, SFWindowToolsWidth())
+        .overlay(alignment: .trailing) {
             WindowTools(bend: $bend, apps: workspace.openPalette)
-                .padding(8).glassBackgroundEffect(in: Capsule()).offset(x: 48)
         }
         .overlay {
             if let failure {
@@ -365,8 +346,8 @@ private struct Palette: View {
         }
         .padding([.top, .horizontal], 24)
         .onChange(of: model.searchRequest, initial: true) {
+            searching = false
             query = ""
-            searching = true
         }
     }
 
@@ -394,7 +375,7 @@ private struct Palette: View {
                     }
                 }
             if !query.isEmpty {
-                Button { query = ""; searching = true } label: {
+                Button { query = "" } label: {
                     Label("Clear search", systemImage: "xmark.circle.fill").labelStyle(.iconOnly)
                 }
             }

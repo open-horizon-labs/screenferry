@@ -3,6 +3,9 @@
 
 NS_ASSUME_NONNULL_BEGIN
 static inline CGSize SFStripSize(void) { return CGSizeMake(128, 720); }
+static inline CGFloat SFDesktopInset(void) { return 14; }
+static inline CGFloat SFDesktopRail(void) { return 64; }
+static inline CGFloat SFWindowToolsWidth(void) { return 104; }
 
 // UIKit owns the session, input and display link. SwiftUI owns only the scenes
 // and the destination texture, never another decoder or network connection.
@@ -28,7 +31,7 @@ NS_SWIFT_UI_ACTOR
 
 @interface Viewer : UIViewController <UIGestureRecognizerDelegate>
 @property(nonatomic,weak,nullable) id<SpatialDisplay> spatial;
-- (void)mountControls:(UIView *)parent;
+- (BOOL)beginCurve;
 - (void)fitDesktop:(BOOL)enabled;
 - (CGSize)desktopViewport;
 - (UIButton *)settingsMenu;

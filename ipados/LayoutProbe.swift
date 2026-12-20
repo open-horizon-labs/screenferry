@@ -72,7 +72,6 @@ struct LayoutSampler: View {
     @ObservedObject var workspace: Workspace
     let window: Int
     let owner: UUID?
-    var curved = false
 
     private struct Tracking: Equatable {
         let epoch: Int
@@ -81,8 +80,8 @@ struct LayoutSampler: View {
 
     var body: some View {
         let model = workspace.model
-        let desktop = workspace.curved || workspace.desktopVisible
-        let mounted = owner.map { model.owns(model.scene(window), $0) } ?? (desktop && curved == workspace.curved)
+        let desktop = workspace.desktopVisible
+        let mounted = owner.map { model.owns(model.scene(window), $0) } ?? desktop
         let leader = mounted && follow && phase != .background && (desktop || model.apps.count > 1)
             && model.apps.map(\.id).min() == window
         let tracking = leader ? model.layoutEpoch.map { Tracking(epoch: $0, desktop: desktop) } : nil
@@ -104,7 +103,7 @@ struct LayoutSampler: View {
         .allowsHitTesting(false)
         .onChange(of: phase) {
             // A closed scene can stay in memory in the background.
-            if window == 0 && !curved { workspace.desktopVisible = phase != .background }
+            if window == 0 { workspace.desktopVisible = phase != .background }
         }
         .task(id: tracking) {
             if let tracking { await probe.follow(workspace, epoch: tracking.epoch, desktop: tracking.desktop) }
@@ -136,7 +135,7 @@ private struct ArrangementMap: View {
         if model.layoutEpoch == nil { return "Update the Linux host to use automatic arrangement." }
         if model.apps.isEmpty { return "Choose Bring Here to add a Linux window to this map." }
         if !follow { return "Following paused. Moving a window won’t move its Linux monitor." }
-        if !workspace.desktopVisible && !workspace.curved && model.apps.count == 1 {
+        if !workspace.desktopVisible && model.apps.count == 1 {
             return "Bring another app here to arrange the two windows. Super+Shift+P brings Desktop back."
         }
         return model.arrangementError ?? probe.note ?? "Move a window and pause. The pointer crosses where edges touch."
@@ -146,7 +145,7 @@ private struct ArrangementMap: View {
         VStack(alignment: .leading, spacing: 16) {
             Text("Arrangement").font(.title2)
             if !model.monitors.isEmpty {
-                MonitorDiagram(model: model, desktop: workspace.desktopVisible || workspace.curved)
+                MonitorDiagram(model: model, desktop: workspace.desktopVisible)
                     .frame(height: 220)
             }
             Toggle("Follow windows", isOn: $follow).disabled(model.layoutEpoch == nil)

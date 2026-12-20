@@ -1,7 +1,7 @@
 import Foundation
 
-// In metres, centred on the volume. +Z faces the viewer. The two ends of
-// the arc are nearer than the centre; the length along it preserves pixels.
+// Metres relative to the window. +Z faces the viewer. Keep the ends and
+// input strips behind the window plane so native menus stay in front.
 struct CurveGeometry: Equatable {
     static let strips = 16
     static let segments = strips * 8
@@ -11,23 +11,17 @@ struct CurveGeometry: Equatable {
     let height: Float
     let depth: Float
     let width: Float
-    let rail: Float
+    static let inputLift: Float = 0.0005
 
-    init?(bounds: SIMD3<Float>, aspect: Float, degrees: Int, desktop: Bool = true) {
-        guard bounds.x > 0, bounds.y > 0, bounds.z > 0, aspect > 0, (30...120).contains(degrees) else { return nil }
+    init?(window: SIMD3<Float>, aspect: Float, degrees: Int) {
+        guard window.x > 0, window.y > 0, aspect > 0, (30...120).contains(degrees) else { return nil }
         let arc = Float(degrees) * .pi / 180
-        let side = desktop ? min(0.16, bounds.x * 0.16) : 0
         let half = arc / 2
-        // The ends project farther out than the chord. From the cylinder
-        // center the mid-depth plane is r·(1 + cos(half))/2 away.
-        // Fit both projected edges there before allocating the rail.
-        let projectedWidth = (1 + cos(half)) * tan(half)
-        let r = min((bounds.x * 0.96 - side) / projectedWidth,
-                    bounds.y * 0.96 * aspect / arc,
-                    bounds.z * 0.86 / (1 - cos(half)))
+        // Plain windows have zero proposed depth. Fit the actual chord and
+        // height; no separate volume or attachment space to reserve.
+        let r = min(window.x * 0.96 / (2 * sin(half)), window.y * 0.96 * aspect / arc)
         radius = r
         angle = arc
-        rail = side
         height = arc * r / aspect
         width = 2 * r * sin(half)
         depth = r * (1 - cos(half))
@@ -35,7 +29,7 @@ struct CurveGeometry: Equatable {
 
     func point(_ u: Float, _ v: Float) -> SIMD3<Float> {
         let a = (u - 0.5) * angle
-        return [radius * sin(a) - rail / 2, (v - 0.5) * height, radius * (1 - cos(a)) - depth / 2]
+        return [radius * sin(a), (v - 0.5) * height, radius * (1 - cos(a)) - depth - 2 * Self.inputLift]
     }
 
     // The transparent UIKit surfaces are chords, not tangent planes. Their
