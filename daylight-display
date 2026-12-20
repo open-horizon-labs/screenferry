@@ -19,7 +19,7 @@ import time
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "host"))
-from broker import TILED_SIZE, encoders, even_size, find, hardware_usable, path_for, runtime, tile_devices
+from broker import TILED_SIZE, aquamarine_version, encoders, even_size, find, hardware_usable, path_for, runtime, tile_devices
 from devices import SCALES, display_devices, tablet
 
 ACTIVITY = "dev.daylight.display/.Viewer"
@@ -135,7 +135,7 @@ def connect(port, ipad_serial=None, tries=40):
             version = exact(peer, 1)[0]
             if version in (1, 2):
                 return peer, version, (1600, 1200)
-            if version in (3, 4, 5, 6) or (version in (7, 8) and ipad_serial):
+            if version in (3, 4, 5, 6) or (version in (7, 8, 9) and ipad_serial):
                 w, h = struct.unpack(">HH", exact(peer, 4))
                 if version >= 7 and (w, h) == TILED_SIZE:
                     return peer, version, TILED_SIZE
@@ -157,6 +157,10 @@ class Busy(RuntimeError):
 
 def subscribe(args, name, dims, legacy):
     """Join the output's capture or start one. Hardware encoding gives way to software when none is free."""
+    aquamarine = getattr(args, "aquamarine", False)
+    if aquamarine and (args.encoder != "hardware" or args.mirror or legacy or not args.interactive or
+                       not name.startswith("SCREENFERRY-IPAD-")):
+        raise RuntimeError("Aquamarine requires a new v8 Apple display and hardware encoding, not a mirror.")
     if args.encoder == "hardware":
         nodes = encoders()
         try:
@@ -169,13 +173,16 @@ def subscribe(args, name, dims, legacy):
             reason = "No hardware encoder is available."
         except Busy as busy:
             reason = str(busy)
+        if aquamarine:
+            raise RuntimeError(reason + " Select screencopy to use software encoding.")
         print(f"{reason} Encoding in software.", flush=True)
         args.encoder = "software"
     return open_capture(args, name, dims, legacy, [])
 
 
 def open_capture(args, name, dims, legacy, nodes):
-    path = path_for(name, legacy)
+    aquamarine = getattr(args, "aquamarine", False)
+    path = path_for(name, legacy, aquamarine)
     unit = "daylight-capture-" + path.stem
 
     def join():
@@ -245,6 +252,12 @@ def open_capture(args, name, dims, legacy, nodes):
         cmd += ["--ave", str(candidates[free[0]])]
     if interactive:
         cmd.append("--interactive")
+    if aquamarine:
+        if not pair and (not free or free[0] not in candidates):
+            raise RuntimeError("Aquamarine needs the native recorder and a free Apple encoder. Use screencopy instead.")
+        cmd.append("--aquamarine")
+        if getattr(args, "spatial", False):
+            cmd.append("--spatial")
     if not legacy:
         cmd += ["--resolution-percent", str(args.resolution_percent)]
     if legacy:
@@ -286,8 +299,8 @@ def wait_for_render(peer, src, timeout=15, relayed=None):
         sent = True
 
 
-def encoder_detail(output, legacy, since):
-    unit = "daylight-capture-" + path_for(output, legacy).stem
+def encoder_detail(output, legacy, since, aquamarine=False):
+    unit = "daylight-capture-" + path_for(output, legacy, aquamarine).stem
     logs = subprocess.run(
         [
             "journalctl",
@@ -376,6 +389,13 @@ def session(args):
                 "This tablet already has an active session on another transport"
             )
         publish = clean.enter_context(session_state(key, serial, output))
+        plugin = 0
+        if args.aquamarine:
+            if args.mirror or not serial.startswith("ipad:") or args.encoder != "hardware":
+                raise RuntimeError("Use Aquamarine only for a trusted Apple extension with hardware encoding.")
+            plugin = aquamarine_version()
+            if not plugin:
+                raise RuntimeError("Load the Screenferry Aquamarine plugin in Hyprland or turn off Aquamarine in the tray.")
         if args.mirror and not find(output):
             raise RuntimeError("Unknown output: " + output)
         ipad_serial = serial if serial.startswith("ipad:") else None
@@ -409,9 +429,13 @@ def session(args):
                     port, link, 40 if lost_at is None else 1 if link.startswith("ipad:wifi:") else 4)
                 with peer, contextlib.ExitStack() as stream:
                     args.interactive = version >= 8
+                    args.spatial = version >= 9 and plugin == 2
                     src = stream.enter_context(subscribe(args, output, dims, version < 3))
                     src.settimeout(10)
                     w, h, fx, fy = struct.unpack(">HHff", exact(src, 12))
+                    if (fy < 0) != args.spatial:
+                        raise RuntimeError("Disconnect the previous display before changing spatial capability.")
+                    fy = abs(fy)
                     # Negative horizontal coverage marks a cursor/sparse-capable
                     # capture in the private broker header, never on the wire.
                     if fx < 0:
@@ -452,6 +476,7 @@ def session(args):
                     )
                     metadata = dict(
                         mode="mirror" if args.mirror else "extend",
+                        backend="aquamarine" if args.aquamarine else "screencopy",
                         vision=version >= 7,
                         fps=capture_fps,
                         # What the output really refreshes at; less than asked when the encoder cannot keep up.
@@ -465,16 +490,20 @@ def session(args):
                     )
                     framing = Framing()
                     if version >= 4:
+                        # On a link replacement the first frame may already be
+                        # an atlas. Only its owner may receive it and the crop map.
+                        if args.spatial:
+                            src.sendall(b"W" + key.encode("ascii"))
                         try:
                             wait_for_render(peer, src, relayed=framing.feed)
                         except (RuntimeError, OSError) as exc:
-                            detail = encoder_detail(output, False, since)
+                            detail = encoder_detail(output, False, since, args.aquamarine)
                             if detail:
                                 raise RuntimeError(
                                     f"{args.encoder.capitalize()} encoder failed: {detail}"
                                 ) from exc
                             raise
-                        if version >= 6:
+                        if version >= 6 and not args.spatial:
                             # Only negotiated receivers understand empty video packets.
                             src.sendall(b"V" + key.encode("ascii") if version >= 8 else b"H")
                         publish("displaying", serial=link or serial, **metadata)
@@ -493,7 +522,7 @@ def session(args):
                         peer.setblocking(True)
                         touch = subprocess.Popen(
                             [str(ROOT / "build/daylight-touch"), output, str(fx), str(fy),
-                             *(["vision" if vision else "reports"] if version >= 5 else [])],
+                             *(["spatial" if args.spatial else "vision" if vision else "reports"] if version >= 5 else [])],
                             stdout=subprocess.PIPE if version >= 5 else None,
                             stdin=peer,
                         )
@@ -589,7 +618,7 @@ def session(args):
                 if lost_at is None:
                     lost_at = now
                     with contextlib.suppress(OSError):
-                        hold = Hold(path_for(output))
+                        hold = Hold(path_for(output, aquamarine=args.aquamarine))
                 moved = loss.to
             except (OSError, RuntimeError):
                 if lost_at is None:
@@ -599,7 +628,7 @@ def session(args):
             else:
                 attempts += 1
                 if attempts == 3:
-                    detail = encoder_detail(output, version < 3, since)
+                    detail = encoder_detail(output, version < 3, since, args.aquamarine)
                     raise RuntimeError(
                         detail or "Capture stopped repeatedly. Check the capture unit log."
                     )
@@ -622,6 +651,8 @@ if __name__ == "__main__":
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--mirror", metavar="OUTPUT")
+    p.add_argument("--aquamarine", action="store_true",
+                   help="use the optional Hyprland display plugin for a trusted v8 Apple extension; shows private windows")
     p.add_argument("--serial", help="USB serial or wireless ADB endpoint")
     p.add_argument(
         "--adb-port", default=os.environ.get("ANDROID_ADB_SERVER_PORT", "5037")

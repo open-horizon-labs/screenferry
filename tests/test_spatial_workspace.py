@@ -1,0 +1,247 @@
+from pathlib import Path
+import sys
+import unittest
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'host'))
+import spatial_workspace as spatial
+
+
+DESKTOP = 'SCREENFERRY-IPAD-0abc1234'
+PHYSICAL = 'eDP-1'
+FOREIGN = 'SCREENFERRY-APP-01abcdef-3'
+
+
+def output(i):
+    return f'SCREENFERRY-APP-0abc1234-{i}'
+
+
+class Compositor(spatial._Hyprland):
+    """Model only the compositor boundary; use the real client/parent join."""
+
+    def __init__(self, primary):
+        self.primary = primary
+        self.outputs = {DESKTOP: 11, PHYSICAL: 3, FOREIGN: 5}
+        self.clients = {}
+        self.relations = {}
+        self.focused = None
+        self.sizes = {}
+        self.reject_layout = False
+        self.reject_mode = False
+
+    def add(self, key, monitor=DESKTOP, parent=None, modal=False, transient=False,
+            override=False, address=None, name='Browser', workspace='41', **attrs):
+        address = address or f'0x{key}'
+        self.clients[key] = dict(stableId=key, address=address, monitor=self.outputs[monitor],
+                                 workspace=dict(address=workspace), initialClass=name, mapped=True,
+                                 acceptsInput=True, hidden=False, pinned=False, grouped=[], pid=4321,
+                                 title='Same title', floating=False, at=[10, 25], size=[893, 702],
+                                 fullscreen=0, fullscreenClient=0, focusHistoryID=0, **{'class': name})
+        self.clients[key].update(attrs)
+        self.relations[address] = [self.clients[parent]['address'] if parent else '', modal, transient, override]
+
+    def _json(self, query):
+        if query == 'j/monitors':
+            return [dict(id=number, name=name) for name, number in self.outputs.items()]
+        if query == 'j/clients':
+            return list(self.clients.values())
+        if query == '/screenferry:relations1 ' + self.primary:
+            return self.relations
+        raise AssertionError(query)
+
+    def layout(self, sizes):
+        if self.reject_layout:
+            raise RuntimeError('layout failed')
+        for i in self.sizes.keys() - sizes.keys():
+            monitor = self.outputs.pop(output(i))
+            if any(c['monitor'] == monitor for c in self.clients.values()):
+                raise AssertionError('Output unplugged before windows returned')
+        for i in sizes:
+            self.outputs[output(i)] = 100 + i
+        self.sizes = sizes
+        return 1
+
+    def mode(self, name, size):
+        if self.reject_mode:
+            self.reject_mode = False
+            raise RuntimeError('mode failed')
+
+    def host(self, w, name, child=False):
+        self.clients[w.key].update(monitor=self.outputs[name], workspace=dict(address='100'),
+                                   fullscreen=w.fullscreen if child else 2)
+
+    def restore(self, w, home, child=False):
+        self.clients[w.key].update(monitor=self.outputs[home.output], workspace=dict(address=home.workspace or '41'),
+                                   floating=home.floating, fullscreen=home.fullscreen, fullscreenClient=home.client)
+
+    def focus(self, w=None):
+        self.focused = w.key if w else DESKTOP
+
+    def on(self, key):
+        return self.windows()[key].output
+
+
+class SpatialTest(unittest.TestCase):
+    def setUp(self):
+        self.wm = Compositor(DESKTOP)
+        self.browser = Mock()
+        self.browser.get_display_name.return_value = 'Browser'
+        self.browser.list_actions.return_value = ['new-private-window', 'new-window']
+        self.catalog = self.enterContext(patch.object(spatial, '_applications', return_value={'browser.desktop': self.browser}))
+        self.enterContext(patch.object(spatial, '_Hyprland', return_value=self.wm))
+        self.space = spatial.SpatialWorkspace(DESKTOP, self.wm.layout)
+
+    def command(self, op, **fields):
+        self.space.command(dict(op=op, **fields))
+
+    def apps(self):
+        return self.space.snapshot(False)['apps']
+
+    def picker(self):
+        return self.space.snapshot(True)['windows']
+
+    def test_picker_permissions_and_stale_address(self):
+        self.wm.add('1', PHYSICAL, address='0x123', floating=True)
+        self.wm.add('2', FOREIGN)
+        self.wm.add('3', parent='1')
+        self.wm.add('4', name='org.kde.polkit-kde-authentication-agent-1')
+        self.wm.add('5', override=True)
+        self.wm.add('6', transient=True)
+        self.wm.add('7', workspace='special:scratchpad')
+        self.wm.add('8', pinned=True)
+        self.wm.add('9', modal=True)
+        only, = self.picker()
+        self.assertEqual(only['id'], self.picker()[0]['id'])
+        self.assertNotEqual(only['id'], '0x123')
+        self.assertNotIn('windows', self.space.snapshot(False))
+        self.assertNotIn('catalog', self.space.snapshot(False))
+        del self.wm.clients['1']
+        self.wm.add('a', PHYSICAL, address='0x123')
+        for key in (only['id'], '0x123', 'a'):
+            with self.assertRaises(ValueError):
+                self.command('bring', window=key)
+        self.assertFalse(self.wm.sizes)
+
+    def test_only_allowlisted_desktop_actions_launch_and_no_injected_fields(self):
+        self.picker()
+        self.picker()
+        self.catalog.assert_called_once()
+        for request in ({'op': 'launch', 'app': '/tmp/browser.desktop'},
+                        {'op': 'launch', 'app': 'browser.desktop', 'args': '--incognito'},
+                        {'op': 'focus', 'id': False}, {'op': 'bring', 'window': []},
+                        {'op': 'eval'}, {'op': []}, {'op': 'enter', 'id': 0}):
+            with self.assertRaises(ValueError):
+                self.space.command(request)
+        self.browser.launch_action.assert_not_called()
+        with patch.dict(sys.modules, {'gi.repository': Mock()}), patch.object(
+                spatial, '_launch_detached', side_effect=lambda key: spatial._launch(self.catalog.return_value[key])):
+            self.command('launch', app='browser.desktop')
+            self.browser.launch_action.assert_called_once_with('new-window', None)
+            self.browser.launch.assert_not_called()
+            self.browser.list_actions.return_value = []
+            self.command('launch', app='browser.desktop')
+            self.browser.launch.assert_called_once_with([], None)
+        self.assertEqual(self.wm.focused, DESKTOP)
+        self.assertEqual(self.apps(), [])
+        self.wm.add('1')
+        self.wm.add('2')
+        self.space.tick()
+        self.assertEqual([self.wm.on(k) for k in '12'], [output(1), output(2)])
+
+    def test_same_pid_shortcuts_keep_roots_distinct_and_dialogs_with_owner(self):
+        self.wm.add('1')
+        self.command('enter')
+        self.wm.add('2', floating=True)
+        self.wm.add('3', parent='2', modal=True)
+        self.wm.add('4', PHYSICAL)
+        self.wm.add('5', FOREIGN)
+        self.space.tick()
+        self.assertEqual([self.wm.on(k) for k in '12345'], [DESKTOP, output(1), output(1), PHYSICAL, FOREIGN])
+        self.wm.add('6', output(1))
+        self.wm.add('7', parent='6', transient=True)
+        self.space.tick()
+        self.assertEqual(self.wm.on('6'), output(2))
+        self.assertEqual(self.wm.on('7'), output(2))
+        self.space.focus(1)
+        self.assertEqual(self.wm.focused, '3')
+        self.space.focus(2)
+        self.assertEqual(self.wm.focused, '7')
+        self.wm.add('8', parent='7', modal=True)
+        self.space.tick()
+        self.space.focus(2)
+        self.assertEqual(self.wm.focused, '8')
+        self.command('focus', id=0)
+        self.assertEqual(self.wm.focused, DESKTOP)
+        self.command('put', id=1)
+        self.space.tick()
+        self.assertEqual([a['id'] for a in self.apps()], [2])
+        self.assertEqual([self.wm.on(k) for k in '23'], [DESKTOP, DESKTOP])
+        self.command('desktop')
+        self.assertEqual([self.wm.on(k) for k in '678'], [DESKTOP] * 3)
+        self.wm.add('9')
+        self.space.tick()
+        self.assertFalse(self.wm.sizes)
+
+    def test_failure_does_not_consume_window_or_reuse_an_output_id(self):
+        self.wm.add('1', PHYSICAL, workspace='name:writing', floating=True, fullscreen=1, fullscreenClient=1)
+        original = self.wm.windows()['1']
+        token = self.picker()[0]['id']
+        self.wm.reject_mode = True
+        with self.assertRaisesRegex(RuntimeError, 'mode'):
+            self.command('bring', window=token)
+        self.assertFalse(self.wm.sizes)
+        self.assertEqual(self.wm.windows()['1'], original)
+        self.command('bring', window=token)
+        self.assertEqual(self.wm.on('1'), output(2))
+        self.wm.reject_layout = True
+        with self.assertRaisesRegex(RuntimeError, 'layout'):
+            self.command('put', id=2)
+        self.assertEqual(self.wm.on('1'), output(2))
+        self.wm.reject_layout = False
+        self.space.close()
+        self.space.close()
+        self.assertEqual(self.wm.windows()['1'], original)
+        self.assertFalse(self.wm.sizes)
+
+    def test_close_in_linux_retires_only_its_output_and_title_changes_are_live(self):
+        self.command('enter')
+        self.wm.add('1')
+        self.wm.add('2')
+        self.space.tick()
+        del self.wm.clients['1']
+        self.wm.clients['2']['title'] = 'Another document'
+        self.space.tick()
+        self.assertEqual(list(self.wm.sizes), [2])
+        self.assertEqual(self.apps()[0]['title'], 'Another document')
+        self.wm.add('3', address='0x1')
+        self.space.tick()
+        self.assertEqual(self.wm.on('3'), output(3))
+        with self.assertRaises(ValueError):
+            self.space.focus(1)
+
+    def test_resize_bounded_and_atomic(self):
+        self.command('enter')
+        self.wm.add('1')
+        self.space.tick()
+        self.command('resize', id=1, width=1920, height=1080)
+        for width, height in [(639, 500), (4098, 2304), (1920, 2306), (1921, 1080), (1920.0, 1080)]:
+            with self.assertRaises(ValueError):
+                self.command('resize', id=1, width=width, height=height)
+        self.wm.reject_mode = True
+        with self.assertRaises(RuntimeError):
+            self.command('resize', id=1, width=1280, height=720)
+        self.assertEqual(self.wm.sizes, {1: (1920, 1080)})
+        self.assertEqual(self.apps()[0]['width'], 1920)
+
+    def test_capacity_never_launches_an_unhostable_window(self):
+        self.picker()
+        self.command('enter')
+        for i in range(9):
+            self.wm.add(str(i))
+        self.space.tick()
+        self.assertEqual(self.wm.on('8'), DESKTOP)
+        with self.assertRaises(RuntimeError):
+            self.command('launch', app='browser.desktop')
+        self.browser.launch_action.assert_not_called()
+        self.space.close()
+        self.assertTrue(all(w.output == DESKTOP for w in self.wm.windows().values()))

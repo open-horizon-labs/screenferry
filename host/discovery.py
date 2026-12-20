@@ -108,6 +108,12 @@ def only_screen(key):
     return setting("only", key) == "1"
 
 
+def trusted_display(key, enabled=None):
+    if enabled is not None:
+        save_setting("aquamarine", key, int(enabled))
+    return setting("aquamarine", key) == "1"
+
+
 def headset_defaults(key):
     # A headset shows a window, not a dense panel, and stands in for the computer's own screen.
     for name, value in (("scale", "native"), ("only", "1")):
@@ -130,7 +136,7 @@ def session_status(key):
     return {} if info.get("phase") == "error" else info
 
 
-def start_command(unit, serial, encoder="hardware", mirror=None, fps=60):
+def start_command(unit, serial, encoder="hardware", mirror=None, fps=60, *, backend=None):
     key = unit.removeprefix("daylight-tablet-").removesuffix(".service")
     restore = str(ROOT / "host/only.py").replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
     cmd = [
@@ -156,8 +162,13 @@ def start_command(unit, serial, encoder="hardware", mirror=None, fps=60):
         cmd += ["--scale", setting("scale", key)]
     if mirror:
         cmd += ["--mirror", mirror]
-    elif only_screen(key):
-        cmd.append("--only-screen")
+    else:
+        if backend is None:
+            backend = "aquamarine" if trusted_display(key) else "screencopy"
+        if serial.startswith("ipad:") and backend == "aquamarine":
+            cmd.append("--aquamarine")
+        if only_screen(key):
+            cmd.append("--only-screen")
     return cmd
 
 
@@ -416,7 +427,7 @@ if __name__ == "__main__":
             action = ["enter", key, status["output"]] if enabled else ["leave", key]
             sp.Popen(["/usr/bin/python3", str(ROOT / "host/only.py"), *action])
 
-    tray = Tray(change, resize, display_status, only_screen, only)
+    tray = Tray(change, resize, display_status, only_screen, only, trusted_display)
     worker = threading.Thread(target=serve, args=(tray, quitting), daemon=True)
     worker.start()
 

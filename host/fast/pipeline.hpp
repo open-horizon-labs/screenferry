@@ -15,6 +15,7 @@ struct Image {
     uint64_t modifier = 0;
     uint64_t ready_us = 0;           // CLOCK_MONOTONIC when frame arrived
     uint32_t capture_us = 0;         // compositor timestamp -> ready; exclude idle wait
+    uint16_t epoch = 0;              // spatial atlas layout that owns these pixels
 };
 struct Target {
     uint8_t *pixels;                 // writable contiguous NV12

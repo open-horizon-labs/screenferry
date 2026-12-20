@@ -24,7 +24,7 @@ def tile_pair(a, b):
 
 class PairTests(unittest.TestCase):
     def test_only_vision_can_negotiate_a_full_5k_desktop(self):
-        for version, size in ((6, (4096, 1152)), (7, (5120, 1440)), (8, (5120, 1440))):
+        for version, size in ((6, (4096, 1152)), (7, (5120, 1440)), (8, (5120, 1440)), (9, (5120, 1440))):
             left, right = socket.socketpair()
             with left, right, patch('ipad.connect', return_value=left):
                 right.sendall(struct.pack('>BHH', version, 5120, 1440))

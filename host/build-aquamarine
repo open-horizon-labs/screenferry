@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+mkdir -p build
+packages=(hyprland aquamarine wayland-server egl glesv2)
+pkg-config --print-errors --exists "${packages[@]}"
+read -ra flags <<<"$(pkg-config --cflags --libs "${packages[@]}")"
+# Never truncate a library the running compositor may still have mapped.
+so=$(mktemp build/screenferry-aq.XXXXXX)
+trap 'rm -f "$so"' EXIT
+"${CXX:-c++}" -std=c++23 -O2 -fPIC -fno-gnu-unique -shared -Wall -Wextra -Wno-missing-field-initializers \
+    host/aquamarine/plugin.cpp -o "$so" "${flags[@]}"
+mv "$so" build/screenferry-aquamarine.so

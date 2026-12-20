@@ -1,4 +1,5 @@
 #include "pipeline.hpp"
+#include "aquamarine.hpp"
 
 #include <arpa/inet.h>
 #include <atomic>
@@ -325,7 +326,7 @@ struct Metrics {
 class Recorder final : public sf::Consumer {
     const int width, height, fps;
     int bps;
-    const bool gpu, separate, sparse;
+    const bool gpu, separate, sparse, spatial;
     const unsigned count, all;
     char **const paths;
     Engine engines[2];
@@ -340,6 +341,7 @@ class Recorder final : public sf::Consumer {
     struct Job {
         unsigned mask = 0, slots = 0;
         uint64_t pts = 0;
+        uint16_t epoch = 0;
     } pending;
     std::mutex mutex;
     std::condition_variable changed;
@@ -369,8 +371,8 @@ class Recorder final : public sf::Consumer {
                     return;
                 Job job = pending;
                 lock.unlock();
-                uint32_t lengths[2]{};
-                iovec parts[3]{{lengths, sizeof(lengths)}};
+                uint32_t lengths[3]{0, 0, htonl(job.epoch)};
+                iovec parts[3]{{lengths, spatial ? 12u : 8u}};
                 uint64_t bytes = 0, delta_bytes = 0;
                 unsigned deltas = 0;
                 for (unsigned i = 0; i < count; ++i) {
@@ -423,7 +425,7 @@ class Recorder final : public sf::Consumer {
         for (unsigned i = 0; i < count; ++i)
             if (mask & (1u << i))
                 engines[i].submit((cached >> i) & 1, pts, idr);
-        pending = {mask, cached, pts};
+        pending = {mask, cached, pts, last.epoch};
         if (mask != all)
             ++metrics.skipped_tiles;
         changed.notify_one();
@@ -477,6 +479,7 @@ class Recorder final : public sf::Consumer {
 public:
     Recorder(int w, int h, int rate, int bitrate, int flags, unsigned n, char **devices) :
         width(w), height(h), fps(rate), bps(bitrate), gpu(flags & 1), separate(flags & 2), sparse(flags & 4),
+        spatial(flags & 16),
         count(n), all((1u << n) - 1), paths(devices), converter(gpu ? sf::gpu_converter() : sf::cpu_converter()),
         targets(n) {}
 
@@ -497,8 +500,10 @@ public:
         bool first = !last.width;
         if (first)
             start(); // Do not open the AVEs for failed cursor or source negotiation.
+        // Even identical pixels must carry the new crop map, including both
+        // halves of a sparse pair. Never let an old tile cross a layout change.
+        bool idr = request_idr.exchange(false) || first || image.epoch != last.epoch;
         last = image;
-        bool idr = request_idr.exchange(false) || first;
         unsigned force = idr ? all : 0;
         auto changes = convert(force, false);
         ++metrics.frames;
@@ -564,12 +569,16 @@ int main(int argc, char **argv) {
             throw std::invalid_argument("usage: screenferry-capture output width height fps bitrate flags path1 [path2]");
         auto arg = [argv](int i) { return number(argv[i], argv[i] + std::strlen(argv[i])); };
         int width = arg(2), height = arg(3), fps = arg(4), bps = arg(5), flags = arg(6), count = argc - 7;
-        if (!width || width % (count * 2) || !height || height % 2 || !fps || bps < count || flags > 7)
+        bool display = flags == 9 || flags == 13 || flags == 29; // GPU, composited cursor, optional sparse pairs/atlas
+        if (!width || width % (count * 2) || !height || height % 2 || !fps || bps < count || (flags > 7 && !display))
             throw std::invalid_argument("invalid NV12 layout, frame rate, bitrate or flags");
         nonblocking(STDIN_FILENO);
         nonblocking(STDOUT_FILENO);
         Recorder recorder(width, height, fps, bps, flags, count, argv + 7);
-        sf::capture(argv[1], width, height, flags & 1, flags & 2, recorder);
+        if (display)
+            sf::aq::receive(arg(1), width, height, recorder);
+        else
+            sf::capture(argv[1], width, height, flags & 1, flags & 2, recorder);
         if (!stopping)
             throw std::runtime_error("capture ended");
     } catch (const std::exception& error) {

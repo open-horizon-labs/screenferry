@@ -12,7 +12,7 @@ import subprocess as sp
 import sys
 import time
 
-from broker import HEADROOM, ave_rate, encoders, hardware_usable, runtime
+from broker import HEADROOM, ave_rate, encoders, hardware_usable, path_for, runtime
 
 ROOT = Path(__file__).resolve().parents[1]
 ORDER = ("problem", "note", "ok")
@@ -32,6 +32,8 @@ def session_notes(status):
     if status.get("phase") != "displaying":
         return []
     notes = []
+    if status.get("backend") == "aquamarine":
+        notes.append("Aquamarine display: private windows are visible on this device, including password prompts.")
     if status.get("encoder") == "software":
         notes.append("Encoding in software, which takes more CPU than a hardware encoder.")
     asked, refresh = status.get("fps", 60), status.get("refresh", 60)
@@ -137,6 +139,40 @@ def check_wifi():
             yield "ok", f"{name} is paired for Wi-Fi and not connected now."
 
 
+def check_capture_privacy():
+    # Ask Hyprland for the effective rule on each window. A class default can
+    # be overridden per workspace; never include window titles in the report.
+    clients = out("hyprctl", "clients", "-j")
+    if not clients:
+        return
+    states = set()
+    for window in json.loads(clients):
+        if not window.get("mapped") or window.get("class", "").lower() not in (
+            "1password", "com.onepassword.onepassword"
+        ):
+            continue
+        value = out("hyprctl", "getprop", "address:" + window["address"], "no_screen_share")
+        if value in ("true", "false"):
+            states.add((window["monitor"], value))
+    if not states:
+        if Path("/usr/share/omarchy/default/hypr/apps/1password.lua").is_file():
+            yield "note", ("Omarchy hides 1Password from screen capture by default. If an approval looks like "
+                           "a black rectangle, run Check setup with the prompt open or use a physical display.")
+        return
+    outputs = {m["id"]: m["name"] for m in json.loads(out("hyprctl", "monitors", "-j") or "[]")}
+    for monitor, value in sorted(states):
+        name = outputs.get(monitor, f"monitor {monitor}")
+        if value == "true" and name.startswith("SCREENFERRY-IPAD-") and path_for(name, aquamarine=True).is_socket():
+            yield "note", (f"{name}: 1Password is visible on the Aquamarine display. "
+                           "Hyprland still hides it from ordinary screen capture.")
+        elif value == "true":
+            yield "note", (f"{name}: Hyprland hides 1Password from Screenferry (no_screen_share). "
+                           "For a blank approval prompt, use the laptop display or move the window to a trusted output.")
+        else:
+            yield "note", (f"{name}: 1Password is visible to screen capture. Other recorders and viewers "
+                           "of this output can also see the vault and approval prompts.")
+
+
 def check_desktop():
     def on(option):
         value = out("hyprctl", "getoption", option)
@@ -234,7 +270,7 @@ def check_still(seconds=5):
 
 def report(still=False):
     found = []
-    for check in (check_tools, check_encoder, check_usb, check_wifi, check_desktop, check_sessions,
+    for check in (check_tools, check_encoder, check_usb, check_wifi, check_desktop, check_capture_privacy, check_sessions,
                   *([check_still] if still else [])):
         try:
             found += check()

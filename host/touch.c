@@ -73,7 +73,8 @@ int main(int argc,char **argv) {
     }
     struct zwlr_virtual_pointer_v1 *p =
         zwlr_virtual_pointer_manager_v1_create_virtual_pointer_with_output(manager,NULL,output);
-    int vision = argc == 5 && !strcmp(argv[4], "vision");
+    int spatial = argc == 5 && !strcmp(argv[4], "spatial");
+    int vision = spatial || (argc == 5 && !strcmp(argv[4], "vision"));
     int pressed = 0, right = 0;
     uint8_t msg[7];
     while (read_record(msg,sizeof msg)) {
@@ -89,6 +90,14 @@ int main(int argc,char **argv) {
         if (vision && (action == 12 || action == 13)) {
             // Preserve the exact token bytes. This is not a pointer event.
             if (fputs("feedback\n",stdout) == EOF || fwrite(msg,1,sizeof msg,stdout) != sizeof msg || fflush(stdout)) break;
+            continue;
+        }
+        if (spatial && (action == 14 || action == 15)) {
+            unsigned n = word(msg+5);
+            uint8_t data[4096];
+            if (!n || n > sizeof data || (action == 15 && n != 7) || !read_record(data, n)) break;
+            printf("workspace %u\n", n + 7);
+            if (fwrite(msg,1,7,stdout) != 7 || fwrite(data,1,n,stdout) != n || fflush(stdout)) break;
             continue;
         }
         if (vision && action == 11) {

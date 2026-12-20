@@ -45,6 +45,27 @@ class UsbTests(unittest.TestCase):
         self.assertEqual(self.found([HEADSET], ["other", UDID]), [("ok", "Apple Vision Pro is on USB at 480 Mb/s.")])
 
 
+class PrivacyTests(unittest.TestCase):
+    def test_output_specific_rules_do_not_leak_window_titles(self):
+        clients = [
+            dict(mapped=True, monitor=1, address="0x1", title="private item", **{"class": "1Password"}),
+            dict(mapped=True, monitor=2, address="0x2", title="private item", **{"class": "com.onepassword.OnePassword"}),
+            dict(mapped=True, monitor=2, address="0x3", **{"class": "foot"}),
+        ]
+        def query(_, command, target, *args):
+            if command == "clients":
+                return json.dumps(clients)
+            if command == "monitors":
+                return json.dumps([dict(id=1, name="eDP-1"), dict(id=2, name="SCREENFERRY-IPAD-test")])
+            self.assertEqual((command, args), ("getprop", ("no_screen_share",)))
+            return {"address:0x1": "true", "address:0x2": "false"}[target]
+        with patch.object(doctor, "out", query):
+            hidden, visible = list(doctor.check_capture_privacy())
+        self.assertIn("eDP-1: Hyprland hides 1Password", hidden[1])
+        self.assertIn("SCREENFERRY-IPAD-test: 1Password is visible", visible[1])
+        self.assertNotIn("private item", str((hidden, visible)))
+
+
 class SessionTests(unittest.TestCase):
     def test_a_session_notes_software_encoding_and_a_slower_refresh(self):
         session = dict(phase="displaying", mode="extend", encoder="hardware", fps=60, refresh=60, width=2240, height=1260)

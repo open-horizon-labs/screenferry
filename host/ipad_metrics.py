@@ -19,9 +19,12 @@ def reports(pipe, key, sent, seen, left, vision=None):
             fields = row.split()
             if fields[0] == b"pointer" and vision:
                 vision.pointer(int(fields[1]))
-            elif fields[0] == b"feedback" and vision:
-                record = pipe.read(7)
-                if len(record) != 7:
+            elif fields[0] in (b"feedback", b"workspace") and vision:
+                size = 7 if fields[0] == b"feedback" else int(fields[1])
+                if not 7 <= size <= 4103:
+                    break
+                record = pipe.read(size)
+                if len(record) != size:
                     break
                 vision.feedback(record)
             elif fields[0] == b"clipboard" and vision:
@@ -61,7 +64,8 @@ def sample(serial, seconds):
     if state.get("serial") != serial or state.get("phase") != "displaying":
         raise RuntimeError("Start displaying on the iPad before sampling.")
     path = runtime() / (key + ".perf")
-    units = ["daylight-tablet-" + key, "daylight-capture-" + path_for(state["output"]).stem]
+    capture = path_for(state["output"], aquamarine=state.get("backend") == "aquamarine")
+    units = ["daylight-tablet-" + key, "daylight-capture-" + capture.stem]
 
     def snapshot():
         try:

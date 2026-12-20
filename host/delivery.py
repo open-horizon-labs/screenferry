@@ -24,6 +24,7 @@ class Viewer(queue.Queue):
         self.flow = None
         self.path = None
         self.cursor = {}
+        self.workspace_state = None
 
 
 class Fanout:
@@ -39,6 +40,14 @@ class Fanout:
         self.recorder = None
         self.metrics = {}
         self.cursor = {}
+        self.workspace = None
+        self.owner = None
+
+    def workspace_state(self, owner, packet):
+        with self.lock:
+            if owner is self.owner and not owner.closed:
+                owner.workspace_state = packet
+                self.lock.notify_all()
 
     def request_keyframe(self):
         # Never signal an encoder before it has installed its handlers.
@@ -70,11 +79,20 @@ class Fanout:
                 data.extend(chunk)
                 with self.lock:
                     if not q.heartbeat:
-                        if data[0] == ord('V'):
+                        if data[0] in (ord('V'), ord('W')):
                             if len(data) < 17:
                                 continue
                             key = bytes(data[1:17])
                             if not re.fullmatch(b'[a-f0-9]{16}', key):
+                                return
+                            if data[0] == ord('W'):
+                                if not self.workspace:
+                                    return
+                                if self.owner:
+                                    self.owner.closed = True
+                                self.owner = q
+                                self.workspace.post(q, None)
+                            elif self.workspace:
                                 return
                             q.flow = Feedback(self.fps, self.maximum, time.monotonic())
                             q.path = self.directory / (key.decode() + '.flow')
@@ -85,16 +103,27 @@ class Fanout:
                             return
                         q.heartbeat = True
                     while len(data) >= 7:
+                        if q is self.owner and data[0] in (14, 15):
+                            n = int.from_bytes(data[5:7], 'big')
+                            if not 0 < n <= 4096 or (data[0] == 15 and n != 7):
+                                return
+                            if len(data) < 7 + n:
+                                break
+                            self.workspace.post(q, bytes(data[:7+n]))
+                            del data[:7+n]
+                            continue
                         if not q.flow or data[0] not in (12, 13):
                             return
                         q.flow.receive(*struct.unpack_from('>BIH', data), time.monotonic())
                         del data[:7]
                     self.lock.notify_all()
-        except OSError:
+        except (OSError, queue.Full):
             pass
         finally:
             with self.lock:
                 q.closed = True
+                if self.owner is q:
+                    self.owner = None
                 self.lock.notify_all()
 
     def serve(self, conn):
@@ -135,14 +164,16 @@ class Fanout:
                 ping = flow.ping(now) if flow else None
                 cursor = tuple(q.cursor.values())
                 q.cursor.clear()
+                state = q.workspace_state
+                q.workspace_state = None
                 frame = None
-                if not q.empty() and not (flow and flow.blocked(now)):
+                if not q.empty() and (not self.workspace or self.owner is q) and not (flow and flow.blocked(now)):
                     frame = q.get_nowait()
                     if flow:
-                        flow.sent(struct.unpack_from('>Q', frame, 4)[0], now)
+                        flow.sent(struct.unpack_from('>Q', frame, 4)[0] & ((1 << 48) - 1), now)
                 elif q.heartbeat and now - last >= IDLE_INTERVAL:
                     frame = HEARTBEAT
-                if not (cursor or frame or ping or report):
+                if not (cursor or frame or ping or report or state):
                     wait = 0.05 if flow else IDLE_INTERVAL
                     self.lock.wait(wait)
                     continue
@@ -150,6 +181,8 @@ class Fanout:
                 tmp = q.path.with_suffix(f'.{os.getpid()}.{id(q)}.tmp')
                 tmp.write_text(json.dumps(report))
                 tmp.replace(q.path)
+            if state:
+                conn.sendall(state)
             if ping:
                 conn.sendall(ping)
             for packet in cursor:

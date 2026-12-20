@@ -1,0 +1,91 @@
+import io
+import json
+from pathlib import Path
+import socket
+import struct
+import sys
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'host'))
+import broker
+from delivery import Fanout, Viewer
+from spatial import Atlas, AppPointer, pack
+
+
+class AtlasTests(unittest.TestCase):
+    def test_non_overlapping_420_rects_across_shapes_and_counts(self):
+        for width, height in [(1120, 630), (2944, 1260), (4096, 1152), (5120, 1440)]:
+            sizes = {}
+            self.assertEqual(pack(width, height, sizes), {0: (0, 0, width, height)})
+            for i in range(1, 9):
+                sizes[2*i] = (640, 2304) if i % 2 else (4096, 360)
+                rects = pack(width, height, sizes)
+                self.assertEqual(set(rects), {0, *sizes})
+                for key, (x, y, w, h) in rects.items():
+                    self.assertTrue(min(x, y) >= 0 and min(w, h) > 0 and x+w <= width and y+h <= height)
+                    self.assertEqual((x | y | w | h) & 1, 0)
+                    for other, (a, b, c, d) in rects.items():
+                        if other != key:
+                            self.assertTrue(x+w <= a or a+c <= x or y+h <= b or b+d <= y)
+            with self.assertRaises(ValueError):
+                pack(width, height, {**sizes, 17: (900, 900)})
+
+    def test_failed_layout_and_retired_pointer_cannot_retarget_input(self):
+        atlas = Atlas('SCREENFERRY-IPAD-abcdef01', 2240, 1260)
+        with patch('spatial.compositor', side_effect=['ok', 'rejected', 'ok']):
+            epoch = atlas.layout({1: (1440, 900)})
+            with self.assertRaises(RuntimeError):
+                atlas.layout({2: (1440, 900)})
+            self.assertEqual((atlas.epoch, set(atlas.rects)), (epoch, {0, 1}))
+            atlas.layout({2: (1440, 900)})
+        pointer = AppPointer(atlas)
+        # No workspace is supplied: dispatching even a focus call would fail.
+        for target, generation in [(1, epoch), (2, epoch), (1, epoch+1), (0, epoch+1)]:
+            pointer.send(None, struct.pack('>BHHHBHHH', 15, target, generation, 7, 1, 0, 0, 0))
+        with self.assertRaises(ValueError):
+            pointer.send(None, struct.pack('>BHHHBHHH', 15, 2, epoch+1, 7, 5, 0, 0, 0))
+
+    def test_full_and_sparse_video_keep_layout_without_corrupting_feedback(self):
+        key = b'\0\0\1\x67a\0\0\1\x68b\0\0\1\x65c'
+        for tiled in (False, True):
+            first = struct.pack('>III', len(key), len(key) if tiled else 0, 65534) + key * (1 + tiled)
+            second = struct.pack('>III', len(key), 0, 65535) + key
+            with patch('broker.time.monotonic_ns', return_value=1234567890123000):
+                packets = broker.video_frames(io.BytesIO(first+second), tiled, native=True, spatial=True)
+                for epoch in (65534, 65535):
+                    packet, sync = next(packets)
+                    n, pts = struct.unpack_from('>IQ', packet)
+                    self.assertEqual((n, pts >> 48, pts & ((1 << 48)-1)), (len(packet)-12, epoch, 1234567890123))
+                    self.assertEqual(sync, epoch == 65534 or not tiled)
+            with self.assertRaises(RuntimeError):
+                next(broker.video_frames(io.BytesIO(struct.pack('>III', 1, 0, 65536)+b'x'), tiled, True, spatial=True))
+
+
+class ControlTests(unittest.TestCase):
+    def test_fragmented_payload_cannot_inject_or_escape_negotiation(self):
+        payload = json.dumps({'op': 'launch', 'app': 'terminal.desktop'}, indent=1).encode()
+        record = struct.pack('>BHHH', 14, 0, 0, len(payload)) + payload
+        for hello, spatial, expected in [(b'W', True, [None, record]), (b'V', True, []), (b'W', False, []), (b'V', False, [])]:
+            received = []
+            class Service:
+                def post(self, owner, data):
+                    received.append(data)
+            with tempfile.TemporaryDirectory() as root:
+                hub = Fanout(b'', directory=Path(root))
+                if spatial:
+                    hub.workspace = Service()
+                client, server = socket.socketpair()
+                with client, server:
+                    q = Viewer()
+                    reader = threading.Thread(target=hub.feedback, args=(server, q), daemon=True)
+                    reader.start()
+                    client.sendall(hello+b'1234567890abcdef'+record[:9])
+                    client.sendall(record[9:]+b'\r\0\0\0\n\0\0'+record[:10])
+                    client.shutdown(socket.SHUT_WR)
+                    reader.join(1)
+                    self.assertFalse(reader.is_alive())
+                    self.assertTrue(q.closed)
+                    self.assertEqual(received, expected)

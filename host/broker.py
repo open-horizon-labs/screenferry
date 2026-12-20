@@ -34,13 +34,17 @@ def tile_devices(nodes):
     return result
 
 
-def read_pairs(pipe, tiled, cursor=None):
+def read_pairs(pipe, tiled, cursor=None, spatial=False):
+    header_size = 12 if spatial else 8
     while True:
-        header = pipe.read(8)
-        if len(header) != 8:
+        header = pipe.read(header_size)
+        if len(header) != header_size:
             raise RuntimeError("Native capture stopped")
-        left, right = struct.unpack(">II", header)
-        if left == right == 0 and cursor:
+        left, right = struct.unpack_from(">II", header)
+        epoch = struct.unpack_from(">I", header, 8)[0] if spatial else 0
+        if epoch > 65535:
+            raise RuntimeError("Invalid spatial epoch")
+        if left == right == 0 and cursor and not spatial:
             length = pipe.read(4)
             if len(length) != 4 or not 1 <= (size := int.from_bytes(length, "big")) <= 256*256*4 + 9:
                 raise RuntimeError("Invalid cursor length")
@@ -50,12 +54,12 @@ def read_pairs(pipe, tiled, cursor=None):
             cursor(payload)
             continue
         if (left + right + 4 > MAX_PACKET or not (left or right) or
-                (not tiled and right) or (tiled and not cursor and not (left and right))):
+                (not tiled and right) or (tiled and not (cursor or spatial) and not (left and right))):
             raise RuntimeError("Invalid tile lengths")
         a, b = pipe.read(left), pipe.read(right)
         if len(a) != left or len(b) != right:
             raise RuntimeError("Incomplete tile pair")
-        yield a, b
+        yield a, b, epoch
 
 
 def access_unit(packet, params):
@@ -69,23 +73,29 @@ def access_unit(packet, params):
     return packet, sync
 
 
-def video_frames(pipe, tiled, native=False, cursor=None):
+def frame_stamp(epoch):
+    # Keep the low 32-bit feedback token intact. 48 bits suffice for >8 years
+    # of monotonic microseconds; only spatial readers receive nonzero tags.
+    return (epoch << 48) | (time.monotonic_ns() // 1000 & ((1 << 48) - 1))
+
+
+def video_frames(pipe, tiled, native=False, cursor=None, spatial=False):
     # Only a complete pair of IDRs is a join point. A slow viewer drops both
     # halves together and cannot accidentally run one decoder a frame ahead.
     left, right = {}, {}
     if tiled:
-        for a, b in read_pairs(pipe, True, cursor):
+        for a, b, epoch in read_pairs(pipe, True, cursor, spatial):
             a, sync_a = access_unit(a, left) if a else (b"", False)
             b, sync_b = access_unit(b, right) if b else (b"", False)
             size = len(a) + len(b) + 4
             if size > MAX_PACKET:
                 raise RuntimeError("Tile pair exceeds the receiver limit")
-            yield b"".join((struct.pack(">IQI", size, time.monotonic_ns() // 1000, len(a)), a, b)), sync_a and sync_b
+            yield b"".join((struct.pack(">IQI", size, frame_stamp(epoch), len(a)), a, b)), sync_a and sync_b
     else:
-        packets = (a for a, _ in read_pairs(pipe, False, cursor)) if native else read_packets(pipe)
-        for packet in packets:
+        packets = read_pairs(pipe, False, cursor, spatial) if native else ((a, b"", 0) for a in read_packets(pipe))
+        for packet, _, epoch in packets:
             packet, sync = access_unit(packet, left)
-            yield struct.pack(">IQ", len(packet), time.monotonic_ns() // 1000) + packet, sync
+            yield struct.pack(">IQ", len(packet), frame_stamp(epoch)) + packet, sync
 
 
 def read_packets(pipe):
@@ -127,10 +137,43 @@ def find(name):
     return next((m for m in monitors() if m["name"] == name), None)
 
 
-def path_for(name, legacy=False):
+def aquamarine_version():
+    plugins = json.loads(subprocess.check_output(["hyprctl", "-j", "plugin", "list"], text=True, timeout=3))
+    return next((int(p["version"]) for p in plugins if p["name"] == "screenferry" and p["version"] in ("1", "2")), 0)
+
+
+def path_for(name, legacy=False, aquamarine=False):
+    # A mirror must never join a private display's unredacted video feed.
+    prefix = "aq-" if aquamarine else ""
     return runtime() / (
-        digest(os.environ["HYPRLAND_INSTANCE_SIGNATURE"] + name + str(legacy)) + ".sock"
+        prefix + digest(os.environ["HYPRLAND_INSTANCE_SIGNATURE"] + name + str(legacy)) + ".sock"
     )
+
+
+@contextlib.contextmanager
+def display_link(args, stream_size):
+    """Request one new monitor. Its lifetime is bound to the broker socket."""
+    if not re.fullmatch(r"SCREENFERRY-IPAD-[0-9a-f]{8}", args.output):
+        raise RuntimeError("Aquamarine needs a new Screenferry iPad or Vision Pro display.")
+    ipc = Path(os.environ["XDG_RUNTIME_DIR"]) / "hypr" / os.environ["HYPRLAND_INSTANCE_SIGNATURE"] / ".socket.sock"
+    width, height = stream_size
+    request = f"/screenferry:extend1 {args.output} {args.width} {args.height} {width} {height}"
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as server, socket.socket(socket.AF_UNIX) as control:
+        server.bind(f"\0screenferry.aq1.{os.getpid()}")
+        server.listen(1)
+        server.settimeout(2)
+        control.settimeout(5)
+        control.connect(str(ipc))
+        compositor = control.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+        control.sendall(request.encode())
+        reply = control.recv(1024).decode(errors="replace").strip()
+        if reply != "ok":
+            raise RuntimeError(f"Aquamarine display unavailable: {reply}. Load the matching Screenferry plugin or use screencopy.")
+        link, _ = server.accept()
+    with link:
+        if link.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12) != compositor:
+            raise RuntimeError("Aquamarine connection did not come from this compositor.")
+        yield link
 
 
 def even_size(w, h):
@@ -284,21 +327,24 @@ def restore_mode(args):
     if not m or (m["width"], m["height"]) == (args.width, args.height):
         return False
     set_mode(args, m)
-    print(f"Restored {args.output} to {args.width}x{args.height}, restarting capture", flush=True)
+    print(f"Restored {args.output} to {args.width}x{args.height}", flush=True)
     return True
 
 
-def configure(args, cleanup):
+def configure(args, cleanup, stream_size=None):
     m = find(args.output)
     if args.extend:
         if m:
             raise RuntimeError(
                 f"Output already exists outside this capture: {args.output}"
             )
-        subprocess.run(
-            ["hyprctl", "output", "create", "headless", args.output], check=True
-        )
-        cleanup.callback(subprocess.run, ["hyprctl", "output", "remove", args.output])
+        if getattr(args, "aquamarine", False):
+            args.display = cleanup.enter_context(display_link(args, stream_size))
+        else:
+            subprocess.run(
+                ["hyprctl", "output", "create", "headless", args.output], check=True
+            )
+            cleanup.callback(subprocess.run, ["hyprctl", "output", "remove", args.output])
         time.sleep(2)
         m = find(args.output)
         w, h = args.width, args.height
@@ -328,7 +374,8 @@ def configure(args, cleanup):
 
 
 def native_command(args, width, height, devices, flags):
-    return [str(ROOT / "build/screenferry-capture"), args.output, str(width), str(height),
+    source = str(args.display.fileno()) if flags & 8 else args.output
+    return [str(ROOT / "build/screenferry-capture"), source, str(width), str(height),
             str(args.fps), str(args.mbps * 1000000), str(flags), *devices]
 
 
@@ -337,6 +384,8 @@ def capture_stats(proc, fan, errors):
         for line in proc.stderr:
             if line.startswith(b"SF "):
                 fan.metrics = json.loads(line[3:])
+            elif line == b"SF-MODE\n":
+                errors.add("mode")
             else:
                 print(line.decode(errors="replace"), file=sys.stderr, end="")
                 if b"cursor" in line.lower():
@@ -370,9 +419,16 @@ def main():
     p.add_argument("--tiles", nargs=2, metavar=("LEFT", "RIGHT"))
     p.add_argument("--ave", help="Persistent path to a single Apple encoder")
     p.add_argument("--interactive", action="store_true")
+    p.add_argument("--aquamarine", action="store_true")
+    p.add_argument("--spatial", action="store_true")
     a = p.parse_args()
     apple_ave = a.encoder == "hardware" and bool(encoders())
     stream_size = None
+    if a.spatial and not a.aquamarine:
+        p.error("Spatial Workspace requires a trusted Aquamarine extension")
+    if a.aquamarine and not (a.extend and a.interactive and not a.legacy and apple_ave and
+                             (a.tiles or a.ave) and re.fullmatch(r"SCREENFERRY-IPAD-[0-9a-f]{8}", a.output)):
+        p.error("Aquamarine requires a new v8 Apple display and a free native hardware encoder")
     if a.tiles:
         if not (apple_ave and a.extend and (a.width, a.height) == TILED_SIZE and
                 a.resolution_percent == 100 and not a.legacy and a.tiles[0] != a.tiles[1]):
@@ -392,7 +448,7 @@ def main():
             a.width, a.height, a.scale = json.loads(geometry.read_text())
         a.resolution_percent = 100
     with contextlib.ExitStack() as clean:
-        sw, sh, w, h, fx, fy = configure(a, clean)
+        sw, sh, w, h, fx, fy = configure(a, clean, stream_size)
         if stream_size:
             w, h = stream_size
         if a.resolution_percent != 100:
@@ -438,22 +494,22 @@ def main():
                 "-p",
                 "x264-params=repeat-headers=1:keyint=30:scenecut=0",
             ]
-        devices = a.tiles or ([a.ave] if a.ave and apple_ave and (sw, sh) == (w, h) else [])
+        devices = a.tiles or ([a.ave] if a.ave and apple_ave and (a.aquamarine or (sw, sh) == (w, h)) else [])
         native = bool(devices)
         # GPU capture, separate cursor and partial pairs. v7 needs two complete
         # halves and the cursor in the picture, even on the new recorder.
-        flags = 7 if a.interactive else 1
-        if not a.tiles:
+        flags = 29 if a.spatial else 13 if a.aquamarine else 7 if a.interactive else 1
+        if not a.tiles and not a.aquamarine:
             cmd += ["-F", capture_filters((sw, sh), (w, h), a.fps, apple_ave, a.extend,
                                           ave_budget(w, h) if apple_ave else AVE_FALLBACK)]
-        sockpath = path_for(a.output, a.legacy)
+        sockpath = path_for(a.output, a.legacy, a.aquamarine)
         listener = clean.enter_context(socket.socket(socket.AF_UNIX))
         sockpath.unlink(missing_ok=True)
         listener.bind(str(sockpath))
         clean.callback(sockpath.unlink, missing_ok=True)
         listener.listen()
         listener.settimeout(0.4)
-        header = struct.pack(">HHff", w, h, -fx if native and a.interactive else fx, fy)
+        header = struct.pack(">HHff", w, h, -fx if native and a.interactive else fx, -fy if a.spatial else fy)
         fan = Fanout(header, a.fps, a.mbps * 1000000, runtime())
         failures = queue.SimpleQueue()
         errors = set()
@@ -487,7 +543,7 @@ def main():
         def capture(proc):
             try:
                 cursor = fan.position if a.interactive else None
-                for packet, sync in video_frames(proc.stdout, a.tiles, native, cursor):
+                for packet, sync in video_frames(proc.stdout, a.tiles, native, cursor, a.spatial):
                     fan.recorder = proc
                     fan.publish(packet, sync)
             except Exception as e:
@@ -501,6 +557,7 @@ def main():
                 scale = (find(a.output) or {}).get("scale", a.scale)
                 process = subprocess.Popen(native_command(a, w, h, devices, flags), stdout=subprocess.PIPE,
                                            stdin=subprocess.PIPE, stderr=subprocess.PIPE,
+                                           pass_fds=(a.display.fileno(),) if a.aquamarine else (),
                                            env=dict(os.environ, SCREENFERRY_CURSOR_SCALE=str(scale)))
                 stats = threading.Thread(target=capture_stats, args=(process, fan, errors), daemon=True)
                 stats.start()
@@ -511,11 +568,22 @@ def main():
 
         proc = start_capture()
         clean.callback(finish)
+        if a.spatial:
+            from spatial import WorkspaceService
+            fan.workspace = WorkspaceService(a.output, w, h, fan.workspace_state)
+            clean.callback(fan.workspace.close)
         last_restart = -float("inf")
         while True:
+            if a.spatial and not fan.workspace.thread.is_alive():
+                raise RuntimeError("Spatial Workspace stopped")
+            if "mode" in errors:
+                errors.discard("mode")
+                restore_mode(a)
             if not failures.empty():
                 error = failures.get()
                 finish()
+                if a.aquamarine:
+                    raise RuntimeError("Aquamarine display stopped. Check the plugin and GPU or select screencopy.") from error
                 if time.monotonic() - last_restart >= 3 and restore_mode(a):
                     last_restart = time.monotonic()
                 elif native:

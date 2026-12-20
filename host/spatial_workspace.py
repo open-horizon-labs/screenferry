@@ -1,0 +1,525 @@
+"""Per-extension window ownership. Only the broker talks to Hyprland."""
+
+from collections.abc import Callable
+from dataclasses import dataclass, replace
+import json
+import math
+import os
+from pathlib import Path
+import re
+import secrets
+import socket
+import subprocess
+import sys
+import time
+
+
+_DEFAULT = (1440, 900)
+_MAX_APPS = 8
+_SYSTEM = re.compile(
+    r"polkit|policykit|pinentry|askpass|xdg-desktop-portal|hyprland-share-picker|"
+    r"(?:^|[.\-])(?:hyprlock|swaylock|quickshell|omarchy-shell|plasmashell|gnome-shell|"
+    r"waybar|walker|wofi|rofi|swaync|mako|xwaylandvideobridge|screenferry)(?:$|[.\-])", re.I)
+
+
+def _label(text):
+    return ' '.join(text.split())[:160]
+
+
+def _applications():
+    try:
+        from gi.repository import Gio, GioUnix
+    except ImportError:
+        # Picking running windows does not require the optional launcher.
+        return {}
+    result = {}
+    for app in Gio.AppInfo.get_all():
+        key = app.get_id()
+        if (key and len(key) <= 256 and key.endswith('.desktop') and '/' not in key
+                and key.isprintable() and not _SYSTEM.search(key) and app.should_show()
+                and isinstance(app, GioUnix.DesktopAppInfo)):
+            result[key] = app
+    return result
+
+
+def _launch_detached(key):
+    # The capture service's cgroup is torn down on disconnect. Start GIO in
+    # a separate user scope so its children survive, with this Wayland session.
+    result = subprocess.run(['systemd-run', '--user', '--scope', '--quiet', '--collect',
+                             sys.executable, str(Path(__file__).resolve()), key], timeout=5)
+    if result.returncode:
+        raise RuntimeError('Linux could not start that application.')
+
+
+def _launch(app):
+    from gi.repository import GLib
+    # Use the desktop's own action (including D-Bus activation), never Exec text
+    # or an argument supplied by the receiver. Chrome and Firefox share a PID
+    # across windows; activation success is not evidence a window was mapped.
+    try:
+        for action in app.list_actions():
+            if action.lower().replace('-', '').replace('_', '') in ('newwindow', 'newemptywindow'):
+                app.launch_action(action, None)
+                return
+        if not app.launch([], None):
+            raise RuntimeError('Linux could not start that application.')
+    except GLib.Error as e:
+        raise RuntimeError('Linux could not start that application.') from e
+
+
+@dataclass(frozen=True)
+class _Window:
+    key: str                       # Hyprland stableId, not address, PID or app class
+    address: str
+    output: str
+    workspace: str
+    name: str
+    title: str
+    main: bool
+    parent: str | None
+    modal: bool
+    rank: int
+    floating: bool
+    at: tuple[int, int] | None
+    size: tuple[int, int]
+    fullscreen: int
+    client: int
+
+
+@dataclass
+class _App:
+    output: str
+    home: _Window
+    title: str
+    size: tuple[int, int] = _DEFAULT
+
+
+def _quote(value):
+    # Monitor and workspace names are local but user-defined. Quote arbitrary
+    # UTF-8 bytes as Lua string data, including backslashes and control bytes.
+    return '"' + re.sub(rb'[^a-zA-Z0-9_.:-]', lambda m: b'\\%03d' % m[0][0], value.encode()).decode('ascii') + '"'
+
+
+class _Hyprland:
+    def __init__(self, primary):
+        self.primary = primary
+        self.path = str(Path(os.environ['XDG_RUNTIME_DIR']) / 'hypr' / os.environ['HYPRLAND_INSTANCE_SIGNATURE'] / '.socket.sock')
+
+    def _request(self, command):
+        try:
+            with socket.socket(socket.AF_UNIX) as sock:
+                sock.settimeout(1)
+                sock.connect(self.path)
+                sock.sendall(command.encode())
+                with sock.makefile('rb') as reply:
+                    return reply.read()
+        except OSError as e:
+            raise RuntimeError('Hyprland is unavailable.') from e
+
+    def _json(self, command):
+        try:
+            return json.loads(self._request(command))
+        except ValueError as e:
+            raise RuntimeError('Could not read the Hyprland workspace.') from e
+
+    def _eval(self, code):
+        if self._request('/eval ' + code).strip() != b'ok':
+            raise RuntimeError('Hyprland could not apply the workspace change.')
+
+    def windows(self):
+        monitors = {m['id']: m['name'] for m in self._json('j/monitors')}
+        clients = self._json('j/clients')
+        # Lua and `clients` omit xdg_toplevel.parent and WM_TRANSIENT_FOR.
+        # Missing entries can occur on close between the two requests. Never
+        # infer relations from a shared PID or treat a missing entry as a root.
+        relations = self._json('/screenferry:relations1 ' + self.primary)
+        keys = {c['address']: c['stableId'] for c in clients}
+        windows = {}
+        for c in clients:
+            address = c['address']
+            monitor = monitors.get(c['monitor'])
+            ws = c['workspace']['address']
+            if not (monitor and ws and c['mapped'] and address in relations):
+                continue
+            parent, modal, transient, override = relations[address]
+            name = c['class'] or c['initialClass']
+            if (override or c['hidden'] or not c['acceptsInput'] or c['pinned'] or c['grouped']
+                    or ws.startswith('special:') or _SYSTEM.search(name) or _SYSTEM.search(c['initialClass'])):
+                continue
+            title = _label(c['title']) or _label(name)
+            main = bool(name and not (parent or modal or transient))
+            rank = c['focusHistoryID']
+            windows[c['stableId']] = _Window(
+                c['stableId'], address, monitor, ws, _label(name), title, main, keys.get(parent), modal,
+                rank if rank >= 0 else len(clients), c['floating'], tuple(c['at']), tuple(c['size']),
+                c['fullscreen'], c['fullscreenClient'])
+        return windows
+
+    def mode(self, output, size):
+        # Measure logical edges, including transformed/scaled physical monitors.
+        # Keep the current position on resize unless growth would collide.
+        monitors = {m['name']: m for m in self._json('j/monitors')}
+        if output not in monitors or self.primary not in monitors:
+            raise RuntimeError('A spatial display is missing.')
+        m = monitors[output]
+        x, y = m['x'], m['y']
+        width, height = size
+        right = x
+        overlaps = False
+        for other in monitors.values():
+            if other is m:
+                continue
+            w, h = other['width'], other['height']
+            if other['transform'] % 2:
+                w, h = h, w
+            edge = other['x'] + math.ceil(w / other['scale'])
+            bottom = other['y'] + math.ceil(h / other['scale'])
+            right = max(right, edge)
+            if x < edge and x + width > other['x'] and y < bottom and y + height > other['y']:
+                overlaps = True
+        if overlaps:
+            x = right
+            y = monitors[self.primary]['y']
+        fps = round(monitors[self.primary]['refreshRate'])
+        self._eval(f'hl.monitor({{output="{output}",mode="{width}x{height}@{fps}",position="{x}x{y}",scale=1}})')
+        # The monitor rule takes effect on a subsequent event-loop iteration.
+        until = time.monotonic() + .25
+        while True:
+            actual = next((o for o in self._json('j/monitors') if o['name'] == output), None)
+            if actual and (actual['width'], actual['height']) == size and actual['scale'] == 1 and (actual['x'], actual['y']) == (x, y):
+                return
+            if not actual or time.monotonic() >= until:
+                raise RuntimeError('Hyprland rejected the requested window size.')
+            time.sleep(.01)
+
+    def _window(self, w, code):
+        # Check identity and scope in the same compositor invocation as the
+        # dispatch. Addresses are recyclable; a missing selector must never
+        # fall through to a dispatcher operating on the focused window.
+        self._eval(f'''
+local w=hl.get_window({_quote('address:' + w.address)})
+assert(w and w.mapped and w.stable_id=={_quote(w.key)} and w.monitor and w.monitor.name=={_quote(w.output)})
+local d=hl.dsp.window
+{code}''')
+
+    def focus(self, w=None):
+        if w is None:
+            self._eval(f'hl.dispatch(hl.dsp.focus({{monitor="{self.primary}"}}))')
+        else:
+            self._window(w, 'if not w.active then hl.dispatch(hl.dsp.focus({window=w})) end')
+
+    def host(self, w, output, child=False):
+        # The new monitor owns its own active workspace. Never calculate a
+        # workspace number or steal one assigned to an existing monitor.
+        after = ('if w.floating then hl.dispatch(d.center({window=w})) end' if child else
+                 'hl.dispatch(d.fullscreen_state({window=w,internal=2,client=w.fullscreen_client,layout_aware=false}))')
+        self._window(w, f'''
+local target=assert(hl.get_monitor("{output}"))
+assert(target.active_workspace)
+hl.dispatch(d.move({{window=w,monitor=target.name,follow=false}}))
+assert(w.monitor and w.monitor.name==target.name)
+{after}''')
+
+    def restore(self, w, home, child=False):
+        # An empty workspace may have vanished or been renumbered on hotplug.
+        # Recreate it on its home monitor, never move someone else's workspace.
+        location = f'''
+local target=hl.get_monitor({_quote(home.output)}) or assert(hl.get_monitor("{self.primary}"))
+local address={_quote(home.workspace)}
+local ws=address~="" and hl.get_workspace(address)
+if target.name~={_quote(home.output)} or address=="" or (ws and ws.monitor.name~=target.name) then
+    address=target.active_workspace.addressable_name
+elseif not ws then
+    hl.dispatch(hl.dsp.focus({{monitor=target.name}}))
+end
+hl.dispatch(d.move({{window=w,workspace=address,follow=false}}))
+assert(w.monitor and w.monitor.name==target.name)'''
+        if child:
+            self._window(w, location + '\nif w.floating then hl.dispatch(d.center({window=w})) end')
+            return
+        floating = 'on' if home.floating else 'off'
+        placement = ''
+        if home.floating and home.at is not None and not home.fullscreen:
+            placement = f'''
+if target.name=={_quote(home.output)} then
+    hl.dispatch(d.resize({{window=w,x={home.size[0]},y={home.size[1]}}}))
+    hl.dispatch(d.move({{window=w,x={home.at[0]},y={home.at[1]}}}))
+else hl.dispatch(d.center({{window=w}})) end'''
+        self._window(w, f'''
+hl.dispatch(d.fullscreen_state({{window=w,internal=0,client=0,layout_aware=false}}))
+{location}
+hl.dispatch(d.float({{window=w,action="{floating}"}}))
+{placement}
+hl.dispatch(d.fullscreen_state({{window=w,internal={home.fullscreen},client={home.client},layout_aware=false}}))
+hl.dispatch(d.set_prop({{window=w,prop="sync_fullscreen",value="unset"}}))''')
+
+
+class SpatialWorkspace:
+    def __init__(self, output: str, layout: Callable[[dict[int, tuple[int, int]]], int]):
+        if not re.fullmatch(r'SCREENFERRY-IPAD-[0-9a-f]{8}', output):
+            raise ValueError('Spatial Workspace needs a dedicated extension.')
+        self._primary = output
+        self._hypr = _Hyprland(output)
+        self._layout = layout
+        self._active = False
+        self._apps: dict[int, _App] = {}
+        self._next = 1
+        self._seen = set()
+        self._picker = {}
+        self._catalog = {}
+        self._choices = []
+        self._refresh = 0
+        self._polled = None
+        self._pending = []
+
+    def _sizes(self):
+        return {i: app.size for i, app in self._apps.items()}
+
+    def _app(self, i):
+        if type(i) is not int or i not in self._apps:
+            raise ValueError('That spatial window is no longer open.')
+        return self._apps[i]
+
+    def _local(self, w):
+        return w.output == self._primary or any(app.output == w.output for app in self._apps.values())
+
+    def _pickable(self, w):
+        return (w.main and (self._local(w) or not w.output.startswith(('SCREENFERRY-', 'DAYLIGHT-')))
+                and all(app.home.key != w.key for app in self._apps.values()))
+
+    def _children(self, root, windows):
+        family = {root.key}
+        while True:
+            found = [w for w in windows.values() if w.parent in family and w.key not in family
+                     and (w.output == root.output or self._local(w))]
+            if not found:
+                return
+            for child in found:
+                family.add(child.key)
+                yield child
+
+    def _place(self, app, root, windows):
+        self._hypr.host(root, app.output)
+        for child in self._children(root, windows):
+            if child.output != app.output:
+                self._hypr.host(child, app.output, child=True)
+
+    def _dialogs(self, root, windows):
+        for child in self._children(root, windows):
+            if child.output != root.output:
+                self._hypr.host(child, root.output, child=True)
+                child = replace(child, output=root.output)
+                windows[child.key] = child
+                if child.rank == 0:
+                    self._hypr.focus(child)
+            yield child
+
+    def _focus(self, app, windows):
+        root = windows.get(app.home.key)
+        if not root or root.output != app.output:
+            raise RuntimeError('That Linux window has moved or closed.')
+        dialogs = list(self._dialogs(root, windows))
+        dialogs.extend(w for w in windows.values() if w.output == app.output and w.modal and not w.parent)
+        self._hypr.focus(min(dialogs, key=lambda w: (not w.modal, w.rank), default=root))
+
+    def focus(self, id: int) -> None:
+        if type(id) is int and id == 0:
+            self._hypr.focus()
+        else:
+            self._focus(self._app(id), self._hypr.windows())
+
+    def _bring(self, w, windows, focus=False):
+        if len(self._apps) >= _MAX_APPS or self._next > 65535:
+            raise RuntimeError('No spatial window slots are available.')
+        i = self._next
+        self._next += 1
+        # A second top-level opened in a spatial app goes back to the desktop,
+        # not to its sibling's temporary (possibly already retired) output.
+        home = (replace(w, output=self._primary, workspace='', at=None)
+                if w.output != self._primary and self._local(w) else w)
+        app = _App(f'SCREENFERRY-APP-{self._primary[-8:]}-{i}', home, w.title)
+        self._layout({**self._sizes(), i: app.size})
+        self._apps[i] = app
+        try:
+            self._hypr.mode(app.output, app.size)
+            self._place(app, w, windows)
+            if focus or w.rank == 0 or any(c.rank == 0 for c in self._children(w, windows)):
+                self._focus(app, self._hypr.windows())
+        except RuntimeError:
+            self._release({i})
+            raise
+        self._picker.pop(w.key, None)
+
+    def _returns(self, app, windows):
+        root = windows.get(app.home.key)
+        if root and root.output == app.output:
+            yield root, app.home, False
+        elif root and root.output == self._primary and root.fullscreen != app.home.fullscreen:
+            # The user already moved it back. Undo our fullscreen state without
+            # moving it out of the user's chosen workspace.
+            yield root, replace(app.home, output=root.output, workspace=root.workspace, at=None), False
+        # A dialog or new top-level can map between ticks. Never let unplug
+        # scatter it onto an unrelated output.
+        for w in windows.values():
+            if w.output == app.output and w != root:
+                target = replace(w, output=self._primary, workspace='', at=None) if w.main else app.home
+                yield w, target, True
+
+    def _release(self, ids, windows=None, closing=False):
+        if not ids:
+            return
+        if windows is None:
+            windows = self._hypr.windows()
+        moved = []
+        failure = None
+        try:
+            for i in ids:
+                app = self._apps[i]
+                for w, target, child in self._returns(app, windows):
+                    moved.append((w, target, child))
+                    try:
+                        self._hypr.restore(w, target, child)
+                    except RuntimeError as e:
+                        if not closing:
+                            raise
+                        # Teardown is final. Try every remaining window before
+                        # the broker releases the extension.
+                        failure = e
+            self._layout({i: a.size for i, a in self._apps.items() if i not in ids})
+        except RuntimeError:
+            if moved and not closing:
+                current = self._hypr.windows()
+                for w, target, child in moved:
+                    now = current.get(w.key)
+                    if now and now.output in (target.output, w.output, self._primary) and w.output != self._primary:
+                        self._hypr.host(now, w.output, child)
+            raise
+        for i in ids:
+            del self._apps[i]
+        if failure:
+            raise failure
+
+    def _resize(self, app, i, width, height):
+        if (type(width) is not int or type(height) is not int or not 640 <= width <= 4096
+                or not 360 <= height <= 2304 or width % 2 or height % 2):
+            raise ValueError('Choose an even size between 640×360 and 4096×2304.')
+        size = width, height
+        if size == app.size:
+            return
+        self._layout({**self._sizes(), i: size})
+        try:
+            self._hypr.mode(app.output, size)
+        except RuntimeError:
+            self._layout(self._sizes())
+            self._hypr.mode(app.output, app.size)
+            raise
+        app.size = size
+
+    def command(self, request: dict) -> None:
+        if not isinstance(request, dict):
+            raise ValueError('Invalid workspace command.')
+        op = request.get('op')
+        fields = {'enter': (), 'desktop': (), 'focus': ('id',), 'put': ('id',),
+                  'bring': ('window',), 'launch': ('app',), 'resize': ('id', 'width', 'height')}
+        if not isinstance(op, str) or op not in fields or request.keys() != {'op', *fields[op]}:
+            raise ValueError('Invalid workspace command.')
+        self._polled = None
+        if op == 'desktop':
+            self._release(set(self._apps))
+            self._active = False
+            self._pending.clear()
+        elif op == 'focus':
+            self.focus(request['id'])
+        elif op == 'put':
+            self._app(request['id'])
+            self._release({request['id']})
+        elif op == 'resize':
+            self._resize(self._app(request['id']), request['id'], request['width'], request['height'])
+        else:
+            windows = self._hypr.windows()
+            if op == 'launch':
+                key = request['app']
+                if not isinstance(key, str) or key not in self._catalog:
+                    raise ValueError('Choose an installed application from Apps.')
+                now = time.monotonic()
+                self._pending = [expiry for expiry in self._pending if expiry > now]
+                if len(self._apps) + len(self._pending) >= _MAX_APPS or self._next + len(self._pending) > 65535:
+                    raise RuntimeError('No spatial window slots are available.')
+                self.focus(0)
+                _launch_detached(key)
+                self._pending.append(now + 10)
+            elif op == 'bring':
+                token = request['window']
+                w = next((w for w in windows.values() if self._picker.get(w.key) == (token, w.output)), None)
+                if not w or not self._pickable(w):
+                    raise ValueError('Choose an open Linux window from Apps.')
+                self._bring(w, windows, focus=True)
+            if not self._active:
+                self._seen = set(windows)
+                self._active = True
+
+    def tick(self) -> None:
+        if not self._active:
+            return
+        windows = self._hypr.windows()
+        gone = {i for i, a in self._apps.items()
+                if a.home.key not in windows or windows[a.home.key].output != a.output}
+        if gone:
+            self._release(gone, windows)
+            windows = self._hypr.windows()
+        for app in self._apps.values():
+            root = windows.get(app.home.key)
+            if root and root.output == app.output:
+                app.title = root.title
+                for child in self._dialogs(root, windows):
+                    if child.rank == 0:
+                        app.title = child.title or root.title
+        previous = self._seen
+        self._seen = {w.key for w in windows.values() if w.name or w.parent or w.modal}
+        self._polled = windows
+        for w in windows.values():
+            if w.key not in previous and self._local(w) and self._pickable(w):
+                if self._pending:
+                    self._pending.pop(0)
+                if len(self._apps) < _MAX_APPS:
+                    self._bring(w, windows)
+                elif w.output != self._primary:
+                    self._hypr.restore(w, replace(w, output=self._primary, workspace='', at=None), child=True)
+                    self._polled = None
+
+    def snapshot(self, catalog: bool) -> dict:
+        state = dict(active=self._active, apps=[dict(id=i, title=a.title, width=a.size[0], height=a.size[1])
+                                                for i, a in self._apps.items()])
+        polled, self._polled = self._polled, None
+        if catalog:
+            if polled is None:
+                polled = self._hypr.windows()
+            windows = sorted((w for w in polled.values() if self._pickable(w)), key=lambda w: w.rank)
+            picker = {}
+            for w in windows:
+                old = self._picker.get(w.key)
+                picker[w.key] = old if old and old[1] == w.output else (secrets.token_urlsafe(18), w.output)
+            self._picker = picker
+            state['windows'] = [dict(id=picker[w.key][0], title=w.title, name=w.name) for w in windows]
+            now = time.monotonic()
+            if now >= self._refresh:
+                self._catalog = _applications()
+                self._choices = sorted((dict(id=key, name=_label(app.get_display_name()))
+                                        for key, app in self._catalog.items()), key=lambda a: a['name'].casefold())
+                self._refresh = now + 15
+            state['catalog'] = self._choices
+        return state
+
+    def close(self) -> None:
+        self._release(set(self._apps), closing=True)
+        self._active = False
+        self._pending.clear()
+        self._picker.clear()
+        self._catalog.clear()
+        self._choices = []
+        self._refresh = 0
+        self._polled = None
+
+
+if __name__ == '__main__':
+    _launch(_applications()[sys.argv[1]])

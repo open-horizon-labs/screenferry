@@ -28,7 +28,8 @@ class Request:
 
 
 class Tray:
-    def __init__(self, change_session, set_resolution, read_status, read_only, set_only):
+    def __init__(self, change_session, set_resolution, read_status, read_only, set_only, trusted_display):
+        self.trusted_display = trusted_display
         self.change_session = change_session
         self.set_resolution = set_resolution
         self.read_status = read_status
@@ -237,6 +238,12 @@ class Tray:
             only.set_active(self.read_only(key))
             only.connect("toggled", lambda item, k=key: self.set_only(k, item.get_active()))
             sub.append(only)
+            if any(s.startswith("ipad:") for s in routes):
+                private = Gtk.CheckMenuItem(label="Aquamarine extension · show private windows")
+                private.set_active(self.trusted_display(key))
+                private.set_sensitive(not active and phase != "connecting")
+                private.connect("toggled", lambda item, k=key: self.trusted_display(k, item.get_active()))
+                sub.append(private)
             sizes = Gtk.Menu()
             entry(sub, "Resolution", submenu=sizes).set_sensitive(key not in self.resizing and phase != "connecting")
             group = None

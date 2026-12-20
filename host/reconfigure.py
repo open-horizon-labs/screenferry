@@ -66,7 +66,7 @@ def switch(key, original, source, fps, percent=None, reshape=False):
             return
 
         def wait_idle(output):
-            path = path_for(output)
+            path = path_for(output, aquamarine=original.get("backend") == "aquamarine" and output == original["output"])
             end = time.monotonic() + 9
             while (
                 path.exists()
@@ -76,7 +76,9 @@ def switch(key, original, source, fps, percent=None, reshape=False):
                 time.sleep(0.15)
 
         def start(mirror, rate):
-            sp.run(start_command(unit, serial, encoder, mirror, rate), check=True)
+            # Keep a CLI-only opt-in (or opt-out) across resolution and shape changes.
+            backend = original.get("backend") if not old_source else None
+            sp.run(start_command(unit, serial, encoder, mirror, rate, backend=backend), check=True)
             end = time.monotonic() + 30
             while time.monotonic() < end:
                 state = display_status(key)
