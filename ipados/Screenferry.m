@@ -210,6 +210,8 @@ static CIImage *decodePair(NSData *packet, uint64_t pts, H264Decoder *left, H264
 @interface InputSurface : UIView <UIGestureRecognizerDelegate>
 #if TARGET_OS_VISION
 @property(nonatomic) NSInteger strip, count, appID;
+@property(nonatomic,weak) id<CurvedTarget> curve;
+- (CGPoint)contentPoint:(CGPoint)p;
 @property(nonatomic,strong) UIImageView *cursor;
 - (void)setupPointer:(void (^)(uint8_t,CGPoint,int))input;
 - (void)setSharing:(BOOL)enabled;
@@ -263,9 +265,22 @@ static CIImage *decodePair(NSData *packet, uint64_t pts, H264Decoder *left, H264
     _input(7,_point,enabled ? 4 : 5);
     _hover.enabled=_wheel.enabled=enabled;
 }
+- (CGPoint)contentPoint:(CGPoint)p {
+    if (!self.count || !self.curve) return p;
+    CGSize size=self.bounds.size;
+    CGFloat u=(self.strip+p.x/MAX(1,size.width))/self.count;
+    CGPoint uv=[self.curve videoPoint:CGPointMake(u,p.y/MAX(1,size.height))];
+    return CGPointMake((uv.x*self.count-self.strip)*size.width,uv.y*size.height);
+}
+- (BOOL)pointInside:(CGPoint)p withEvent:(UIEvent *)event {
+    if (![super pointInside:p withEvent:event]) return NO;
+    if (!self.count) return YES;
+    CGFloat y=[self contentPoint:p].y;
+    return y>=0 && y<self.bounds.size.height;
+}
 - (BOOL)track:(CGPoint)p {
     // A button drag stays with its original strip across adjacent strips.
-    if (!(_button && self.count) && !CGRectContainsPoint(self.bounds,p)) { [self exitPointer]; return NO; }
+    if (!(_button && self.count) && ![self pointInside:p withEvent:nil]) { [self exitPointer]; return NO; }
     _point=p;
     if (!_inside) { _inside=YES; _input(7,p,1); }
     return YES;
@@ -372,19 +387,18 @@ static CIImage *decodePair(NSData *packet, uint64_t pts, H264Decoder *left, H264
 #include "WiFi.inc"
 
 #if TARGET_OS_VISION
-// Use the same centered viewport for the flat layer, curved mesh and reflow.
+// Ornaments live outside the video viewport.
 #define kCorner SFDesktopInset()
-#define kRow SFWindowToolsHeight()
 static const struct { const char *name; int width, height; } kShapes[]={
     {"Standard",2240,1260},{"Wide",2944,1260},{"Ultrawide",4096,1152},{"5K Ultrawide",2*kTileWidth,kTileHeight}
 };
 enum { kShapeCount=sizeof kShapes / sizeof kShapes[0] };
 
 static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOOL flexible) {
-    CGFloat minimum=2*kRow+240;
+    CGFloat minimum=2*kCorner+240;
     CGFloat height=MAX(minimum,current.height);
     CGFloat margins=2*kCorner;
-    CGSize size=flexible ? current : CGSizeMake(margins+(height-2*kRow)*aspect,height);
+    CGSize size=flexible ? current : CGSizeMake(margins+(height-2*kCorner)*aspect,height);
     UIWindowSceneGeometryPreferencesVision *geometry=[[UIWindowSceneGeometryPreferencesVision alloc] initWithSize:size];
     geometry.minimumSize=CGSizeMake(margins+(flexible ? 428 : 240*aspect),minimum);
     geometry.resizingRestrictions=flexible ? UIWindowSceneResizingRestrictionsFreeform : UIWindowSceneResizingRestrictionsUniform;
@@ -399,8 +413,8 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
 @class ClipboardControls;
 @interface Viewer (Clipboard)
 - (void)setupClipboard;
-- (void)layoutClipboard;
-- (void)moveClipboardTo:(UIView *)parent;
+- (void)updateClipboardVisibility;
+- (void)moveClipboardTo:(UIStackView *)bar;
 - (UIAction *)clipboardOption;
 - (void)startClipboard;
 - (void)stopClipboard;
@@ -491,13 +505,15 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
     _stats.font=[UIFont monospacedDigitSystemFontOfSize:11 weight:UIFontWeightMedium];
 #if TARGET_OS_VISION
     _stats.textColor=UIColor.secondaryLabelColor;
-    [NSUserDefaults.standardUserDefaults registerDefaults:@{@"showStats":@YES}]; // The strip has room for it.
+    [NSUserDefaults.standardUserDefaults registerDefaults:@{@"showStats":@YES}];
 #else
     _stats.textColor=UIColor.whiteColor; _stats.backgroundColor=[UIColor colorWithWhite:0 alpha:0.55];
     _stats.layer.cornerRadius=6; _stats.clipsToBounds=YES;
 #endif
     _showStats=[NSUserDefaults.standardUserDefaults boolForKey:@"showStats"];
+#if !TARGET_OS_VISION
     [self.view addSubview:_stats];
+#endif
     _canvas.multipleTouchEnabled=YES;
     UITapGestureRecognizer *tap=[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(tap:)];
     [_canvas addGestureRecognizer:tap];
@@ -542,7 +558,7 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
 }
 - (CGSize)desktopViewport {
     CGSize size=self.view.bounds.size;
-    return CGSizeMake(MAX(0,size.width-2*kCorner),MAX(0,size.height-2*kRow));
+    return CGSizeMake(MAX(0,size.width-2*kCorner),MAX(0,size.height-2*kCorner));
 }
 - (UIButton *)settingsMenu {
     UIButtonConfiguration *config=UIButtonConfiguration.filledButtonConfiguration;
@@ -562,23 +578,16 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
     _sessionBar=bar;
     _resolution.accessibilityLabel=@"Stream settings";
     _stats.font=[UIFont monospacedDigitSystemFontOfSize:12 weight:UIFontWeightMedium];
-    [bar addArrangedSubview:_resolution];
+    if (bar.axis==UILayoutConstraintAxisHorizontal) [bar addArrangedSubview:_resolution];
+    else [_resolution removeFromSuperview];
     [self moveClipboardTo:bar];
     [bar addArrangedSubview:_stats];
-    [self layoutControls];
+    [self updateClipboardVisibility];
 }
 - (void)unmountSessionControls:(UIStackView *)bar {
     if (bar!=_sessionBar) return;
     _sessionBar=nil;
-    for (UIView *control in bar.arrangedSubviews) {
-        [bar removeArrangedSubview:control];
-        control.translatesAutoresizingMaskIntoConstraints=YES;
-    }
-    [_resolution removeFromSuperview];
-    _stats.font=[UIFont monospacedDigitSystemFontOfSize:11 weight:UIFontWeightMedium];
-    [self.view addSubview:_stats];
-    [self moveClipboardTo:self.view];
-    [self updateOverlays];
+    for (UIView *control in bar.arrangedSubviews) [control removeFromSuperview];
 }
 - (BOOL)beginCurve {
     if (!_stream || !_presented || _pendingPercent) return NO;
@@ -604,12 +613,14 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
 }
 - (CGPoint)desktopPoint:(CGPoint)p inSurface:(InputSurface *)surface {
     if (!surface.count || surface.appID) return p;
+    p=[surface contentPoint:p];
     CGSize size=surface.bounds.size, canvas=_canvas.bounds.size;
     return CGPointMake((surface.strip+p.x/MAX(1,size.width))*canvas.width/surface.count,
                        p.y*canvas.height/MAX(1,size.height));
 }
-- (UIView *)inputStrip:(NSInteger)index count:(NSInteger)count app:(NSInteger)identifier {
+- (UIView *)inputStrip:(NSInteger)index count:(NSInteger)count app:(NSInteger)identifier curve:(id<CurvedTarget>)curve {
     InputSurface *strip=[InputSurface new];
+    strip.curve=curve;
     strip.strip=index; strip.count=count; strip.appID=identifier;
     strip.clipsToBounds=YES;
     if (!identifier) {
@@ -642,14 +653,14 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
 - (void)updateStripCursors {
     CGSize bounds=_canvas.bounds.size;
     if (!bounds.width || !bounds.height) return;
+    CGSize panel=SFStripSize();
+    CGRect cursor=_cursorView.frame;
+    CGPoint a=[self.spatial stripPoint:CGPointMake(CGRectGetMinX(cursor)/bounds.width,CGRectGetMinY(cursor)/bounds.height)];
+    CGPoint b=[self.spatial stripPoint:CGPointMake(CGRectGetMaxX(cursor)/bounds.width,CGRectGetMaxY(cursor)/bounds.height)];
     for (InputSurface *strip in _strips) {
         if (strip.appID) continue;
-        // Match the fixed point dimensions of the attachment, including when
-        // it is first created, before UIKit gives it its final bounds.
-        CGSize panel=SFStripSize();
-        CGRect r=CGRectApplyAffineTransform(_cursorView.frame,
-            CGAffineTransformMakeScale(panel.width*strip.count/bounds.width,panel.height/bounds.height));
-        r.origin.x-=panel.width*strip.strip;
+        CGRect r=CGRectMake((a.x*strip.count-strip.strip)*panel.width,a.y*panel.height,
+                            (b.x-a.x)*strip.count*panel.width,(b.y-a.y)*panel.height);
         UIImage *image=CGRectIntersectsRect(r,(CGRect){CGPointZero,panel}) ? _cursorView.image : nil;
         if (strip.cursor.image!=image) strip.cursor.image=image;
         if (image) strip.cursor.frame=r;
@@ -661,7 +672,7 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
 - (void)updateOverlays {
     _resolution.hidden=!_presented || _overlaysHidden || _pendingPercent;
 #if TARGET_OS_VISION
-    [self layoutClipboard];
+    [self updateClipboardVisibility];
     [_canvas setSharing:_sharePointer && !_resolution.hidden];
     for (AppPanel *panel in _appSurfaces) [panel.canvas setSharing:_sharePointer && !_resolution.hidden];
     for (InputSurface *strip in _strips) [strip setSharing:(strip.appID || _curved) && _sharePointer && !_resolution.hidden];
@@ -760,17 +771,11 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
 #endif
     [self listen];
 }
-#if TARGET_OS_VISION
-- (void)layoutControls {
-    [self layoutClipboard];
-}
-#endif
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
     CGRect bounds=self.view.bounds;
 #if TARGET_OS_VISION
-    [self layoutControls];
-    bounds=CGRectInset(bounds,kCorner,kRow);
+    bounds=CGRectInset(bounds,kCorner,kCorner);
 #else
     _resolution.frame=CGRectMake(bounds.size.width-self.view.safeAreaInsets.right-165,self.view.safeAreaInsets.top+6,155,44);
     _stats.frame=CGRectMake(CGRectGetMaxX(_resolution.frame)-250,CGRectGetMaxY(_resolution.frame)+6,250,20);

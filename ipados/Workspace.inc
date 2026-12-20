@@ -77,6 +77,7 @@ invalid:
     }
     CGSize size=surface.bounds.size;
     if (!size.width || !size.height) return;
+    p=[surface contentPoint:p];
     CGFloat u=p.x/size.width;
     if (surface.count) u=(surface.strip+u)/surface.count;
     uint16_t x=lround(MAX(0,MIN(1,u))*65535), y=lround(MAX(0,MIN(1,p.y/size.height))*65535);

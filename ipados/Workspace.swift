@@ -257,8 +257,7 @@ private struct AppWindow: View {
                 workspace.perform(request, from: key, owner: owner)
             }
         }
-        .padding(.vertical, SFWindowToolsHeight())
-        .overlay(alignment: .top) {
+        .ornament(attachmentAnchor: .scene(.top), contentAlignment: .bottom) {
             WindowTools(bend: $bend, apps: workspace.openPalette)
         }
         .overlay {
@@ -270,11 +269,13 @@ private struct AppWindow: View {
     }
 }
 
-private struct SessionControls: UIViewRepresentable {
+struct SessionControls: UIViewRepresentable {
     let viewer: Viewer
+    var vertical = false
     func makeCoordinator() -> Viewer { viewer }
     func makeUIView(context: Context) -> UIStackView {
         let bar = UIStackView()
+        bar.axis = vertical ? .vertical : .horizontal
         bar.distribution = .fillEqually
         bar.spacing = 8
         viewer.mountSessionControls(bar)

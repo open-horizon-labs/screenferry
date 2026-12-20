@@ -29,8 +29,16 @@ import Foundation
                             let x = s.width * (t - 0.5)
                             let p = s.center + SIMD3<Float>(x*cos(s.yaw), 0, -x*sin(s.yaw))
                             let u = (Float(i)+t)/Float(CurveGeometry.strips)
-                            let angle = atan2(p.x, arc.radius * cos(arc.angle / 2) + (arc.front - p.z) / arc.depthScale)
-                            precondition(abs(angle / arc.angle + 0.5 - u) * width < 0.1, "pointer drift")
+                            let hit = CGPoint(x: CGFloat(u), y: 0.25)
+                            let video = arc.videoPoint(hit)
+                            let target = arc.point(Float(video.x), Float(video.y))
+                            let z = arc.radius + arc.front
+                            let projection = (z-p.z)/(z-target.z)
+                            precondition(abs(target.x*projection-p.x)*width/arc.width < 0.1, "pointer drift")
+                            precondition(abs(target.y*projection/arc.height+0.25)*height < 0.1)
+                            let cursor = arc.stripPoint(video)
+                            precondition(abs(cursor.x-hit.x)*CGFloat(width) < 0.1)
+                            precondition(abs(cursor.y-hit.y)*CGFloat(height) < 0.1)
                             if step == 0 || step == 16 {
                                 let diff = p - arc.point(u,0.5)
                                 precondition(abs(diff.x) + abs(diff.z) < 0.00001, "input seam")
@@ -79,6 +87,39 @@ import Foundation
                 }
             }
         }
-        print("PASS: resize and changing depth grants at 60/90/120°, ultrawide edges and input seams")
+        // The 3006×714 app at 120° looked flat even though the mesh fit.
+        // Compare its actual silhouette to a free cylinder from a fixed
+        // eye point; synthetic perspective must disappear at full depth.
+        for (w,h): (Float,Float) in [(3006,714),(1386,840),(4096,1152),(960,600)] {
+            for back: Float in [0, 66, 128, 2000] {
+                var previous: Float = 1
+                for bend in CurveGeometry.bends {
+                    let arc = CurveGeometry(window: [w*metre,h*metre,0], metresPerPoint: metre,
+                                            backPoints: back, aspect: w/h, degrees: bend)!
+                    let mesh = arc.vertices()
+                    let top = mesh.positions[CurveGeometry.segments+1]
+                    let rim = mesh.positions[1]
+                    let center = top.y / rim.y / (1 + (rim.z - top.z) / arc.radius)
+                    precondition(previous - center > 0.08, "angle change looks flat")
+                    previous = center
+                    if back == 0 { precondition(top.y < 0.92 * rim.y, "flat under depth clamp") }
+                    if back == 2000 { precondition(top.y == rim.y, "double curvature") }
+                    for (p,uv) in zip(mesh.positions,mesh.uv) {
+                        let a = (uv.x - 0.5) * arc.angle
+                        let d = 1 + cos(a) - cos(arc.angle/2)
+                        let z = 1 + (rim.z - p.z) / arc.radius
+                        precondition(abs(p.x/z - arc.radius*sin(a)/d) < 0.00001)
+                        precondition(abs(p.y/z - (uv.y-0.5)*arc.height/d) < 0.00001)
+                        let source = CGPoint(x: CGFloat(uv.x), y: CGFloat(uv.y))
+                        let hit = arc.stripPoint(source)
+                        precondition((-0.001...1.001).contains(hit.y), "unreachable edge")
+                        let video = arc.videoPoint(hit)
+                        precondition(abs(video.x-source.x) * CGFloat(w) < 0.01, "horizontal input drift")
+                        precondition(abs(video.y-source.y) * CGFloat(h) < 0.01, "vertical input drift")
+                    }
+                }
+            }
+        }
+        print("PASS: projected bends, resize, clipping, input seams and vertical mapping at 60/90/120°")
     }
 }

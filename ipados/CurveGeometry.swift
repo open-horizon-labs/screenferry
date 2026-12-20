@@ -17,8 +17,7 @@ struct CurveGeometry: Equatable {
         guard window.x > 0, window.y > 0, metresPerPoint > 0, aspect > 0, (30...120).contains(degrees) else { return nil }
         let arc = Float(degrees) * .pi / 180
         let half = arc / 2
-        // Plain windows have zero proposed depth. Fit the actual chord and
-        // height; no separate volume or attachment space to reserve.
+        // Fit the full chord, including the slight forward projection.
         let r = min(window.x * 0.96 / (2 * sin(half)), window.y * 0.96 * aspect / arc)
         radius = r
         angle = arc
@@ -32,9 +31,52 @@ struct CurveGeometry: Equatable {
         depthScale = min(1, (front + back) / depth)
     }
 
+    // When the system clips Z, preserve the missing perspective in the
+    // mesh. From one radius in front of the rim, both axes project as
+    // on the unrestricted cylinder. Full physical depth needs no scaling.
+    private func columnScale(_ recession: Float) -> Float {
+        (1 + depthScale * recession) / (1 + recession)
+    }
+
+    // A UIKit hit interpolates linearly along a chord, not along the
+    // cylinder. Intersect its viewing ray with the projected video instead.
+    private func chord(_ u: Float) -> (index: Float, start: SIMD3<Float>, delta: SIMD3<Float>) {
+        let n = Float(Self.strips)
+        let i = max(0, min(n - 1, floor(u * n)))
+        let start = point(i/n, 0.5)
+        return (i, start, point((i+1)/n, 0.5) - start)
+    }
+
+    func videoPoint(_ hit: CGPoint) -> CGPoint {
+        let u = Float(hit.x), n = Float(Self.strips)
+        let (i, start, delta) = chord(u)
+        let p = start + delta * (u*n - i)
+        let depth = radius + front - p.z
+        let ray = atan2(p.x, depth)
+        let a = ray + asin((1 - cos(angle/2)) * sin(ray))
+        let scale = (1 + cos(a) - cos(angle/2)) * radius / depth
+        return CGPoint(x: CGFloat(0.5 + a/angle), y: 0.5 + (hit.y - 0.5) * CGFloat(scale))
+    }
+
+    // Inverse for the desktop cursor, including a cursor spanning two strips.
+    func stripPoint(_ video: CGPoint) -> CGPoint {
+        let u = Float(video.x)
+        let (i, start, delta) = chord(u)
+        let a = (u - 0.5) * angle
+        let distance = 1 + cos(a) - cos(angle/2)
+        let slope = sin(a) / distance
+        let depth = radius + front - start.z
+        let t = (slope * depth - start.x) / (delta.x + slope * delta.z)
+        let scale = (depth - t * delta.z) / (radius * distance)
+        return CGPoint(x: CGFloat((i+t)/Float(Self.strips)), y: 0.5 + (video.y - 0.5) * CGFloat(scale))
+    }
+
     func point(_ u: Float, _ v: Float) -> SIMD3<Float> {
         let a = (u - 0.5) * angle
-        return [radius * sin(a), (v - 0.5) * height, front + depthScale * radius * (cos(angle / 2) - cos(a))]
+        let recession = cos(a) - cos(angle / 2)
+        let scale = columnScale(recession)
+        return [radius * sin(a) * scale, (v - 0.5) * height * scale,
+                front - depthScale * radius * recession]
     }
 
     // The transparent UIKit surfaces are chords, not tangent planes. Their

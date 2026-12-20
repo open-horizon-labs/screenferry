@@ -37,12 +37,11 @@ enum { ClipReceived=1, ClipUpdate, ClipSent, ClipError, ClipWatchFailed };
             if (send) [v sendClipboard:YES];
             else v.clips.requested=[v clipboardCommand:ClipRequest text:nil];
         }] forControlEvents:UIControlEventTouchUpInside];
-        [self.view addSubview:button];
         if (send) c.send=button; else c.receive=button;
     }
 }
-- (void)moveClipboardTo:(UIView *)parent {
-    BOOL inApps=[parent isKindOfClass:UIStackView.class];
+- (void)moveClipboardTo:(UIStackView *)bar {
+    BOOL inApps=bar.axis==UILayoutConstraintAxisHorizontal;
     for (UIButton *button in @[self.clips.send,self.clips.receive]) {
         UIButtonConfiguration *config=button.configuration;
         config.imagePlacement=inApps ? NSDirectionalRectEdgeLeading : NSDirectionalRectEdgeTop;
@@ -51,23 +50,12 @@ enum { ClipReceived=1, ClipUpdate, ClipSent, ClipError, ClipWatchFailed };
         config.attributedTitle=[[NSAttributedString alloc] initWithString:title attributes:@{
             NSFontAttributeName:[UIFont systemFontOfSize:inApps ? 16 : 11 weight:UIFontWeightMedium]}];
         button.configuration=config;
-        if (inApps) [(UIStackView *)parent addArrangedSubview:button];
-        else [parent addSubview:button];
+        [bar addArrangedSubview:button];
     }
 }
-- (void)layoutClipboard {
+- (void)updateClipboardVisibility {
     ClipboardControls *c=self.clips;
     c.send.hidden=c.receive.hidden=_resolution.hidden;
-    if (_sessionBar) {
-        _stats.hidden=_resolution.hidden || !_showStats;
-        return;
-    }
-    CGRect bounds=self.view.bounds;
-    CGFloat y=CGRectGetMaxY(bounds)-kRow/2;
-    CGFloat x=CGRectGetMidX(bounds)-(_showStats ? 120 : 72);
-    c.send.frame=CGRectMake(x,y-24,68,48);
-    c.receive.frame=CGRectMake(x+76,y-24,68,48);
-    _stats.frame=CGRectMake(x+152,y-32,88,64);
     _stats.hidden=_resolution.hidden || !_showStats;
 }
 - (BOOL)clipboardCommand:(uint8_t)op text:(NSData *)text {

@@ -4,12 +4,12 @@
 NS_ASSUME_NONNULL_BEGIN
 static inline CGSize SFStripSize(void) { return CGSizeMake(128, 720); }
 static inline CGFloat SFDesktopInset(void) { return 14; }
-static inline CGFloat SFWindowToolsHeight(void) { return 76; }
 
 // UIKit owns the session, input and display link. SwiftUI owns only the scenes
 // and the destination texture, never another decoder or network connection.
 NS_SWIFT_UI_ACTOR
 @protocol CurvedTarget <NSObject>
+- (CGPoint)videoPoint:(CGPoint)hit;
 - (nullable id<MTLTexture>)target:(CGSize)size using:(id<MTLCommandBuffer>)command;
 - (void)invalidatePicture;
 - (void)curveRenderFailed;
@@ -17,6 +17,7 @@ NS_SWIFT_UI_ACTOR
 
 NS_SWIFT_UI_ACTOR
 @protocol SpatialDisplay <NSObject>
+- (CGPoint)stripPoint:(CGPoint)video;
 - (void)workspaceState:(NSData *)json NS_SWIFT_NAME(workspaceState(_:));
 - (void)closeWorkspace;
 @property(nonatomic,readonly) BOOL desktopRequested;
@@ -36,7 +37,7 @@ NS_SWIFT_UI_ACTOR
 - (UIButton *)settingsMenu;
 - (void)mountSessionControls:(UIStackView *)bar;
 - (void)unmountSessionControls:(UIStackView *)bar;
-- (UIView *)inputStrip:(NSInteger)index count:(NSInteger)count app:(NSInteger)identifier;
+- (UIView *)inputStrip:(NSInteger)index count:(NSInteger)count app:(NSInteger)identifier curve:(id<CurvedTarget>)curve;
 - (void)returnToFlat:(nullable NSString *)message NS_SWIFT_NAME(returnToFlat(_:));
 @end
 @interface Viewer (AppWindows)

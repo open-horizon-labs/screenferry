@@ -54,7 +54,7 @@ private struct MainWindow: SwiftUI.Scene {
                 .onDisappear { desktop.workspace.desktopDisappeared() }
         } defaultValue: { .main }
         .windowStyle(.plain)
-        .defaultSize(width: 1280 + 2 * SFDesktopInset(), height: 720 + 2 * SFWindowToolsHeight())
+        .defaultSize(width: 1280 + 2 * SFDesktopInset(), height: 720 + 2 * SFDesktopInset())
     }
 }
 
@@ -77,12 +77,10 @@ private struct SecondaryWindows: SwiftUI.Scene {
 
         WindowGroup("Linux Window", id: "app", for: WorkspaceScene.self) { key in
             WorkspaceWindow(workspace: desktop.workspace, key: key.wrappedValue)
-                .frame(minWidth: 428, maxWidth: 2730,
-                       minHeight: 240 + 2 * SFWindowToolsHeight(), maxHeight: 1536 + 2 * SFWindowToolsHeight())
-                .padding(.horizontal, SFDesktopInset())
+                .frame(minWidth: 428, maxWidth: 2730, minHeight: 240, maxHeight: 1536)
         }
         .windowStyle(.plain)
-        .defaultSize(width: 960 + 2 * SFDesktopInset(), height: 600 + 2 * SFWindowToolsHeight())
+        .defaultSize(width: 960, height: 600)
         .windowResizability(.contentSize)
         .defaultWindowPlacement { _, context in
             if !context.windows.contains(where: { $0.id == "app" && $0.phase != .background }),
@@ -107,13 +105,19 @@ private struct DesktopWindow: View {
                 if workspace.curved {
                     let mode = workspace.model.desktopSize.map { CGSize(width: $0[0], height: $0[1]) }
                     CurvedSurface(renderer: desktop, viewer: desktop.viewer, app: 0, bend: bend, mode: mode)
-                        .padding(.horizontal, SFDesktopInset())
-                        .padding(.vertical, SFWindowToolsHeight())
+                        .padding(SFDesktopInset())
                 }
             }
-            .overlay(alignment: .top) {
+            .ornament(attachmentAnchor: .scene(.top), contentAlignment: .bottom) {
                 if desktop.toolsVisible {
                     DesktopTools(desktop: desktop, curved: workspace.curved)
+                }
+            }
+            .ornament(attachmentAnchor: .scene(.trailing), contentAlignment: .leading) {
+                if desktop.toolsVisible && !workspace.model.paletteMounted {
+                    SessionControls(viewer: desktop.viewer, vertical: true)
+                        .frame(width: 88, height: 196).padding(8)
+                        .glassBackgroundEffect(in: RoundedRectangle(cornerRadius: 32))
                 }
             }
             .onDisappear { desktop.closeCurve() }
@@ -181,6 +185,9 @@ class CurveRenderer: NSObject, ObservableObject, CurvedTarget {
         super.init()
         root.addChild(screen)
     }
+
+    func videoPoint(_ hit: CGPoint) -> CGPoint { geometry?.videoPoint(hit) ?? hit }
+    func stripPoint(_ video: CGPoint) -> CGPoint { geometry?.stripPoint(video) ?? video }
 
     func invalidatePicture() { screen.isEnabled = false }
     func curveRenderFailed() { fail("Couldn’t render the curved display. Back to Flat.") }
@@ -269,7 +276,10 @@ private struct Surface: UIViewRepresentable {
     let viewer: Viewer
     let index: Int
     let app: Int
-    func makeUIView(context: Context) -> UIView { viewer.inputStrip(index, count: CurveGeometry.strips, app: app) }
+    let renderer: CurveRenderer
+    func makeUIView(context: Context) -> UIView {
+        viewer.inputStrip(index, count: CurveGeometry.strips, app: app, curve: renderer)
+    }
     func updateUIView(_ view: UIView, context: Context) {}
 }
 
@@ -315,7 +325,7 @@ struct CurvedSurface: View {
         } attachments: {
             ForEach(0..<CurveGeometry.strips, id: \.self) { i in
                 Attachment(id: i) {
-                    Surface(viewer: viewer, index: i, app: app)
+                    Surface(viewer: viewer, index: i, app: app, renderer: renderer)
                         .frame(width: SFStripSize().width, height: SFStripSize().height)
                         .contentShape(Rectangle())
                 }
@@ -336,8 +346,7 @@ struct WindowTools: View {
     var body: some View {
         HStack(spacing: 6) {
             if choosing {
-                // Keep the choices in the reserved row. A floating Menu
-                // can open behind the curve and keep taking input there.
+                // Swap in place so a menu can't open behind the curve.
                 ForEach([0] + CurveGeometry.bends, id: \.self) { value in
                     Button {
                         choosing = false
@@ -382,7 +391,6 @@ struct WindowTools: View {
         .buttonStyle(.plain)
         .padding(8)
         .glassBackgroundEffect(in: Capsule())
-        .frame(height: SFWindowToolsHeight())
     }
 }
 
