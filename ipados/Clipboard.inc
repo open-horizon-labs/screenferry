@@ -41,14 +41,20 @@ enum { ClipReceived=1, ClipUpdate, ClipSent, ClipError, ClipWatchFailed };
         if (send) c.send=button; else c.receive=button;
     }
 }
+- (void)moveClipboardTo:(UIView *)parent {
+    [parent addSubview:self.clips.send];
+    [parent addSubview:self.clips.receive];
+}
 - (void)layoutClipboard {
     ClipboardControls *c=self.clips;
-    CGFloat x=self.view.bounds.size.width-kStrip;
+    CGFloat x=_volumeControls ? 0 : self.view.bounds.size.width-kStrip;
     c.send.hidden=c.receive.hidden=_resolution.hidden;
-    c.send.frame=CGRectMake(x+4,kCorner+112,kStrip-8,46);
-    c.receive.frame=CGRectMake(x+4,kCorner+164,kStrip-8,46);
-    _stats.frame=CGRectMake(x+2,kCorner+218,kStrip-4,64);
-    _stats.hidden=_resolution.hidden || !_showStats || CGRectGetMaxY(_stats.frame)+kCorner>self.view.bounds.size.height;
+    c.send.frame=CGRectMake(x+4,kCorner+60,kStrip-8,46);
+    c.receive.frame=CGRectMake(x+4,kCorner+112,kStrip-8,46);
+    _apps.hidden=_resolution.hidden || !_workspaceData;
+    _apps.frame=CGRectMake(x+4,kCorner+164,kStrip-8,46);
+    _stats.frame=CGRectMake(x+2,kCorner+(_apps.hidden ? 166 : 218),kStrip-4,64);
+    _stats.hidden=_resolution.hidden || !_showStats || (!_volumeControls && CGRectGetMaxY(_stats.frame)+kCorner>self.view.bounds.size.height);
 }
 - (BOOL)clipboardCommand:(uint8_t)op text:(NSData *)text {
     if (!_presented || !_stream || _pendingPercent) return NO;

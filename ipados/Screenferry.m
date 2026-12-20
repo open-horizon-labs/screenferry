@@ -11,10 +11,11 @@
 
 #if TARGET_OS_VISION
 #import <netinet/tcp.h>
-static const char kMagic[]="DCS8";
+#import "Spatial.h"
+static const char kMagic[]="DCS9";
 enum { kTileWidth=2560, kTileHeight=1440 };
 @class RemoteCursor;
-typedef struct { uint32_t pts; uint16_t decodeUS; } FrameReport;
+typedef struct { uint32_t pts; uint16_t decodeUS, epoch; } FrameReport;
 #else
 static const char kMagic[]="DCS6";
 #endif
@@ -206,13 +207,15 @@ static CIImage *decodePair(NSData *packet, uint64_t pts, H264Decoder *left, H264
 }
 #endif
 
-@interface Canvas : UIView <UIGestureRecognizerDelegate>
+@interface InputSurface : UIView <UIGestureRecognizerDelegate>
 #if TARGET_OS_VISION
+@property(nonatomic) NSInteger strip, count, appID;
+@property(nonatomic,strong) UIImageView *cursor;
 - (void)setupPointer:(void (^)(uint8_t,CGPoint,int))input;
 - (void)setSharing:(BOOL)enabled;
 #endif
 @end
-@implementation Canvas {
+@implementation InputSurface {
 #if TARGET_OS_VISION
     void (^_input)(uint8_t,CGPoint,int);
     UIHoverGestureRecognizer *_hover;
@@ -222,7 +225,6 @@ static CIImage *decodePair(NSData *packet, uint64_t pts, H264Decoder *left, H264
     CGPoint _point, _remainder;
 #endif
 }
-+ (Class)layerClass { return CAMetalLayer.class; }
 #if TARGET_OS_VISION
 - (void)setupPointer:(void (^)(uint8_t,CGPoint,int))input {
     _input=[input copy];
@@ -258,7 +260,8 @@ static CIImage *decodePair(NSData *packet, uint64_t pts, H264Decoder *left, H264
     _hover.enabled=_wheel.enabled=enabled;
 }
 - (BOOL)track:(CGPoint)p {
-    if (!CGRectContainsPoint(self.bounds,p)) { [self exitPointer]; return NO; }
+    // A button drag stays with its original strip across adjacent strips.
+    if (!(_button && self.count) && !CGRectContainsPoint(self.bounds,p)) { [self exitPointer]; return NO; }
     _point=p;
     if (!_inside) { _inside=YES; _input(7,p,1); }
     return YES;
@@ -314,6 +317,39 @@ static CIImage *decodePair(NSData *packet, uint64_t pts, H264Decoder *left, H264
 #endif
 @end
 
+@interface Canvas : InputSurface
+@end
+@implementation Canvas
++ (Class)layerClass { return CAMetalLayer.class; }
+@end
+
+#if TARGET_OS_VISION
+@interface AppPanel : UIView
+@property(nonatomic,strong) Canvas *canvas;
+@property(nonatomic) CGSize source;
+@property(nonatomic,copy) void (^attached)(void);
+@end
+@implementation AppPanel
+- (void)didMoveToWindow {
+    [super didMoveToWindow];
+    if (self.window && self.attached) self.attached();
+}
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    if (!_source.width || !_source.height) return;
+    CGFloat s=MIN(self.bounds.size.width/_source.width,self.bounds.size.height/_source.height);
+    _canvas.frame=CGRectMake((self.bounds.size.width-s*_source.width)/2,(self.bounds.size.height-s*_source.height)/2,
+                             s*_source.width,s*_source.height);
+}
+@end
+@interface Viewer (Workspace)
+- (void)setupWorkspace;
+- (void)receiveWorkspace:(NSData *)data;
+- (void)appEvent:(uint8_t)type point:(CGPoint)p steps:(int)steps surface:(Canvas *)surface;
+- (CIImage *)drawWorkspace:(CIImage *)atlas command:(id<MTLCommandBuffer>)cmd colorSpace:(CGColorSpaceRef)cs;
+@end
+#endif
+
 #include "WiFi.inc"
 
 #if TARGET_OS_VISION
@@ -335,13 +371,15 @@ static void sizeWindow(UIWindowScene *scene, CGFloat height, CGFloat aspect) {
 }
 #endif
 
+#if !TARGET_OS_VISION
 @interface Viewer : UIViewController <UIGestureRecognizerDelegate>
 @end
-#if TARGET_OS_VISION
+#else
 @class ClipboardControls;
 @interface Viewer (Clipboard)
 - (void)setupClipboard;
 - (void)layoutClipboard;
+- (void)moveClipboardTo:(UIView *)parent;
 - (UIAction *)clipboardOption;
 - (void)startClipboard;
 - (void)stopClipboard;
@@ -351,7 +389,7 @@ static void sizeWindow(UIWindowScene *scene, CGFloat height, CGFloat aspect) {
 @implementation Viewer {
     Canvas *_canvas;
     UILabel *_status, *_stats;
-    UIButton *_resolution, *_disconnect;
+    UIButton *_resolution;
     uint64_t _receivedStart;
     UIActivityIndicatorView *_switching;
     NSTimer *_switchTimeout;
@@ -371,7 +409,18 @@ static void sizeWindow(UIWindowScene *scene, CGFloat height, CGFloat aspect) {
     int _shape, _previousShape;
     BOOL _sharePointer;
     UIImageView *_cursorView;
+    UIView *_volumeControls;
+    NSHashTable<InputSurface *> *_strips;
+    __weak InputSurface *_hoveredStrip;
+    CIImage *_lastImage;
+    BOOL _repaint;
     ClipboardControls *_clips;
+    UIButton *_apps;
+    NSHashTable<AppPanel *> *_appSurfaces;
+    NSData *_workspaceData;
+    NSDictionary<NSNumber *,NSValue *> *_crops;
+    CGRect _desktopCrop;
+    uint16_t _epoch;
     BOOL _reshaping, _reshapeTried; // a shape was asked for; the computer has connected again since
 #endif
     CGFloat _scroll;
@@ -394,6 +443,7 @@ static void sizeWindow(UIWindowScene *scene, CGFloat height, CGFloat aspect) {
     _picker=[UIStackView new];_picker.axis=UILayoutConstraintAxisVertical;_picker.spacing=10;[self.view addSubview:_picker];
 #if TARGET_OS_VISION
     _canvas.clipsToBounds=YES;
+    _strips=[NSHashTable weakObjectsHashTable];
     _cursorView=[UIImageView new];
     [_canvas addSubview:_cursorView];
     // The computer's own keyboard and pointer drive the desktop; stray pinches while typing must not click.
@@ -429,12 +479,6 @@ static void sizeWindow(UIWindowScene *scene, CGFloat height, CGFloat aspect) {
     [_canvas addGestureRecognizer:tap];
 #if TARGET_OS_VISION
     [_resolution setImage:[UIImage systemImageNamed:@"slider.horizontal.3"] forState:UIControlStateNormal];
-    _disconnect=[UIButton buttonWithType:UIButtonTypeSystem];
-    _disconnect.configuration=UIButtonConfiguration.tintedButtonConfiguration;
-    [_disconnect setImage:[UIImage systemImageNamed:@"xmark"] forState:UIControlStateNormal];
-    _disconnect.accessibilityLabel=@"Disconnect"; _disconnect.hidden=YES;
-    [_disconnect addAction:[UIAction actionWithHandler:^(UIAction *action){ [viewer leave]; }] forControlEvents:UIControlEventTouchUpInside];
-    [self.view addSubview:_disconnect];
     // A pinch and drag scrolls, as it does everywhere on visionOS; the computer's pointer does the dragging.
     UIPanGestureRecognizer *drag=[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(scroll:)];
 #else
@@ -448,6 +492,7 @@ static void sizeWindow(UIWindowScene *scene, CGFloat height, CGFloat aspect) {
     tap.allowedTouchTypes=drag.allowedTouchTypes=scroll.allowedTouchTypes=@[@(UITouchTypeDirect),@(UITouchTypeIndirect)];
     [_canvas setupPointer:^(uint8_t action,CGPoint point,int steps){ [viewer event:action point:point steps:steps]; }];
     [self setupClipboard];
+    [self setupWorkspace];
 #else
     UITapGestureRecognizer *toggle=[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(toggleOverlays)];
     toggle.numberOfTouchesRequired=2;
@@ -458,14 +503,97 @@ static void sizeWindow(UIWindowScene *scene, CGFloat height, CGFloat aspect) {
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(listen) name:UIApplicationDidBecomeActiveNotification object:nil];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(stop) name:UIApplicationDidEnterBackgroundNotification object:nil];
 }
+#if TARGET_OS_VISION
+- (void)sizeFlatWindow {
+    if (!_volumeControls && self.view.window && _video.width)
+        sizeWindow(self.view.window.windowScene,self.view.bounds.size.height,_video.width/_video.height);
+}
+- (void)moveControlsTo:(UIView *)parent {
+    for (UIView *v in @[_resolution,_apps,_stats]) [parent addSubview:v];
+    [self moveClipboardTo:parent];
+    [self configureResolution:_resolutionPercent];
+    [self layoutControls];
+    [self updateOverlays];
+}
+- (void)mountControls:(UIView *)parent {
+    if (!_stream || !_presented) { [self.spatial closeCurve]; return; }
+    [_canvas exitPointer];
+    _volumeControls=parent;
+    [self moveControlsTo:parent];
+    _repaint=YES; // A static desktop may not send another frame.
+    [self updateStripCursors];
+}
+- (void)returnToFlat:(NSString *)message {
+    if (!_volumeControls) return;
+    for (InputSurface *strip in _strips) [strip setSharing:NO];
+    [_strips removeAllObjects];
+    _hoveredStrip=nil;
+    _volumeControls=nil;
+    [self moveControlsTo:self.view];
+    [self sizeFlatWindow];
+    _repaint=YES;
+    if (message) [self resolutionNotice:message];
+}
+- (CGPoint)desktopPoint:(CGPoint)p inSurface:(InputSurface *)surface {
+    if (!surface.count) return p;
+    CGSize size=surface.bounds.size, canvas=_canvas.bounds.size;
+    return CGPointMake((surface.strip+p.x/MAX(1,size.width))*canvas.width/surface.count,
+                       p.y*canvas.height/MAX(1,size.height));
+}
+- (UIView *)inputStrip:(NSInteger)index count:(NSInteger)count {
+    InputSurface *strip=[InputSurface new];
+    strip.strip=index; strip.count=count;
+    strip.clipsToBounds=YES;
+    strip.cursor=[UIImageView new]; [strip addSubview:strip.cursor];
+    [_strips addObject:strip];
+    __weak InputSurface *weakStrip=strip;
+    __weak Viewer *weakSelf=self;
+    [strip setupPointer:^(uint8_t action, CGPoint p, int steps) {
+        Viewer *v=weakSelf;
+        InputSurface *s=weakStrip;
+        if (!v || !s || !v->_volumeControls) return;
+        if (action==7) {
+            if (steps==4 || steps==5) return; // Canvas announces sharing once per session.
+            if (steps==1) v->_hoveredStrip=s;
+            if (steps==0 && v->_hoveredStrip!=s) return;
+        }
+        [v event:action point:[v desktopPoint:p inSurface:s] steps:steps];
+    }];
+    [strip setSharing:_sharePointer && !_resolution.hidden];
+    UITapGestureRecognizer *tap=[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(tap:)];
+    UIPanGestureRecognizer *pan=[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(scroll:)];
+    tap.allowedTouchTypes=pan.allowedTouchTypes=@[@(UITouchTypeDirect),@(UITouchTypeIndirect)];
+    [tap requireGestureRecognizerToFail:pan];
+    [strip addGestureRecognizer:tap]; [strip addGestureRecognizer:pan];
+    [self updateStripCursors];
+    return strip;
+}
+- (void)updateStripCursors {
+    CGSize bounds=_canvas.bounds.size;
+    if (!bounds.width || !bounds.height) return;
+    for (InputSurface *strip in _strips) {
+        // Match the fixed point dimensions of the attachment, including when
+        // it is first created, before UIKit gives it its final bounds.
+        CGSize panel=SFStripSize();
+        CGRect r=CGRectApplyAffineTransform(_cursorView.frame,
+            CGAffineTransformMakeScale(panel.width*strip.count/bounds.width,panel.height/bounds.height));
+        r.origin.x-=panel.width*strip.strip;
+        UIImage *image=CGRectIntersectsRect(r,(CGRect){CGPointZero,panel}) ? _cursorView.image : nil;
+        if (strip.cursor.image!=image) strip.cursor.image=image;
+        if (image) strip.cursor.frame=r;
+    }
+}
+#endif
 - (BOOL)prefersStatusBarHidden { return _presented && _overlaysHidden; }
 - (BOOL)prefersHomeIndicatorAutoHidden { return _presented && _overlaysHidden; }
 - (void)updateOverlays {
     _resolution.hidden=!_presented || _overlaysHidden || _pendingPercent;
-    _disconnect.hidden=_resolution.hidden;
 #if TARGET_OS_VISION
     [self layoutClipboard];
     [_canvas setSharing:_sharePointer && !_resolution.hidden];
+    for (AppPanel *panel in _appSurfaces) [panel.canvas setSharing:_sharePointer && !_resolution.hidden];
+    for (InputSurface *strip in _strips) [strip setSharing:_volumeControls && _sharePointer && !_resolution.hidden];
+    if (_volumeControls) [self.spatial notice:_status.text];
 #else
     _stats.hidden=_resolution.hidden || !_showStats;
     [self setNeedsStatusBarAppearanceUpdate];
@@ -521,12 +649,25 @@ static void sizeWindow(UIWindowScene *scene, CGFloat height, CGFloat aspect) {
 #endif
 - (void)resolutionNotice:(NSString *)message {
     _status.text=message;
+#if TARGET_OS_VISION
+    if (_volumeControls) [self.spatial notice:message];
+#endif
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,2*NSEC_PER_SEC),dispatch_get_main_queue(),^{
-        if ([self->_status.text isEqualToString:message]) self->_status.text=nil;
+        if (![self->_status.text isEqualToString:message]) return;
+        self->_status.text=nil;
+#if TARGET_OS_VISION
+        if (self->_volumeControls) [self.spatial notice:nil];
+#endif
     });
 }
 - (void)refreshPicker {
     _picker.hidden=(_stream!=nil || _pendingPercent); if (_picker.hidden) return;
+#if TARGET_OS_VISION
+    _lastImage=nil;
+    _workspaceData=nil; _crops=nil; _epoch=0;
+    [self.spatial closeWorkspace];
+    if (_volumeControls) [self.spatial closeCurve];
+#endif
     for(UIView *v in _picker.arrangedSubviews)[v removeFromSuperview];
     _status.text=_wifi.message ?: (_wifi.services.count ? @"Choose a computer" : @"Looking for computers on Wi-Fi…\nYou can also connect by USB.");
     for(NSString *host in [_wifi.services.allKeys sortedArrayUsingSelector:@selector(compare:)]){
@@ -536,16 +677,27 @@ static void sizeWindow(UIWindowScene *scene, CGFloat height, CGFloat aspect) {
     }
     [self.view setNeedsLayout];
 }
-- (void)viewDidAppear:(BOOL)animated { [super viewDidAppear:animated]; [self listen]; }
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+#if TARGET_OS_VISION
+    [self sizeFlatWindow];
+#endif
+    [self listen];
+}
+#if TARGET_OS_VISION
+- (void)layoutControls {
+    CGFloat x=_volumeControls ? 0 : self.view.bounds.size.width-kStrip;
+    _resolution.frame=CGRectMake(x+10,kCorner+8,44,44);
+    [self layoutClipboard];
+}
+#endif
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
     CGRect bounds=self.view.bounds;
 #if TARGET_OS_VISION
     // The controls sit in a strip beside the picture, and the picture stays inside the window's rounded corners.
     CGFloat strip=CGRectGetMaxX(bounds)-kStrip;
-    _resolution.frame=CGRectMake(strip+10,kCorner+8,44,44);
-    _disconnect.frame=CGRectMake(strip+10,kCorner+60,44,44);
-    [self layoutClipboard];
+    [self layoutControls];
     bounds=CGRectMake(kCorner,kCorner,strip-kCorner,bounds.size.height-2*kCorner);
 #else
     _resolution.frame=CGRectMake(bounds.size.width-self.view.safeAreaInsets.right-165,self.view.safeAreaInsets.top+6,155,44);
@@ -560,6 +712,7 @@ static void sizeWindow(UIWindowScene *scene, CGFloat height, CGFloat aspect) {
     if (_video.width) ((CAMetalLayer *)_canvas.layer).drawableSize=_video;
 #if TARGET_OS_VISION
     [_stream.cursor displayIn:_cursorView video:_video relayout:YES];
+    if (_volumeControls) [self updateStripCursors];
 #endif
 }
 - (void)listen {
@@ -616,6 +769,10 @@ static void sizeWindow(UIWindowScene *scene, CGFloat height, CGFloat aspect) {
     [self stopClipboard];
     [_canvas setSharing:NO];
     _cursorView.image=nil;
+    _lastImage=nil;
+    _workspaceData=nil; _crops=nil; _epoch=0;
+    for (AppPanel *panel in _appSurfaces) panel.hidden=YES;
+    if (_volumeControls) [self updateStripCursors];
     stream.cursor=[RemoteCursor new];
 #endif
     if (_stream) shutdown(_stream.fd,SHUT_RDWR);
@@ -655,7 +812,7 @@ static void sizeWindow(UIWindowScene *scene, CGFloat height, CGFloat aspect) {
                 if (self->_stream!=stream) return;
                 self->_video=CGSizeMake(width,height); [self configureResolution:headerPercent];
 #if TARGET_OS_VISION
-                sizeWindow(self.view.window.windowScene,self.view.bounds.size.height,(CGFloat)width/height);
+                [self sizeFlatWindow];
 #endif
                 [self.view setNeedsLayout]; [self.view layoutIfNeeded];
             });
@@ -696,7 +853,8 @@ static void sizeWindow(UIWindowScene *scene, CGFloat height, CGFloat aspect) {
                         });
                         continue;
                     }
-                    if (pts<=10 && pts!=2) { stream.failure=@"Invalid stream packet."; break; }
+                    if (pts<=10 && pts!=2 && pts!=5) { stream.failure=@"Invalid stream packet."; break; }
+                    if (pts==5 && length>512*1024) { stream.failure=@"Invalid workspace packet size."; break; }
                     if (pts==2 && length>65536) { stream.failure=@"Invalid clipboard packet size."; break; }
 #endif
                     if (length>limit) { stream.failure=@"Video packet too large."; break; }
@@ -710,6 +868,14 @@ static void sizeWindow(UIWindowScene *scene, CGFloat height, CGFloat aspect) {
                         });
                         continue;
                     }
+                    if (pts==5) {
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                            if (self->_stream==stream) [self receiveWorkspace:data];
+                        });
+                        continue;
+                    }
+                    uint16_t epoch=pts>>48;
+                    pts&=UINT64_C(0x0000ffffffffffff);
                     double start=CACurrentMediaTime();
                     if (tiled) image=decodePair(data,pts,left,right,stream);
                     else
@@ -717,7 +883,7 @@ static void sizeWindow(UIWindowScene *scene, CGFloat height, CGFloat aspect) {
                     image=[left decode:data.bytes length:length timestamp:pts];
 #if TARGET_OS_VISION
                     double elapsed=(CACurrentMediaTime()-start)*1e6;
-                    FrameReport report={(uint32_t)pts,(uint16_t)MIN(UINT16_MAX,lround(elapsed))};
+                    FrameReport report={(uint32_t)pts,(uint16_t)MIN(UINT16_MAX,lround(elapsed)),epoch};
 #endif
                     stream.received+=length;
                     if (!image) {
@@ -819,6 +985,14 @@ static double appCPU(void) {
         shape.state=i==_shape ? UIMenuElementStateOn : UIMenuElementStateOff;
         [shapes addObject:shape];
     }
+    UIAction *curve=[UIAction actionWithTitle:@"Curved display" image:[UIImage systemImageNamed:@"visionpro"] identifier:nil handler:^(UIAction *unused){
+        Viewer *v=viewer;
+        if (!v || !v->_presented || v->_pendingPercent) return;
+        if (v->_volumeControls) [v.spatial closeCurve];
+        else [v.spatial openCurve];
+    }];
+    curve.state=_volumeControls ? UIMenuElementStateOn : UIMenuElementStateOff;
+    [shapes addObject:curve];
     [items addObject:[UIMenu menuWithTitle:@"Shape" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:shapes]];
     UIAction *option=[UIAction actionWithTitle:@"Pinch to click" image:[UIImage systemImageNamed:@"hand.pinch"] identifier:nil handler:^(UIAction *action){
         Viewer *v=viewer;
@@ -856,6 +1030,13 @@ static double appCPU(void) {
     UIMenu *visibility=[UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:options];
     [items addObject:visibility];
 #if TARGET_OS_VISION
+    __weak Stream *session=_stream;
+    UIAction *disconnect=[UIAction actionWithTitle:@"Disconnect" image:[UIImage systemImageNamed:@"rectangle.portrait.and.arrow.right"] identifier:nil handler:^(UIAction *unused){
+        Viewer *v=viewer;
+        if (v && v->_presented && !v->_pendingPercent && v->_stream==session) [v leave];
+    }];
+    disconnect.attributes=UIMenuElementAttributesDestructive;
+    [items addObject:disconnect];
     NSString *title=[NSString stringWithFormat:@"Streaming %.0f × %.0f",_video.width,_video.height];
 #else
     NSString *title=@"Stream resolution";
@@ -878,6 +1059,8 @@ static double appCPU(void) {
         else if (_resolutionPercent==100 && kShapes[_shape].width==2*kTileWidth && _video.width!=2*kTileWidth)
             [self resolutionNotice:[NSString stringWithFormat:@"5K unavailable. Streaming %.0f × %.0f.",_video.width,_video.height]];
         [self startClipboard];
+        if (_workspaceData) [self.spatial workspaceState:_workspaceData];
+        else [self.spatial closeWorkspace];
 #endif
     }
     UIApplication.sharedApplication.idleTimerDisabled=_presented && UIApplication.sharedApplication.applicationState==UIApplicationStateActive;
@@ -904,42 +1087,79 @@ static double appCPU(void) {
         _sampleStart=now;_cpuStart=cpu;_frames=0;
     }
 #if TARGET_OS_VISION
-    [_stream.cursor displayIn:_cursorView video:_video relayout:NO];
+    if ([_stream.cursor displayIn:_cursorView video:_video relayout:NO] && _volumeControls)
+        [self updateStripCursors];
 #endif
     if (_drawing || !_stream || !_video.width) return;
     Stream *stream=_stream;
-    @synchronized(stream) { if (!stream.pending) return; }
-    id<CAMetalDrawable> drawable=[(CAMetalLayer *)_canvas.layer nextDrawable];
-    if (!drawable) return;
+    BOOL repaint=NO;
+#if TARGET_OS_VISION
+    repaint=_repaint && _lastImage!=nil;
+#endif
+    @synchronized(stream) {
+        if (!stream.pending && !repaint) return;
+#if TARGET_OS_VISION
+        // Never show an atlas as the desktop or crop a picture with a stale
+        // layout. Either the new frame or its map can arrive first.
+        if (stream.pending && stream.report.epoch!=_epoch) return;
+#endif
+    }
+    id<MTLCommandBuffer> cmd=[_commands commandBuffer];
+    id<CAMetalDrawable> drawable=nil;
+    id<MTLTexture> target=nil;
+#if TARGET_OS_VISION
+    if (_volumeControls) target=[self.spatial target:_video using:cmd];
+    else
+#endif
+    {
+        drawable=[(CAMetalLayer *)_canvas.layer nextDrawable];
+        target=drawable.texture;
+    }
+    if (!target) return;
     CIImage *image;
 #if TARGET_OS_VISION
     FrameReport report;
 #endif
     @synchronized(stream) {
+#if TARGET_OS_VISION
+        if (stream.pending && stream.report.epoch!=_epoch) return;
+#endif
         image=stream.pending; stream.pending=nil;
 #if TARGET_OS_VISION
         report=stream.report;
+        repaint=image==nil;
+        if (repaint) image=_lastImage;
+        else _lastImage=image;
+        _repaint=NO;
 #endif
     }
-    id<MTLCommandBuffer> cmd=[_commands commandBuffer];
     CGColorSpaceRef cs=CGColorSpaceCreateDeviceRGB();
     CIImage *scaled=[image imageByApplyingTransform:CGAffineTransformMakeScale(_video.width/image.extent.size.width,_video.height/image.extent.size.height)];
 #if TARGET_OS_VISION
     // The same render lands upside down in a visionOS window.
     scaled=[scaled imageByApplyingTransform:CGAffineTransformMake(1,0,0,-1,0,_video.height)];
+    if (_workspaceData) scaled=[self drawWorkspace:scaled command:cmd colorSpace:cs];
 #endif
-    [_context render:scaled toMTLTexture:drawable.texture commandBuffer:cmd bounds:CGRectMake(0,0,_video.width,_video.height) colorSpace:cs];
+    [_context render:scaled toMTLTexture:target commandBuffer:cmd bounds:CGRectMake(0,0,_video.width,_video.height) colorSpace:cs];
     CGColorSpaceRelease(cs);
     _drawing=YES;
 #if TARGET_OS_VISION
     // A visionOS window's drawable never reports a presentation time, so the finished render confirms the frame.
+    BOOL curved=_volumeControls!=nil;
     [cmd addCompletedHandler:^(id<MTLCommandBuffer> c) {
         dispatch_async(dispatch_get_main_queue(), ^{
             self->_drawing=NO;
             if (self->_stream!=stream) return;
             if (c.status==MTLCommandBufferStatusCompleted) {
+                if (repaint) return; // Switching surfaces isn't a new host frame.
                 [self shown:stream]; // R must precede all seven-byte records.
                 if (self->_presented) feedback(stream.fd,13,report.pts,report.decodeUS);
+            } else if (curved) {
+                // Redraw on the flat surface even if the desktop has gone idle.
+                @synchronized(stream) {
+                    if (!repaint && !stream.pending) { stream.pending=image; stream.report=report; }
+                }
+                if (self->_volumeControls) [self.spatial curveRenderFailed];
             } else { stream.failure=@"Couldn’t render the display."; shutdown(stream.fd,SHUT_RDWR); }
         });
     }];
@@ -951,7 +1171,8 @@ static double appCPU(void) {
         dispatch_async(dispatch_get_main_queue(), ^{ self->_drawing=NO; });
     }];
 #endif
-    [cmd presentDrawable:drawable]; [cmd commit];
+    if (drawable) [cmd presentDrawable:drawable];
+    [cmd commit];
 }
 - (void)event:(uint8_t)type point:(CGPoint)p steps:(int)steps {
     CGSize size=_canvas.bounds.size;
@@ -964,8 +1185,15 @@ static double appCPU(void) {
 }
 - (void)tap:(UITapGestureRecognizer *)g {
     if (!_pointer || _pendingPercent) return;
-    CGPoint p=[g locationInView:_canvas];
+    CGPoint p=[g locationInView:g.view];
 #if TARGET_OS_VISION
+    if (((InputSurface *)g.view).appID) {
+        if (_sharePointer) [self event:7 point:CGPointZero steps:2];
+        [self appEvent:1 point:p steps:0 surface:(Canvas *)g.view];
+        [self appEvent:2 point:p steps:0 surface:(Canvas *)g.view];
+        return;
+    }
+    p=[self desktopPoint:p inSurface:(InputSurface *)g.view];
     if (_sharePointer) [self event:7 point:p steps:2];
 #endif
     [self event:1 point:p steps:0]; [self event:2 point:p steps:0];
@@ -980,41 +1208,39 @@ static double appCPU(void) {
 }
 - (void)scroll:(UIPanGestureRecognizer *)g {
     if (!_scrolls) return;
-    CGPoint p=[g locationInView:_canvas];
+    CGPoint p=[g locationInView:g.view];
+#if TARGET_OS_VISION
+    p=[self desktopPoint:p inSurface:(InputSurface *)g.view];
+#endif
     if (g.state==UIGestureRecognizerStateBegan) { _scroll=0; _last=p; }
     else if (g.state==UIGestureRecognizerStateChanged) {
         _scroll+=_last.y-p.y; _last=p; int steps=(int)(_scroll/24);
-        if (steps) { [self event:3 point:p steps:steps]; _scroll-=steps*24; }
+        if (steps) {
+#if TARGET_OS_VISION
+            if (((InputSurface *)g.view).appID) [self appEvent:3 point:p steps:steps surface:(Canvas *)g.view];
+            else
+#endif
+            [self event:3 point:p steps:steps];
+            _scroll-=steps*24;
+        }
     }
 }
 @end
 
 #if TARGET_OS_VISION
 #include "Clipboard.inc"
+#include "Workspace.inc"
 
-@interface Scene : UIResponder <UIWindowSceneDelegate>
-@property(nonatomic,strong) UIWindow *window;
-@end
-@implementation Scene
-- (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session options:(UISceneConnectionOptions *)options {
-    UIWindowScene *windowScene=(UIWindowScene *)scene;
-    sizeWindow(windowScene,720+2*kCorner,1280.0/720);
-    self.window=[[UIWindow alloc] initWithWindowScene:windowScene];
-    self.window.rootViewController=[Viewer new]; [self.window makeKeyAndVisible];
-}
-@end
-#endif
-
+#else
 @interface App : UIResponder <UIApplicationDelegate>
 @property(nonatomic,strong) UIWindow *window;
 @end
 @implementation App
 - (BOOL)application:(UIApplication *)app didFinishLaunchingWithOptions:(NSDictionary *)opts {
-#if !TARGET_OS_VISION
     self.window=[[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
     self.window.rootViewController=[Viewer new]; [self.window makeKeyAndVisible];
-#endif
     return YES;
 }
 @end
 int main(int argc,char **argv) { @autoreleasepool { return UIApplicationMain(argc,argv,nil,NSStringFromClass(App.class)); } }
+#endif

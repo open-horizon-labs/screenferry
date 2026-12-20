@@ -2,7 +2,7 @@
 // the display link consumes them even while there are no new video frames.
 @interface RemoteCursor : NSObject
 - (BOOL)readFrom:(Stream *)stream length:(uint32_t)length;
-- (void)displayIn:(UIImageView *)view video:(CGSize)video relayout:(BOOL)relayout;
+- (BOOL)displayIn:(UIImageView *)view video:(CGSize)video relayout:(BOOL)relayout;
 @end
 
 @implementation RemoteCursor {
@@ -51,20 +51,21 @@ static uint16_t cursorField(const uint8_t *p) { return p[0]*256+p[1]; }
     }
     return YES;
 }
-- (void)displayIn:(UIImageView *)view video:(CGSize)video relayout:(BOOL)relayout {
+- (BOOL)displayIn:(UIImageView *)view video:(CGSize)video relayout:(BOOL)relayout {
     UIImage *image;
     CGPoint point, hot;
     @synchronized(self) {
-        if (!_changed && !relayout) return;
+        if (!_changed && !relayout) return NO;
         _changed=NO;
         image=_visible ? _shape : nil;
         point=_position; hot=_hotspot;
     }
     if (view.image!=image) view.image=image;
-    if (!image || !video.width || !video.height) return;
+    if (!image || !video.width || !video.height) return YES;
     CGSize bounds=view.superview.bounds.size;
     CGFloat sx=bounds.width/video.width, sy=bounds.height/video.height;
     view.frame=CGRectMake((point.x*(video.width-1)-hot.x)*sx,(point.y*(video.height-1)-hot.y)*sy,
                           image.size.width*sx,image.size.height*sy);
+    return YES;
 }
 @end
