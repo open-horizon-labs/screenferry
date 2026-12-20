@@ -29,7 +29,7 @@ def _fit(w, h, width, height):
     return w * height // (2 * h) * 2, height
 
 
-def _app_row(width, height, fitted):
+def _app_row(width, height, fitted, source):
     """Use the largest remaining gap for the desktop."""
     # Shortest first: at each right edge the whole strip below is empty.
     rects = {}
@@ -40,14 +40,14 @@ def _app_row(width, height, fitted):
             return None
         rects[i] = (x, 0, w, h)
         x += w
-        dw, dh = _fit(width, height, x, height - h)
+        dw, dh = _fit(*source, x, height - h)
         if dw > desktop[2]:
             desktop = (0, h, dw, dh)
-    dw, dh = _fit(width, height, width - x, height)
+    dw, dh = _fit(*source, width - x, height)
     if dw > desktop[2]:
         desktop = (x, 0, dw, dh)
     # Never turn the interactive desktop into a sliver to fit one more app.
-    if desktop[2] * 4 < width or desktop[3] * 4 < height:
+    if desktop[2] * 4 < source[0] or desktop[3] * 4 < source[1]:
         return None
     rects[0] = desktop
     return rects
@@ -76,9 +76,11 @@ def pack(width, height, sizes, desktop=None):
     if len(sizes) > MAX_APPS:
         raise ValueError('Put a window away before opening another.')
     if not sizes:
+        # The deployed plugin requires a full canvas for a single tile.
+        # The receiver uses desktopSize to undo any aspect change.
         return {0: (0, 0, width, height)}
     desktop = desktop or (width, height)
-    sources = {0: (width, height), **sizes}
+    sources = {0: desktop, **sizes}
     requested = {i: w * h for i, (w, h) in sizes.items()}
     total_area = sum(requested.values())
 
@@ -91,8 +93,7 @@ def pack(width, height, sizes, desktop=None):
         # Below half resolution a desktop glyph loses more than three of
         # every four pixels. Count that shortfall alongside app density.
         worst = min(worst, (2 * dw / desktop[0]) ** 2)
-        # Reward exact fits, particularly for the desktop which cannot
-        # reflow. Don't reward squeezing neighbors into tiny slivers.
+        # Reward exact fits without squeezing neighbors into tiny slivers.
         app_pixels = sum(areas.values())
         native = sum(area for i, area in areas.items() if area == requested[i]) / 2
         if (dw, dh) == desktop:
@@ -111,7 +112,7 @@ def pack(width, height, sizes, desktop=None):
                     fitted[i] = _fit(*sizes[i], available, height)
         else:
             fitted = {}
-    best = _app_row(width, height, fitted) if fitted else None
+    best = _app_row(width, height, fitted, desktop) if fitted else None
     score = quality(best) if best else -1
 
     # Try proportional widths with either a gap under a short neighbor
@@ -121,11 +122,11 @@ def pack(width, height, sizes, desktop=None):
         row = _app_row(width, height, {
             i: _fit(w, h, width * w // (2 * total_width) * 2, limit)
             for i, (w, h) in sizes.items()
-        })
+        }, desktop)
         if row and (candidate := quality(row)) > score:
             best, score = row, candidate
 
-    for reserve in (desktop, (width // 4 * 2, height // 4 * 2)):
+    for reserve in (desktop, _fit(*desktop, width // 4 * 2, height // 4 * 2)):
         if 0 < reserve[0] < width and 0 < reserve[1] <= height:
             column = _beside_desktop(width, height, sizes, reserve)
             if column and (candidate := quality(column)) > score:
@@ -179,8 +180,8 @@ class Atlas:
         self.epoch = 0
         self.rects = pack(width, height, {})
 
-    def plan(self, sizes):
-        return pack(self.width, self.height, sizes, self.desktop)
+    def plan(self, sizes, desktop=None):
+        return pack(self.width, self.height, sizes, desktop or self.desktop)
 
     def apply(self, rects):
         if self.epoch == 65535:
@@ -252,17 +253,18 @@ class WorkspaceService:
         from spatial_workspace import SpatialWorkspace
         self.atlas = Atlas(output, width, height, desktop)
         self.pointer = AppPointer(self.atlas)
-        self.workspace = SpatialWorkspace(output, self.atlas.plan, self.layout)
+        self.workspace = SpatialWorkspace(output, self.atlas.plan, self.layout, desktop)
         self.publish = publish
         self.inbox = queue.Queue(maxsize=128)
         self.stopping = threading.Event()
         self.thread = threading.Thread(target=self.run, name='spatial-workspace', daemon=True)
         self.thread.start()
 
-    def layout(self, rects):
-        if rects != self.atlas.rects:
+    def layout(self, rects, desktop):
+        if rects != self.atlas.rects or desktop != self.atlas.desktop:
             self.pointer.close()
             self.atlas.apply(rects)
+            self.atlas.desktop = desktop
         return self.atlas.epoch
 
     def post(self, owner, record):

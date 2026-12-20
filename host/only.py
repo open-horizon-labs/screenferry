@@ -7,6 +7,7 @@
 """
 
 import contextlib
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -33,10 +34,25 @@ def rule(text):
     sp.run(["hyprctl", "eval", f"hl.monitor({{{text}}})"], capture_output=True, timeout=10)
 
 
-def enable(m):
+def enable(m, screens):
+    from spatial_monitors import _rect
+
+    # The broker can still own its resized desktop and apps while the sender
+    # exits. Don't issue an overlapping monitor rule if the manager failed.
+    position = f'{m["x"]}x{m["y"]}'
+    x, y, w, h = _rect(m)
+    for screen in screens:
+        if screen["disabled"] or not screen["name"].startswith(VIRTUAL):
+            continue
+        if not screen["width"] or not screen["height"]:
+            continue
+        a, b, u, v = _rect(screen)
+        if x < a + u and a < x + w and y < b + v and b < y + h:
+            position = "auto"
+            break
     rule(
         f'output="{m["name"]}",disabled=false,mode="{m["width"]}x{m["height"]}@{m["refreshRate"]:.2f}",'
-        f'position="{m["x"]}x{m["y"]}",scale={m["scale"]:.5f},transform={m["transform"]}'
+        f'position="{position}",scale={m["scale"]:.5f},transform={m["transform"]}'
     )
 
 
@@ -56,6 +72,16 @@ def managed_profile():
     return fields.get("Active profile")
 
 
+@contextlib.contextmanager
+def _profile_lock():
+    # Tray toggles run in another process. Don't let an outstanding apply
+    # put the dark profile back after leave has restored the laptop.
+    with (runtime() / (PROFILE + ".lock")).open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+@_profile_lock()
 def enter(key, output):
     path = state(key)
     if path.exists():
@@ -102,7 +128,7 @@ def _layout_socket(output):
 
 
 def layout_changed(output):
-    # The broker knows when all app modes and positions have settled. A
+    # The broker knows when all modes and positions have settled. A
     # monitoradded event fires earlier, with the initial headless fallback mode.
     path = _layout_socket(output)
     with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
@@ -112,53 +138,63 @@ def layout_changed(output):
 
 
 def _pin_apps(output, screens):
-    # hyprmoncfgd pins a copy, not the file. Leaving app outputs out of that
-    # copy makes every reconciliation extend the desktop in a horizontal row.
+    # hyprmoncfgd pins a copy, not the file. Pin the settled desktop and
+    # apps together, keeping the desktop's saved identity and other settings.
     path = _profile_path()
-    layout = json.loads(path.read_text())
+    previous = path.read_text()
+    layout = json.loads(previous)
     prefix = "SCREENFERRY-APP-" + output.removeprefix("SCREENFERRY-IPAD-") + "-"
     base = [m for m in layout["outputs"] if not m["name"].startswith(prefix)]
-    desktop = next((m for m in base if m["name"] == output), None)
-    if not desktop:
+    index = next((i for i, m in enumerate(base) if m["name"] == output), None)
+    if index is None:
         return
+    desktop = base[index]
     for m in screens:
         name = m["name"]
-        if m["disabled"] or not name.startswith(prefix):
+        if m["disabled"] or not (name == output or name.startswith(prefix)):
             continue
         w, h, hz = m["width"], m["height"], m["refreshRate"]
-        base.append(dict(desktop, name=name, key=name.lower(), match_key=name.lower(), enabled=True,
-                         mode=f"{w}x{h}@{hz:.2f}Hz", width=w, height=h, refresh=hz,
-                         x=m["x"], y=m["y"], scale=m["scale"], transform=m["transform"]))
+        entry = dict(desktop, enabled=True, mode=f"{w}x{h}@{hz:.2f}Hz", width=w, height=h, refresh=hz,
+                     x=m["x"], y=m["y"], scale=m["scale"], transform=m["transform"])
+        if name == output:
+            base[index] = entry
+        else:
+            entry.update(name=name, key=name.lower(), match_key=name.lower())
+            base.append(entry)
     if layout["outputs"] == base:
         return
     layout["outputs"] = base
     pending = path.with_suffix(".tmp")
     pending.write_text(json.dumps(layout, indent=2))
     pending.replace(path)
-    if manager("apply", PROFILE, "--confirm-timeout", "0").returncode:
-        raise OSError("Could not apply the temporary spatial arrangement.")
+    try:
+        if manager("apply", PROFILE, "--confirm-timeout", "0").returncode:
+            raise OSError("Could not apply the temporary spatial arrangement.")
+    except (OSError, sp.SubprocessError):
+        # Don't mistake an unapplied file for a pinned layout on the next update.
+        pending.write_text(previous)
+        pending.replace(path)
+        raise
 
 
 def _follow_apps(sock, key, output, stopping):
     while not stopping.is_set() and sock.recv(16):
-        if stopping.is_set() or not state(key).exists():
-            return
         try:
-            screens = monitors()
-            # Never darken the laptop during the broker's output teardown.
-            if stopping.is_set() or not any(m["name"] == output and not m["disabled"] for m in screens):
-                return
-            _pin_apps(output, screens)
+            with _profile_lock():
+                path = state(key)
+                if not path.exists() or not json.loads(path.read_text()).get("profile"):
+                    continue
+                screens = monitors()
+                # Never darken the laptop during the broker's output teardown.
+                if stopping.is_set() or not any(m["name"] == output and not m["disabled"] for m in screens):
+                    return
+                _pin_apps(output, screens)
         except (OSError, ValueError, KeyError, sp.SubprocessError) as exc:
             print(f"Only-screen profile unavailable: {exc}", file=sys.stderr)
 
 
 @contextlib.contextmanager
 def follow_apps(key, output):
-    path = state(key)
-    if not path.exists() or not json.loads(path.read_text()).get("profile"):
-        yield
-        return
     address = Path(_layout_socket(output))
     address.unlink(missing_ok=True)
     with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
@@ -176,23 +212,24 @@ def follow_apps(key, output):
             worker.join()
 
 
+@_profile_lock()
 def leave(key):
     path = state(key)
     try:
         saved = json.loads(path.read_text())
     except (OSError, ValueError):
         return
-    try:
-        if saved["profile"]:
+    if saved["profile"]:
+        with contextlib.suppress(OSError, sp.SubprocessError):
             manager("apply", saved["profile"], "--confirm-timeout", "0")
+        with contextlib.suppress(OSError, sp.SubprocessError):
             manager("delete", PROFILE)
-    except (OSError, sp.SubprocessError):
-        pass
     # Whatever the layout daemon did, no display this session turned off may stay off.
-    dark = {m["name"] for m in monitors() if m["disabled"]}
+    screens = monitors()
+    dark = {m["name"] for m in screens if m["disabled"]}
     for m in saved["monitors"]:
         if m["name"] in dark:
-            enable(m)
+            enable(m, screens)
     path.unlink(missing_ok=True)
 
 

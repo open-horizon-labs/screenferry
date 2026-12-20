@@ -48,7 +48,7 @@ class Compositor(spatial._Hyprland):
 
     def _json(self, query):
         if query == 'j/monitors':
-            return [dict(id=number, name=name, x=number * 2240, y=0, scale=1, transform=0,
+            return [dict(id=number, name=name, x=number * 2240, y=0, scale=1, transform=0, refreshRate=60,
                          width=self.modes.get(name, (2240, 1260))[0], height=self.modes.get(name, (2240, 1260))[1])
                     for name, number in self.outputs.items()]
         if query == 'j/clients':
@@ -57,7 +57,7 @@ class Compositor(spatial._Hyprland):
             return self.relations
         raise AssertionError(query)
 
-    def layout(self, rects):
+    def layout(self, rects, desktop=None):
         sizes = {i: rect[2:] for i, rect in rects.items() if i}
         if self.reject_layout:
             raise RuntimeError('layout failed')
@@ -70,7 +70,7 @@ class Compositor(spatial._Hyprland):
         self.sizes = sizes
         return 1
 
-    def mode(self, name, size):
+    def _set_mode(self, name, size, x, y, scale, fps):
         if self.reject_mode:
             self.reject_mode = False
             raise RuntimeError('mode failed')
@@ -321,6 +321,63 @@ class SpatialTest(unittest.TestCase):
             self.command('put', id=1)
             self.assertEqual(self.space.snapshot(False)['monitors'], [])
             self.assertNotIn('arrangementError', self.space.snapshot(False))
+
+    def test_desktop_resize_requires_capability_and_valid_integer_pair(self):
+        self.assertNotIn('desktopSize', self.space.snapshot(False))
+        with self.assertRaises(ValueError):
+            self.command('resize', id=0, width=1000, height=1000)
+        self.space = spatial.SpatialWorkspace(DESKTOP, Atlas(DESKTOP, 2240, 1260).plan,
+                                              self.wm.layout, (2240, 1260))
+        for i, w, h in [(False, 640, 360), (0, False, 0), (0, 0, 360), (0, 640, 0),
+                        (0, 638, 360), (0, 640, 358), (0, 4098, 360), (0, 640, 2306),
+                        (0, 641, 360), (0, 640, 361), (0, 640.0, 360)]:
+            with self.assertRaises(ValueError):
+                self.command('resize', id=i, width=w, height=h)
+        self.assertEqual(self.wm.modes, {})
+
+    def test_desktop_resize_with_apps_rollback_drift_and_restore(self):
+        original = (2240, 1260)
+        self.space = spatial.SpatialWorkspace(DESKTOP, Atlas(DESKTOP, *original).plan,
+                                              self.wm.layout, original)
+        self.command('enter')
+        self.wm.add('1')
+        self.space.tick()
+        before = self.apps()
+        modes = self.wm.modes.copy()
+        self.wm.reject_mode = True
+        with self.assertRaisesRegex(RuntimeError, 'mode failed'):
+            self.command('resize', id=0, width=800, height=1200)
+        self.assertEqual(self.wm.modes[DESKTOP], original)
+        self.assertEqual(self.space.snapshot(False)['desktopSize'], original)
+        self.wm.reject_layout = True
+        with self.assertRaises(RuntimeError):
+            self.command('resize', id=0, width=800, height=1200)
+        self.assertEqual(self.wm.modes[DESKTOP], original)
+        self.assertEqual(self.wm.modes[output(1)], modes[output(1)])
+        self.assertEqual(self.space.snapshot(False)['desktopSize'], original)
+        self.wm.reject_layout = False
+        self.command('resize', id=0, width=800, height=1200)
+        self.assertEqual(self.wm.modes[DESKTOP], (800, 1200))
+        self.assertEqual(self.space.snapshot(False)['desktopSize'], (800, 1200))
+        self.assertEqual(self.wm.modes[output(1)], self.wm.sizes[1])
+        self.assertEqual(self.apps(), before)
+        self.wm.modes[DESKTOP] = original
+        self.space.tick()
+        self.assertEqual(self.wm.modes[DESKTOP], (800, 1200))
+        self.command('resize', id=0, width=0, height=0)
+        self.assertEqual(self.wm.modes[DESKTOP], original)
+        self.assertEqual(self.wm.modes[output(1)], modes[output(1)])
+        self.assertEqual(self.apps(), before)
+
+    def test_desktop_growth_uses_logical_size_and_preserves_scale(self):
+        monitors = [dict(name=DESKTOP, x=-800, y=80, width=1200, height=900, scale=1.5,
+                         transform=0, refreshRate=60),
+                    dict(name=PHYSICAL, x=0, y=0, width=1920, height=1080, scale=1, transform=0)]
+        with patch.object(self.wm, '_json', return_value=monitors), patch.object(self.wm, '_set_mode') as apply:
+            self.wm.mode(DESKTOP, (1200, 1200))
+            apply.assert_called_once_with(DESKTOP, (1200, 1200), -800, 80, 1.5, 60)
+            self.wm.mode(DESKTOP, (1800, 1200))
+            apply.assert_called_with(DESKTOP, (1800, 1200), 1920, 80, 1.5, 60)
 
     def test_resize_bounded_and_atomic(self):
         self.command('enter')

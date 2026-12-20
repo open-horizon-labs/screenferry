@@ -512,11 +512,13 @@ def session(args):
                             hold.close()
                             hold = None
                         lost_at = None
-                        if args.only_screen and not args.mirror and not only_started:
+                        if (args.only_screen or args.spatial) and not args.mirror and not only_started:
                             import only
-                            only.enter(key, output)
+                            if args.only_screen:
+                                only.enter(key, output)
                             clean.callback(only.leave, key)
                             if args.spatial:
+                                # The tray can turn only-screen on or off mid-session.
                                 clean.enter_context(only.follow_apps(key, output))
                             only_started = True
                     sent_bytes = 0

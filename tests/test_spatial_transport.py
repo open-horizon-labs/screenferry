@@ -34,6 +34,13 @@ class AtlasTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 pack(width, height, {**sizes, 17: (900, 900)})
 
+    def test_portrait_desktop_fits_at_native_resolution_beside_app(self):
+        rects = pack(2240, 1260, {3: (1440, 900)}, (800, 1200))
+        self.assertEqual(rects[0][2:], (800, 1200))
+        self.assertEqual(rects[3][2:], (1440, 900))
+        left, right = sorted(rects.values())
+        self.assertEqual(left[0] + left[2], right[0])
+
     def test_desktop_is_not_the_leftover_below_a_tall_app(self):
         apps = {2: (1440, 900), 5: (1012, 1114)}
         desktop = (2240, 1260)
@@ -103,6 +110,34 @@ class AtlasTests(unittest.TestCase):
 
 
 class ControlTests(unittest.TestCase):
+    def test_desktop_only_resize_retags_full_canvas_once_per_mode(self):
+        sent = queue.Queue()
+        original = (2240, 1260)
+        current = dict(name='SCREENFERRY-IPAD-abcdef01', width=2240, height=1260)
+        with patch('spatial_workspace._Hyprland') as wm, patch('spatial.compositor') as ipc, \
+                patch('only.layout_changed') as changed:
+            wm.return_value._json.return_value = [current]
+            wm.return_value.mode.side_effect = lambda name, size, rollback: current.update(
+                width=size[0], height=size[1])
+            ipc.side_effect = lambda q: 'ok' if q.startswith('screenferry:layout1 ') else '0'
+            service = WorkspaceService(current['name'], 3136, 1764,
+                                       lambda owner, packet: sent.put(json.loads(packet[12:])), original)
+            try:
+                viewer = Viewer()
+                service.post(viewer, None)
+                self.assertEqual(sent.get(timeout=2)['desktopSize'], list(original))
+                for w, h, epoch in [(900, 1600, 1), (900, 1600, 1), (4096, 360, 2), (0, 0, 3), (0, 0, 3)]:
+                    data = json.dumps(dict(op='resize', id=0, width=w, height=h)).encode()
+                    service.post(viewer, struct.pack('>BHHH', 14, 0, 0, len(data)) + data)
+                    state = sent.get(timeout=2)
+                    self.assertEqual(state['desktopSize'], [w, h] if w else list(original))
+                    self.assertEqual(state['desktop'], [0, 0, 3136, 1764])
+                    self.assertEqual(state['epoch'], epoch)
+                    self.assertEqual(changed.call_count, epoch)
+                    self.assertEqual(wm.return_value.mode.call_count, epoch)
+            finally:
+                service.close()
+
     def test_busy_compositor_defers_catalog_without_killing_capture(self):
         from spatial_workspace import CompositorBusy
         sent = queue.Queue()

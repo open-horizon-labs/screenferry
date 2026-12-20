@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import struct
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -39,6 +40,17 @@ class VirtualOutputTests(unittest.TestCase):
             self.assertTrue(broker.restore_mode(args))
             run.assert_called_once()
             self.assertIn('mode="2754x1892@60",position="-50x20"', run.call_args.args[0][-1])
+
+    def test_spatial_mode_change_does_not_revert_or_restart_the_desktop(self):
+        args = SimpleNamespace(extend=True, spatial=True, width=2944, height=1260, output="SCREENFERRY-IPAD-01234567")
+        with patch("broker.find", return_value=dict(width=1640, height=1480)), patch("broker.set_mode") as change:
+            self.assertFalse(broker.restore_mode(args))
+            change.assert_not_called()
+
+    def test_spatial_pointer_covers_the_entire_crop_even_on_a_wide_atlas(self):
+        for spatial, expected in [(True, (-1, -1)), (False, (-.5, 1))]:
+            header = broker._stream_header(1280, 1440, 2560, 1440, interactive=True, spatial=spatial)
+            self.assertEqual(struct.unpack(">HHff", header), (2560, 1440, *expected))
 
     def test_desktop_refresh_follows_what_the_encoder_sustains(self):
         rate = broker.ave_rate

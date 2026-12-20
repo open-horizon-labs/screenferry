@@ -339,7 +339,9 @@ def set_mode(args, m):
 
 
 def restore_mode(args):
-    if not args.extend:
+    # SF-MODE compares against the plugin's startup dimensions, not a live
+    # spatial mode. Only WorkspaceService knows which resize has committed.
+    if not args.extend or getattr(args, "spatial", False):
         return False
     m = find(args.output)
     if not m or (m["width"], m["height"]) == (args.width, args.height):
@@ -387,8 +389,15 @@ def configure(args, cleanup, stream_size=None):
     if not args.extend and not args.legacy:
         factor = min(1, args.width / w, args.height / h)
         w, h = even_size(w * factor, h * factor)
-    ratio = (sw / sh) / (w / h)
-    return sw, sh, w, h, min(1, ratio), min(1, 1 / ratio)
+    return sw, sh, w, h
+
+
+def _stream_header(sw, sh, w, h, *, interactive, spatial):
+    # A spatial viewer sends normalized points in the visible desktop crop.
+    # The fixed atlas can have a different aspect, but adds no input padding.
+    ratio = 1 if spatial else (sw / sh) / (w / h)
+    fx, fy = min(1, ratio), min(1, 1 / ratio)
+    return struct.pack(">HHff", w, h, -fx if interactive else fx, -fy if spatial else fy)
 
 
 def native_command(args, width, height, devices, flags):
@@ -468,7 +477,7 @@ def main():
             a.width, a.height, a.scale = json.loads(geometry.read_text())
         a.resolution_percent = 100
     with contextlib.ExitStack() as clean:
-        sw, sh, w, h, fx, fy = configure(a, clean, stream_size)
+        sw, sh, w, h = configure(a, clean, stream_size)
         if stream_size:
             w, h = stream_size
         if a.resolution_percent != 100:
@@ -477,8 +486,6 @@ def main():
             )
         if apple_ave:
             w, h = ave_size(w, h)
-            ratio = (sw / sh) / (w / h)
-            fx, fy = min(1, ratio), min(1, 1 / ratio)
         cmd = [
             str(ROOT / "build/capture/wf-recorder"),
             "-y",
@@ -529,7 +536,7 @@ def main():
         clean.callback(sockpath.unlink, missing_ok=True)
         listener.listen()
         listener.settimeout(0.4)
-        header = struct.pack(">HHff", w, h, -fx if native and a.interactive else fx, -fy if a.spatial else fy)
+        header = _stream_header(sw, sh, w, h, interactive=native and a.interactive, spatial=a.spatial)
         fan = Fanout(header, a.fps, a.mbps * 1000000, runtime())
         failures = queue.SimpleQueue()
         errors = set()

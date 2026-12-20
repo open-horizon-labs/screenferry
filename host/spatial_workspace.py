@@ -1,6 +1,7 @@
 """Per-extension window ownership. Only the broker talks to Hyprland."""
 
 from collections.abc import Callable
+from contextlib import ExitStack
 from dataclasses import dataclass, replace
 import json
 import math
@@ -168,7 +169,7 @@ class _Hyprland:
                 c['fullscreen'], c['fullscreenClient'])
         return windows
 
-    def mode(self, output, size):
+    def mode(self, output, size, rollback=None):
         # Measure logical edges, including transformed/scaled physical monitors.
         # Keep the current position on resize unless growth would collide.
         monitors = {m['name']: m for m in self._json('j/monitors')}
@@ -176,7 +177,10 @@ class _Hyprland:
             raise RuntimeError('A spatial display is missing.')
         m = monitors[output]
         x, y = m['x'], m['y']
-        width, height = size
+        scale = m['scale'] if output == self.primary else 1
+        width, height = (math.ceil(n / scale) for n in size)
+        if m['transform'] % 2:
+            width, height = height, width
         right = x
         overlaps = False
         for other in monitors.values():
@@ -194,12 +198,20 @@ class _Hyprland:
             x = right
             y = monitors[self.primary]['y']
         fps = round(monitors[self.primary]['refreshRate'])
-        self._eval(f'hl.monitor({{output="{output}",mode="{width}x{height}@{fps}",position="{x}x{y}",scale=1}})')
+        if rollback is not None:
+            rollback.callback(self._set_mode, output, (m['width'], m['height']), m['x'], m['y'],
+                              m['scale'], round(m['refreshRate']))
+        self._set_mode(output, size, x, y, scale, fps)
+
+    def _set_mode(self, output, size, x, y, scale, fps):
+        width, height = size
+        self._eval(f'hl.monitor({{output="{output}",mode="{width}x{height}@{fps}",position="{x}x{y}",scale={scale}}})')
         # The monitor rule takes effect on a subsequent event-loop iteration.
         until = time.monotonic() + .25
         while True:
             actual = next((o for o in self._json('j/monitors') if o['name'] == output), None)
-            if actual and (actual['width'], actual['height']) == size and actual['scale'] == 1 and (actual['x'], actual['y']) == (x, y):
+            if (actual and (actual['width'], actual['height']) == size and actual['scale'] == scale
+                    and (actual['x'], actual['y']) == (x, y)):
                 return
             if not actual or time.monotonic() >= until:
                 raise RuntimeError('Hyprland rejected the requested window size.')
@@ -281,10 +293,12 @@ hl.dispatch(d.set_prop({{window=w,prop="sync_fullscreen",value="unset"}}))''')
 
 
 class SpatialWorkspace:
-    def __init__(self, output: str, plan: Callable[[dict[int, _Size]], _Rects], layout: Callable[[_Rects], int]):
+    def __init__(self, output: str, plan: Callable[[dict[int, _Size], _Size | None], _Rects],
+                 layout: Callable[[_Rects, _Size | None], int], desktop: _Size | None = None):
         if not re.fullmatch(r'SCREENFERRY-IPAD-[0-9a-f]{8}', output):
             raise ValueError('Spatial Workspace needs a dedicated extension.')
         self._primary = output
+        self._original = self._desktop = desktop
         self._hypr = _Hyprland(output)
         self._plan = plan
         self._layout = layout
@@ -304,11 +318,12 @@ class SpatialWorkspace:
     def _sizes(self):
         return {i: app.size for i, app in self._apps.items()}
 
-    def _arrange(self, sizes):
+    def _arrange(self, sizes, desktop=None):
         # The requested size describes the visionOS window. Rasterize at the
         # actual crop instead of throwing away glyph strokes in a GPU downscale.
         # Never feed these reduced sizes back into the next layout calculation.
-        rects = self._plan(sizes)
+        desktop = desktop or self._desktop
+        rects = self._plan(sizes, desktop)
         modes = {}
         for i, size in sizes.items():
             w, h = rects[i][2:]
@@ -321,19 +336,17 @@ class SpatialWorkspace:
 
         # Existing outputs must accept their new modes before the compositor
         # retires any IDs. On failure the original layout is still usable.
-        changed = []
-        try:
+        with ExitStack() as rollback:
+            if desktop != self._desktop:
+                self._hypr.mode(self._primary, desktop, rollback)
             for i, mode in modes.items():
                 app = self._apps.get(i)
                 if app and app.raster != mode:
-                    changed.append(app)
-                    self._hypr.mode(app.output, mode)
-            self._epoch = self._layout(rects)
+                    self._hypr.mode(app.output, mode, rollback)
+            self._epoch = self._layout(rects, desktop)
+            rollback.pop_all()
+            self._desktop = desktop
             self._arrangement_error = ''
-        except RuntimeError:
-            for app in reversed(changed):
-                self._hypr.mode(app.output, app.raster)
-            raise
         for i, mode in modes.items():
             if i in self._apps:
                 self._apps[i].raster = mode
@@ -463,15 +476,22 @@ class SpatialWorkspace:
         if failure:
             raise failure
 
-    def _resize(self, app, i, width, height):
-        if (type(width) is not int or type(height) is not int or not 640 <= width <= 4096
-                or not 360 <= height <= 2304 or width % 2 or height % 2):
-            raise ValueError('Choose an even size between 640×360 and 4096×2304.')
+    def _resize(self, i, width, height):
+        if any(type(n) is not int for n in (i, width, height)):
+            raise ValueError('Invalid resize request.')
         size = width, height
-        if size == app.size:
+        if i == 0 and self._original and size == (0, 0):
+            size = self._original
+        elif not 640 <= width <= 4096 or not 360 <= height <= 2304 or width % 2 or height % 2:
+            raise ValueError('Choose an even size between 640×360 and 4096×2304.')
+        if i == 0 and self._desktop:
+            if size != self._desktop:
+                self._arrange(self._sizes(), size)
             return
-        self._arrange({**self._sizes(), i: size})
-        app.size = size
+        app = self._app(i)
+        if size != app.size:
+            self._arrange({**self._sizes(), i: size})
+            app.size = size
 
     def _outputs(self):
         return {0: self._primary, **{i: app.output for i, app in self._apps.items()}}
@@ -522,7 +542,7 @@ class SpatialWorkspace:
             self._app(request['id'])
             self._release({request['id']})
         elif op == 'resize':
-            self._resize(self._app(request['id']), request['id'], request['width'], request['height'])
+            self._resize(request['id'], request['width'], request['height'])
         else:
             windows = self._hypr.windows()
             if op == 'launch':
@@ -547,9 +567,19 @@ class SpatialWorkspace:
                 self._active = True
 
     def tick(self) -> None:
+        windows = self._hypr.windows() if self._active else None
+        if self._desktop:
+            # The plugin's mode flag compares against startup, not the last
+            # accepted resize. Reconcile display-manager changes on this same
+            # serialized command thread, including when no apps are mounted.
+            monitors = self._hypr.monitors if self._active else self._hypr._json('j/monitors')
+            current = next(((m['width'], m['height']) for m in monitors if m['name'] == self._primary), None)
+            if current != self._desktop:
+                self._hypr.mode(self._primary, self._desktop)
+                if self._active:
+                    windows = self._hypr.windows()
         if not self._active:
             return
-        windows = self._hypr.windows()
         gone = {i for i, a in self._apps.items()
                 if a.home.key not in windows or windows[a.home.key].output != a.output}
         if gone:
@@ -579,6 +609,8 @@ class SpatialWorkspace:
         state = dict(active=self._active, apps=[dict(id=i, title=a.title, name=a.home.name,
                                                    width=a.size[0], height=a.size[1])
                                                 for i, a in self._apps.items()])
+        if self._desktop:
+            state['desktopSize'] = self._desktop
         polled, self._polled = self._polled, None
         # Reuse the monitor query from tick. Commands invalidate that poll;
         # publish actual monitor edges, never the encoder's packed crop rects.
