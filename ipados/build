@@ -39,7 +39,7 @@ frameworks=(-framework Network -framework Security -framework UIKit -framework F
 xcrun --sdk "$sdk" clang -target "$target" -isysroot "$sysroot" -fobjc-arc -O2 -c Screenferry.m -o "$stage/Viewer.o"
 if [[ $platform == visionos ]]; then
   xcrun --sdk "$sdk" swiftc -sdk "$sysroot" -target "$target" -O -parse-as-library \
-    -import-objc-header Spatial.h CurveGeometry.swift WorkspaceModel.swift Workspace.swift Spatial.swift "$stage/Viewer.o" \
+    -import-objc-header Spatial.h CurveGeometry.swift WorkspaceModel.swift LayoutProbe.swift Workspace.swift Spatial.swift "$stage/Viewer.o" \
     "${frameworks[@]}" -o "$app/Screenferry"
 else
   xcrun --sdk "$sdk" clang -target "$target" -isysroot "$sysroot" -fobjc-arc \
@@ -55,7 +55,7 @@ cat > "$app/Info.plist" <<PLIST
 <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
 <key>NSLocalNetworkUsageDescription</key><string>Find your computer and stream its display and touch over Wi-Fi.</string>
 <key>NSBonjourServices</key><array><string>_sfr-ipad._tcp</string></array>
-<key>CFBundleVersion</key><string>10</string><key>CFBundleShortVersionString</key><string>0.1</string>
+<key>CFBundleVersion</key><string>11</string><key>CFBundleShortVersionString</key><string>0.1</string>
 $keys
 </dict></plist>
 PLIST

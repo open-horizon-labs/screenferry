@@ -15,10 +15,14 @@ enum Screenferry {
 @available(visionOS 26, *)
 private struct ScreenferryApp: App {
     @StateObject private var desktop = Desktop()
+    @StateObject private var probe = LayoutProbe()
 
     var body: some SwiftUI.Scene {
-        MainWindow(desktop: desktop).defaultLaunchBehavior(.presented)
+        MainWindow(desktop: desktop)
+            .environmentObject(probe)
+            .defaultLaunchBehavior(.presented)
         SecondaryWindows(desktop: desktop)
+            .environmentObject(probe)
             .defaultLaunchBehavior(.suppressed)
             .restorationBehavior(.disabled)
     }
@@ -40,6 +44,11 @@ private struct MainWindow: SwiftUI.Scene {
         WindowGroup(id: "desktop", for: DesktopScene.self) { _ in
             FlatWindow(desktop: desktop)
                 .background { WorkspaceAnchor(workspace: desktop.workspace) }
+                .background {
+                    if #available(visionOS 26, *) {
+                        LayoutSampler(workspace: desktop.workspace, window: 0, owner: nil)
+                    }
+                }
                 .onAppear { desktop.workspace.desktopAppeared() }
         } defaultValue: { .main }
         .windowStyle(.plain)
@@ -86,6 +95,7 @@ private struct FlatWindow: UIViewControllerRepresentable {
 
     func updateUIViewController(_ controller: Viewer, context: Context) {
         desktop.open = { [push] in push(id: "curve") }
+        desktop.workspace.flatReady()
     }
 }
 
@@ -107,19 +117,29 @@ private final class Desktop: NSObject, ObservableObject, SpatialDisplay {
     private var failure: String?
     @Published private(set) var pixels = CGSize.zero
     @Published private(set) var status: String?
-    func notice(_ message: String?) { status = message }
+    func notice(_ message: String?) {
+        if status != message { status = message }
+        if workspace.notice != message { workspace.notice = message }
+    }
 
     override init() {
         super.init()
         root.addChild(screen)
     }
 
-    func openCurve() { open?() }
+    func openCurve() {
+        if viewer.viewIfLoaded?.window == nil {
+            workspace.restoreDesktopForCurve()
+        } else {
+            open?()
+        }
+    }
     func closeCurve() { close?() }
     func curveRenderFailed() { fail("Couldn’t render the curved display. Back to Flat.") }
 
     func leaveVolume() {
         close = nil
+        workspace.curved = false
         viewer.returnToFlat(failure)
         failure = nil
         status = nil
@@ -267,6 +287,7 @@ private struct CurvedWindow: View {
         .onAppear {
             desktop.close = { [dismiss] in dismiss(id: "curve") }
             desktop.viewer.mountControls(desktop.sidebar)
+            desktop.workspace.curved = true
         }
         .onDisappear { desktop.leaveVolume() }
     }

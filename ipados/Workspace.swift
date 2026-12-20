@@ -4,6 +4,9 @@ import SwiftUI
 final class Workspace: ObservableObject {
     let viewer: Viewer
     @Published private(set) var model = WorkspaceModel()
+    @Published var notice: String?
+    @Published var curved = false
+    private var curveRequested = false
 
     // pushWindow hides the flat scene. Use actions from the visible scene,
     // without ever opening a second copy of the desktop's view controller.
@@ -25,11 +28,34 @@ final class Workspace: ObservableObject {
     init(viewer: Viewer) { self.viewer = viewer }
 
     func receive(_ data: Data) { apply(model.receive(data)) }
-    func disconnect() { apply(model.disconnect()) }
+    func disconnect() {
+        curveRequested = false
+        notice = nil
+        apply(model.disconnect())
+    }
     func openPalette() { apply([model.requestPalette()]) }
 
     func desktopAppeared() {
-        if model.connected { openPalette() }
+        if curveRequested {
+            flatReady()
+        } else if model.connected {
+            openPalette()
+        }
+    }
+
+    func restoreDesktopForCurve() {
+        guard let host else { return }
+        curveRequested = true
+        showDesktop(host.open)
+    }
+
+    func flatReady() {
+        guard curveRequested else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, curveRequested, model.connected, viewer.viewIfLoaded?.window != nil else { return }
+            curveRequested = false
+            viewer.spatial?.openCurve()
+        }
     }
 
     fileprivate func showDesktop(_ open: OpenWindowAction) {
@@ -141,11 +167,16 @@ struct WorkspaceWindow: View {
         if let key, workspace.model.contains(key) {
             Group {
                 if key.id == 0 {
-                    Palette(model: workspace.model) { command in
+                    Palette(workspace: workspace) { command in
                         workspace.perform(command, from: key, owner: owner)
                     }
                 } else {
                     AppWindow(workspace: workspace, key: key, owner: owner)
+                        .background {
+                            if #available(visionOS 26, *) {
+                                LayoutSampler(workspace: workspace, window: key.id, owner: owner)
+                            }
+                        }
                 }
             }
             .id(key)
@@ -199,8 +230,26 @@ private struct AppWindow: View {
     }
 }
 
+private struct SessionControls: UIViewRepresentable {
+    let viewer: Viewer
+    func makeCoordinator() -> Viewer { viewer }
+    func makeUIView(context: Context) -> UIStackView {
+        let bar = UIStackView()
+        bar.distribution = .fillEqually
+        bar.spacing = 8
+        viewer.mountSessionControls(bar)
+        return bar
+    }
+    func updateUIView(_ view: UIStackView, context: Context) {}
+    static func dismantleUIView(_ view: UIStackView, coordinator: Viewer) {
+        coordinator.unmountSessionControls(view)
+    }
+}
+
 private struct Palette: View {
-    let model: WorkspaceModel
+    @ObservedObject var workspace: Workspace
+    private var model: WorkspaceModel { workspace.model }
+    @AppStorage("curveDegrees") private var bend = 90
     let send: (WorkspaceCommand) -> Void
     @State private var query = ""
     @FocusState private var searching: Bool
@@ -215,6 +264,16 @@ private struct Palette: View {
             HStack {
                 Text("Apps").font(.title)
                 Spacer()
+                if workspace.curved {
+                    Menu {
+                        Picker("Curvature", selection: $bend) {
+                            ForEach(CurveGeometry.bends, id: \.self) { angle in
+                                Text("\(angle)°").tag(angle)
+                            }
+                        }
+                    } label: { Text("\(bend)°") }
+                    .accessibilityLabel("Curvature, \(bend) degrees")
+                }
                 Button { send(WorkspaceCommand(op: "focus", id: 0)) } label: {
                     Label("Focus Desktop", systemImage: "desktopcomputer")
                 }
@@ -222,6 +281,10 @@ private struct Palette: View {
                 Button { send(WorkspaceCommand(op: "refresh")) } label: {
                     Label("Refresh", systemImage: "arrow.clockwise").labelStyle(.iconOnly)
                 }
+            }
+            SessionControls(viewer: workspace.viewer).frame(height: 60)
+            if let notice = workspace.notice {
+                Text(notice).font(.callout).accessibilityAddTraits(.updatesFrequently)
             }
             Picker("Workspace", selection: mode) {
                 Text("Desktop").tag(false)
@@ -240,6 +303,9 @@ private struct Palette: View {
                 Text("All eight spaces are in use. Put a window away to open another.")
             }
             results
+            if #available(visionOS 26, *) {
+                LayoutMeasurement(model: model).padding(.bottom, 8)
+            }
         }
         .padding([.top, .horizontal], 24)
         .onChange(of: model.searchRequest, initial: true) {

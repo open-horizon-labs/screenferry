@@ -410,6 +410,7 @@ static void sizeWindow(UIWindowScene *scene, CGFloat height, CGFloat aspect) {
     BOOL _sharePointer;
     UIImageView *_cursorView;
     UIView *_volumeControls;
+    __weak UIStackView *_sessionBar;
     NSHashTable<InputSurface *> *_strips;
     __weak InputSurface *_hoveredStrip;
     CIImage *_lastImage;
@@ -509,11 +510,37 @@ static void sizeWindow(UIWindowScene *scene, CGFloat height, CGFloat aspect) {
         sizeWindow(self.view.window.windowScene,self.view.bounds.size.height,_video.width/_video.height);
 }
 - (void)moveControlsTo:(UIView *)parent {
-    for (UIView *v in @[_resolution,_apps,_stats]) [parent addSubview:v];
-    [self moveClipboardTo:parent];
+    [parent addSubview:_apps];
+    if (!_sessionBar) {
+        [parent addSubview:_resolution];
+        [parent addSubview:_stats];
+        [self moveClipboardTo:parent];
+    }
     [self configureResolution:_resolutionPercent];
     [self layoutControls];
     [self updateOverlays];
+}
+// The same live controls follow Apps. They never create a second viewer,
+// clipboard watcher or menu state, even when a scene is replaced.
+- (void)mountSessionControls:(UIStackView *)bar {
+    _sessionBar=bar;
+    [_resolution setTitle:@"Settings" forState:UIControlStateNormal];
+    _stats.font=[UIFont monospacedDigitSystemFontOfSize:12 weight:UIFontWeightMedium];
+    [bar addArrangedSubview:_resolution];
+    [self moveClipboardTo:bar];
+    [bar addArrangedSubview:_stats];
+    [self layoutControls];
+}
+- (void)unmountSessionControls:(UIStackView *)bar {
+    if (bar!=_sessionBar) return;
+    _sessionBar=nil;
+    for (UIView *control in bar.arrangedSubviews) {
+        [bar removeArrangedSubview:control];
+        control.translatesAutoresizingMaskIntoConstraints=YES;
+    }
+    [_resolution setTitle:nil forState:UIControlStateNormal];
+    _stats.font=[UIFont monospacedDigitSystemFontOfSize:11 weight:UIFontWeightMedium];
+    [self moveControlsTo:_volumeControls ?: self.view];
 }
 - (void)mountControls:(UIView *)parent {
     if (!_stream || !_presented) { [self.spatial closeCurve]; return; }
@@ -593,7 +620,7 @@ static void sizeWindow(UIWindowScene *scene, CGFloat height, CGFloat aspect) {
     [_canvas setSharing:_sharePointer && !_resolution.hidden];
     for (AppPanel *panel in _appSurfaces) [panel.canvas setSharing:_sharePointer && !_resolution.hidden];
     for (InputSurface *strip in _strips) [strip setSharing:_volumeControls && _sharePointer && !_resolution.hidden];
-    if (_volumeControls) [self.spatial notice:_status.text];
+    [self.spatial notice:_status.text];
 #else
     _stats.hidden=_resolution.hidden || !_showStats;
     [self setNeedsStatusBarAppearanceUpdate];
@@ -650,13 +677,13 @@ static void sizeWindow(UIWindowScene *scene, CGFloat height, CGFloat aspect) {
 - (void)resolutionNotice:(NSString *)message {
     _status.text=message;
 #if TARGET_OS_VISION
-    if (_volumeControls) [self.spatial notice:message];
+    [self.spatial notice:message];
 #endif
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,2*NSEC_PER_SEC),dispatch_get_main_queue(),^{
         if (![self->_status.text isEqualToString:message]) return;
         self->_status.text=nil;
 #if TARGET_OS_VISION
-        if (self->_volumeControls) [self.spatial notice:nil];
+        [self.spatial notice:nil];
 #endif
     });
 }
@@ -688,7 +715,7 @@ static void sizeWindow(UIWindowScene *scene, CGFloat height, CGFloat aspect) {
 #if TARGET_OS_VISION
 - (void)layoutControls {
     CGFloat x=_volumeControls ? 0 : self.view.bounds.size.width-kStrip;
-    _resolution.frame=CGRectMake(x+10,kCorner+8,44,44);
+    if (!_sessionBar) _resolution.frame=CGRectMake(x+10,kCorner+8,44,44);
     [self layoutClipboard];
 }
 #endif

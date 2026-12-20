@@ -23,7 +23,7 @@ After [setup](#setup), plug in the tablet, open **Screenferry** on Linux, select
 
 ## Spatial desktop on Vision Pro
 
-Start with one big Linux desktop. Open the **sliders** in the sidebar and choose **Wide** for two apps side by side. Try **Curved display** to bring the edges closer. The laptop display turns off by default while extending to the headset. You can change that in the Linux tray.
+Start with one big Linux desktop. In **Apps → Settings**, choose **Wide** for two apps side by side. Try **Curved display** to bring the edges closer. When Apps is closed or unavailable, use the sliders on the desktop sidebar instead. The laptop display turns off by default while extending to the headset. You can change that in the Linux tray.
 
 **Spatial Workspace** is experimental. Place individual Linux windows alongside native visionOS apps. Make a browser window wider in space and the page reflows on Linux.
 
@@ -36,6 +36,7 @@ Open **Apps** from the sidebar or press **Super+P**. Choose **Bring Here** to mo
 ![Illustration: Browser and Terminal are in space with Put Away buttons. Editor is on the desktop with a Bring Here button.](assets/spatial-workspace.svg)
 
 - **Apps** opens alongside the desktop when you connect. Search for an app to launch it. Launch it again for a second window if the app supports it. **Super+Space** stays your normal Linux launcher.
+- **Settings** controls resolution, display shape, pinch gestures, pointer sharing and clipboard sync. Use **Send** or **Receive** to copy text once. **Disconnect** is inside Settings.
 - Lost the window with the sidebar? **Super+Shift+P** or **Apps → Focus Desktop** brings it back without moving your apps. Both shortcuts work while a Screenferry display has focus and the keys are available. If disconnected, open Screenferry from Home View to reconnect.
 - **×** puts a window back on the desktop. **Super+W** on Omarchy closes the Linux window. Choose **Desktop** to put them all back.
 

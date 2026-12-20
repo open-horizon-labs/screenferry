@@ -42,17 +42,31 @@ enum { ClipReceived=1, ClipUpdate, ClipSent, ClipError, ClipWatchFailed };
     }
 }
 - (void)moveClipboardTo:(UIView *)parent {
-    [parent addSubview:self.clips.send];
-    [parent addSubview:self.clips.receive];
+    BOOL inApps=[parent isKindOfClass:UIStackView.class];
+    for (UIButton *button in @[self.clips.send,self.clips.receive]) {
+        UIButtonConfiguration *config=button.configuration;
+        config.imagePlacement=inApps ? NSDirectionalRectEdgeLeading : NSDirectionalRectEdgeTop;
+        config.imagePadding=inApps ? 6 : 0;
+        NSString *title=button==self.clips.send ? @"Send" : @"Receive";
+        config.attributedTitle=[[NSAttributedString alloc] initWithString:title attributes:@{
+            NSFontAttributeName:[UIFont systemFontOfSize:inApps ? 16 : 11 weight:UIFontWeightMedium]}];
+        button.configuration=config;
+        if (inApps) [(UIStackView *)parent addArrangedSubview:button];
+        else [parent addSubview:button];
+    }
 }
 - (void)layoutClipboard {
     ClipboardControls *c=self.clips;
     CGFloat x=_volumeControls ? 0 : self.view.bounds.size.width-kStrip;
     c.send.hidden=c.receive.hidden=_resolution.hidden;
+    _apps.hidden=_resolution.hidden || !_workspaceData;
+    _apps.frame=CGRectMake(x+4,kCorner+(_sessionBar ? 8 : 164),kStrip-8,46);
+    if (_sessionBar) {
+        _stats.hidden=_resolution.hidden || !_showStats;
+        return;
+    }
     c.send.frame=CGRectMake(x+4,kCorner+60,kStrip-8,46);
     c.receive.frame=CGRectMake(x+4,kCorner+112,kStrip-8,46);
-    _apps.hidden=_resolution.hidden || !_workspaceData;
-    _apps.frame=CGRectMake(x+4,kCorner+164,kStrip-8,46);
     _stats.frame=CGRectMake(x+2,kCorner+(_apps.hidden ? 166 : 218),kStrip-4,64);
     _stats.hidden=_resolution.hidden || !_showStats || (!_volumeControls && CGRectGetMaxY(_stats.frame)+kCorner>self.view.bounds.size.height);
 }

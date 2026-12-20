@@ -21,6 +21,8 @@ NS_SWIFT_UI_ACTOR
 @interface Viewer : UIViewController <UIGestureRecognizerDelegate>
 @property(nonatomic,weak,nullable) id<SpatialDisplay> spatial;
 - (void)mountControls:(UIView *)parent;
+- (void)mountSessionControls:(UIStackView *)bar;
+- (void)unmountSessionControls:(UIStackView *)bar;
 - (UIView *)inputStrip:(NSInteger)index count:(NSInteger)count;
 - (void)returnToFlat:(nullable NSString *)message NS_SWIFT_NAME(returnToFlat(_:));
 @end
