@@ -1,12 +1,14 @@
 import socket
 import sys
 import threading
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "host"))
 import discovery
+import ipad_wifi
 from devices import devices
 
 
@@ -34,6 +36,33 @@ class DiscoveryTests(unittest.TestCase):
                 discovery.browse("_adb-tls-connect._tcp"),
                 {"one": "192.0.2.2:40111", "two": "[fe80::3%wlan1]:40112"},
             )
+
+    def test_apple_approval_is_bound_to_the_pairing_and_access_level(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(ipad_wifi, "STATE", Path(root)):
+            tray = Mock()
+            key = "0123456789abcdef"
+            def request(device=key, token="first pairing", backend="screencopy"):
+                return ipad_wifi.approve_request(tray, device, {"name": "Same name", "token": token},
+                                                 object(), backend)
+
+            tray.ask.return_value = False
+            self.assertFalse(request())
+            tray.ask.return_value = True
+            self.assertTrue(request())  # Share once
+            tray.ask.return_value = False
+            self.assertFalse(request())
+            def remember(*args, **kwargs):
+                kwargs["remember"]()
+                return True
+            tray.ask.side_effect = remember
+            self.assertTrue(request())
+            tray.ask.side_effect = None
+            self.assertTrue(request())
+            self.assertFalse(request(device="fedcba9876543210"))
+            self.assertFalse(request(token="replacement pairing"))
+            self.assertFalse(request(backend="aquamarine"))
+            ipad_wifi.approval_file(key).unlink()
+            self.assertFalse(request())
 
     def test_each_transport_announces_computer_and_requires_approval(self):
         for route in ("USB", "Wi-Fi"):

@@ -62,6 +62,8 @@ Keep the checkout in place. The launcher and discovery service run from it.
 
 On either Apple device, open Screenferry and allow **Local Network** during the first trusted USB connection. Select the device in the Linux tray. Once paired, you can unplug and keep working over Wi-Fi.
 
+To skip the Linux prompt on future requests, check **Always allow this device to connect** before sharing. This applies only to that pairing and display mode. To undo it, choose **Ask before connecting again** in the Screenferry tray menu.
+
 <details>
 <summary>Build requirements</summary>
 

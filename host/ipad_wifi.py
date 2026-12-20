@@ -33,6 +33,24 @@ def label(key):
         return "iPad"
 
 
+def approval_file(key):
+    return STATE / (key + ".approval")
+
+
+def approve_request(tray, key, record, connection, backend):
+    # Only called after CONTROL authentication. A display name, USB serial
+    # or old pairing must never be enough to authorize a new session.
+    path = approval_file(key)
+    grant = backend + ":" + hashlib.sha256(record["token"].encode()).hexdigest()
+    try:
+        if path.read_text() == grant:
+            return True
+    except (OSError, UnicodeError):
+        pass
+    return tray.ask(record["name"], "Wi-Fi", False, connection,
+                    remember=lambda: path.write_text(grant), private=backend == "aquamarine")
+
+
 def prepare():
     STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
     cert, key = STATE/"host.pem", STATE/"host.key"
@@ -119,8 +137,12 @@ async def serve(host, tray, stop, start_command):
             async with server:
                 while (line:=await reader.readline())==b"REQUEST\n":
                     serial="ipad:wifi:"+key
-                    if await asyncio.to_thread(tray.ask,record["name"],"Wi-Fi",False,writer.get_extra_info("socket")):
-                        result=await asyncio.to_thread(subprocess.run,start_command("daylight-tablet-"+key,serial))
+                    # Launch with the same permissions the user approved, even
+                    # if they change the tray setting while the dialog is open.
+                    backend = "aquamarine" if tray.trusted_display(key) else "screencopy"
+                    if await asyncio.to_thread(approve_request, tray, key, record, writer.get_extra_info("socket"), backend):
+                        command = start_command("daylight-tablet-"+key, serial, backend=backend)
+                        result=await asyncio.to_thread(subprocess.run, command)
                         if not result.returncode: continue
                     writer.write(b"DECLINED\n"); await writer.drain()
         except (OSError,ValueError,KeyError,TimeoutError):

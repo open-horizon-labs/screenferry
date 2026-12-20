@@ -14,6 +14,7 @@ from gi.repository import AyatanaAppIndicator3 as Indicator
 from gi.repository import GLib, Gtk
 
 from doctor import session_notes
+import ipad_wifi
 
 
 class Request:
@@ -23,6 +24,7 @@ class Request:
         self.action = "disconnect" if disconnect else "connect"
         self.done = threading.Event()
         self.accepted = False
+        self.remember = False
         self.window = None
         self.expires = time.monotonic() + 55
 
@@ -101,13 +103,13 @@ class Tray:
         self.render()
         return False
 
-    def ask(self, model, route, disconnect, connection):
+    def ask(self, model, route, disconnect, connection, *, remember=None, private=False):
         req = Request(model, route, disconnect)
 
         def add():
             self.requests.append(req)
             self.render()
-            self.prompt(req)
+            self.prompt(req, remember is not None and not disconnect, private)
             return False
 
         GLib.idle_add(add)
@@ -115,15 +117,32 @@ class Tray:
             if select.select([connection], [], [], 0)[0]:
                 break
         GLib.idle_add(self.decide, req, False)
-        return req.accepted and not select.select([connection], [], [], 0)[0]
+        if not req.accepted or select.select([connection], [], [], 0)[0]:
+            return False
+        if req.remember:
+            try:
+                remember()
+            except OSError:
+                sp.Popen(["notify-send", "Screenferry", "Couldn’t save approval. You’ll be asked next time."])
+            else:
+                GLib.idle_add(self.render)
+        return True
 
-    def prompt(self, req):
+    def prompt(self, req, can_remember, private):
         disconnect = req.action == "disconnect"
         req.window = Gtk.MessageDialog(
             message_type=Gtk.MessageType.QUESTION,
             text=f"{req.model} wants to {req.action} over {req.route}",
         )
         req.window.set_title("Screenferry")
+        always = None
+        if can_remember:
+            if private:
+                req.window.format_secondary_text(
+                    "This device can see private windows, including password prompts, and launch apps."
+                )
+            always = Gtk.CheckButton(label="Always allow this device to connect")
+            req.window.get_message_area().pack_start(always, False, False, 0)
         req.window.add_button(
             "Keep sharing" if disconnect else "Decline", Gtk.ResponseType.REJECT
         )
@@ -136,20 +155,29 @@ class Tray:
         req.window.set_keep_above(True)
         req.window.connect(
             "response",
-            lambda _, response: self.decide(req, response == Gtk.ResponseType.ACCEPT),
+            lambda _, response: self.decide(req, response == Gtk.ResponseType.ACCEPT,
+                                            always is not None and always.get_active()),
         )
         req.window.show_all()
 
-    def decide(self, req, approved):
+    def decide(self, req, approved, remember=False):
         if req.window:
             req.window.destroy()
             req.window = None
         if req in self.requests:
             self.requests.remove(req)
             req.accepted = approved and time.monotonic() < req.expires
+            req.remember = req.accepted and remember
             req.done.set()
             self.render()
         return False
+
+    def revoke(self, key):
+        try:
+            ipad_wifi.approval_file(key).unlink(missing_ok=True)
+        except OSError:
+            sp.Popen(["notify-send", "Screenferry", "Couldn’t remove automatic approval. Try again."])
+        self.render()
 
     def render(self):
         menu = Gtk.Menu()
@@ -181,6 +209,7 @@ class Tray:
                 lambda r=req: self.decide(r, False),
             )
             menu.append(Gtk.SeparatorMenuItem())
+        approved = {p.stem for p in ipad_wifi.STATE.glob("*.approval")}
         if not self.tablets:
             entry(menu, "Waiting for a tablet")
         names = [row[0] for row in self.tablets.values()]
@@ -244,6 +273,9 @@ class Tray:
                 private.set_sensitive(not active and phase != "connecting")
                 private.connect("toggled", lambda item, k=key: self.trusted_display(k, item.get_active()))
                 sub.append(private)
+                if key in approved:
+                    approved.remove(key)
+                    entry(sub, "Ask before connecting again", lambda k=key: self.revoke(k))
             sizes = Gtk.Menu()
             entry(sub, "Resolution", submenu=sizes).set_sensitive(key not in self.resizing and phase != "connecting")
             group = None
@@ -264,6 +296,11 @@ class Tray:
                         self.set_resolution(k, p) if item.get_active() and k not in self.resizing else None
                     ),
                 )
+        if approved:
+            offline = Gtk.Menu()
+            entry(menu, "Ask before connecting again", submenu=offline)
+            for key in sorted(approved):
+                entry(offline, f"{ipad_wifi.label(key)} · {key[-6:]}", lambda k=key: self.revoke(k))
         menu.append(Gtk.SeparatorMenuItem())
         entry(
             menu,
