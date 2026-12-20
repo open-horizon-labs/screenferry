@@ -30,6 +30,7 @@ class Compositor(spatial._Hyprland):
         self.clients = {}
         self.relations = {}
         self.focused = None
+        self.focused_output = DESKTOP
         self.sizes = {}
         self.modes = {}
         self.reject_layout = False
@@ -49,6 +50,7 @@ class Compositor(spatial._Hyprland):
     def _json(self, query):
         if query == 'j/monitors':
             return [dict(id=number, name=name, x=number * 2240, y=0, scale=1, transform=0, refreshRate=60,
+                         focused=name == self.focused_output,
                          width=self.modes.get(name, (2240, 1260))[0], height=self.modes.get(name, (2240, 1260))[1])
                     for name, number in self.outputs.items()]
         if query == 'j/clients':
@@ -63,6 +65,8 @@ class Compositor(spatial._Hyprland):
             raise RuntimeError('layout failed')
         for i in self.sizes.keys() - sizes.keys():
             monitor = self.outputs.pop(output(i))
+            if output(i) == self.focused_output:
+                self.focus()
             if any(c['monitor'] == monitor for c in self.clients.values()):
                 raise AssertionError('Output unplugged before windows returned')
         for i in sizes:
@@ -86,6 +90,7 @@ class Compositor(spatial._Hyprland):
 
     def focus(self, w=None):
         self.focused = w.key if w else DESKTOP
+        self.focused_output = w.output if w else DESKTOP
 
     def on(self, key):
         return self.windows()[key].output
@@ -358,6 +363,38 @@ class SpatialTest(unittest.TestCase):
         self.space.close()
         self.assertEqual(self.wm.windows()['1'], original)
         self.assertFalse(self.wm.sizes)
+
+    def test_put_focused_app_returns_to_recent_survivor_and_its_modal(self):
+        self.command('enter')
+        for key in ('1', '2', '3'):
+            self.wm.add(key)
+        self.space.tick()
+        self.wm.clients['1']['focusHistoryID'] = 2
+        self.wm.clients['2']['focusHistoryID'] = 1
+        self.wm.add('4', output(2), parent='2', modal=True)
+        self.space.focus(3)
+        self.command('put', id=3)
+        self.assertEqual(self.wm.focused, '4')
+        self.assertEqual(self.wm.on('3'), DESKTOP)
+
+    def test_removing_background_app_does_not_steal_desktop_focus(self):
+        self.command('enter')
+        self.wm.add('1')
+        self.wm.add('2')
+        self.space.tick()
+        self.space.focus(0)
+        self.command('put', id=2)
+        self.assertEqual(self.wm.focused, DESKTOP)
+
+    def test_native_close_of_focused_app_returns_pointer_to_live_app(self):
+        self.command('enter')
+        self.wm.add('1')
+        self.wm.add('2')
+        self.space.tick()
+        self.space.focus(2)
+        del self.wm.clients['2']
+        self.space.tick()
+        self.assertEqual(self.wm.focused, '1')
 
     def test_close_in_linux_retires_only_its_output_and_title_changes_are_live(self):
         self.command('enter')

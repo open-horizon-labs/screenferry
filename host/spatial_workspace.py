@@ -525,6 +525,11 @@ class SpatialWorkspace:
             return
         if windows is None:
             windows = self._hypr.windows()
+        # Hyprland parks the seat on the primary monitor on unplug. That
+        # monitor can be invisible in visionOS even with other apps open.
+        retiring = {self._apps[i].output for i in ids}
+        handoff = not closing and len(ids) < len(self._apps) and any(
+            m['focused'] and m['name'] in retiring for m in self._hypr.monitors)
         moved = []
         failure = None
         try:
@@ -553,6 +558,16 @@ class SpatialWorkspace:
             del self._apps[i]
         if failure:
             raise failure
+        if handoff:
+            current = self._hypr.windows()
+            # Respect an intervening switch to another app or physical monitor.
+            if any(m['focused'] and m['name'] == self._primary for m in self._hypr.monitors):
+                candidates = (a for a in self._apps.values() if a.home.key in current
+                              and current[a.home.key].output == a.output)
+                target = min(candidates, key=lambda a: windows[a.home.key].rank
+                             if a.home.key in windows else current[a.home.key].rank, default=None)
+                if target:
+                    self._focus(target, current)
 
     def _resize(self, i, width, height):
         if any(type(n) is not int for n in (i, width, height)):
