@@ -528,7 +528,10 @@ public:
             bool idr = request_idr.exchange(false);
             unsigned refresh = dirty && now - last_change >= settle_us ? dirty : 0;
             if (refresh) {
-                convert(refresh, true); // Source is borrowed until the next frame.
+                // An atlas is filtered during its original GPU conversion.
+                // Reuse that picture for the encoder's stationary quality pass.
+                if (!last.epoch)
+                    convert(refresh, true);
                 dirty = 0;
             }
             if (refresh || idr)

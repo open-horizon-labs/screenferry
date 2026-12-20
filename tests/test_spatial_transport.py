@@ -33,6 +33,23 @@ class AtlasTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 pack(width, height, {**sizes, 17: (900, 900)})
 
+    def test_wide_preserves_two_native_windows_and_keeps_desktop_usable(self):
+        for sizes in ({4: (1440, 900)}, {4: (1440, 900), 9: (1440, 900)}):
+            rects = pack(2944, 1260, sizes)
+            for i, size in sizes.items():
+                self.assertEqual(rects[i][2:], size)
+            self.assertGreaterEqual(rects[0][3], 360)
+
+    def test_tall_neighbor_does_not_force_both_apps_into_half_height_cells(self):
+        sizes = {1: (1440, 900), 3: (1720, 1438)}
+        rects = pack(2944, 1260, sizes)
+        self.assertEqual(rects[1][2:], sizes[1])
+        self.assertGreaterEqual(rects[3][3], 1200)
+        for i, (x, y, w, h) in rects.items():
+            for other, (a, b, c, d) in rects.items():
+                if other != i:
+                    self.assertTrue(x+w <= a or a+c <= x or y+h <= b or b+d <= y)
+
     def test_failed_layout_and_retired_pointer_cannot_retarget_input(self):
         atlas = Atlas('SCREENFERRY-IPAD-abcdef01', 2240, 1260)
         with patch('spatial.compositor', side_effect=['ok', 'rejected', 'ok']):

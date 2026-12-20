@@ -19,31 +19,83 @@ MAX_APPS = 8
 MAX_STATE = 512 * 1024
 
 
+def _fit(w, h, width, height):
+    # Prefer a pixel-for-pixel copy. Even a slight upscale switches the
+    # compositor from a direct blit to filtering all the glyph edges.
+    if w <= width and h <= height:
+        return w, h
+    if width * h <= height * w:
+        return width, h * width // (2 * w) * 2
+    return w * height // (2 * h) * 2, height
+
+
+def _app_row(width, height, sizes):
+    """Fit apps across the top. Use the largest remaining gap for the desktop."""
+    fitted = {i: _fit(w, h, width, height) for i, (w, h) in sizes.items()}
+    total = sum(w for w, _ in fitted.values())
+    if total > width:
+        # Absorb small overruns in a window already being resampled rather
+        # than blurring a second window for the sake of a couple of pixels.
+        native = sum(w for i, (w, h) in fitted.items() if (w, h) == sizes[i])
+        preserve = native and 2 * (width - native) >= total - native
+        fixed = native if preserve else 0
+        for i, (w, h) in fitted.items():
+            if preserve and (w, h) == sizes[i]:
+                continue
+            available = w * (width - fixed) // (2 * (total - fixed)) * 2
+            fitted[i] = _fit(*sizes[i], available, height)
+    # Shortest first: at each right edge the whole strip below is empty.
+    rects = {}
+    x = 0
+    desktop = (0, 0, 0, 0)
+    for i, (w, h) in sorted(fitted.items(), key=lambda item: item[1][1]):
+        if not w or not h:
+            return None
+        rects[i] = (x, 0, w, h)
+        x += w
+        dw, dh = _fit(width, height, x, height - h)
+        if dw > desktop[2]:
+            desktop = (0, h, dw, dh)
+    dw, dh = _fit(width, height, width - x, height)
+    if dw > desktop[2]:
+        desktop = (x, 0, dw, dh)
+    # Never turn the interactive desktop into a sliver to fit one more app.
+    if desktop[2] * 4 < width or desktop[3] * 4 < height:
+        return None
+    rects[0] = desktop
+    return rects
+
+
 def pack(width, height, sizes):
-    """Choose a grid by usable pixels, keeping an even NV12 crop per surface."""
+    """Keep even, disjoint NV12 crops and prioritize the individual windows."""
     if len(sizes) > MAX_APPS:
         raise ValueError('Put a window away before opening another.')
     if not sizes:
         return {0: (0, 0, width, height)}
     sources = {0: (width, height), **sizes}
-    best, score = None, -1
+
+    def quality(rects):
+        # A large desktop must not make a layout with tiny app windows win.
+        areas = [rects[i][2] * rects[i][3] for i in sizes]
+        return sum(areas) + min(areas) * len(areas) + rects[0][2] * rects[0][3]
+
+    best = _app_row(width, height, sizes)
+    score = quality(best) if best else -1
     for cols in range(1, len(sources) + 1):
         rows = (len(sources) + cols - 1) // cols
         cw, ch = width // (2 * cols) * 2, height // (2 * rows) * 2
         rects = {}
         for i, (identifier, (w, h)) in enumerate(sources.items()):
-            scale = min(cw / w, ch / h)
             x, y = i % cols * cw, i // cols * ch
-            rw, rh = int(w * scale / 2) * 2, int(h * scale / 2) * 2
+            rw, rh = _fit(w, h, cw, ch)
             if not rw or not rh:
                 break
             rects[identifier] = (x + (cw - rw) // 4 * 2, y + (ch - rh) // 4 * 2, rw, rh)
         if len(rects) != len(sources):
             continue
-        areas = [r[2] * r[3] for r in rects.values()]
-        quality = sum(areas) + min(areas) * len(areas)
-        if quality > score:
-            best, score = rects, quality
+        candidate = quality(rects)
+        if candidate > score:
+            best, score = rects, candidate
     if not best:
         raise ValueError('This stream is too small for the selected windows.')
     return best

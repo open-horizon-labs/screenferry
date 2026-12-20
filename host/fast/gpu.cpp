@@ -223,7 +223,9 @@ public:
         glViewport(0, 0, pitch()/4, height*3/2);
         glUseProgram(convert_pixels);
         glUniform1i(0, width);
-        glUniform1i(3, sharpen);
+        // Independent windows share the damage clock. A cursor on one must
+        // not turn off the text filter on all the others until the next idle.
+        glUniform1i(3, sharpen || src.epoch != 0);
         for (int i = 0; i < count; ++i) {
             bool forced = force & (1u << i);
             if (sharpen && !forced) continue;
