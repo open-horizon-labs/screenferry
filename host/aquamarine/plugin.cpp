@@ -216,8 +216,9 @@ struct Display {
     std::list<Surface> apps;
     Rect canvas{};
     int width = 0, height = 0, epoch = 0, lastID = 0;
-    bool palette = false;
-    uint64_t presses = 0;
+    bool palette = false, desktopShortcut = false;
+    uint64_t presses = 0, desktopPresses = 0;
+    std::string replaceLauncher;
 
     SP<CSwapchain> pictures;
     SP<IBuffer> pending;
@@ -472,9 +473,9 @@ SResponse extend(const SRequest& request) {
     return "Aquamarine headless backend unavailable";
 }
 
-// Only a spatial broker opts in by polling palette1. Use Hyprland's own
+// Only a spatial broker opts in to shortcuts. Use Hyprland's own
 // matching, inhibition and lock semantics, never a raw keyboard interceptor.
-Keybinds::PBind shortcut;
+Keybinds::PBind shortcut, desktopKey, suspendedLauncher;
 CHyprSignalListener focusChanged;
 
 Display* focusedDisplay(const PHLMONITOR& monitor) {
@@ -485,8 +486,8 @@ Display* focusedDisplay(const PHLMONITOR& monitor) {
     return nullptr;
 }
 
-bool shortcutFree() {
-    constexpr Hotkeys::STrigger trigger{Hotkeys::eTriggerType::KEY, XKB_KEY_p, Input::HL_MODIFIER_META};
+bool shortcutFree(Input::ModifierMask mods) {
+    const Hotkeys::STrigger trigger{Hotkeys::eTriggerType::KEY, XKB_KEY_p, mods};
     auto& manager = Keybinds::mgr();
     if (manager->findConflictingBind(trigger.code, trigger.mods)) return false;
     for (const auto& bind : manager->registry().binds()) {
@@ -498,27 +499,61 @@ bool shortcutFree() {
     return true;
 }
 
+void restoreLauncher() {
+    if (suspendedLauncher && Keybinds::mgr()->registry().contains(suspendedLauncher))
+        suspendedLauncher->setEnabled(true);
+    suspendedLauncher.reset();
+}
+
+void bindShortcut(Keybinds::PBind& key, Display* display, bool desktop) {
+    auto& registry = Keybinds::mgr()->registry();
+    Input::ModifierMask mods = Input::HL_MODIFIER_META;
+    if (key) key->setEnabled(false);
+    if (desktop) {
+        mods |= Input::HL_MODIFIER_SHIFT;
+        restoreLauncher();
+        // Only an explicitly named, ordinary launcher can be borrowed. Never
+        // unregister it: reload may replace it while this output has focus.
+        if (display && !display->replaceLauncher.empty()) {
+            auto other = Keybinds::mgr()->findConflictingBind(XKB_KEY_p, mods);
+            if (other && other->enabled() && other->metadata().description == display->replaceLauncher &&
+                other->metadata().handler == "HL.Dispatcher(exec_cmd)" && other->metadata().submap.empty() &&
+                !other->hasFlag(Keybinds::BIND_FLAG_LOCKED) && !other->hasFlag(Keybinds::BIND_FLAG_IGNORE_MODS)) {
+                suspendedLauncher = other;
+                other->setEnabled(false);
+            }
+        }
+    }
+    if (!display || !shortcutFree(mods)) {
+        if (key) registry.remove(key);
+        key.reset();
+        if (desktop) restoreLauncher();
+        return;
+    }
+    if (key && registry.contains(key)) {
+        key->setEnabled(true);
+        return;
+    }
+    std::vector<std::string> keys{"SUPER", "p"};
+    if (desktop) keys.insert(keys.begin() + 1, "SHIFT");
+    auto binding = Keybinds::CBind::make(std::move(keys), 0, [desktop]() -> Keybinds::SBindResult {
+        auto* target = focusedDisplay(Desktop::focusState()->monitor());
+        if (!target || (desktop && !target->desktopShortcut)) return {.passEvent = true};
+        if (desktop) ++target->desktopPresses;
+        else ++target->presses;
+        return {};
+    }, {.metadata = {.displayKey = desktop ? "SUPER + SHIFT + P" : "SUPER + P",
+                      .description = desktop ? "Screenferry Desktop" : "Screenferry Apps", .handler = "screenferry"}});
+    if (binding) key = registry.add(std::move(*binding));
+    else if (desktop) restoreLauncher();
+}
+
 void updateShortcut(const PHLMONITOR& focused) {
     if (!focusChanged) return;
-    auto& registry = Keybinds::mgr()->registry();
-    if (shortcut) shortcut->setEnabled(false);
-    if (!focusedDisplay(focused) || !shortcutFree()) {
-        if (shortcut) registry.remove(shortcut);
-        shortcut.reset();
-        if (std::ranges::none_of(displays, &Display::palette)) focusChanged.reset();
-        return;
-    }
-    if (shortcut && registry.contains(shortcut)) {
-        shortcut->setEnabled(true);
-        return;
-    }
-    auto binding = Keybinds::CBind::make({"SUPER", "p"}, 0, []() -> Keybinds::SBindResult {
-        auto* display = focusedDisplay(Desktop::focusState()->monitor());
-        if (!display) return {.passEvent = true};
-        ++display->presses;
-        return {};
-    }, {.metadata = {.displayKey = "SUPER + P", .description = "Screenferry Apps", .handler = "screenferry"}});
-    if (binding) shortcut = registry.add(std::move(*binding));
+    auto* display = focusedDisplay(focused);
+    bindShortcut(shortcut, display, false);
+    bindShortcut(desktopKey, display && display->desktopShortcut ? display : nullptr, true);
+    if (std::ranges::none_of(displays, &Display::palette)) focusChanged.reset();
 }
 
 // Parentage isn't in Hyprland's clients JSON. Addresses are local join keys
@@ -552,12 +587,18 @@ SResponse control(const SRequest& request) {
             if (!layout.parse(args, d.canvas)) return "Invalid Screenferry layout";
             return d.apply(layout);
         }
-        if (args >> extra) return "Unexpected Screenferry command argument";
+        const bool both = command == "screenferry:shortcuts1";
+        if (!both && args >> extra) return "Unexpected Screenferry command argument";
         if (command == "screenferry:relations1") return relations();
-        if (command == "screenferry:palette1") {
+        if (both || command == "screenferry:palette1") {
             d.palette = true;
+            d.desktopShortcut = both;
+            if (!both) d.desktopPresses = 0;
+            d.replaceLauncher.clear();
+            if (both) std::getline(args >> std::ws, d.replaceLauncher);
             if (!focusChanged) focusChanged = Event::bus()->m_events.monitor.focused.listen(updateShortcut);
             updateShortcut(Desktop::focusState()->monitor());
+            if (both) return std::format("{} {}", d.presses, d.desktopPresses);
             return std::to_string(d.presses);
         }
     }
@@ -571,7 +612,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
         throw std::runtime_error("Rebuild Screenferry against the running Hyprland");
     if (!HyprlandAPI::registerHyprCtlCommand(handle, {"screenferry:extend1 ", COMMAND_MATCH_PREFIX, extend}))
         throw std::runtime_error("Cannot register Screenferry display command");
-    for (const auto* command : {"screenferry:layout1 ", "screenferry:palette1 ", "screenferry:relations1 "})
+    for (const auto* command : {"screenferry:layout1 ", "screenferry:palette1 ", "screenferry:shortcuts1 ", "screenferry:relations1 "})
         if (!HyprlandAPI::registerHyprCtlCommand(handle, {command, COMMAND_MATCH_PREFIX, control}))
             throw std::runtime_error("Cannot register Screenferry workspace command");
     return {"screenferry", "Private Aquamarine display output", "Screenferry", "2"};
@@ -579,6 +620,9 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
 APICALL EXPORT void PLUGIN_EXIT() {
     focusChanged.reset();
     if (shortcut) Keybinds::mgr()->registry().remove(shortcut);
+    if (desktopKey) Keybinds::mgr()->registry().remove(desktopKey);
     shortcut.reset();
+    desktopKey.reset();
+    restoreLauncher();
     displays.clear();
 }

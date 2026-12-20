@@ -208,6 +208,9 @@ class WorkspaceService:
         owner = previous = None
         catalog = False
         palette = 0
+        palette_query = 'screenferry:palette1 ' + self.atlas.output
+        query = palette_query
+        desktop = -1  # Offer the shortcut, but never claim it for an older viewer.
         next_tick = 0
         try:
             while not self.stopping.is_set():
@@ -218,16 +221,22 @@ class WorkspaceService:
                     client = record = None
                 if self.stopping.is_set():
                     break
-                if owner is not None and owner.closed:
-                    self.pointer.close()
-                    owner = previous = None
-                    catalog = False
                 try:
                     dirty = False
+                    if owner is not None and owner.closed:
+                        self.pointer.close()
+                        owner = previous = None
+                        catalog = False
+                        if query != palette_query:
+                            query = palette_query
+                            compositor(query)
                     if client is not None and not client.closed:
                         if record is None:
                             self.pointer.close()
                             owner, previous, catalog = client, None, False
+                            desktop = -1
+                            query = palette_query
+                            next_tick = 0
                             dirty = True
                         elif client is owner:
                             if record[0] == 15:
@@ -237,7 +246,15 @@ class WorkspaceService:
                                 if not isinstance(request, dict) or not isinstance(request.get('op'), str):
                                     raise ValueError('Invalid workspace request.')
                                 op = request['op']
-                                if op in ('palette', 'refresh', 'hide'):
+                                if op == 'shortcuts':
+                                    from discovery import setting
+                                    launcher = setting('desktop-shortcut', owner.path.stem)
+                                    query = 'screenferry:shortcuts1 ' + self.atlas.output
+                                    if launcher and launcher.isascii() and launcher.isprintable():
+                                        query += ' ' + launcher
+                                    desktop = 0
+                                    next_tick = 0
+                                elif op in ('palette', 'refresh', 'hide'):
                                     catalog = op != 'hide'
                                 else:
                                     self.workspace.command(request)
@@ -246,7 +263,15 @@ class WorkspaceService:
                     if time.monotonic() >= next_tick:
                         next_tick = time.monotonic() + 0.2
                         if owner is not None:
-                            count = compositor('screenferry:palette1 ' + self.atlas.output)
+                            count = compositor(query)
+                            if query != palette_query:
+                                parts = count.split()
+                                if len(parts) == 2 and all(n.isdecimal() for n in parts):
+                                    count, desktop = parts[0], int(parts[1])
+                                else:
+                                    # The original v2 plugin only supports Super+P.
+                                    query = palette_query
+                                    count = compositor(query)
                             if count.isdecimal() and int(count) > palette:
                                 palette = int(count)
                                 catalog = True
@@ -261,6 +286,7 @@ class WorkspaceService:
                 try:
                     snapshot = self.workspace.snapshot(catalog)
                     state = self.atlas.state(snapshot, palette, error)
+                    state['focusDesktop'] = desktop
                     if state == previous:
                         continue
                     payload = json.dumps(state, separators=(',', ':'), ensure_ascii=False).encode('utf-8')

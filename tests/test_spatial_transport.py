@@ -1,6 +1,7 @@
 import io
 import json
 from pathlib import Path
+import queue
 import socket
 import struct
 import sys
@@ -12,7 +13,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'host'))
 import broker
 from delivery import Fanout, Viewer
-from spatial import Atlas, AppPointer, pack
+from spatial import Atlas, AppPointer, WorkspaceService, pack
 
 
 class AtlasTests(unittest.TestCase):
@@ -82,6 +83,32 @@ class AtlasTests(unittest.TestCase):
 
 
 class ControlTests(unittest.TestCase):
+    def test_focus_and_palette_shortcuts_are_independent_and_opt_in(self):
+        for supported in (True, False):
+            sent = queue.Queue()
+            def plugin(request):
+                if request.startswith('screenferry:shortcuts1 '):
+                    return '0 1' if supported else 'unknown request'
+                return '0' if supported else '1'
+
+            with patch('spatial_workspace.SpatialWorkspace') as workspace, \
+                 patch('spatial.compositor', side_effect=plugin), patch('discovery.setting', return_value=''):
+                workspace.return_value.snapshot.return_value = {'active': True, 'apps': []}
+                service = WorkspaceService('SCREENFERRY-IPAD-abcdef01', 2240, 1260,
+                                           lambda owner, packet: sent.put(json.loads(packet[12:])))
+                try:
+                    viewer = Viewer()
+                    viewer.path = Path('abcdef0123456789.flow')
+                    service.post(viewer, None)
+                    self.assertEqual(sent.get(timeout=1)['focusDesktop'], -1)
+                    payload = b'{"op":"shortcuts"}'
+                    service.post(viewer, struct.pack('>BHHH', 14, 0, 0, len(payload)) + payload)
+                    state = sent.get(timeout=1)
+                    self.assertEqual((state['palette'], state['focusDesktop']), (0, 1) if supported else (1, 0))
+                    workspace.return_value.command.assert_not_called()
+                finally:
+                    service.close()
+
     def test_fragmented_payload_cannot_inject_or_escape_negotiation(self):
         payload = json.dumps({'op': 'launch', 'app': 'terminal.desktop'}, indent=1).encode()
         record = struct.pack('>BHHH', 14, 0, 0, len(payload)) + payload

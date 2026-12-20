@@ -91,11 +91,12 @@ class Fanout:
                                 if self.owner:
                                     self.owner.closed = True
                                 self.owner = q
-                                self.workspace.post(q, None)
                             elif self.workspace:
                                 return
                             q.flow = Feedback(self.fps, self.maximum, time.monotonic())
                             q.path = self.directory / (key.decode() + '.flow')
+                            if q is self.owner:
+                                self.workspace.post(q, None)
                             del data[:17]
                         elif data[0] == ord('H'):
                             del data[:1]
