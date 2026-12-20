@@ -23,7 +23,7 @@ After [setup](#setup), plug in the tablet, open **Screenferry** on Linux, select
 
 ## Spatial desktop on Vision Pro
 
-Start with one big Linux desktop. In **Apps → Settings**, choose **Wide** for two apps side by side. Try **Curved display** to bring the edges closer. When Apps is closed or unavailable, use the sliders on the desktop sidebar instead. The laptop display turns off by default while extending to the headset. You can change that in the Linux tray.
+Start with one big Linux desktop. Open the **gear** beside Desktop and choose **Stream and input settings → Wide** for two apps side by side. Turn on **Fit Desktop to window** to make Linux reflow when you resize Desktop. Leave it off to magnify the same layout. The laptop display turns off by default while extending to the headset. You can change that in the Linux tray.
 
 **Spatial Workspace** is experimental. Place individual Linux windows alongside native visionOS apps. Make a browser window wider in space and the page reflows on Linux.
 
@@ -31,18 +31,27 @@ Start with one big Linux desktop. In **Apps → Settings**, choose **Wide** for 
 
 ### Move apps between the desktop and your space
 
-Open **Apps** from the sidebar or press **Super+P**. Choose **Bring Here** to move a running window into space, or **Put Away** to send it back without quitting. You can do both from the headset.
+Select the **grid** beside any Linux window or press **Super+P** to open **Apps**. Choose **Bring Here** to move a running window into space, or **Put Away** to send it back without quitting.
+
+Use **Curve** beside a window to wrap just that window around you. Choose **Flat** from the same menu to straighten it. Desktop has its own curve and a **Curve depth** slider under the gear.
 
 ![Illustration: Browser and Terminal are in space with Put Away buttons. Editor is on the desktop with a Bring Here button.](assets/spatial-workspace.svg)
 
 - **Apps** opens alongside the desktop when you connect. Search for an app to launch it. Launch it again for a second window if the app supports it. **Super+Space** stays your normal Linux launcher.
 - **Settings** controls resolution, display shape, pinch gestures, pointer sharing and clipboard sync. Use **Send** or **Receive** to copy text once. **Disconnect** is inside Settings.
-- **Arrangement** shows where the pointer can cross between Linux windows. On visionOS 26 or later, move a window and pause. Screenferry lines up its Hyprland monitor with its neighbors, closing the gaps between them. Turn off **Follow windows** to keep the current layout.
-- Don’t need the desktop? Close it and keep working in the individual windows. **Arrangement** tracks those windows without the desktop.
-- Lost the window with the sidebar? **Super+Shift+P** or **Apps → Focus Desktop** brings it back without moving your apps. Both shortcuts work while a Screenferry display has focus and the keys are available. If disconnected, open Screenferry from Home View to reconnect.
 - **×** puts a window back on the desktop. **Super+W** on Omarchy closes the Linux window. Choose **Desktop** to put them all back.
 
 The desktop and up to eight app windows share one video stream. At 100% resolution, Screenferry uses spare encoder capacity for extra window space without changing your Linux desktop size. Once you run out of pixels, making a window bigger enlarges its contents.
+
+### Move the pointer between windows
+
+Place Terminal above Chrome and pause. Move the pointer up through the top edge of Chrome with your mouse or trackpad and it enters Terminal. Move Terminal to the right instead, and the pointer crosses through Chrome’s right edge. On visionOS 26 or later, Screenferry automatically rearranges Hyprland’s virtual monitors to match.
+
+Press **Super+P** and choose **Arrangement** to see the map. Each window is labeled by title or app name. The pointer crosses where edges touch on the map, even if you’ve left space between the windows in the room. Turn off **Follow windows** to keep the current layout.
+
+![Arrangement preview: Terminal above Chrome with Desktop open on the left, and the same two apps after closing Desktop on the right](assets/arrangement.png)
+
+**You can close the desktop** and keep working in individual windows. The map follows the remaining apps. Press **Super+Shift+P** or choose **Apps → Focus Desktop** to bring the desktop back without moving your apps. Both shortcuts work while a Screenferry display has focus and the keys are available. If disconnected, open Screenferry from Home View to reconnect.
 
 ### Which would I use in the headset?
 
