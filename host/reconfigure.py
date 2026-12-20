@@ -37,7 +37,8 @@ def other_viewer(key, output):
     return False
 
 
-def switch(key, original, source, fps, percent=None):
+def switch(key, original, source, fps, percent=None, reshape=False):
+    """Restart a session with new settings. reshape: the receiver wants a different picture size."""
     unit = "daylight-tablet-" + key
     serial = original["serial"]
     old_source, old_fps, encoder = capture_settings(original)
@@ -45,7 +46,7 @@ def switch(key, original, source, fps, percent=None):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if display_status(key).get("pid") != original["pid"]:
             raise RuntimeError("The session changed. Reopen its settings.")
-        if percent is not None and other_viewer(key, original["output"]):
+        if (percent is not None or reshape) and other_viewer(key, original["output"]):
             raise RuntimeError("This capture is shared. Disconnect the other viewers before resizing it.")
         old_percent = original.get("resolution_percent")
         if old_percent is None:
@@ -61,7 +62,7 @@ def switch(key, original, source, fps, percent=None):
             )
         if source and source not in {m["name"] for m in monitors()}:
             raise RuntimeError("That monitor is no longer connected.")
-        if source == old_source and fps == old_fps and percent in (None, old_percent):
+        if source == old_source and fps == old_fps and percent in (None, old_percent) and not reshape:
             return
 
         def wait_idle(output):
@@ -90,11 +91,16 @@ def switch(key, original, source, fps, percent=None):
                 time.sleep(0.2)
             raise RuntimeError("Timed out waiting for the tablet.")
 
+        geometry = runtime() / (original["output"].removeprefix("SCREENFERRY-IPAD-") + ".desktop")
         if percent is not None:
             if not source and serial.startswith("ipad:"):
                 m = next(m for m in monitors() if m["name"] == original["output"])
-                (runtime() / (original["output"].removeprefix("SCREENFERRY-IPAD-") + ".desktop")).write_text(json.dumps([m["width"], m["height"], m["scale"]]))
+                geometry.write_text(json.dumps([m["width"], m["height"], m["scale"]]))
             save_resolution(key, percent)
+        if reshape:
+            # The desktop takes the new shape at full size.
+            geometry.unlink(missing_ok=True)
+            save_resolution(key, 100)
         sp.run(["systemctl", "--user", "stop", unit], check=True)
         wait_idle(original["output"])
         try:
@@ -118,12 +124,15 @@ def switch(key, original, source, fps, percent=None):
 
 if __name__ == "__main__":
     import sys
-    key, pid, percent = sys.argv[1:]
+    key, pid, request = sys.argv[1:]
     original = display_status(key)
-    if original.get("pid") == int(pid) and int(percent) in (50, 75, 100):
+    if original.get("pid") == int(pid) and request in ("reshape", "50", "75", "100"):
         source, fps, _ = capture_settings(original)
         try:
-            switch(key, original, source, fps, int(percent))
+            if request == "reshape":
+                switch(key, original, source, fps, reshape=True)
+            else:
+                switch(key, original, source, fps, int(request))
         except (RuntimeError, OSError, sp.SubprocessError) as exc:
             sp.run(["notify-send", "Screenferry resolution change", str(exc)])
             sys.exit(str(exc))

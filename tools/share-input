@@ -1,0 +1,69 @@
+#!/usr/bin/bash
+# Omarchy / Arch: temporarily advertise a combo keyboard and mouse.
+set -euo pipefail
+here=$(dirname "$(realpath "$0")")/bt
+case ${1:-} in
+  move|type|scroll|status|stop|local|auto|share) exec /usr/bin/python3 "$here/bridge.py" "$1" ;;
+  start) ;;
+  *) echo 'Usage: tools/share-input start|status|share|auto|local|move|scroll|type|stop' >&2; exit 2 ;;
+esac
+
+# Only the stock service: never override another user's bluetoothd options.
+[[ $(systemctl show bluetooth -p ExecStart --value) == *'argv[]=/usr/lib/bluetooth/bluetoothd ;'* ]] || {
+  echo 'Expected the stock Arch bluetooth.service.' >&2; exit 1;
+}
+if [[ -n $(bluetoothctl devices Connected) ]]; then
+  echo 'Disconnect Bluetooth accessories first. Starting sharing restarts Bluetooth.' >&2
+  exit 1
+fi
+command -v omarchy-menu-select >/dev/null
+mkdir -p "$here/../../build"
+# shellcheck disable=SC2046
+cc -O2 -Wall "$here/forward.c" -o "$here/../../build/screenferry-input" $(pkg-config --cflags --libs libinput) -lm
+/usr/bin/python3 -c 'import dbus, gi, socket; assert socket.BTPROTO_L2CAP == 0'
+
+# The service owns the temporary overrides. No user-writable code runs as root.
+# Disable input only for this run: it normally owns both HID ports.
+setup=$(cat <<'SH'
+set -euo pipefail
+uid=$1 gid=$2 receiver=$3 display=$4 instance=$5
+run=/run/screenferry-bt
+drop=/run/systemd/system/bluetooth.service.d/90-screenferry-bt.conf
+user=(/usr/bin/setpriv --reuid="$uid" --regid="$gid" --init-groups --no-new-privs)
+session=(/usr/bin/env "XDG_RUNTIME_DIR=/run/user/$uid" "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus"
+  "WAYLAND_DISPLAY=$display" "HYPRLAND_INSTANCE_SIGNATURE=$instance" "HOME=$(getent passwd "$uid" | cut -d: -f6)")
+agent=("${user[@]}" "${session[@]}" systemctl --user)
+restore_agent=false
+restore() {
+  trap - EXIT TERM INT
+  set +e
+  rm -f "$drop"
+  systemctl daemon-reload
+  systemctl restart bluetooth
+  if $restore_agent; then "${agent[@]}" restart bt-agent.service; fi
+  echo 'Restored normal Bluetooth service.'
+}
+if [[ -e $drop ]]; then echo 'Bluetooth override already exists.' >&2; exit 1; fi
+install -d "${drop%/*}"
+sed -E '/^\[General\]/a Class = 0x0005c0\nName = Screenferry
+/^(Class|Name)\s*=/d' /etc/bluetooth/main.conf > "$run/main.conf"
+trap restore EXIT
+trap 'exit 1' TERM INT
+if "${agent[@]}" is-active --quiet bt-agent.service; then
+  restore_agent=true
+  "${agent[@]}" stop bt-agent.service
+fi
+# The hostname plugin would replace the HID class with the laptop chassis type.
+printf '[Service]\nExecStart=\nExecStart=/usr/lib/bluetooth/bluetoothd -P input,hostname -f %s/main.conf\n' "$run" > "$drop"
+systemctl daemon-reload
+systemctl restart bluetooth
+# Only the two reserved L2CAP binds need a capability. The listener drops it
+# before processing clients or launching a confirmation menu.
+"${user[@]}" --inh-caps=+net_bind_service --ambient-caps=+net_bind_service "${session[@]}" /usr/bin/python3 -u "$receiver"
+SH
+)
+# systemd requests authorization through the desktop's polkit agent.
+exec /usr/bin/systemd-run --collect --unit=screenferry-bt --expand-environment=no \
+  --description='Screenferry: temporarily restart Bluetooth for keyboard and mouse sharing' \
+  -p RuntimeDirectory=screenferry-bt -p RuntimeDirectoryMode=0700 -p RuntimeMaxSec=8h -p LimitCORE=0 \
+  /usr/bin/bash -c "$setup" bridge "$UID" "$(id -g)" "$here/bridge.py" "$WAYLAND_DISPLAY" "$HYPRLAND_INSTANCE_SIGNATURE"

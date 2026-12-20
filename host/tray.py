@@ -13,6 +13,8 @@ gi.require_version("AyatanaAppIndicator3", "0.1")
 from gi.repository import AyatanaAppIndicator3 as Indicator
 from gi.repository import GLib, Gtk
 
+from doctor import session_notes
+
 
 class Request:
     def __init__(self, model, route, disconnect):
@@ -207,6 +209,8 @@ class Tray:
             entry(menu, summary, submenu=sub)
             if error:
                 entry(sub, error)
+            for note in session_notes(status):
+                entry(sub, note)
             if phase == "connecting":
                 entry(sub, "Waiting for the tablet’s first frame")
             elif active:
@@ -254,6 +258,11 @@ class Tray:
                     ),
                 )
         menu.append(Gtk.SeparatorMenuItem())
+        entry(
+            menu,
+            "Check setup…",
+            lambda: sp.Popen([str(Path(__file__).with_name("doctor.py")), "--window"]),
+        )
         entry(
             menu,
             "Open Screenferry…",

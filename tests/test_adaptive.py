@@ -1,0 +1,123 @@
+import io
+import os
+from pathlib import Path
+import socket
+import struct
+import sys
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'host'))
+from adaptive import Feedback
+from broker import fallback, video_frames
+from delivery import Fanout
+from ipad_metrics import reports
+from vision import Vision
+
+
+def picture(left, right):
+    return struct.pack('>II', len(left), len(right)) + left + right
+
+
+def recv(sock):
+    n, pts = struct.unpack('>IQ', sock.recv(12, socket.MSG_WAITALL))
+    return pts, sock.recv(n, socket.MSG_WAITALL)
+
+
+class ControlTests(unittest.TestCase):
+    def test_skipped_presentations_are_cumulative_across_clock_wrap(self):
+        f = Feedback(60, 8_000_000, 4294.)
+        for i in range(-2, 2):
+            f.sent(2**32 + i, 4294.97)
+        self.assertTrue(f.blocked(4294.98))
+        self.assertFalse(f.blocked(4295.19))  # permit a probe after a dropped ACK
+        f.receive(13, 77, 0, 4294.99)
+        self.assertEqual(len(f.outstanding), 4)
+        f.receive(13, 0, 3141, 4294.99)
+        self.assertEqual(len(f.outstanding), 1)
+        sample = f.sample(4295.1, 2)
+        self.assertAlmostEqual(sample['age_ms'], 22.704)
+        self.assertEqual(sample['decode_ms'], 3.141)
+
+    def test_pressure_reduces_bitrate_then_recovers_without_exceeding_requested(self):
+        f = Feedback(60, 8_000_000, 0.)
+        # Leave enough healthy intervals to recover in 10% steps every three seconds.
+        for n in range(1, 31):
+            pts = n * 1_000_000
+            f.sent(pts, n)
+            f.receive(13, pts, 24000 if n <= 8 else 5000, n + 0.02)
+            sample = f.sample(n+0.125, 0)
+            if n == 1:
+                self.assertEqual(sample['target_bps'], f.maximum)  # one spike is not a trend
+            if n == 8:
+                self.assertLess(sample['target_bps'], 5_000_000)
+        self.assertEqual(f.rate, f.maximum)
+
+    def test_jitter_and_window_use_matched_probes_not_receiver_clock(self):
+        f = Feedback(60, 8_000_000, 0.)
+        for now, delay in [(1, .02), (2, .05)]:
+            token = struct.unpack_from('>I', f.ping(now), 12)[0]
+            f.receive(12, token, 0, now+delay)
+            f.receive(12, token, 0, now+.2)
+        self.assertAlmostEqual(f.jitter, 7.5)
+        self.assertAlmostEqual(f.rtt, 27.5)
+        f.sent(3_000_000, 3)
+        f.receive(13, 3_000_000, 4000, 3.025)
+        self.assertEqual(f.sample(3.03, 0)['window'], 4)
+
+    def test_stale_receiver_cannot_prevent_resync(self):
+        with tempfile.TemporaryDirectory() as d:
+            hub = Fanout(b'hello', 60, 8_000_000, Path(d))
+            source, viewer = socket.socketpair()
+            with viewer:
+                viewer.settimeout(2)
+                worker = threading.Thread(target=hub.serve, args=(source,), daemon=True)
+                worker.start()
+                self.assertEqual(viewer.recv(5), b'hello')
+                # No feedback before the first frame, despite a queued cursor.
+                hub.position(b'\1abcd')
+                self.assertEqual(recv(viewer), (3, b'\1abcd'))
+                viewer.sendall(b'V1234')
+                viewer.sendall(b'567890abcdef')
+                tag, token = recv(viewer)
+                self.assertEqual(tag, 4)
+                viewer.sendall(b'\x0c'+token+b'\0\0')
+                with hub.lock:
+                    for i in range(6):
+                        hub.publish(struct.pack('>IQ', 1, 33+i)+b'x', i==0)
+                    hub.publish(struct.pack('>IQ', 1, 80)+b'y', True)
+                self.assertEqual(recv(viewer), (80, b'y'))
+            worker.join(1)
+            self.assertFalse(worker.is_alive())
+
+    def test_feedback_may_contain_newlines_and_clipboard_opcodes(self):
+        with tempfile.TemporaryDirectory() as d, patch.dict(os.environ, XDG_RUNTIME_DIR=d):
+            writer, reader = socket.socketpair()
+            record = b'\r\n\0\x0babc'
+            with writer, reader:
+                reader.settimeout(1)
+                v = Vision('a'*16, writer)
+                self.addCleanup(v.close)
+                reports(io.BytesIO(b'feedback\n'+record), 'test', None, None, None, v)
+                self.assertEqual(reader.recv(7), record)
+
+    def test_sparse_idr_is_not_a_join_point_and_cursor_is_not_video(self):
+        key = b'\0\0\1\x67a\0\0\1\x68b\0\0\1\x65c'
+        data = picture(key, key) + bytes(8) + struct.pack('>I', 1) + b'\0' + picture(key, b'') + picture(b'', key)
+        cursors = []
+        full = video_frames(io.BytesIO(data), True, True, cursors.append)
+        self.assertTrue(next(full)[1])
+        left, right = next(full), next(full)
+        self.assertEqual(cursors, [b'\0'])
+        self.assertFalse(left[1] or right[1])
+        self.assertEqual(struct.unpack_from('>I', left[0], 12)[0], len(left[0])-16)
+        self.assertEqual(struct.unpack_from('>I', right[0], 12)[0], 0)
+
+    def test_gpu_and_cursor_can_fail_independently(self):
+        self.assertEqual(fallback(7, True), 5)
+        self.assertEqual(fallback(7, False), 6)
+        self.assertEqual(fallback(5, False), 4)
+        self.assertEqual(fallback(6, True), 4)
+        self.assertIsNone(fallback(4, False))

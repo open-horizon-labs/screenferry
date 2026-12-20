@@ -8,7 +8,7 @@ import time
 from broker import path_for, runtime
 
 
-def reports(pipe, key, sent, seen, left):
+def reports(pipe, key, sent, seen, left, vision=None):
     frames = elapsed = cpu = 0
     pid = os.getpid()
     stream = time.monotonic_ns()
@@ -17,16 +17,30 @@ def reports(pipe, key, sent, seen, left):
     with pipe:
         for row in pipe:
             fields = row.split()
-            if fields[0] == b"resolution":
+            if fields[0] == b"pointer" and vision:
+                vision.pointer(int(fields[1]))
+            elif fields[0] == b"feedback" and vision:
+                record = pipe.read(7)
+                if len(record) != 7:
+                    break
+                vision.feedback(record)
+            elif fields[0] == b"clipboard" and vision:
+                op, size = map(int, fields[1:])
+                text = pipe.read(size)
+                if len(text) != size:
+                    break
+                vision.clipboard(op, text)
+            elif fields[0] == b"resolution":
                 percent = int(fields[1])
                 if not percent:
                     # A request for no picture is the receiver saying goodbye.
                     left()
-                elif percent in (50, 75, 100):
+                elif percent in (1, 50, 75, 100):
+                    # 1 asks for the picture size the receiver will announce when it is next connected to.
                     subprocess.run(["systemd-run", "--user", "--quiet", "--collect",
                                     "--unit=screenferry-resize-" + key,
                                     "/usr/bin/python3", str(Path(__file__).with_name("reconfigure.py")),
-                                    key, str(pid), str(percent)], check=False)
+                                    key, str(pid), "reshape" if percent == 1 else str(percent)], check=False)
             elif fields[0] == b"metrics":
                 seen()
                 n, milliseconds, cpu_ms = map(int, fields[1:])

@@ -40,6 +40,51 @@ class VirtualOutputTests(unittest.TestCase):
             run.assert_called_once()
             self.assertIn('mode="2754x1892@60",position="-50x20"', run.call_args.args[0][-1])
 
+    def test_desktop_refresh_follows_what_the_encoder_sustains(self):
+        rate = broker.ave_rate
+        self.assertEqual(rate(2240, 1260, 60, 180e6), 60)
+        self.assertEqual(rate(2944, 1260, 60, 180e6), 45)
+        self.assertEqual(rate(4096, 1152, 60, 180e6), 30)
+        self.assertEqual(rate(2720, 2038, 60, 180e6), 30)
+        self.assertEqual(rate(4096, 1152, 60, 350e6), 60)
+        self.assertEqual(rate(2944, 1260, 30, 350e6), 30)
+        self.assertEqual(rate(4096, 2176, 15, 100e6), 15)
+
+    def test_encoder_is_timed_once_per_size_and_a_tenth_is_kept_back(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, XDG_RUNTIME_DIR=tmp), \
+                patch("broker.encoder_speed", return_value=150e6) as timed:
+            slow = broker.ave_budget(2240, 1260)
+            self.assertAlmostEqual(slow, 135e6)
+            self.assertEqual(broker.ave_budget(2240, 1260), slow)
+            timed.assert_called_once_with(2240, 1260)
+            broker.ave_budget(4096, 1152)
+            self.assertEqual(timed.call_count, 2)
+            # A machine with a slower encoder paces the size this one carries at 60.
+            self.assertEqual(broker.ave_rate(2240, 1260, 60, slow), 45)
+
+    def test_an_encoder_that_cannot_be_timed_is_assumed_slow_and_timed_again(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, XDG_RUNTIME_DIR=tmp), \
+                patch("broker.encoder_speed", side_effect=[None, 400e6]):
+            self.assertEqual(broker.ave_budget(4096, 1152), 180e6)
+            self.assertAlmostEqual(broker.ave_budget(4096, 1152), 360e6)
+
+    def test_encoder_is_timed_again_while_the_other_encoder_is_busy(self):
+        import fcntl
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, XDG_RUNTIME_DIR=tmp), \
+                patch("broker.encoder_speed", return_value=200e6) as timed:
+            directory = broker.runtime()
+            (directory / "encoder-budget-4096x1152").write_text("373e6")
+            with (directory / "video17.lock").open("a") as own, (directory / "video18.lock").open("a") as other:
+                fcntl.flock(own, fcntl.LOCK_EX)
+                self.assertEqual(broker.ave_budget(4096, 1152), 373e6)
+                timed.assert_not_called()
+                fcntl.flock(other, fcntl.LOCK_EX)
+                # A machine whose encoders share their speed paces the second capture by what is left.
+                self.assertAlmostEqual(broker.ave_budget(4096, 1152), 180e6)
+                self.assertAlmostEqual(broker.ave_budget(4096, 1152), 180e6)
+                timed.assert_called_once_with(4096, 1152)
+            self.assertEqual(broker.ave_budget(4096, 1152), 373e6)
+
     def test_pacing_native_ipad_and_scaled_android_before_conversion(self):
         for source, target in [((2048, 1536), (2048, 1536)), ((2754, 1892), (2752, 1890))]:
             filters = broker.capture_filters(source, target, 60, True, True)

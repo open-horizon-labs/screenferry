@@ -19,7 +19,7 @@ import time
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "host"))
-from broker import even_size, find, path_for, runtime
+from broker import TILED_SIZE, encoders, even_size, find, hardware_usable, path_for, runtime, tile_devices
 from devices import SCALES, display_devices, tablet
 
 ACTIVITY = "dev.daylight.display/.Viewer"
@@ -135,8 +135,10 @@ def connect(port, ipad_serial=None, tries=40):
             version = exact(peer, 1)[0]
             if version in (1, 2):
                 return peer, version, (1600, 1200)
-            if version in (3, 4, 5, 6):
+            if version in (3, 4, 5, 6) or (version in (7, 8) and ipad_serial):
                 w, h = struct.unpack(">HH", exact(peer, 4))
+                if version >= 7 and (w, h) == TILED_SIZE:
+                    return peer, version, TILED_SIZE
                 if 320 <= w <= 16384 and 240 <= h <= 16384:
                     return peer, version, even_size(w, h)
         except OSError:
@@ -149,14 +151,27 @@ def connect(port, ipad_serial=None, tries=40):
     )
 
 
+class Busy(RuntimeError):
+    """Every hardware encoder already carries a capture."""
+
+
 def subscribe(args, name, dims, legacy):
-    nodes = sorted(p.parent.name for p in Path("/sys/class/video4linux").glob("*/name")
-                   if p.read_text().strip() == "apple-ave") if args.encoder == "hardware" else []
-    if len(nodes) < 2:
-        return open_capture(args, name, dims, legacy, [])
-    with (runtime() / "encoder-launch.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        return open_capture(args, name, dims, legacy, nodes)
+    """Join the output's capture or start one. Hardware encoding gives way to software when none is free."""
+    if args.encoder == "hardware":
+        nodes = encoders()
+        try:
+            if len(nodes) >= 2 or (nodes and getattr(args, "interactive", False)):
+                with (runtime() / "encoder-launch.lock").open("a") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    return open_capture(args, name, dims, legacy, nodes)
+            if nodes or hardware_usable():
+                return open_capture(args, name, dims, legacy, [])
+            reason = "No hardware encoder is available."
+        except Busy as busy:
+            reason = str(busy)
+        print(f"{reason} Encoding in software.", flush=True)
+        args.encoder = "software"
+    return open_capture(args, name, dims, legacy, [])
 
 
 def open_capture(args, name, dims, legacy, nodes):
@@ -177,6 +192,10 @@ def open_capture(args, name, dims, legacy, nodes):
         return s
     isolation = []
     lease = []
+    tiled = dims == TILED_SIZE and not args.mirror and args.resolution_percent == 100
+    interactive = args.interactive and not args.mirror and not legacy
+    candidates = tile_devices(nodes) if (tiled or interactive) and (ROOT / "build/screenferry-capture").exists() else {}
+    free = []
     for node in nodes:
         lock_path = runtime() / (node + ".lock")
         with lock_path.open("a") as probe:
@@ -184,11 +203,21 @@ def open_capture(args, name, dims, legacy, nodes):
                 fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 continue
-        isolation = ["--property=InaccessiblePaths=" + " ".join("/dev/" + n for n in nodes if n != node)]
-        lease = ["flock", "--no-fork", "--nonblock", str(lock_path)]
-        break
-    if nodes and not lease:
-        raise RuntimeError("All Apple hardware encoders are in use.")
+        free.append(node)
+    if nodes and not free:
+        raise Busy("All Apple hardware encoders are in use.")
+    pair = [node for node in free if node in candidates][:2] if tiled else []
+    if len(pair) == 2:
+        # Both flock processes exec in place. The broker holds both leases until exit.
+        for node in pair:
+            lease += ["flock", "--no-fork", "--nonblock", str(runtime() / (node + ".lock"))]
+    else:
+        if free:
+            isolation = ["--property=InaccessiblePaths=" + " ".join("/dev/" + n for n in nodes if n != free[0])]
+            lease = ["flock", "--no-fork", "--nonblock", str(runtime() / (free[0] + ".lock"))]
+        if tiled:
+            dims = even_size(*dims)
+            print("5K needs two free Apple encoders. Using 4096×1152.", flush=True)
     cmd = [
         "systemd-run",
         "--user",
@@ -210,6 +239,12 @@ def open_capture(args, name, dims, legacy, nodes):
         "--fps",
         str(args.fps),
     ]
+    if len(pair) == 2:
+        cmd += ["--tiles", *(str(candidates[node]) for node in pair)]
+    elif interactive and free and free[0] in candidates:
+        cmd += ["--ave", str(candidates[free[0]])]
+    if interactive:
+        cmd.append("--interactive")
     if not legacy:
         cmd += ["--resolution-percent", str(args.resolution_percent)]
     if legacy:
@@ -373,9 +408,23 @@ def session(args):
                 peer, version, dims = connect(
                     port, link, 40 if lost_at is None else 1 if link.startswith("ipad:wifi:") else 4)
                 with peer, contextlib.ExitStack() as stream:
+                    args.interactive = version >= 8
                     src = stream.enter_context(subscribe(args, output, dims, version < 3))
                     src.settimeout(10)
                     w, h, fx, fy = struct.unpack(">HHff", exact(src, 12))
+                    # Negative horizontal coverage marks a cursor/sparse-capable
+                    # capture in the private broker header, never on the wire.
+                    if fx < 0:
+                        if version < 8:
+                            raise RuntimeError("This capture needs a Screenferry viewer with separate cursor support.")
+                        fx = -fx
+                    if (w, h) == TILED_SIZE and version < 7:
+                        raise RuntimeError("A 5K display needs a viewer that decodes two tiles.")
+                    vision = None
+                    if version >= 7:
+                        from vision import Vision
+                        vision = Vision(key, src if version >= 8 else None)
+                        stream.callback(vision.close)
                     if peer.family in (socket.AF_INET, socket.AF_INET6):
                         peer.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                     peer.sendall(
@@ -403,7 +452,10 @@ def session(args):
                     )
                     metadata = dict(
                         mode="mirror" if args.mirror else "extend",
+                        vision=version >= 7,
                         fps=capture_fps,
+                        # What the output really refreshes at; less than asked when the encoder cannot keep up.
+                        refresh=round((find(output) or {}).get("refreshRate", capture_fps)),
                         encoder=args.encoder,
                         resolution_percent=args.resolution_percent,
                         native_width=dims[0],
@@ -424,7 +476,7 @@ def session(args):
                             raise
                         if version >= 6:
                             # Only negotiated receivers understand empty video packets.
-                            src.sendall(b"H")
+                            src.sendall(b"V" + key.encode("ascii") if version >= 8 else b"H")
                         publish("displaying", serial=link or serial, **metadata)
                         if hold:
                             hold.close()
@@ -441,7 +493,7 @@ def session(args):
                         peer.setblocking(True)
                         touch = subprocess.Popen(
                             [str(ROOT / "build/daylight-touch"), output, str(fx), str(fy),
-                             *(["reports"] if version >= 5 else [])],
+                             *(["vision" if vision else "reports"] if version >= 5 else [])],
                             stdout=subprocess.PIPE if version >= 5 else None,
                             stdin=peer,
                         )
@@ -451,7 +503,7 @@ def session(args):
                             reader = threading.Thread(target=reports, daemon=True,
                                                       args=(touch.stdout, key, lambda: sent_bytes,
                                                             lambda: heard.__setitem__(0, time.monotonic()),
-                                                            lambda: left.__setitem__(0, True)))
+                                                            lambda: left.__setitem__(0, True), vision))
                             reader.start()
 
                         def release():
@@ -468,6 +520,7 @@ def session(args):
                         stream.callback(release)
                     print(f"{link or serial}: {output} {w}×{h}", flush=True)
                     announced = False
+                    side_packet = None
                     suspend_offset = time.clock_gettime(time.CLOCK_BOOTTIME) - time.monotonic()
                     movable = link and version >= 6
                     checked = time.monotonic()
@@ -492,9 +545,21 @@ def session(args):
                                     best = next_link(options, resting, now) if options else link
                                     if best != link and not best.startswith("ipad:wifi:"):
                                         raise Lost("USB is available.", best)
+                                if vision:
+                                    if side_packet is None:
+                                        side_packet = vision.take()
+                                    if side_packet and framing.aligned:
+                                        framing.torn = True
+                                        try:
+                                            peer.sendall(side_packet)
+                                        except OSError as exc:
+                                            raise Lost(str(exc)) from exc
+                                        framing.torn = False
+                                        side_packet = None
                                 if waiting:
                                     continue
-                            data = src.recv(65536)
+                            # A clipboard reply must not split a video header or payload.
+                            data = src.recv(min(65536, framing.missing) if side_packet else 65536)
                             if not data:
                                 break
                             # After a long suspend the viewer has already gone back to its picker.

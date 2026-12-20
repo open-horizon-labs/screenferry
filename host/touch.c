@@ -73,7 +73,8 @@ int main(int argc,char **argv) {
     }
     struct zwlr_virtual_pointer_v1 *p =
         zwlr_virtual_pointer_manager_v1_create_virtual_pointer_with_output(manager,NULL,output);
-    int pressed = 0;
+    int vision = argc == 5 && !strcmp(argv[4], "vision");
+    int pressed = 0, right = 0;
     uint8_t msg[7];
     while (read_record(msg,sizeof msg)) {
         int action=msg[0], x=word(msg+1), y=word(msg+3);
@@ -85,10 +86,29 @@ int main(int argc,char **argv) {
             fflush(stdout);
             continue;
         }
-        if (action > 4) break;
+        if (vision && (action == 12 || action == 13)) {
+            // Preserve the exact token bytes. This is not a pointer event.
+            if (fputs("feedback\n",stdout) == EOF || fwrite(msg,1,sizeof msg,stdout) != sizeof msg || fflush(stdout)) break;
+            continue;
+        }
+        if (vision && action == 11) {
+            unsigned n = word(msg+5);
+            uint8_t text[UINT16_MAX];
+            if (msg[1] < 1 || msg[1] > 5 || (n > 0) != (msg[1] == 1 || msg[1] == 5)) break;
+            if (!read_record(text,n)) break;
+            printf("clipboard %u %u\n", msg[1], n);
+            if (fwrite(text,1,n,stdout) != n || fflush(stdout)) break;
+            continue;
+        }
+        if (vision && action == 7) {
+            printf("pointer %d\n", steps);
+            fflush(stdout);
+            continue;
+        }
+        if (action > 4 && !(vision && action >= 8 && action <= 10)) break;
         if (action != 4) {
             int outside = abs(x-32767)*2 > 65535*fx+1 || abs(y-32767)*2 > 65535*fy+1;
-            if (outside && !pressed) continue;
+            if (outside && !pressed && !right) continue;
             zwlr_virtual_pointer_v1_motion_absolute(p,now,unpad(x,fx),unpad(y,fy),65535,65535);
             zwlr_virtual_pointer_v1_frame(p);
         }
@@ -98,13 +118,24 @@ int main(int argc,char **argv) {
         } else if ((action == 2 || action == 4) && pressed) {
             zwlr_virtual_pointer_v1_button(p,now,BTN_LEFT,WL_POINTER_BUTTON_STATE_RELEASED);
             pressed=0;
-        } else if (action == 3 && steps) {
+        } else if (action == 8 && !right) {
+            zwlr_virtual_pointer_v1_button(p,now,BTN_RIGHT,WL_POINTER_BUTTON_STATE_PRESSED);
+            right=1;
+        } else if ((action == 3 || action == 10) && steps) {
             zwlr_virtual_pointer_v1_axis_source(p,WL_POINTER_AXIS_SOURCE_WHEEL);
-            zwlr_virtual_pointer_v1_axis_discrete(p,now,WL_POINTER_AXIS_VERTICAL_SCROLL,
+            zwlr_virtual_pointer_v1_axis_discrete(p,now,action==3 ? WL_POINTER_AXIS_VERTICAL_SCROLL : WL_POINTER_AXIS_HORIZONTAL_SCROLL,
                 wl_fixed_from_int(steps*10),steps);
+        }
+        if ((action == 9 || action == 4) && right) {
+            zwlr_virtual_pointer_v1_button(p,now,BTN_RIGHT,WL_POINTER_BUTTON_STATE_RELEASED);
+            right=0;
         }
         zwlr_virtual_pointer_v1_frame(p);
         if (wl_display_roundtrip(display)<0) break;
+    }
+    if (right) {
+        zwlr_virtual_pointer_v1_button(p,milliseconds(),BTN_RIGHT,WL_POINTER_BUTTON_STATE_RELEASED);
+        zwlr_virtual_pointer_v1_frame(p);
     }
     if (pressed) {
         zwlr_virtual_pointer_v1_button(p,milliseconds(),BTN_LEFT,WL_POINTER_BUTTON_STATE_RELEASED);

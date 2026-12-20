@@ -9,7 +9,16 @@
 #import <unistd.h>
 #import <fcntl.h>
 
-// Screenferry v6: one H.264 access unit per packet, then presentation ACK and touch upstream.
+#if TARGET_OS_VISION
+#import <netinet/tcp.h>
+static const char kMagic[]="DCS8";
+enum { kTileWidth=2560, kTileHeight=1440 };
+@class RemoteCursor;
+typedef struct { uint32_t pts; uint16_t decodeUS; } FrameReport;
+#else
+static const char kMagic[]="DCS6";
+#endif
+enum { kMaxAccessUnit=8*1024*1024 };
 static BOOL readAll(int fd, void *dst, size_t length) {
     uint8_t *p = dst;
     while (length) {
@@ -22,10 +31,19 @@ static BOOL readAll(int fd, void *dst, size_t length) {
 }
 static BOOL sendAll(int fd, const void *src, size_t length) {
     const uint8_t *p = src;
+    int flags=0;
+#if TARGET_OS_VISION
+    // Only the greeting and Wi-Fi bridge run on workers. Don't let upstream
+    // congestion stall the display link, pointer or controls on the main queue.
+    if (NSThread.isMainThread) flags=MSG_DONTWAIT;
+#endif
     while (length) {
-        ssize_t n = send(fd,p,length,0);
+        ssize_t n = send(fd,p,length,flags);
         if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) return NO;
+        if (n <= 0) {
+            if (flags && p!=src) shutdown(fd,SHUT_RDWR); // Never follow a partial record with another.
+            return NO;
+        }
         p += n; length -= n;
     }
     return YES;
@@ -40,89 +58,260 @@ static unsigned prefix(const uint8_t *p, NSUInteger n) {
 
 @interface Stream : NSObject
 @property(nonatomic,readonly) int fd;
-@property(nonatomic,strong) NSData *sps, *pps;
-@property(nonatomic,copy) void (^frame)(CIImage *);
-@property(nonatomic,copy) NSString *failure;
+@property(nonatomic,strong) CIImage *pending; // One complete picture. Never shared between connections.
+#if TARGET_OS_VISION
+@property(nonatomic) FrameReport report; // Protected by the same lock as pending.
+@property(nonatomic,strong) RemoteCursor *cursor;
+#endif
+@property(atomic,copy) NSString *failure;
 @property(nonatomic) BOOL ended; // one side said goodbye, so this is not a lost link
 @property(nonatomic,copy) NSString *link; // "USB" or "Wi-Fi"
 @property(atomic) uint64_t received; // bytes of video so far
 - (instancetype)initWithFD:(int)fd;
-- (BOOL)decode:(NSData *)packet timestamp:(uint64_t)pts;
 @end
 
-@implementation Stream {
-    VTDecompressionSessionRef _decoder;
-    CMVideoFormatDescriptionRef _format;
-}
+@implementation Stream
 - (instancetype)initWithFD:(int)fd {
     if ((self=[super init])) _fd=fd;
     return self;
+}
+- (void)dealloc { close(_fd); }
+@end
+
+#if TARGET_OS_VISION
+#include "Cursor.inc"
+
+// All upstream records after startup share the main queue, including multipart
+// clipboard sends. A full socket may lose a sample, never stall input or split a record.
+static void feedback(int fd, uint8_t action, uint32_t tag, uint16_t us) {
+    uint8_t msg[]={action,tag>>24,tag>>16,tag>>8,tag,us>>8,us};
+    sendAll(fd,msg,sizeof msg);
+}
+#endif
+
+// Each elementary stream has independent parameter sets and reference pictures.
+@interface H264Decoder : NSObject
+@property(nonatomic,copy) NSString *failure;
+#if TARGET_OS_VISION
+@property(nonatomic,strong) CIImage *tile;
+#endif
+- (CIImage *)decode:(const uint8_t *)p length:(NSUInteger)n timestamp:(uint64_t)pts;
+@end
+@implementation H264Decoder {
+    NSData *_sps, *_pps;
+    VTDecompressionSessionRef _decoder;
+    CMVideoFormatDescriptionRef _format;
 }
 - (void)clearDecoder {
     if (_decoder) { VTDecompressionSessionInvalidate(_decoder); CFRelease(_decoder); _decoder=NULL; }
     if (_format) { CFRelease(_format); _format=NULL; }
 }
-- (void)dealloc { [self clearDecoder]; close(_fd); }
-- (BOOL)decode:(NSData *)packet timestamp:(uint64_t)pts {
-    const uint8_t *p=packet.bytes;
-    NSUInteger n=packet.length, offset=0;
-    NSMutableData *avcc=[NSMutableData dataWithCapacity:n];
-    BOOL picture=NO;
+- (void)dealloc { [self clearDecoder]; }
+- (CIImage *)decode:(const uint8_t *)p length:(NSUInteger)n timestamp:(uint64_t)pts {
+    NSUInteger offset=0;
+    // Decode is synchronous, so the sample can borrow this storage until the call returns.
+    __attribute__((objc_precise_lifetime)) NSMutableData *avcc=[NSMutableData dataWithCapacity:n];
+    uint8_t picture=0;
     while (offset<n) {
         unsigned start=prefix(p+offset,n-offset);
-        if (!start) return NO;
+        if (!start) { self.failure=@"Invalid H.264 packet."; return nil; }
         NSUInteger begin=offset+start, end=begin;
         while (end<n && !prefix(p+end,n-end)) end++;
-        if (end==begin) return NO;
+        if (end==begin) { self.failure=@"Empty H.264 unit."; return nil; }
         uint8_t type=p[begin]&31;
         if (type==7 || type==8) {
-            NSData *value=[packet subdataWithRange:NSMakeRange(begin,end-begin)];
-            NSData *old=type==7 ? self.sps : self.pps;
-            if (![value isEqual:old]) {
+            NSData *old=type==7 ? _sps : _pps;
+            if (old.length!=end-begin || memcmp(old.bytes,p+begin,end-begin)) {
                 [self clearDecoder];
-                if (type==7) self.sps=value; else self.pps=value;
+                NSData *value=[NSData dataWithBytes:p+begin length:end-begin];
+                if (type==7) _sps=value; else _pps=value;
             }
         } else {
             uint32_t length=htonl((uint32_t)(end-begin));
             [avcc appendBytes:&length length:4]; [avcc appendBytes:p+begin length:end-begin];
-            picture |= type==1 || type==5;
+            if (type==1 || type==5) picture=type;
         }
         offset=end;
     }
-    if (!picture || !self.sps || !self.pps) return YES;
+    if (!picture || !_sps || !_pps) return nil;
     if (!_decoder) {
-        const uint8_t *sets[]={self.sps.bytes,self.pps.bytes};
-        size_t sizes[]={self.sps.length,self.pps.length};
+#if TARGET_OS_VISION
+        if (picture!=5) { self.failure=@"Expected an H.264 keyframe."; return nil; }
+#endif
+        const uint8_t *sets[]={_sps.bytes,_pps.bytes};
+        size_t sizes[]={_sps.length,_pps.length};
         OSStatus e=CMVideoFormatDescriptionCreateFromH264ParameterSets(NULL,2,sets,sizes,4,&_format);
         NSDictionary *spec=@{(__bridge NSString *)kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder:@YES};
         NSDictionary *attrs=@{(__bridge NSString *)kCVPixelBufferMetalCompatibilityKey:@YES};
         if (!e) e=VTDecompressionSessionCreate(NULL,_format,(__bridge CFDictionaryRef)spec,
                               (__bridge CFDictionaryRef)attrs,NULL,&_decoder);
-        if (e) { self.failure=[NSString stringWithFormat:@"Hardware decoder could not start (%d).",(int)e]; return NO; }
+        if (e) { self.failure=[NSString stringWithFormat:@"Hardware decoder could not start (%d).",(int)e]; return nil; }
     }
     CMBlockBufferRef block=NULL; CMSampleBufferRef sample=NULL;
     size_t len=avcc.length;
-    OSStatus e=CMBlockBufferCreateWithMemoryBlock(NULL,NULL,len,NULL,NULL,0,len,0,&block);
-    if (!e) e=CMBlockBufferReplaceDataBytes(avcc.bytes,block,0,len);
+    OSStatus e=CMBlockBufferCreateWithMemoryBlock(NULL,avcc.mutableBytes,len,kCFAllocatorNull,NULL,0,len,0,&block);
     CMSampleTimingInfo timing={kCMTimeInvalid,CMTimeMake((int64_t)pts,1000000),kCMTimeInvalid};
     if (!e) e=CMSampleBufferCreateReady(NULL,block,_format,1,1,&timing,1,&len,&sample);
     __block OSStatus outputError=noErr;
+    __block CIImage *result=nil;
     if (!e) e=VTDecompressionSessionDecodeFrameWithOutputHandler(_decoder,sample,0,NULL,
         ^(OSStatus err, VTDecodeInfoFlags flags, CVImageBufferRef image, CMTime t, CMTime duration) {
             outputError=err;
-            if (!err && image) self.frame([CIImage imageWithCVPixelBuffer:image]);
+            if (!err && image && !(flags & kVTDecodeInfo_FrameDropped))
+                result=[CIImage imageWithCVPixelBuffer:image];
         });
     if (sample) CFRelease(sample);
     if (block) CFRelease(block);
     if (e || outputError) self.failure=[NSString stringWithFormat:@"H.264 decoding failed (%d).",(int)(e ?: outputError)];
-    return !e && !outputError;
+    return self.failure ? nil : result;
 }
 @end
 
-@interface Canvas : UIView
+#if TARGET_OS_VISION
+// References advance on decode, not presentation: a superseded frame may
+// supply the untouched tile of the next picture. Never resume on a failed pair.
+static CIImage *decodePair(NSData *packet, uint64_t pts, H264Decoder *left, H264Decoder *right, Stream *stream) {
+    const uint8_t *bytes=packet.bytes;
+    uint32_t size=0;
+    if (packet.length>=4) memcpy(&size,bytes,4);
+    size=ntohl(size);
+    if (packet.length<=4 || size>kMaxAccessUnit || size>packet.length-4 || packet.length-4-size>kMaxAccessUnit) {
+        stream.failure=@"Invalid 5K frame size.";
+        return nil;
+    }
+    NSUInteger other=packet.length-4-size;
+    __block CIImage *a=nil, *b=nil;
+    if (size && other) {
+        dispatch_apply(2,dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^(size_t index) {
+            @autoreleasepool {
+                if (index==0) a=[left decode:bytes+4 length:size timestamp:pts];
+                else b=[right decode:bytes+4+size length:other timestamp:pts];
+            }
+        });
+    } else if (size && right.tile) {
+        a=[left decode:bytes+4 length:size timestamp:pts];
+        b=right.tile;
+    } else if (other && left.tile) {
+        a=left.tile;
+        b=[right decode:bytes+4 length:other timestamp:pts];
+    }
+    if (!a || !b) { stream.failure=left.failure ?: right.failure ?: @"Incomplete 5K frame."; return nil; }
+    CGRect tile=CGRectMake(0,0,kTileWidth,kTileHeight);
+    if (!CGRectEqualToRect(a.extent,tile) || !CGRectEqualToRect(b.extent,tile)) {
+        stream.failure=@"Unexpected 5K tile dimensions.";
+        return nil;
+    }
+    left.tile=a; right.tile=b;
+    return [a imageByCompositingOverImage:[b imageByApplyingTransform:CGAffineTransformMakeTranslation(kTileWidth,0)]];
+}
+#endif
+
+@interface Canvas : UIView <UIGestureRecognizerDelegate>
+#if TARGET_OS_VISION
+- (void)setupPointer:(void (^)(uint8_t,CGPoint,int))input;
+- (void)setSharing:(BOOL)enabled;
+#endif
 @end
-@implementation Canvas
+@implementation Canvas {
+#if TARGET_OS_VISION
+    void (^_input)(uint8_t,CGPoint,int);
+    UIHoverGestureRecognizer *_hover;
+    UIPanGestureRecognizer *_wheel;
+    BOOL _inside, _secondary;
+    __weak UITouch *_button;
+    CGPoint _point, _remainder;
+#endif
+}
 + (Class)layerClass { return CAMetalLayer.class; }
+#if TARGET_OS_VISION
+- (void)setupPointer:(void (^)(uint8_t,CGPoint,int))input {
+    _input=[input copy];
+    _hover=[[UIHoverGestureRecognizer alloc] initWithTarget:self action:@selector(hover:)];
+    _hover.allowedTouchTypes=@[@(UITouchTypeIndirectPointer)];
+    _hover.delegate=self;
+    _wheel=[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(wheel:)];
+    _wheel.allowedTouchTypes=@[]; // Scroll events only, not drags or pinches.
+    _wheel.allowedScrollTypesMask=UIScrollTypeMaskAll;
+    _hover.enabled=_wheel.enabled=NO;
+    [self addGestureRecognizer:_hover]; [self addGestureRecognizer:_wheel];
+    NSNotificationCenter *center=NSNotificationCenter.defaultCenter;
+    [center addObserver:self selector:@selector(lostFocus:) name:UIWindowDidResignKeyNotification object:nil];
+    [center addObserver:self selector:@selector(lostFocus:) name:UISceneWillDeactivateNotification object:nil];
+}
+// Scrolling under a stationary cursor must not cancel the hover that owns focus.
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gesture shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other {
+    return gesture==_hover && other==_wheel;
+}
+- (void)exitPointer {
+    if (_button) { _input(4,_point,0); _button=nil; }
+    if (_inside) { _input(7,_point,0); _inside=NO; }
+}
+- (void)lostFocus:(NSNotification *)note {
+    if (!_hover.enabled || (note.object!=self.window && note.object!=self.window.windowScene)) return;
+    [self exitPointer];
+    _input(7,_point,3);
+}
+- (void)setSharing:(BOOL)enabled {
+    if (enabled==_hover.enabled) return;
+    if (!enabled) [self exitPointer];
+    _input(7,_point,enabled ? 4 : 5);
+    _hover.enabled=_wheel.enabled=enabled;
+}
+- (BOOL)track:(CGPoint)p {
+    if (!CGRectContainsPoint(self.bounds,p)) { [self exitPointer]; return NO; }
+    _point=p;
+    if (!_inside) { _inside=YES; _input(7,p,1); }
+    return YES;
+}
+- (void)hover:(UIHoverGestureRecognizer *)g {
+    // UIKit pauses hover while a button is down; the touch carries drag motion then.
+    if (!_hover.enabled || _button) return;
+    if (g.state==UIGestureRecognizerStateBegan || g.state==UIGestureRecognizerStateChanged) {
+        if ([self track:[g locationInView:self]]) _input(0,_point,0);
+    } else [self exitPointer];
+}
+- (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    [super touchesBegan:touches withEvent:event];
+    if (!_hover.enabled || _button) return;
+    for (UITouch *touch in touches) {
+        if (touch.type!=UITouchTypeIndirectPointer || ![self track:[touch locationInView:self]]) continue;
+        _button=touch;
+        _secondary=(event.buttonMask & UIEventButtonMaskSecondary)!=0;
+        _input(7,_point,2);
+        _input(_secondary ? 8 : 1,_point,0);
+        break;
+    }
+}
+- (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    [super touchesMoved:touches withEvent:event];
+    if (_button && [touches containsObject:_button] && [self track:[_button locationInView:self]])
+        _input(0,_point,0);
+}
+- (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    [super touchesEnded:touches withEvent:event];
+    if (_button && [touches containsObject:_button] && [self track:[_button locationInView:self]]) {
+        _input(_secondary ? 9 : 2,_point,0);
+        _button=nil;
+    }
+}
+- (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    [super touchesCancelled:touches withEvent:event];
+    if (_button && [touches containsObject:_button]) [self exitPointer];
+}
+- (void)wheel:(UIPanGestureRecognizer *)g {
+    if (!g.enabled || g.state==UIGestureRecognizerStateCancelled) return;
+    if (g.state==UIGestureRecognizerStateBegan) {
+        _remainder=CGPointZero;
+        if (!_inside && ![self track:[g locationInView:self]]) return;
+    }
+    if (!_inside) return;
+    CGPoint delta=[g translationInView:self]; [g setTranslation:CGPointZero inView:self];
+    _remainder.x-=delta.x; _remainder.y-=delta.y;
+    int x=(int)(_remainder.x/24), y=(int)(_remainder.y/24);
+    if (x) { _input(10,_point,x); _remainder.x-=x*24; }
+    if (y) { _input(3,_point,y); _remainder.y-=y*24; }
+}
+#endif
 @end
 
 #include "WiFi.inc"
@@ -130,10 +319,35 @@ static unsigned prefix(const uint8_t *p, NSUInteger n) {
 #if TARGET_OS_VISION
 // Points the picture keeps clear of the window's rounded corners, and the width of the control strip beside it.
 static const CGFloat kCorner=14, kStrip=64;
+static const struct { const char *name; int width, height; } kShapes[]={
+    {"Standard",2240,1260},{"Wide",2944,1260},{"Ultrawide",4096,1152},{"5K Ultrawide",2*kTileWidth,kTileHeight}
+};
+enum { kShapeCount=sizeof kShapes / sizeof kShapes[0] };
+
+static void sizeWindow(UIWindowScene *scene, CGFloat height, CGFloat aspect) {
+    CGFloat minimum=2*kCorner+216;
+    height=MAX(minimum,height);
+    UIWindowSceneGeometryPreferencesVision *geometry=[[UIWindowSceneGeometryPreferencesVision alloc] initWithSize:
+        CGSizeMake(kCorner+(height-2*kCorner)*aspect+kStrip,height)];
+    geometry.minimumSize=CGSizeMake(kCorner+216*aspect+kStrip,minimum);
+    geometry.resizingRestrictions=UIWindowSceneResizingRestrictionsUniform;
+    [scene requestGeometryUpdateWithPreferences:geometry errorHandler:nil];
+}
 #endif
 
 @interface Viewer : UIViewController <UIGestureRecognizerDelegate>
 @end
+#if TARGET_OS_VISION
+@class ClipboardControls;
+@interface Viewer (Clipboard)
+- (void)setupClipboard;
+- (void)layoutClipboard;
+- (UIAction *)clipboardOption;
+- (void)startClipboard;
+- (void)stopClipboard;
+- (void)receiveClipboard:(NSData *)text;
+@end
+#endif
 @implementation Viewer {
     Canvas *_canvas;
     UILabel *_status, *_stats;
@@ -151,9 +365,15 @@ static const CGFloat kCorner=14, kStrip=64;
     id<MTLCommandQueue> _commands;
     CIContext *_context;
     CGSize _video;
-    CIImage *_pending;
     CADisplayLink *_display;
     BOOL _presented, _drawing, _pressed, _overlaysHidden, _pointer, _scrolls, _showStats;
+#if TARGET_OS_VISION
+    int _shape, _previousShape;
+    BOOL _sharePointer;
+    UIImageView *_cursorView;
+    ClipboardControls *_clips;
+    BOOL _reshaping, _reshapeTried; // a shape was asked for; the computer has connected again since
+#endif
     CGFloat _scroll;
     CGPoint _last;
 }
@@ -173,10 +393,15 @@ static const CGFloat kCorner=14, kStrip=64;
     [self.view addSubview:_switching];
     _picker=[UIStackView new];_picker.axis=UILayoutConstraintAxisVertical;_picker.spacing=10;[self.view addSubview:_picker];
 #if TARGET_OS_VISION
+    _canvas.clipsToBounds=YES;
+    _cursorView=[UIImageView new];
+    [_canvas addSubview:_cursorView];
     // The computer's own keyboard and pointer drive the desktop; stray pinches while typing must not click.
     _pointer=[NSUserDefaults.standardUserDefaults boolForKey:@"pinchPointer"];
     [NSUserDefaults.standardUserDefaults registerDefaults:@{@"pinchScroll":@YES}];
     _scrolls=[NSUserDefaults.standardUserDefaults boolForKey:@"pinchScroll"];
+    _shape=(int)MAX(0,MIN(kShapeCount-1,[NSUserDefaults.standardUserDefaults integerForKey:@"shape"]));
+    _sharePointer=[NSUserDefaults.standardUserDefaults boolForKey:@"sharePointer"];
 #else
     _pointer=_scrolls=YES;
     _overlaysHidden=[NSUserDefaults.standardUserDefaults boolForKey:@"hideStreamOverlays"];
@@ -218,7 +443,12 @@ static const CGFloat kCorner=14, kStrip=64;
     drag.maximumNumberOfTouches=1; [_canvas addGestureRecognizer:drag]; [tap requireGestureRecognizerToFail:drag];
     UIPanGestureRecognizer *scroll=[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(scroll:)];
     scroll.minimumNumberOfTouches=2; scroll.maximumNumberOfTouches=2; [_canvas addGestureRecognizer:scroll];
-#if !TARGET_OS_VISION
+#if TARGET_OS_VISION
+    // Reserve indirect pointer touches for real button edges, never also a pinch tap/pan.
+    tap.allowedTouchTypes=drag.allowedTouchTypes=scroll.allowedTouchTypes=@[@(UITouchTypeDirect),@(UITouchTypeIndirect)];
+    [_canvas setupPointer:^(uint8_t action,CGPoint point,int steps){ [viewer event:action point:point steps:steps]; }];
+    [self setupClipboard];
+#else
     UITapGestureRecognizer *toggle=[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(toggleOverlays)];
     toggle.numberOfTouchesRequired=2;
     [_canvas addGestureRecognizer:toggle];
@@ -233,8 +463,11 @@ static const CGFloat kCorner=14, kStrip=64;
 - (void)updateOverlays {
     _resolution.hidden=!_presented || _overlaysHidden || _pendingPercent;
     _disconnect.hidden=_resolution.hidden;
+#if TARGET_OS_VISION
+    [self layoutClipboard];
+    [_canvas setSharing:_sharePointer && !_resolution.hidden];
+#else
     _stats.hidden=_resolution.hidden || !_showStats;
-#if !TARGET_OS_VISION
     [self setNeedsStatusBarAppearanceUpdate];
     [self setNeedsUpdateOfHomeIndicatorAutoHidden];
 #endif
@@ -263,6 +496,9 @@ static const CGFloat kCorner=14, kStrip=64;
     _switchTimeout=[NSTimer scheduledTimerWithTimeInterval:20 repeats:NO block:^(NSTimer *timer) {
         Viewer *v=viewer;
         if (!v || v->_switchTimeout!=timer) return;
+#if TARGET_OS_VISION
+        [v revertShape];
+#endif
         [v clearSwitch];
         if (!v->_stream) {
             v->_canvas.hidden=YES;
@@ -275,6 +511,14 @@ static const CGFloat kCorner=14, kStrip=64;
         }
     }];
 }
+#if TARGET_OS_VISION
+// A shape the computer could not deliver must not be what every later connection asks for.
+- (void)revertShape {
+    if (!_reshaping) return;
+    _reshaping=NO; _shape=_previousShape;
+    [NSUserDefaults.standardUserDefaults setInteger:_shape forKey:@"shape"];
+}
+#endif
 - (void)resolutionNotice:(NSString *)message {
     _status.text=message;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,2*NSEC_PER_SEC),dispatch_get_main_queue(),^{
@@ -301,7 +545,7 @@ static const CGFloat kCorner=14, kStrip=64;
     CGFloat strip=CGRectGetMaxX(bounds)-kStrip;
     _resolution.frame=CGRectMake(strip+10,kCorner+8,44,44);
     _disconnect.frame=CGRectMake(strip+10,kCorner+60,44,44);
-    _stats.frame=CGRectMake(strip+2,kCorner+112,kStrip-4,64);
+    [self layoutClipboard];
     bounds=CGRectMake(kCorner,kCorner,strip-kCorner,bounds.size.height-2*kCorner);
 #else
     _resolution.frame=CGRectMake(bounds.size.width-self.view.safeAreaInsets.right-165,self.view.safeAreaInsets.top+6,155,44);
@@ -314,6 +558,9 @@ static const CGFloat kCorner=14, kStrip=64;
     CGSize size=CGSizeMake(_video.width*scale,_video.height*scale);
     _canvas.frame=CGRectMake(bounds.origin.x+(bounds.size.width-size.width)/2,bounds.origin.y+(bounds.size.height-size.height)/2,size.width,size.height);
     if (_video.width) ((CAMetalLayer *)_canvas.layer).drawableSize=_video;
+#if TARGET_OS_VISION
+    [_stream.cursor displayIn:_cursorView video:_video relayout:YES];
+#endif
 }
 - (void)listen {
     [_wifi start]; [self refreshPicker];
@@ -334,6 +581,9 @@ static const CGFloat kCorner=14, kStrip=64;
         if (peer<0) return;
         fcntl(peer,F_SETFL,0);
         setsockopt(peer,SOL_SOCKET,SO_NOSIGPIPE,&yes,sizeof yes);
+#if TARGET_OS_VISION
+        setsockopt(peer,IPPROTO_TCP,TCP_NODELAY,&yes,sizeof yes);
+#endif
         struct timeval timeout={2,0}; setsockopt(peer,SOL_SOCKET,SO_SNDTIMEO,&timeout,sizeof timeout);
         Stream *stream=[[Stream alloc] initWithFD:peer]; stream.link=@"USB";
         [self receive:stream];
@@ -350,6 +600,10 @@ static const CGFloat kCorner=14, kStrip=64;
 // End the stream on purpose. A request for no picture tells the computer not to reconnect.
 - (void)leave {
     if (!_stream) return;
+#if TARGET_OS_VISION
+    [self stopClipboard];
+    [_canvas setSharing:NO];
+#endif
     uint8_t request[]={5,0,0,0,0,0,0};
     if (_presented) sendAll(_stream.fd,request,sizeof request);
     _stream.ended=YES;
@@ -358,6 +612,12 @@ static const CGFloat kCorner=14, kStrip=64;
 - (void)receive:(Stream *)stream {
     // The computer reconnects when a link drops, sometimes before this side notices: the new stream takes over.
     BOOL replacing=_stream && _presented;
+#if TARGET_OS_VISION
+    [self stopClipboard];
+    [_canvas setSharing:NO];
+    _cursorView.image=nil;
+    stream.cursor=[RemoteCursor new];
+#endif
     if (_stream) shutdown(_stream.fd,SHUT_RDWR);
     [_display invalidate];
     _stream=stream; _picker.hidden=YES; _presented=NO; _pressed=NO;
@@ -367,41 +627,43 @@ static const CGFloat kCorner=14, kStrip=64;
     setsockopt(stream.fd,SOL_SOCKET,SO_RCVTIMEO,&startup,sizeof startup);
     setsockopt(stream.fd,SOL_SOCKET,SO_SNDTIMEO,&writeTimeout,sizeof writeTimeout);
 #if TARGET_OS_VISION
-    // A window has no native pixels. 2240×1260 is the largest 16:9 size one Apple encoder keeps at 60 fps.
-    CGSize pixels=CGSizeMake(2240,1260);
+    if (_reshaping) _reshapeTried=YES;
+    CGSize pixels=CGSizeMake(kShapes[_shape].width,kShapes[_shape].height);
 #else
     CGSize pixels=self.view.window.screen.nativeBounds.size;
 #endif
     // Send native landscape dimensions. The host fits both axes with one scale.
     uint16_t w=MAX(pixels.width,pixels.height), h=MIN(pixels.width,pixels.height);
-    uint8_t hello[]={6,w>>8,w&255,h>>8,h&255};
+    uint8_t hello[]={kMagic[3]-'0',w>>8,w&255,h>>8,h&255};
     NSData *greeting=[NSData dataWithBytes:hello length:sizeof hello];
     _canvas.hidden=NO;
-    __weak Stream *weakStream=stream;
-    stream.frame=^(CIImage *image) {
-        @synchronized(self) { if (weakStream) self->_pending=image; }
-    };
     _display=[CADisplayLink displayLinkWithTarget:self selector:@selector(draw)];
     [_display addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
         uint8_t header[9];
-        if (sendAll(stream.fd,greeting.bytes,greeting.length) && readAll(stream.fd,header,sizeof header) && !memcmp(header,"DCS6",4)) {
+        if (sendAll(stream.fd,greeting.bytes,greeting.length) && readAll(stream.fd,header,sizeof header) && !memcmp(header,kMagic,4)) {
             int width=header[4]*256+header[5], height=header[6]*256+header[7];
             BOOL valid=width>=2 && width<=4096 && height>=2 && height<=2304;
+            uint32_t limit=kMaxAccessUnit;
+#if TARGET_OS_VISION
+            BOOL tiled=width==2*kTileWidth && height==kTileHeight;
+            if (tiled) { valid=YES; limit=4+2*kMaxAccessUnit; }
+            valid=valid && (header[8]==100 || header[8]==75 || header[8]==50);
+#endif
             int headerPercent=header[8];
             if (valid) dispatch_sync(dispatch_get_main_queue(), ^{
-                [self configureResolution:headerPercent]; self->_video=CGSizeMake(width,height);
+                if (self->_stream!=stream) return;
+                self->_video=CGSizeMake(width,height); [self configureResolution:headerPercent];
 #if TARGET_OS_VISION
-                // Give the window the stream's shape at the height it already has.
-                CGFloat tall=self.view.bounds.size.height;
-                UIWindowSceneGeometryPreferencesVision *geometry=[[UIWindowSceneGeometryPreferencesVision alloc] initWithSize:
-                    CGSizeMake(kCorner+(tall-2*kCorner)*width/height+kStrip,tall)];
-                geometry.resizingRestrictions=UIWindowSceneResizingRestrictionsUniform;
-                [self.view.window.windowScene requestGeometryUpdateWithPreferences:geometry errorHandler:nil];
+                sizeWindow(self.view.window.windowScene,self.view.bounds.size.height,(CGFloat)width/height);
 #endif
                 [self.view setNeedsLayout]; [self.view layoutIfNeeded];
             });
             if (sendAll(stream.fd,valid?"Y":"N",1) && valid) {
+                H264Decoder *left=[H264Decoder new];
+#if TARGET_OS_VISION
+                H264Decoder *right=tiled ? [H264Decoder new] : nil;
+#endif
                 BOOL receiving=NO;
                 for (;;) { @autoreleasepool {
                     uint32_t length; uint64_t pts;
@@ -412,15 +674,68 @@ static const CGFloat kCorner=14, kStrip=64;
                         receiving=YES;
                     }
                     length=ntohl(length);
+                    pts=CFSwapInt64BigToHost(pts);
                     if (!length) {
-                        if (CFSwapInt64BigToHost(pts)!=1) continue; // Heartbeat while the desktop is static.
+#if TARGET_OS_VISION
+                        if (pts>1) { stream.failure=@"Empty stream packet."; break; }
+#endif
+                        if (pts!=1) continue; // Heartbeat while the desktop is static.
                         stream.ended=YES; // The computer ended the session.
                         break;
                     }
-                    if (length>8*1024*1024) break;
-                    stream.received+=length;
+#if TARGET_OS_VISION
+                    if (pts==3) {
+                        if (![stream.cursor readFrom:stream length:length]) break;
+                        continue;
+                    }
+                    if (pts==4 && length==4) {
+                        uint32_t token;
+                        if (!readAll(stream.fd,&token,sizeof token)) break;
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                            if (self->_stream==stream && self->_presented) feedback(stream.fd,12,ntohl(token),0);
+                        });
+                        continue;
+                    }
+                    if (pts<=10 && pts!=2) { stream.failure=@"Invalid stream packet."; break; }
+                    if (pts==2 && length>65536) { stream.failure=@"Invalid clipboard packet size."; break; }
+#endif
+                    if (length>limit) { stream.failure=@"Video packet too large."; break; }
                     NSMutableData *data=[NSMutableData dataWithLength:length];
-                    if (!readAll(stream.fd,data.mutableBytes,length) || ![stream decode:data timestamp:CFSwapInt64BigToHost(pts)]) break;
+                    if (!readAll(stream.fd,data.mutableBytes,length)) break;
+                    CIImage *image;
+#if TARGET_OS_VISION
+                    if (pts==2) {
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                            if (self->_stream==stream) [self receiveClipboard:data];
+                        });
+                        continue;
+                    }
+                    double start=CACurrentMediaTime();
+                    if (tiled) image=decodePair(data,pts,left,right,stream);
+                    else
+#endif
+                    image=[left decode:data.bytes length:length timestamp:pts];
+#if TARGET_OS_VISION
+                    double elapsed=(CACurrentMediaTime()-start)*1e6;
+                    FrameReport report={(uint32_t)pts,(uint16_t)MIN(UINT16_MAX,lround(elapsed))};
+#endif
+                    stream.received+=length;
+                    if (!image) {
+#if TARGET_OS_VISION
+                        stream.failure=stream.failure ?: left.failure ?: @"Incomplete video frame.";
+                        break;
+#else
+                        if (left.failure) stream.failure=left.failure;
+                        if (stream.failure) break;
+                        continue;
+#endif
+                    }
+                    @synchronized(stream) {
+                        stream.pending=image;
+#if TARGET_OS_VISION
+                        stream.report=report;
+#endif
+                    }
                 }}
             }
         }
@@ -429,8 +744,20 @@ static const CGFloat kCorner=14, kStrip=64;
             if (self->_stream!=stream) return; // A newer connection took over.
             // A stream that ended without a goodbye lost its link. The computer reconnects over the other one, so keep the picture.
             BOOL resume=self->_presented && !stream.ended && !stream.failure && !self->_pendingPercent && UIApplication.sharedApplication.applicationState==UIApplicationStateActive;
+#if TARGET_OS_VISION
+            [self stopClipboard];
+            self->_cursorView.image=nil;
+            if (!self->_presented) {
+                if (self->_reshapeTried && self->_reshaping) [self revertShape];
+                else if (stream.failure && self->_shape==kShapeCount-1 && self->_video.width==2*kTileWidth) {
+                    // If a saved 5K shape can't start both decoders, don't strand the next connection.
+                    self->_shape=kShapeCount-2;
+                    [NSUserDefaults.standardUserDefaults setInteger:self->_shape forKey:@"shape"];
+                }
+                if (stream.failure) [self clearSwitch];
+            }
+#endif
             [self->_display invalidate]; self->_display=nil; self->_resolution.hidden=YES; self->_stream=nil; self->_canvas.hidden=!resume; self->_presented=NO; self->_pressed=NO;
-            @synchronized(self) { self->_pending=nil; }
             if (resume) [self beginSwitch:self->_resolutionPercent status:@"Reconnecting…"];
             [self updateOverlays]; self->_wifi.message=stream.failure; [self refreshPicker];
             UIApplication.sharedApplication.idleTimerDisabled=NO;
@@ -446,7 +773,7 @@ static double appCPU(void) {
     _resolutionPercent=percent;
     NSString *current=percent==100 ? @"Native" : [NSString stringWithFormat:@"%d%%", percent];
 #if TARGET_OS_VISION
-    _resolution.accessibilityLabel=[@"Resolution · " stringByAppendingString:current];
+    _resolution.accessibilityLabel=[NSString stringWithFormat:@"Stream settings · %@ · %.0f × %.0f",current,_video.width,_video.height];
 #else
     [_resolution setTitle:[@"Resolution · " stringByAppendingString:current] forState:UIControlStateNormal];
 #endif
@@ -475,6 +802,24 @@ static double appCPU(void) {
     }];
     stats.state=_showStats ? UIMenuElementStateOn : UIMenuElementStateOff;
 #if TARGET_OS_VISION
+    NSMutableArray *shapes=[NSMutableArray new];
+    for (int i=0;i<kShapeCount;i++) {
+        NSString *name=@(kShapes[i].name);
+        UIAction *shape=[UIAction actionWithTitle:name image:nil identifier:nil handler:^(UIAction *unused){
+            Viewer *v=viewer;
+            if (!v || !v->_presented || v->_pendingPercent || i==v->_shape) return;
+            // The computer connects again and is told the new size then.
+            uint8_t request[]={5,0,0,0,0,0,1};
+            if (!sendAll(v->_stream.fd,request,sizeof request)) { [v resolutionNotice:@"Couldn’t request the new shape"]; return; }
+            v->_previousShape=v->_shape; v->_shape=i; v->_reshaping=YES; v->_reshapeTried=NO;
+            [NSUserDefaults.standardUserDefaults setInteger:i forKey:@"shape"];
+            [v beginSwitch:100 status:[NSString stringWithFormat:@"Switching to %@…",name]];
+        }];
+        shape.subtitle=[NSString stringWithFormat:@"%d × %d",kShapes[i].width,kShapes[i].height];
+        shape.state=i==_shape ? UIMenuElementStateOn : UIMenuElementStateOff;
+        [shapes addObject:shape];
+    }
+    [items addObject:[UIMenu menuWithTitle:@"Shape" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:shapes]];
     UIAction *option=[UIAction actionWithTitle:@"Pinch to click" image:[UIImage systemImageNamed:@"hand.pinch"] identifier:nil handler:^(UIAction *action){
         Viewer *v=viewer;
         if(!v)return;
@@ -491,7 +836,16 @@ static double appCPU(void) {
         [v configureResolution:percent];
     }];
     scrolling.state=_scrolls ? UIMenuElementStateOn : UIMenuElementStateOff;
-    NSArray *options=@[option,scrolling,stats];
+    UIAction *share=[UIAction actionWithTitle:@"Share pointer" image:[UIImage systemImageNamed:@"cursorarrow"] identifier:nil handler:^(UIAction *action){
+        Viewer *v=viewer;
+        if (!v) return;
+        v->_sharePointer=!v->_sharePointer;
+        [NSUserDefaults.standardUserDefaults setBool:v->_sharePointer forKey:@"sharePointer"];
+        [v configureResolution:v->_resolutionPercent]; [v updateOverlays];
+    }];
+    share.subtitle=@"Use a Bluetooth mouse or trackpad over the Linux desktop.";
+    share.state=_sharePointer ? UIMenuElementStateOn : UIMenuElementStateOff;
+    NSArray *options=@[share,option,scrolling,[self clipboardOption],stats];
 #else
     UIAction *option=[UIAction actionWithTitle:@"Hide overlays" image:[UIImage systemImageNamed:@"eye.slash"] identifier:nil handler:^(UIAction *action){
         [viewer toggleOverlays];
@@ -501,7 +855,12 @@ static double appCPU(void) {
 #endif
     UIMenu *visibility=[UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:options];
     [items addObject:visibility];
-    _resolution.menu=[UIMenu menuWithTitle:@"Stream resolution" children:items];
+#if TARGET_OS_VISION
+    NSString *title=[NSString stringWithFormat:@"Streaming %.0f × %.0f",_video.width,_video.height];
+#else
+    NSString *title=@"Stream resolution";
+#endif
+    _resolution.menu=[UIMenu menuWithTitle:title children:items];
 }
 - (void)shown:(Stream *)stream {
     if (_stream!=stream) return;
@@ -509,9 +868,17 @@ static double appCPU(void) {
     if (_presented) return;
     _presented=sendAll(stream.fd,"R",1);
     if (_presented) {
+#if TARGET_OS_VISION
+        _reshaping=NO;
+#endif
         BOOL restored=_pendingPercent && _pendingPercent!=_resolutionPercent;
         [self clearSwitch];
         if (restored) [self resolutionNotice:@"Previous resolution restored"];
+#if TARGET_OS_VISION
+        else if (_resolutionPercent==100 && kShapes[_shape].width==2*kTileWidth && _video.width!=2*kTileWidth)
+            [self resolutionNotice:[NSString stringWithFormat:@"5K unavailable. Streaming %.0f × %.0f.",_video.width,_video.height]];
+        [self startClipboard];
+#endif
     }
     UIApplication.sharedApplication.idleTimerDisabled=_presented && UIApplication.sharedApplication.applicationState==UIApplicationStateActive;
     _stats.text=stream.link; _receivedStart=stream.received;
@@ -527,6 +894,7 @@ static double appCPU(void) {
         sendAll(_stream.fd,msg,sizeof msg);
         uint64_t received=_stream.received;
 #if TARGET_OS_VISION
+        if (_sharePointer && !_pendingPercent) [self event:7 point:CGPointZero steps:4];
         NSString *layout=@"%@\n%.0f fps\n%.1f Mb/s\n%d×%d";
 #else
         NSString *layout=@"%@ · %.0f fps · %.1f Mb/s · %d×%d";
@@ -535,13 +903,24 @@ static double appCPU(void) {
         _receivedStart=received;
         _sampleStart=now;_cpuStart=cpu;_frames=0;
     }
+#if TARGET_OS_VISION
+    [_stream.cursor displayIn:_cursorView video:_video relayout:NO];
+#endif
     if (_drawing || !_stream || !_video.width) return;
-    CIImage *image;
-    @synchronized(self) { image=_pending; _pending=nil; }
-    if (!image) return;
+    Stream *stream=_stream;
+    @synchronized(stream) { if (!stream.pending) return; }
     id<CAMetalDrawable> drawable=[(CAMetalLayer *)_canvas.layer nextDrawable];
     if (!drawable) return;
-    Stream *stream=_stream;
+    CIImage *image;
+#if TARGET_OS_VISION
+    FrameReport report;
+#endif
+    @synchronized(stream) {
+        image=stream.pending; stream.pending=nil;
+#if TARGET_OS_VISION
+        report=stream.report;
+#endif
+    }
     id<MTLCommandBuffer> cmd=[_commands commandBuffer];
     CGColorSpaceRef cs=CGColorSpaceCreateDeviceRGB();
     CIImage *scaled=[image imageByApplyingTransform:CGAffineTransformMakeScale(_video.width/image.extent.size.width,_video.height/image.extent.size.height)];
@@ -555,7 +934,14 @@ static double appCPU(void) {
 #if TARGET_OS_VISION
     // A visionOS window's drawable never reports a presentation time, so the finished render confirms the frame.
     [cmd addCompletedHandler:^(id<MTLCommandBuffer> c) {
-        dispatch_async(dispatch_get_main_queue(), ^{ self->_drawing=NO; [self shown:stream]; });
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self->_drawing=NO;
+            if (self->_stream!=stream) return;
+            if (c.status==MTLCommandBufferStatusCompleted) {
+                [self shown:stream]; // R must precede all seven-byte records.
+                if (self->_presented) feedback(stream.fd,13,report.pts,report.decodeUS);
+            } else { stream.failure=@"Couldn’t render the display."; shutdown(stream.fd,SHUT_RDWR); }
+        });
     }];
 #else
     [drawable addPresentedHandler:^(id<MTLDrawable> d) {
@@ -569,16 +955,23 @@ static double appCPU(void) {
 }
 - (void)event:(uint8_t)type point:(CGPoint)p steps:(int)steps {
     CGSize size=_canvas.bounds.size;
-    if (!(type==3 ? _scrolls : _pointer) || !_presented || _pendingPercent || !_stream || !size.width || !size.height) return;
+    if (!_presented || !_stream || !size.width || !size.height) return;
+    if (_pendingPercent && type!=4 && type!=7) return;
     uint16_t x=lround(MAX(0,MIN(1,p.x/size.width))*65535), y=lround(MAX(0,MIN(1,p.y/size.height))*65535);
     uint16_t s=(uint16_t)(int16_t)steps;
     uint8_t msg[]={type,x>>8,x&255,y>>8,y&255,s>>8,s&255};
     if (!sendAll(_stream.fd,msg,sizeof msg)) shutdown(_stream.fd,SHUT_RDWR);
 }
 - (void)tap:(UITapGestureRecognizer *)g {
-    CGPoint p=[g locationInView:_canvas]; [self event:1 point:p steps:0]; [self event:2 point:p steps:0];
+    if (!_pointer || _pendingPercent) return;
+    CGPoint p=[g locationInView:_canvas];
+#if TARGET_OS_VISION
+    if (_sharePointer) [self event:7 point:p steps:2];
+#endif
+    [self event:1 point:p steps:0]; [self event:2 point:p steps:0];
 }
 - (void)drag:(UIPanGestureRecognizer *)g {
+    if (!_pointer) return;
     CGPoint p=[g locationInView:_canvas];
     if (g.state==UIGestureRecognizerStateBegan) {
         CGPoint delta=[g translationInView:_canvas]; [self event:1 point:CGPointMake(p.x-delta.x,p.y-delta.y) steps:0]; _pressed=YES;
@@ -586,6 +979,7 @@ static double appCPU(void) {
     else if (_pressed) { [self event:2 point:p steps:0]; _pressed=NO; }
 }
 - (void)scroll:(UIPanGestureRecognizer *)g {
+    if (!_scrolls) return;
     CGPoint p=[g locationInView:_canvas];
     if (g.state==UIGestureRecognizerStateBegan) { _scroll=0; _last=p; }
     else if (g.state==UIGestureRecognizerStateChanged) {
@@ -596,15 +990,15 @@ static double appCPU(void) {
 @end
 
 #if TARGET_OS_VISION
+#include "Clipboard.inc"
+
 @interface Scene : UIResponder <UIWindowSceneDelegate>
 @property(nonatomic,strong) UIWindow *window;
 @end
 @implementation Scene
 - (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session options:(UISceneConnectionOptions *)options {
     UIWindowScene *windowScene=(UIWindowScene *)scene;
-    UIWindowSceneGeometryPreferencesVision *geometry=[[UIWindowSceneGeometryPreferencesVision alloc] initWithSize:CGSizeMake(kCorner+1280+kStrip,720+2*kCorner)];
-    geometry.resizingRestrictions=UIWindowSceneResizingRestrictionsUniform;
-    [windowScene requestGeometryUpdateWithPreferences:geometry errorHandler:nil];
+    sizeWindow(windowScene,720+2*kCorner,1280.0/720);
     self.window=[[UIWindow alloc] initWithWindowScene:windowScene];
     self.window.rootViewController=[Viewer new]; [self.window makeKeyAndVisible];
 }

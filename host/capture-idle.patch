@@ -1,0 +1,500 @@
+diff --git i/src/buffer-pool.hpp w/src/buffer-pool.hpp
+index f78e5df..e36d2f4 100644
+--- i/src/buffer-pool.hpp
++++ w/src/buffer-pool.hpp
+@@ -88,12 +88,12 @@ public:
+     }
+ 
+     // Signal that the encode buffer has been submitted for encoding
+-    // and select the next buffer for encoding.
++    // and select the next buffer for encoding. The submitted buffer stays
++    // out of capture, so it can be encoded again, until its owner sets released.
+     T& next_encode()
+     {
+         std::lock_guard<std::mutex> lock(mutex);
+         bufs[encode_idx]->available = false;
+-        bufs[encode_idx]->released = true;
+         encode_idx = (encode_idx + 1) % bufs_size;
+         return *bufs[encode_idx];
+     }
+diff --git i/src/frame-writer.cpp w/src/frame-writer.cpp
+index 82c86b2..c4fbfe0 100644
+--- i/src/frame-writer.cpp
++++ w/src/frame-writer.cpp
+@@ -3,6 +3,7 @@
+ //
+ // Audio encoding - thanks to wlstream, a lot of the code/ideas are taken from there
+ 
++#include <algorithm>
+ #include <iostream>
+ #include "frame-writer.hpp"
+ #include <libavfilter/version.h>
+@@ -772,9 +773,33 @@ void FrameWriter::encode(AVCodecContext *enc_ctx, AVFrame *frame, AVPacket *pkt)
+     }
+ }
+ 
++void FrameWriter::encode_video(AVFrame *frame, bool new_picture)
++{
++    // Repeated frames carry the current time and captured ones the compositor's,
++    // so a capture can be stamped earlier than a repeat submitted just before it.
++    frame->pts = std::max(frame->pts, last_frame_pts + 1);
++    last_frame_pts = frame->pts;
++    if (new_picture || keyframe_wanted)
++        newest_pts = frame->pts;
++    frame->pict_type = keyframe_wanted ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
++    keyframe_wanted = false;
++
++    AVPacket *pkt = av_packet_alloc();
++    encode(videoCodecCtx, frame, pkt);
++    av_packet_free(&pkt);
++}
++
++bool FrameWriter::repeat_frame(int64_t usec)
++{
++    newest_frame->pts = av_rescale_q(usec, US_RATIONAL, videoCodecCtx->time_base);
++    encode_video(newest_frame, false);
++    return true;
++}
++
+ bool FrameWriter::push_frame(AVFrame *frame, int64_t usec)
+ {
+     frame->pts = usec; // We use time_base = 1/US_RATE
++    newest_pts = AV_NOPTS_VALUE; // until this picture leaves the filters
+ 
+     // Push the RGB frame into the filtergraph */
+     int err = av_buffersrc_add_frame_flags(videoFilterSourceCtx, frame, 0);
+@@ -808,16 +833,14 @@ bool FrameWriter::push_frame(AVFrame *frame, int64_t usec)
+             return false;
+         }
+ 
+-        filtered_frame->pict_type = AV_PICTURE_TYPE_NONE;
++        // So we have a frame. Encode it, and keep it for repeat_frame().
++        if (!newest_frame)
++            newest_frame = av_frame_alloc();
++        av_frame_unref(newest_frame);
++        av_frame_ref(newest_frame, filtered_frame);
+ 
+-        // So we have a frame. Encode it!
+-        AVPacket *pkt = av_packet_alloc();
+-        pkt->data = NULL;
+-        pkt->size = 0;
+-
+-        encode(videoCodecCtx, filtered_frame, pkt);
++        encode_video(filtered_frame, true);
+         av_frame_free(&filtered_frame);
+-        av_packet_free(&pkt);
+     }
+ 
+     av_frame_free(&frame);
+@@ -989,7 +1012,15 @@ void FrameWriter::finish_frame(AVCodecContext *enc_ctx, AVPacket& pkt)
+ 
+     if (enc_ctx == videoCodecCtx)
+     {
++        written_pts = std::max(written_pts, pkt.pts);
+         av_packet_rescale_ts(&pkt, videoCodecCtx->time_base, videoStream->time_base);
++        // Repeated frames can follow within one tick of a coarse stream time
++        // base (AVI: 1/600 s). The muxer rejects timestamps that do not increase.
++        if (pkt.dts <= last_video_dts) {
++            pkt.pts += last_video_dts + 1 - pkt.dts;
++            pkt.dts = last_video_dts + 1;
++        }
++        last_video_dts = pkt.dts;
+         pkt.stream_index = videoStream->index;
+     }
+ #ifdef HAVE_AUDIO
+@@ -1039,6 +1070,7 @@ FrameWriter::~FrameWriter()
+         avio_closep(&fmtCtx->pb);
+ 
+     // Freeing all the allocated memory:
++    av_frame_free(&newest_frame);
+     avcodec_free_context(&videoCodecCtx);
+ #ifdef HAVE_AUDIO
+     if (params.enable_audio)
+diff --git i/src/frame-writer.hpp w/src/frame-writer.hpp
+index a1dce90..ee962da 100644
+--- i/src/frame-writer.hpp
++++ w/src/frame-writer.hpp
+@@ -102,6 +102,13 @@ class FrameWriter
+ 
+     std::map<struct gbm_bo*, AVFrame*> mapped_frames;
+ 
++    AVFrame *newest_frame = NULL; // newest frame out of the video filters
++    int64_t newest_pts = AV_NOPTS_VALUE; // of the encoder frame whose packet delivers the newest picture
++    int64_t last_frame_pts = INT64_MIN; // last given to the video encoder
++    int64_t written_pts = INT64_MIN; // highest video packet written
++    int64_t last_video_dts = INT64_MIN; // in the stream time base
++    bool keyframe_wanted = false;
++
+     AVPixelFormat lookup_pixel_format(std::string pix_fmt);
+     AVPixelFormat handle_buffersink_pix_fmt(const AVCodec *codec);
+     AVPixelFormat get_input_format();
+@@ -111,6 +118,7 @@ class FrameWriter
+     void init_video_stream();
+ 
+     void encode(AVCodecContext *enc_ctx, AVFrame *frame, AVPacket *pkt);
++    void encode_video(AVFrame *frame, bool new_picture);
+ 
+ #ifdef HAVE_AUDIO
+     SwrContext *swrCtx;
+@@ -128,6 +136,21 @@ class FrameWriter
+     bool add_frame(const uint8_t* pixels, int64_t usec, bool y_invert);
+     bool add_frame(struct gbm_bo *bo, int64_t usec, bool y_invert);
+ 
++    /* Encode the newest filtered frame again without capturing or converting
++     * anything: it pushes the packets of earlier frames out of encoders that
++     * return them late, serves keyframe requests and keeps an idle stream alive. */
++    bool repeat_frame(int64_t usec);
++
++    /* The next frame given to the video encoder becomes a keyframe. */
++    void request_keyframe() { keyframe_wanted = true; }
++
++    /* Whether the last add_frame picture passed the filters to the encoder, */
++    bool newest_encoded() const { return newest_pts != AV_NOPTS_VALUE; }
++    /* and whether its packet, and that of a requested keyframe, is written. */
++    bool newest_written() const { return newest_encoded() && written_pts >= newest_pts; }
++    /* Timestamp of the newest video packet written. */
++    int64_t last_written() const { return written_pts; }
++
+ #ifdef HAVE_AUDIO
+     /* Buffer must have size get_audio_buffer_size() */
+     void add_audio(const void* buffer);
+diff --git i/src/main.cpp w/src/main.cpp
+index 10021cb..7b7b3ed 100644
+--- i/src/main.cpp
++++ w/src/main.cpp
+@@ -1,5 +1,6 @@
+ #define _XOPEN_SOURCE 700
+ #define _POSIX_C_SOURCE 199309L
++#include <algorithm>
+ #include <iostream>
+ #include <optional>
+ 
+@@ -13,8 +14,10 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <sys/eventfd.h>
+ #include <sys/mman.h>
+ #include <sys/stat.h>
++#include <poll.h>
+ #include <signal.h>
+ #include <unistd.h>
+ #include <gbm.h>
+@@ -54,6 +57,7 @@ void request_next_frame();
+ struct wf_recorder_output
+ {
+     wl_output *output;
++    uint32_t global;
+     zxdg_output_v1 *zxdg_output;
+     std::string name, description;
+     int32_t x, y, width, height;
+@@ -202,6 +206,23 @@ buffer_pool<wf_buffer, 2> buffers;
+ 
+ bool buffer_copy_done = false;
+ 
++std::atomic<bool> keyframe_requested{false};
++
++/* An unchanged screen produces no frames, so both threads sleep until woken:
++ * the writer for a captured buffer or a keyframe request, both to exit. */
++static int writer_wake_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
++static int exit_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
++
++static void wake(int fd)
++{
++    int saved_errno = errno;
++    uint64_t one = 1;
++    if (write(fd, &one, sizeof(one)) < 0) {
++        // Only when the counter is full, and then the reader wakes anyway.
++    }
++    errno = saved_errno;
++}
++
+ static int backingfile(off_t size)
+ {
+     char name[] = "/tmp/wf-recorder-shared-XXXXXX";
+@@ -530,6 +551,7 @@ static void handle_global(void*, struct wl_registry *registry,
+         auto output = (wl_output*)wl_registry_bind(registry, name, &wl_output_interface, 4);
+         wf_recorder_output wro;
+         wro.output = output;
++        wro.global = name;
+         available_outputs.push_back(wro);
+         wl_output_add_listener(output, &output_listener, &available_outputs.back());
+     }
+@@ -559,8 +581,14 @@ static void handle_global(void*, struct wl_registry *registry,
+     }
+ }
+ 
+-static void handle_global_remove(void*, struct wl_registry *, uint32_t) {
+-    // Who cares?
++extern wf_recorder_output *chosen_output;
++
++static void handle_global_remove(void*, struct wl_registry *, uint32_t name) {
++    // A frame requested with damage would wait for a removed output forever
++    if (chosen_output && chosen_output->global == name) {
++        std::cerr << "Captured output was removed" << std::endl;
++        exit_main_loop = true;
++    }
+ }
+ 
+ static const struct wl_registry_listener registry_listener = {
+@@ -573,6 +601,13 @@ static uint64_t timespec_to_usec (const timespec& ts)
+     return ts.tv_sec * 1000000ll + 1ll * ts.tv_nsec / 1000ll;
+ }
+ 
++static uint64_t monotonic_usec()
++{
++    timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return timespec_to_usec(ts);
++}
++
+ static InputFormat get_input_format(wf_buffer& buffer)
+ {
+     if (use_dmabuf && !use_hwupload) {
+@@ -614,13 +649,15 @@ static InputFormat get_input_format(wf_buffer& buffer)
+ 
+ static void write_loop(FrameWriterParams params)
+ {
+-    /* Ignore SIGTERM/SIGINT/SIGHUP, main loop is responsible for the exit_main_loop signal */
++    /* Ignore SIGTERM/SIGINT/SIGHUP, main loop is responsible for the exit_main_loop signal.
++     * It receives the keyframe requests too. */
+     sigset_t sigset;
+     sigemptyset(&sigset);
+     for (auto signo : GRACEFUL_TERMINATION_SIGNALS)
+     {
+         sigaddset(&sigset, signo);
+     }
++    sigaddset(&sigset, SIGUSR1);
+     pthread_sigmask(SIG_BLOCK, &sigset, NULL);
+ 
+ #ifdef HAVE_AUDIO
+@@ -629,17 +666,56 @@ static void write_loop(FrameWriterParams params)
+ 
+     std::optional<uint64_t> first_frame_ts;
+ 
++    /* Capture follows damage: an unchanged screen delivers no buffers. This
++     * thread keeps the newest buffer and submits its picture again
++     *  - once no successor came for one and a half frame intervals, until the
++     *    packet of that picture is written. Encoders such as h264_v4l2m2m hand
++     *    a packet back only when given later frames, and a frame the filters
++     *    dropped for pacing may have been the last one;
++     *  - when a keyframe is requested and no successor is due to carry it;
++     *  - every second, so that receivers see that the stream is alive. */
++    const uint64_t flush_usec = 1500000 / (params.buffrate > 0 ? params.buffrate : 60);
++    const uint64_t flush_retry_usec = 1000;
++    const uint64_t idle_usec = 1000000;
++    wf_buffer *newest = nullptr;
++    int silent = 0; // consecutive submissions that brought no packet out
++    uint64_t successor_due = 0; // until then a capture is expected to follow the newest one
++    uint64_t resubmit_at = 0;
++
+     while(!exit_main_loop)
+     {
+-        // wait for frame to become available
+-        while(buffers.encode().ready_encode() != true && !exit_main_loop) {
+-            std::this_thread::sleep_for(std::chrono::microseconds(1000));
++        // wait for a frame to become available, or for the time to resubmit
++        bool fresh;
++        while(!(fresh = buffers.encode().ready_encode()) && !exit_main_loop) {
++            int timeout_ms = -1;
++            if (newest) {
++                uint64_t now = monotonic_usec();
++                uint64_t wake_at = keyframe_requested ? std::min(resubmit_at, successor_due) : resubmit_at;
++                if (now >= wake_at) {
++                    break;
++                }
++                timeout_ms = (wake_at - now + 999) / 1000;
++            }
++
++            pollfd wake_poll = {writer_wake_fd, POLLIN, 0};
++            uint64_t wakes;
++            if (poll(&wake_poll, 1, timeout_ms) > 0 &&
++                read(writer_wake_fd, &wakes, sizeof(wakes)) < 0) {
++                // Drained by an earlier pass
++            }
+         }
+         if (exit_main_loop) {
+             break;
+         }
+ 
+-        auto& buffer = buffers.encode();
++        if (fresh && newest) {
++            // Its successor is here, capture may overwrite it now
++            newest->released = true;
++            newest = nullptr;
++        }
++        auto& buffer = fresh ? buffers.encode() : *newest;
++        const uint64_t now = monotonic_usec();
++        const uint64_t frame_usec = fresh ? buffer.base_usec : now;
+ 
+         frame_writer_pending_mutex.lock();
+         frame_writer_mutex.lock();
+@@ -669,28 +745,37 @@ static void write_loop(FrameWriterParams params)
+ #endif
+         }
+ 
++        if (keyframe_requested.exchange(false)) {
++            frame_writer->request_keyframe();
++        }
++
+         bool drop = false;
+         uint64_t sync_timestamp = 0;
+         if (first_frame_ts.has_value()) {
+-            sync_timestamp = buffer.base_usec - first_frame_ts.value();
++            sync_timestamp = frame_usec - first_frame_ts.value();
+ #ifdef HAVE_AUDIO
+         } else if (pr) {
+-            if (!pr->get_time_base() || pr->get_time_base() > buffer.base_usec) {
++            if (!pr->get_time_base() || pr->get_time_base() > frame_usec) {
+                 drop = true;
+             } else {
+                 first_frame_ts = pr->get_time_base();
+-                sync_timestamp = buffer.base_usec - first_frame_ts.value();
++                sync_timestamp = frame_usec - first_frame_ts.value();
+             }
+ #endif
+         } else {
+             sync_timestamp = 0;
+-            first_frame_ts = buffer.base_usec;
++            first_frame_ts = frame_usec;
+         }
+ 
+         bool do_cont = false;
++        // The filtered frame can be repeated unless the filters dropped the picture
++        const bool repeat = !fresh && frame_writer->newest_encoded();
++        const int64_t written_before = frame_writer->last_written();
+ 
+         if (!drop) {
+-            if (use_dmabuf) {
++            if (repeat) {
++                do_cont = frame_writer->repeat_frame(sync_timestamp);
++            } else if (use_dmabuf) {
+                 if (use_hwupload) {
+                     uint32_t stride = 0;
+                     void *map_data = NULL;
+@@ -715,15 +800,41 @@ static void write_loop(FrameWriterParams params)
+             do_cont = true;
+         }
+ 
++        if (fresh) {
++            successor_due = now + flush_usec;
++        }
++        silent = frame_writer->last_written() == written_before ? silent + 1 : 0;
++        if (!frame_writer->newest_encoded() || (fresh && !frame_writer->newest_written())) {
++            // A successor may push the packet out, or the filters take the picture later
++            resubmit_at = now + flush_usec;
++        } else if (!frame_writer->newest_written() || silent) {
++            // Only another repeat brings out the awaited packet, or the one due every
++            // second. Back off while none comes at all, e.g. from a failing encoder.
++            resubmit_at = now + std::min(flush_usec, flush_retry_usec << std::min(silent, 10));
++        } else {
++            resubmit_at = now + idle_usec;
++        }
++
+         frame_writer_mutex.unlock();
+ 
+         if (!do_cont) {
+             break;
+         }
+ 
+-        buffers.next_encode();
++        if (fresh) {
++            buffers.next_encode();
++            if (drop) {
++                buffer.released = true;
++            } else {
++                newest = &buffer;
++            }
++        }
+     }
+ 
++    // The capture thread may be waiting for a frame of an unchanged screen
++    exit_main_loop = true;
++    wake(exit_fd);
++
+     std::lock_guard<std::mutex> lock(frame_writer_mutex);
+     /* Free the AudioReader connection first. This way it'd flush any remaining
+      * frames to the FrameWriter */
+@@ -736,6 +847,43 @@ static void write_loop(FrameWriterParams params)
+ void handle_graceful_termination(int)
+ {
+     exit_main_loop = true;
++    wake(exit_fd);
++    wake(writer_wake_fd);
++}
++
++static void handle_keyframe_request(int)
++{
++    keyframe_requested = true;
++    wake(writer_wake_fd);
++}
++
++/* wl_display_dispatch() that also returns when exit is requested: an unchanged
++ * screen sends no event that would end its wait. */
++static int dispatch_until_exit(struct wl_display *display)
++{
++    if (wl_display_prepare_read(display) != 0) {
++        return wl_display_dispatch_pending(display);
++    }
++
++    pollfd fds[] = {{wl_display_get_fd(display), POLLIN, 0}, {exit_fd, POLLIN, 0}};
++    bool readable = false;
++    if (wl_display_flush(display) != -1 || errno == EAGAIN) {
++        while (poll(fds, 2, -1) < 0 && errno == EINTR) {
++            // A signal handler ran
++        }
++        readable = fds[0].revents & POLLIN;
++    }
++
++    if (!readable) {
++        wl_display_cancel_read(display);
++        return fds[1].revents ? 0 : -1;
++    }
++
++    if (wl_display_read_events(display) == -1) {
++        return -1;
++    }
++
++    return wl_display_dispatch_pending(display);
+ }
+ 
+ static bool user_specified_overwrite(std::string filename)
+@@ -1084,6 +1232,9 @@ static void list_available_outputs()
+ 
+ int main(int argc, char *argv[])
+ {
++    // SIGUSR1 asks for a keyframe; its default action would end the recording
++    signal(SIGUSR1, handle_keyframe_request);
++
+     FrameWriterParams params = FrameWriterParams(exit_main_loop);
+     params.file = "recording." + std::string(DEFAULT_CONTAINER_FORMAT);
+     params.codec = DEFAULT_CODEC;
+@@ -1385,14 +1536,14 @@ int main(int argc, char *argv[])
+     while(!exit_main_loop)
+     {
+         // wait for a free buffer
+-        while(buffers.capture().ready_capture() != true) {
++        while(buffers.capture().ready_capture() != true && !exit_main_loop) {
+             std::this_thread::sleep_for(std::chrono::microseconds(500));
+         }
+ 
+         buffer_copy_done = false;
+         request_next_frame();
+ 
+-        while (!buffer_copy_done && !exit_main_loop && wl_display_dispatch(display) != -1) {
++        while (!buffer_copy_done && !exit_main_loop && dispatch_until_exit(display) != -1) {
+             // This space is intentionally left blank
+         }
+ 
+@@ -1419,8 +1570,11 @@ int main(int argc, char *argv[])
+ 
+         buffer.base_usec = timespec_to_usec(buffer.presented);
+         buffers.next_capture();
++        wake(writer_wake_fd);
+     }
+ 
++    // The loop also ends without a signal, e.g. when the compositor goes away
++    wake(writer_wake_fd);
+     if (writer_thread.joinable())
+     {
+         writer_thread.join();

@@ -2,12 +2,12 @@
 
 import argparse
 import contextlib
+import fcntl
 import json
 import os
 from pathlib import Path
 import queue
 import re
-import select
 import signal
 import socket
 import struct
@@ -16,9 +16,76 @@ import sys
 import threading
 import time
 from devices import digest
+from delivery import Fanout
 
 ROOT = Path(__file__).resolve().parents[1]
 NALS = re.compile(b"\x00\x00(?:\x00)?\x01")
+TILED_SIZE = (5120, 1440)
+MAX_PACKET = 8 * 1024 * 1024
+
+
+def tile_devices(nodes):
+    """Map the leased video nodes to persistent names for the two V4L2 opens."""
+    result = {}
+    for path in sorted(Path("/dev/v4l/by-path").glob("*-video-index0")):
+        node = path.resolve().name
+        if node in nodes:
+            result[node] = path
+    return result
+
+
+def read_pairs(pipe, tiled, cursor=None):
+    while True:
+        header = pipe.read(8)
+        if len(header) != 8:
+            raise RuntimeError("Native capture stopped")
+        left, right = struct.unpack(">II", header)
+        if left == right == 0 and cursor:
+            length = pipe.read(4)
+            if len(length) != 4 or not 1 <= (size := int.from_bytes(length, "big")) <= 256*256*4 + 9:
+                raise RuntimeError("Invalid cursor length")
+            payload = pipe.read(size)
+            if len(payload) != size:
+                raise RuntimeError("Incomplete cursor")
+            cursor(payload)
+            continue
+        if (left + right + 4 > MAX_PACKET or not (left or right) or
+                (not tiled and right) or (tiled and not cursor and not (left and right))):
+            raise RuntimeError("Invalid tile lengths")
+        a, b = pipe.read(left), pipe.read(right)
+        if len(a) != left or len(b) != right:
+            raise RuntimeError("Incomplete tile pair")
+        yield a, b
+
+
+def access_unit(packet, params):
+    units = NALS.split(packet)[1:]
+    for nal in units:
+        if nal and nal[0] & 31 in (7, 8):
+            params[nal[0] & 31] = nal
+    sync = len(params) == 2 and any(n and n[0] & 31 == 5 for n in units)
+    if sync:
+        packet = b"".join(b"\0\0\0\1" + params[t] for t in (7, 8)) + packet
+    return packet, sync
+
+
+def video_frames(pipe, tiled, native=False, cursor=None):
+    # Only a complete pair of IDRs is a join point. A slow viewer drops both
+    # halves together and cannot accidentally run one decoder a frame ahead.
+    left, right = {}, {}
+    if tiled:
+        for a, b in read_pairs(pipe, True, cursor):
+            a, sync_a = access_unit(a, left) if a else (b"", False)
+            b, sync_b = access_unit(b, right) if b else (b"", False)
+            size = len(a) + len(b) + 4
+            if size > MAX_PACKET:
+                raise RuntimeError("Tile pair exceeds the receiver limit")
+            yield b"".join((struct.pack(">IQI", size, time.monotonic_ns() // 1000, len(a)), a, b)), sync_a and sync_b
+    else:
+        packets = (a for a, _ in read_pairs(pipe, False, cursor)) if native else read_packets(pipe)
+        for packet in packets:
+            packet, sync = access_unit(packet, left)
+            yield struct.pack(">IQ", len(packet), time.monotonic_ns() // 1000) + packet, sync
 
 
 def read_packets(pipe):
@@ -77,12 +144,107 @@ def ave_size(width, height):
     return aligned, max(2, round(height * aligned / width / 2) * 2)
 
 
-def capture_filters(source, target, fps, apple_ave, extend):
+AVE_FALLBACK = 180e6  # pixels per second assumed of an Apple encoder that could not be timed
+HEADROOM = 0.9  # the share of an encoder's timed speed a capture may ask for
+
+
+def encoders():
+    """This machine's Apple encoders, first engine first.
+
+    /dev/videoN numbers change between boots; an engine's address does not.
+    """
+    found = []
+    for name in Path("/sys/class/video4linux").glob("*/name"):
+        if name.read_text().strip() == "apple-ave":
+            device = os.path.realpath(name.parent / "device")
+            found.append((len(device), device, name.parent.name))
+    return [node for _, _, node in sorted(found)]
+
+
+def hardware_usable():
+    """Whether a hardware H.264 encoder can be opened on this computer."""
+    try:
+        return not subprocess.run(
+            ["ffmpeg", "-loglevel", "quiet", "-f", "lavfi", "-i", "color=s=640x480", "-pix_fmt", "nv12",
+             "-frames:v", "1", "-c:v", "h264_v4l2m2m", "-f", "null", "-"],
+            stdin=subprocess.DEVNULL, timeout=10,
+        ).returncode
+    except (OSError, subprocess.SubprocessError):
+        return True  # cannot tell, so let the capture try
+
+
+def encoder_speed(width, height):
+    """Pixels per second the Apple encoder turns out at this size once it is running, or None."""
+    try:
+        probe = subprocess.Popen(
+            ["ffmpeg", "-loglevel", "quiet", "-progress", "pipe:1", "-stats_period", "0.2",
+             "-f", "rawvideo", "-pix_fmt", "nv12", "-s", f"{width}x{height}", "-i", "/dev/zero",
+             "-c:v", "h264_v4l2m2m", "-f", "null", "-"],
+            stdout=subprocess.PIPE, text=True,
+        )
+    except OSError:
+        return None
+    marks = []  # (time, frames encoded so far)
+    guard = threading.Timer(10, probe.kill)
+    guard.start()
+    try:
+        with probe:
+            for line in probe.stdout:
+                if line.startswith("frame="):
+                    marks.append((time.monotonic(), int(line[6:])))
+                    # Starting up is not part of the speed, so the count runs from the first report.
+                    if marks[-1][0] - marks[0][0] >= 1.2:
+                        break
+            probe.terminate()
+    except ValueError:
+        return None
+    finally:
+        guard.cancel()
+    if len(marks) < 2 or marks[-1][1] == marks[0][1]:
+        return None
+    return (marks[-1][1] - marks[0][1]) * width * height / (marks[-1][0] - marks[0][0])
+
+
+def ave_budget(width, height):
+    """Pixels per second this machine's Apple encoder sustains at this size, with headroom.
+
+    That depends on the machine, its kernel and the picture, so the encoder is
+    timed at each size, once per boot. Whether two encoders at once keep the
+    speed of one depends on the machine too, so it is timed again for a capture
+    that starts while the other encoder is busy.
+    """
+    leases = 0
+    for lock in runtime().glob("video*.lock"):
+        with lock.open("a") as probe:
+            try:
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                leases += 1
+    shared = leases > 1
+    cache = runtime() / f"encoder-budget-{width}x{height}{'-shared' if shared else ''}"
+    try:
+        return float(cache.read_text())
+    except (OSError, ValueError):
+        speed = encoder_speed(width, height)
+        print(f"Apple encoder at {width}x{height}{' beside the other encoder' if shared else ''}: "
+              + (f"{speed / 1e6:.0f} Mpx/s" if speed else "could not be timed"), flush=True)
+        if not speed:
+            return AVE_FALLBACK
+        cache.write_text(str(HEADROOM * speed))
+        return HEADROOM * speed
+
+
+def ave_rate(width, height, fps, budget):
+    """The highest refresh rate up to fps at which the encoder keeps up with this size."""
+    return next((rate for rate in (60, 45, 30) if rate <= fps and width * height * rate <= budget), min(fps, 30))
+
+
+def capture_filters(source, target, fps, apple_ave, extend, budget=AVE_FALLBACK):
     # Select before scaling. Duplicating late frames to fill a constant
     # frame rate can leave the desktop visibly behind the keyboard.
     w, h = target
     scaled = source != target
-    if apple_ave and fps == 60 and w * h * fps > 180_000_000:
+    if apple_ave and fps == 60 and w * h * fps > budget:
         fps = 30
         print(f"Pacing Apple AVE capture at {fps} fps", flush=True)
         limit = True
@@ -165,62 +327,32 @@ def configure(args, cleanup):
     return sw, sh, w, h, min(1, ratio), min(1, 1 / ratio)
 
 
-HEARTBEAT = struct.pack(">IQ", 0, 0)
-IDLE_INTERVAL = 3
+def native_command(args, width, height, devices, flags):
+    return [str(ROOT / "build/screenferry-capture"), args.output, str(width), str(height),
+            str(args.fps), str(args.mbps * 1000000), str(flags), *devices]
 
 
-class Fanout:
-    def __init__(self, header):
-        self.header = header
-        self.lock = threading.Lock()
-        self.viewers = {}
-        self.last_active = time.monotonic()
-        self.started = False
+def capture_stats(proc, fan, errors):
+    with proc.stderr:
+        for line in proc.stderr:
+            if line.startswith(b"SF "):
+                fan.metrics = json.loads(line[3:])
+            else:
+                print(line.decode(errors="replace"), file=sys.stderr, end="")
+                if b"cursor" in line.lower():
+                    errors.add("cursor")
 
-    def serve(self, conn):
-        pending = queue.Queue(maxsize=12)
-        with self.lock:
-            self.viewers[pending] = False
-            self.started = True
-        try:
-            with conn:
-                conn.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 128 * 1024)
-                conn.settimeout(2)
-                conn.sendall(self.header)
-                heartbeat = False
-                while True:
-                    try:
-                        frame = pending.get(timeout=IDLE_INTERVAL)
-                    except queue.Empty:
-                        if select.select([conn], [], [], 0)[0]:
-                            if conn.recv(1) != b"H":
-                                return
-                            heartbeat = True
-                        if heartbeat:
-                            # Write only between complete access units.
-                            conn.sendall(HEARTBEAT)
-                        continue
-                    conn.sendall(frame)
-        except OSError:
-            pass
-        finally:
-            with self.lock:
-                self.viewers.pop(pending, None)
-                self.last_active = time.monotonic()
 
-    def publish(self, frame, random_access):
-        with self.lock:
-            for q, synced in self.viewers.items():
-                if q.full():
-                    while True:
-                        try:
-                            q.get_nowait()
-                        except queue.Empty:
-                            break
-                    synced = False
-                self.viewers[q] = synced or random_access
-                if self.viewers[q]:
-                    q.put_nowait(frame)
+def fallback(flags, cursor_error):
+    # Neither the GPU import path nor the cursor protocol is guaranteed. Never
+    # loop on a bad driver, and never silently keep the cursor hidden.
+    if cursor_error and flags & 2:
+        return flags & ~2
+    if flags & 1:
+        return flags & ~1
+    if flags & 2:
+        return flags & ~2
+    return None
 
 
 def main():
@@ -235,18 +367,25 @@ def main():
     p.add_argument("--resolution-percent", type=int, choices=(50, 75, 100), default=100)
     p.add_argument("--extend", action="store_true")
     p.add_argument("--legacy", action="store_true")
+    p.add_argument("--tiles", nargs=2, metavar=("LEFT", "RIGHT"))
+    p.add_argument("--ave", help="Persistent path to a single Apple encoder")
+    p.add_argument("--interactive", action="store_true")
     a = p.parse_args()
-    apple_ave = a.encoder == "hardware" and any(
-        node.read_text().strip() == "apple-ave"
-        for node in Path("/sys/class/video4linux").glob("*/name")
-    )
+    apple_ave = a.encoder == "hardware" and bool(encoders())
     stream_size = None
-    if a.extend and not a.legacy and a.output.startswith("SCREENFERRY-IPAD-"):
+    if a.tiles:
+        if not (apple_ave and a.extend and (a.width, a.height) == TILED_SIZE and
+                a.resolution_percent == 100 and not a.legacy and a.tiles[0] != a.tiles[1]):
+            p.error("Tiling requires a native 5120×1440 extension and two Apple encoders")
+        stream_size = TILED_SIZE
+    elif a.extend and not a.legacy and a.output.startswith("SCREENFERRY-IPAD-"):
         # Configure the desktop at the requested streaming resolution to avoid an extra scale.
         a.width, a.height = even_size(a.width * a.resolution_percent / 100,
                                       a.height * a.resolution_percent / 100)
         if apple_ave:
             a.width, a.height = ave_size(a.width, a.height)
+            # Refresh the desktop only as fast as the encoder keeps up, so every frame it draws is sent.
+            a.fps = ave_rate(a.width, a.height, a.fps, ave_budget(a.width, a.height))
         stream_size = (a.width, a.height)
         geometry = runtime() / (a.output.removeprefix("SCREENFERRY-IPAD-") + ".desktop")
         if geometry.exists():
@@ -268,7 +407,6 @@ def main():
             str(ROOT / "build/capture/wf-recorder"),
             "-y",
             "--no-dmabuf",
-            "-D",
             "-o",
             a.output,
             "-B",
@@ -300,7 +438,14 @@ def main():
                 "-p",
                 "x264-params=repeat-headers=1:keyint=30:scenecut=0",
             ]
-        cmd += ["-F", capture_filters((sw, sh), (w, h), a.fps, apple_ave, a.extend)]
+        devices = a.tiles or ([a.ave] if a.ave and apple_ave and (sw, sh) == (w, h) else [])
+        native = bool(devices)
+        # GPU capture, separate cursor and partial pairs. v7 needs two complete
+        # halves and the cursor in the picture, even on the new recorder.
+        flags = 7 if a.interactive else 1
+        if not a.tiles:
+            cmd += ["-F", capture_filters((sw, sh), (w, h), a.fps, apple_ave, a.extend,
+                                          ave_budget(w, h) if apple_ave else AVE_FALLBACK)]
         sockpath = path_for(a.output, a.legacy)
         listener = clean.enter_context(socket.socket(socket.AF_UNIX))
         sockpath.unlink(missing_ok=True)
@@ -308,11 +453,17 @@ def main():
         clean.callback(sockpath.unlink, missing_ok=True)
         listener.listen()
         listener.settimeout(0.4)
-        header = struct.pack(">HHff", w, h, fx, fy)
-        fan = Fanout(header)
+        header = struct.pack(">HHff", w, h, -fx if native and a.interactive else fx, fy)
+        fan = Fanout(header, a.fps, a.mbps * 1000000, runtime())
         failures = queue.SimpleQueue()
+        errors = set()
+        stats = None
 
         def finish():
+            if proc.stdout.closed:
+                return
+            with fan.lock:
+                fan.recorder = None
             proc.terminate()
             try:
                 proc.wait(2)
@@ -320,30 +471,41 @@ def main():
                 proc.kill()
                 proc.wait()
             proc.stdout.close()
+            if stats:
+                stats.join()
+                proc.stdin.close()
+            if native:
+                # On some kernels AVE0 returns EAGAIN if reopened while both
+                # engines are still autosuspending. Keep their leases until idle.
+                deadline = time.monotonic() + 3
+                states = [Path("/sys/class/video4linux") / Path(node).resolve().name /
+                          "device/power/runtime_status" for node in devices]
+                with contextlib.suppress(OSError):
+                    while time.monotonic() < deadline and any(p.read_text().strip() == "active" for p in states):
+                        time.sleep(0.1)
 
         def capture(proc):
-            params = {}
             try:
-                for packet in read_packets(proc.stdout):
-                    units = NALS.split(packet)[1:]
-                    for nal in units:
-                        if nal and nal[0] & 31 in (7, 8):
-                            params[nal[0] & 31] = nal
-                    idr = any(n and n[0] & 31 == 5 for n in units)
-                    if idr and len(params) == 2:
-                        packet = (
-                            b"".join(b"\0\0\0\1" + params[t] for t in (7, 8)) + packet
-                        )
-                    fan.publish(
-                        struct.pack(">IQ", len(packet), time.monotonic_ns() // 1000)
-                        + packet,
-                        idr and len(params) == 2,
-                    )
+                cursor = fan.position if a.interactive else None
+                for packet, sync in video_frames(proc.stdout, a.tiles, native, cursor):
+                    fan.recorder = proc
+                    fan.publish(packet, sync)
             except Exception as e:
                 failures.put(e)
 
         def start_capture():
-            process = subprocess.Popen(cmd, stdout=subprocess.PIPE)
+            nonlocal stats
+            errors.clear()
+            stats = None
+            if native:
+                scale = (find(a.output) or {}).get("scale", a.scale)
+                process = subprocess.Popen(native_command(a, w, h, devices, flags), stdout=subprocess.PIPE,
+                                           stdin=subprocess.PIPE, stderr=subprocess.PIPE,
+                                           env=dict(os.environ, SCREENFERRY_CURSOR_SCALE=str(scale)))
+                stats = threading.Thread(target=capture_stats, args=(process, fan, errors), daemon=True)
+                stats.start()
+            else:
+                process = subprocess.Popen(cmd, stdout=subprocess.PIPE)
             threading.Thread(target=capture, args=(process,), daemon=True).start()
             return process
 
@@ -354,12 +516,20 @@ def main():
             if not failures.empty():
                 error = failures.get()
                 finish()
-                if time.monotonic() - last_restart < 3 or not restore_mode(a):
+                if time.monotonic() - last_restart >= 3 and restore_mode(a):
+                    last_restart = time.monotonic()
+                elif native:
+                    changed = fallback(flags, "cursor" in errors)
+                    if changed is not None:
+                        flags = changed
+                    elif not a.tiles:
+                        native = False
+                    else:
+                        raise error
+                    print(f"Retrying capture: {flags if native else 'wf-recorder'}", flush=True)
+                else:
                     raise error
-                last_restart = time.monotonic()
-                with fan.lock:
-                    for subscriber in fan.viewers:
-                        fan.viewers[subscriber] = False
+                fan.reset()
                 proc = start_capture()
             with fan.lock:
                 if not fan.viewers and time.monotonic() - fan.last_active > (

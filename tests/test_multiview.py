@@ -1,13 +1,15 @@
 import queue
+import signal
 import socket
 import threading
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import sys
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "host"))
-from broker import Fanout, ave_size, even_size
+from broker import ave_size, even_size
+from delivery import Fanout
 
 
 class MultiviewTests(unittest.TestCase):
@@ -33,7 +35,7 @@ class MultiviewTests(unittest.TestCase):
     def test_idle_heartbeat_is_opt_in_and_does_not_corrupt_video(self):
         hub = Fanout(b"header")
         broker, client = socket.socketpair()
-        with patch("broker.IDLE_INTERVAL", 0.03), client:
+        with patch("delivery.IDLE_INTERVAL", 0.03), client:
             worker = threading.Thread(target=hub.serve, args=(broker,), daemon=True)
             worker.start()
             client.settimeout(1)
@@ -51,6 +53,42 @@ class MultiviewTests(unittest.TestCase):
             worker.join(1)
             self.assertFalse(worker.is_alive())
             self.assertFalse(hub.viewers)
+
+    def test_joining_viewer_requests_a_keyframe_and_a_synced_one_does_not(self):
+        hub = Fanout(b"header")
+        hub.recorder = Mock()
+        broker, client = socket.socketpair()
+        with client:
+            worker = threading.Thread(target=hub.serve, args=(broker,), daemon=True)
+            worker.start()
+            client.settimeout(1)
+            self.assertEqual(client.recv(6), b"header")
+            hub.recorder.send_signal.assert_called_once_with(signal.SIGUSR1)
+            for payload, key in [(b"key", True), (b"delta1", False), (b"delta2", False)]:
+                hub.publish(payload, key)
+                self.assertEqual(client.recv(len(payload), socket.MSG_WAITALL), payload)
+            hub.recorder.send_signal.assert_called_once()
+            client.shutdown(socket.SHUT_RDWR)
+            worker.join(1)
+
+    def test_overflow_requests_one_keyframe_unless_the_frame_resyncs(self):
+        hub = Fanout(b"")
+        hub.recorder = Mock()
+        slow = queue.Queue(maxsize=2)
+        hub.viewers = {slow: False}
+        hub.publish(b"key1", True)
+        hub.publish(b"delta1", False)
+        hub.recorder.send_signal.assert_not_called()
+        hub.publish(b"delta2", False)
+        self.assertTrue(slow.empty())
+        hub.recorder.send_signal.assert_called_once_with(signal.SIGUSR1)
+        hub.publish(b"delta3", False)
+        hub.recorder.send_signal.assert_called_once()
+        hub.publish(b"key2", True)
+        hub.publish(b"delta4", False)
+        hub.publish(b"key3", True)
+        self.assertEqual(slow.get_nowait(), b"key3")
+        hub.recorder.send_signal.assert_called_once()
 
     def test_even_dimensions_and_hardware_limits(self):
         self.assertEqual(ave_size(2732, 2048), (2720, 2040))

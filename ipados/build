@@ -17,6 +17,7 @@ visionos)
   keys='<key>CFBundleSupportedPlatforms</key><array><string>XROS</string></array>
 <key>UIDeviceFamily</key><array><integer>7</integer></array>
 <key>MinimumOSVersion</key><string>2.0</string>
+<key>UIApplicationSupportsIndirectInputEvents</key><true/>
 <key>UIApplicationSceneManifest</key><dict><key>UISceneConfigurations</key><dict><key>UIWindowSceneSessionRoleApplication</key><array><dict><key>UISceneConfigurationName</key><string>Default</string><key>UISceneDelegateClassName</key><string>Scene</string></dict></array></dict></dict>'
   ;;
 *)

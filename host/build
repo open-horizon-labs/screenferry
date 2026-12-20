@@ -7,7 +7,7 @@ if [[ ! -d $src/.git ]]; then
     git clone --depth 1 --branch v0.6.0 https://github.com/ammen99/wf-recorder "$src"
 fi
 [[ $(git -C "$src" rev-parse HEAD) == ca103be2473db0983baf74e17b291385c3c79d79 ]]
-for patch_file in "$PWD"/host/{capture-whole-output,capture-disconnect,capture-latency}.patch; do
+for patch_file in "$PWD"/host/{capture-whole-output,capture-disconnect,capture-latency,capture-idle}.patch; do
     if ! git -C "$src" apply --reverse --check "$patch_file" 2>/dev/null; then
         git -C "$src" apply "$patch_file"
     fi
@@ -17,4 +17,33 @@ meson compile -C build/capture
 proto=host/wlr-virtual-pointer-unstable-v1.xml
 wayland-scanner client-header "$proto" build/virtual-pointer.h
 wayland-scanner private-code "$proto" build/virtual-pointer.c
-cc -O2 -Wall -Ibuild host/touch.c build/virtual-pointer.c -o build/daylight-touch $(pkg-config --cflags --libs wayland-client)
+read -ra wayland_flags <<<"$(pkg-config --cflags wayland-client)"
+read -ra wayland_libs <<<"$(pkg-config --libs wayland-client)"
+cc -O2 -Wall -Ibuild "${wayland_flags[@]}" host/touch.c build/virtual-pointer.c -o build/daylight-touch "${wayland_libs[@]}"
+
+# The Apple encoder path consumes Wayland buffers directly, without the AVI muxer.
+deps=(wayland-client libdrm gbm egl glesv2 libswscale libavutil libxxhash)
+protocols=$(pkg-config --variable=pkgdatadir wayland-protocols)
+xml=(host/wlr-screencopy-unstable-v1.xml
+     "$protocols"/stable/linux-dmabuf/linux-dmabuf-v1.xml
+     "$protocols"/staging/ext-foreign-toplevel-list/ext-foreign-toplevel-list-v1.xml
+     "$protocols"/staging/ext-image-capture-source/ext-image-capture-source-v1.xml
+     "$protocols"/staging/ext-image-copy-capture/ext-image-copy-capture-v1.xml)
+if ! pkg-config --exists "${deps[@]}" || [[ ! -f ${xml[4]} ]]; then
+    echo "Apple direct capture disabled: install recent wayland-protocols and ${deps[*]}." >&2
+    rm -f build/screenferry-capture
+    exit 0
+fi
+mkdir -p build/fast
+objects=()
+for spec in "${xml[@]}"; do
+    base=build/fast/$(basename "$spec" .xml)
+    wayland-scanner client-header "$spec" "$base.h"
+    wayland-scanner private-code "$spec" "$base.c"
+    cc -O2 "${wayland_flags[@]}" -c "$base.c" -o "$base.o"
+    objects+=("$base.o")
+done
+read -ra flags <<<"$(pkg-config --cflags --libs "${deps[@]}")"
+c++ -O3 -Wall -std=c++17 -pthread -Ibuild/fast host/fast/*.cpp "${objects[@]}" \
+    -o build/fast/recorder "${flags[@]}"
+mv build/fast/recorder build/screenferry-capture

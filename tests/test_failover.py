@@ -1,7 +1,9 @@
+import os
 import runpy
 import socket
 import struct
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -36,6 +38,36 @@ class LinkChoiceTests(unittest.TestCase):
         with patch("subprocess.check_output", return_value="00008112-BBBB\n00008112-AAAA\n"):
             self.assertEqual(ipad.usb_serial(key), USB)
             self.assertIsNone(ipad.usb_serial(digest("ipad:absent")))
+
+
+class EncoderChoiceTests(unittest.TestCase):
+    def start(self, wanted, nodes, usable=True, busy=False):
+        from types import SimpleNamespace
+        args = SimpleNamespace(encoder=wanted)
+        leased = []
+
+        def open_capture(args, name, dims, legacy, nodes):
+            if nodes and busy:
+                raise sender["Busy"]("All Apple hardware encoders are in use.")
+            leased.append(nodes)
+
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, XDG_RUNTIME_DIR=tmp), \
+                patch.dict(sender["subscribe"].__globals__, encoders=lambda: nodes,
+                           hardware_usable=lambda: usable, open_capture=open_capture):
+            sender["subscribe"](args, "output", (2240, 1260), False)
+        return args.encoder, leased
+
+    def test_hardware_is_used_when_an_encoder_is_free(self):
+        self.assertEqual(self.start("hardware", ["video16", "video18"]), ("hardware", [["video16", "video18"]]))
+        self.assertEqual(self.start("hardware", ["video16"], usable=False), ("hardware", [[]]))
+        self.assertEqual(self.start("hardware", []), ("hardware", [[]]))
+
+    def test_software_takes_over_when_no_hardware_encoder_is_free(self):
+        self.assertEqual(self.start("hardware", [], usable=False), ("software", [[]]))
+        self.assertEqual(self.start("hardware", ["video16", "video18"], busy=True), ("software", [[]]))
+
+    def test_software_on_request_never_looks_for_hardware(self):
+        self.assertEqual(self.start("software", ["video16", "video18"], busy=True), ("software", [[]]))
 
 
 class FarewellTests(unittest.TestCase):
