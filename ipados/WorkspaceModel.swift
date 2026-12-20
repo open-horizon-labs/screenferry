@@ -114,12 +114,14 @@ struct WorkspaceModel {
     private(set) var windows: [Window]?
     private(set) var catalog: [Launcher]?
     private(set) var paletteRequested = false
+    private(set) var desktopRequested = false
     private(set) var searchRequest = 0
     var error: String?
     private var shortcut = 0
     private var desktopShortcut = 0
     private(set) var connected = false
     private var owners: [Int: UUID] = [:]
+    var paletteMounted: Bool { owners[0] != nil }
     private var returning = Set<Int>()
 
     func scene(_ id: Int) -> WorkspaceScene { WorkspaceScene(session: session, id: id) }
@@ -138,6 +140,15 @@ struct WorkspaceModel {
         return .open(scene(0))
     }
 
+    mutating func requestDesktop() -> Change {
+        desktopRequested = true
+        return .desktop
+    }
+
+    mutating func closeDesktop() {
+        desktopRequested = false
+    }
+
     mutating func receive(_ data: Data) -> [Change] {
         guard let next = try? JSONDecoder().decode(Snapshot.self, from: data),
               next.apps.count <= Self.capacity,
@@ -152,9 +163,18 @@ struct WorkspaceModel {
             desktopShortcut = 0
             changes.append(.enableShortcuts)
         }
-        if lastClosed || (next.focusDesktop ?? 0) > desktopShortcut {
-            changes.append(.desktop)
-            desktopShortcut = max(desktopShortcut, next.focusDesktop ?? 0)
+        if let count = next.focusDesktop, count > desktopShortcut {
+            // A newly attached viewer can inherit the broker's previous
+            // shortcut count. Only a new press is a request to open Desktop.
+            if !first { changes.append(requestDesktop()) }
+            desktopShortcut = count
+        }
+        // Never use the giant screen as a fallback for a closed app. Open
+        // controls before dismissing the last remaining scene.
+        let recoverControls = lastClosed && !desktopRequested && !paletteRequested
+        if recoverControls {
+            shortcut = max(shortcut, next.palette)
+            changes.append(requestPalette())
         }
         for app in apps where !next.apps.contains(where: { $0.id == app.id }) {
             owners[app.id] = nil

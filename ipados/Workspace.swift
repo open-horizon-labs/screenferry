@@ -6,8 +6,8 @@ final class Workspace: ObservableObject {
     @Published private(set) var model = WorkspaceModel()
     @Published var notice: String?
     @Published var curved = false
-    @Published var desktopVisible = false
-    private var curveRequested = false
+    @Published var desktopMounted = false
+    var desktopVisible: Bool { desktopMounted && model.desktopRequested }
 
     // Use a mounted host even if the user closed the desktop.
     fileprivate struct Host {
@@ -27,33 +27,29 @@ final class Workspace: ObservableObject {
 
     func receive(_ data: Data) { apply(model.receive(data)) }
     func disconnect() {
-        curveRequested = false
         notice = nil
         apply(model.disconnect())
     }
     func openPalette() { apply([model.requestPalette()]) }
 
     func desktopAppeared() {
-        desktopVisible = true
-        if curveRequested {
-            curveRequested = false
-            viewer.spatial?.openCurve()
-        } else if model.connected {
+        desktopMounted = true
+        if model.connected && !model.desktopRequested {
             openPalette()
+            if model.paletteMounted { host?.dismiss(id: "desktop") }
         }
     }
 
-    // A replacement broker has no app crops. Give its first frame a drawable
-    // before the normal post-presentation workspace handshake can run.
-    func restoreForFirstFrame() {
-        guard let host else { return }
-        showDesktop(host.open)
+    func desktopDisappeared() {
+        desktopMounted = false
+        if model.desktopRequested { model.closeDesktop() }
     }
 
-    func restoreDesktopForCurve() {
-        guard let host else { return }
-        curveRequested = true
-        showDesktop(host.open)
+    fileprivate func closeDesktop(_ dismiss: DismissWindowAction) {
+        guard model.connected, model.paletteMounted else { return }
+        viewer.spatial?.closeCurve()
+        model.closeDesktop()
+        dismiss(id: "desktop")
     }
 
     fileprivate func showDesktop(_ open: OpenWindowAction) {
@@ -109,12 +105,11 @@ final class Workspace: ObservableObject {
     fileprivate func perform(_ command: WorkspaceCommand, from key: WorkspaceScene, owner: UUID) {
         guard model.owns(key, owner) else { return }
         if key.id == 0 { model.error = nil }
-        send(command)
-        guard command.op == "focus", let id = command.id else { return }
-        if id != 0 {
-            apply([.open(model.scene(id))])
-        } else if let host {
-            showDesktop(host.open)
+        if command.op == "focus", command.id == 0 {
+            apply([model.requestDesktop()])
+        } else {
+            send(command)
+            if command.op == "focus", let id = command.id { apply([.open(model.scene(id))]) }
         }
     }
 }
@@ -160,6 +155,7 @@ struct WorkspaceWindow: View {
     let key: WorkspaceScene?
     @State private var owner = UUID()
     @Environment(\.openWindow) private var open
+    @Environment(\.dismissWindow) private var dismissWindow
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -180,12 +176,19 @@ struct WorkspaceWindow: View {
             }
             .id(key)
             .background { WorkspaceAnchor(workspace: workspace, app: (key, owner)) }
-            .onAppear { workspace.appeared(key, owner: owner) }
+            .onAppear {
+                workspace.appeared(key, owner: owner)
+                // Retire the connection picker only after its replacement has
+                // mounted. A delayed Apps scene must not close a requested Desktop.
+                if key.id == 0, !workspace.model.desktopRequested, workspace.desktopMounted {
+                    dismissWindow(id: "desktop")
+                }
+            }
             .onDisappear {
-                if workspace.model.owns(key, owner), workspace.flat?.anchor?.window == nil,
-                   workspace.children.count <= 1,
+                if key.id != 0, workspace.model.owns(key, owner), !workspace.model.desktopRequested,
+                   !workspace.model.paletteRequested, workspace.model.apps.count == 1,
                    UIApplication.shared.applicationState == .active {
-                    workspace.showDesktop(open)
+                    workspace.openPalette()
                 }
                 workspace.disappeared(key, owner: owner)
             }
@@ -254,8 +257,8 @@ private struct AppWindow: View {
                 workspace.perform(request, from: key, owner: owner)
             }
         }
-        .padding(.trailing, SFWindowToolsWidth())
-        .overlay(alignment: .trailing) {
+        .padding(.vertical, SFWindowToolsHeight())
+        .overlay(alignment: .top) {
             WindowTools(bend: $bend, apps: workspace.openPalette)
         }
         .overlay {
@@ -283,10 +286,31 @@ private struct SessionControls: UIViewRepresentable {
     }
 }
 
+private struct DesktopActions: View {
+    let visible: Bool
+    let focus, close: () -> Void
+
+    var body: some View {
+        if visible {
+            Button(action: focus) {
+                Label("Focus Desktop", systemImage: "desktopcomputer").labelStyle(.iconOnly)
+            }
+            .help("Focus Desktop")
+            Button("Close Desktop", action: close)
+                .help("Keep Apps and individual Linux windows open")
+        } else {
+            Button(action: focus) {
+                Label("Open Desktop", systemImage: "desktopcomputer")
+            }
+        }
+    }
+}
+
 private struct Palette: View {
     @ObservedObject var workspace: Workspace
     private var model: WorkspaceModel { workspace.model }
     @AppStorage("curveDegrees") private var bend = 90
+    @Environment(\.dismissWindow) private var dismissWindow
     let send: (WorkspaceCommand) -> Void
     @State private var query = ""
     @FocusState private var searching: Bool
@@ -301,20 +325,23 @@ private struct Palette: View {
             HStack {
                 Text("Apps").font(.title)
                 Spacer()
-                Menu {
-                    Button("Flat") { if workspace.curved { workspace.viewer.spatial?.closeCurve() } }
-                    ForEach(CurveGeometry.bends, id: \.self) { angle in
-                        Button("\(angle)°") {
-                            bend = angle
-                            if !workspace.curved { workspace.viewer.spatial?.openCurve() }
+                if workspace.desktopVisible {
+                    Menu {
+                        Button("Flat") { workspace.viewer.spatial?.closeCurve() }
+                        ForEach(CurveGeometry.bends, id: \.self) { angle in
+                            Button("\(angle)°") {
+                                bend = angle
+                                if !workspace.curved { workspace.viewer.spatial?.openCurve() }
+                            }
                         }
-                    }
-                } label: { Text(workspace.curved ? "\(bend)°" : "Curve") }
-                .accessibilityLabel("Desktop curvature")
-                Button { send(WorkspaceCommand(op: "focus", id: 0)) } label: {
-                    Label("Focus Desktop", systemImage: "desktopcomputer")
+                    } label: { Text(workspace.curved ? "\(bend)°" : "Curve") }
+                    .accessibilityLabel("Desktop curvature")
                 }
-                .help("Show Desktop without moving any windows")
+                DesktopActions(visible: model.desktopRequested) {
+                    send(WorkspaceCommand(op: "focus", id: 0))
+                } close: {
+                    workspace.closeDesktop(dismissWindow)
+                }
                 Button { send(WorkspaceCommand(op: "refresh")) } label: {
                     Label("Refresh", systemImage: "arrow.clockwise").labelStyle(.iconOnly)
                 }
@@ -323,13 +350,9 @@ private struct Palette: View {
             if let notice = workspace.notice {
                 Text(notice).font(.callout).accessibilityAddTraits(.updatesFrequently)
             }
-            Picker("Workspace", selection: mode) {
-                Text("Desktop").tag(false)
-                Text("Spatial Workspace").tag(true)
-            }
-            .pickerStyle(.segmented)
-            Text(model.active ? "Linux shortcuts open windows in space. Desktop puts them all back."
-                              : "Open an app or bring a window here to start Spatial Workspace.")
+            Toggle("Open new Linux windows in space", isOn: mode)
+            Text(model.active ? "Turning this off puts all spatial apps back on Linux."
+                              : "Launch an app or choose Bring Here to start Spatial Workspace.")
                 .font(.subheadline).foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
             if let error = model.error {

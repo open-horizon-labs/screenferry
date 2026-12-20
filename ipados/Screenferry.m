@@ -372,19 +372,19 @@ static CIImage *decodePair(NSData *packet, uint64_t pts, H264Decoder *left, H264
 #include "WiFi.inc"
 
 #if TARGET_OS_VISION
-// Points the picture keeps clear of the window's rounded corners, and the width of the control strip beside it.
+// Use the same centered viewport for the flat layer, curved mesh and reflow.
 #define kCorner SFDesktopInset()
-#define kStrip SFDesktopRail()
+#define kRow SFWindowToolsHeight()
 static const struct { const char *name; int width, height; } kShapes[]={
     {"Standard",2240,1260},{"Wide",2944,1260},{"Ultrawide",4096,1152},{"5K Ultrawide",2*kTileWidth,kTileHeight}
 };
 enum { kShapeCount=sizeof kShapes / sizeof kShapes[0] };
 
 static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOOL flexible) {
-    CGFloat minimum=2*kCorner+240;
+    CGFloat minimum=2*kRow+240;
     CGFloat height=MAX(minimum,current.height);
-    CGFloat margins=kCorner+kStrip+SFWindowToolsWidth();
-    CGSize size=flexible ? current : CGSizeMake(margins+(height-2*kCorner)*aspect,height);
+    CGFloat margins=2*kCorner;
+    CGSize size=flexible ? current : CGSizeMake(margins+(height-2*kRow)*aspect,height);
     UIWindowSceneGeometryPreferencesVision *geometry=[[UIWindowSceneGeometryPreferencesVision alloc] initWithSize:size];
     geometry.minimumSize=CGSizeMake(margins+(flexible ? 428 : 240*aspect),minimum);
     geometry.resizingRestrictions=flexible ? UIWindowSceneResizingRestrictionsFreeform : UIWindowSceneResizingRestrictionsUniform;
@@ -542,7 +542,7 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
 }
 - (CGSize)desktopViewport {
     CGSize size=self.view.bounds.size;
-    return CGSizeMake(MAX(0,size.width-kCorner-kStrip),MAX(0,size.height-2*kCorner));
+    return CGSizeMake(MAX(0,size.width-2*kCorner),MAX(0,size.height-2*kRow));
 }
 - (UIButton *)settingsMenu {
     UIButtonConfiguration *config=UIButtonConfiguration.filledButtonConfiguration;
@@ -596,7 +596,6 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
     for (InputSurface *strip in _strips) if (!strip.appID) [strip setSharing:NO];
     if (!_hoveredStrip.appID) _hoveredStrip=nil;
     _curved=NO;
-    self.view.backgroundColor=UIColor.blackColor;
     _canvas.hidden=!_stream;
     [self configureResolution:_resolutionPercent];
     [self updateOverlays];
@@ -666,7 +665,7 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
     [_canvas setSharing:_sharePointer && !_resolution.hidden];
     for (AppPanel *panel in _appSurfaces) [panel.canvas setSharing:_sharePointer && !_resolution.hidden];
     for (InputSurface *strip in _strips) [strip setSharing:(strip.appID || _curved) && _sharePointer && !_resolution.hidden];
-    [self.spatial showWindowTools:!_resolution.hidden apps:_workspaceData!=nil];
+    [self.spatial showWindowTools:!_resolution.hidden && (!_workspaceData || self.spatial.desktopRequested) apps:_workspaceData!=nil];
     [self.spatial notice:_status.text];
 #else
     _stats.hidden=_resolution.hidden || !_showStats;
@@ -738,6 +737,7 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
     _picker.hidden=(_stream!=nil || _pendingPercent); if (_picker.hidden) return;
 #if TARGET_OS_VISION
     _lastImage=nil;
+    self.view.backgroundColor=UIColor.blackColor;
     _workspaceData=nil; _crops=nil; _epoch=0; _desktopMode=CGSizeZero;
     [self.spatial closeWorkspace];
     if (_curved) [self.spatial closeCurve];
@@ -755,7 +755,8 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
     [super viewDidAppear:animated];
 #if TARGET_OS_VISION
     _repaint=YES; // A reopened desktop needs its own drawable even when idle.
-    [self sizeFlatWindow];
+    [self updateOverlays];
+    if (_presented && (!_workspaceData || self.spatial.desktopRequested)) [self sizeFlatWindow];
 #endif
     [self listen];
 }
@@ -768,10 +769,8 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
     [super viewDidLayoutSubviews];
     CGRect bounds=self.view.bounds;
 #if TARGET_OS_VISION
-    // The controls sit in a strip beside the picture, and the picture stays inside the window's rounded corners.
-    CGFloat strip=CGRectGetMaxX(bounds)-kStrip;
     [self layoutControls];
-    bounds=CGRectMake(kCorner,kCorner,strip-kCorner,bounds.size.height-2*kCorner);
+    bounds=CGRectInset(bounds,kCorner,kRow);
 #else
     _resolution.frame=CGRectMake(bounds.size.width-self.view.safeAreaInsets.right-165,self.view.safeAreaInsets.top+6,155,44);
     _stats.frame=CGRectMake(CGRectGetMaxX(_resolution.frame)-250,CGRectGetMaxY(_resolution.frame)+6,250,20);
@@ -871,7 +870,9 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
     uint8_t hello[]={kMagic[3]-'0',w>>8,w&255,h>>8,h&255};
     NSData *greeting=[NSData dataWithBytes:hello length:sizeof hello];
 #if TARGET_OS_VISION
-    _canvas.hidden=_curved;
+    // Don't expose the previous picture in the picker before the new
+    // stream identifies itself as spatial or desktop-only.
+    _canvas.hidden=YES;
 #else
     _canvas.hidden=NO;
 #endif
@@ -892,9 +893,6 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
             if (valid) dispatch_sync(dispatch_get_main_queue(), ^{
                 if (self->_stream!=stream) return;
                 self->_video=CGSizeMake(width,height); [self configureResolution:headerPercent];
-#if TARGET_OS_VISION
-                [self sizeFlatWindow];
-#endif
                 [self.view setNeedsLayout]; [self.view layoutIfNeeded];
             });
             if (sendAll(stream.fd,valid?"Y":"N",1) && valid) {
@@ -1191,25 +1189,34 @@ static double appCPU(void) {
         if (stream.pending && stream.report.epoch!=_epoch) return;
 #endif
     }
-    id<MTLCommandBuffer> cmd=[_commands commandBuffer];
+#if TARGET_OS_VISION
+    BOOL desktop=!_workspaceData || self.spatial.desktopRequested;
+    if (!_workspaceData && !_canvas.window) {
+        // A replacement stream may no longer support spatial windows.
+        [self.spatial closeWorkspace];
+        return;
+    }
+    BOOL controlsOnly=!desktop && !_crops.count;
+    id<MTLCommandBuffer> cmd=controlsOnly ? nil : [_commands commandBuffer];
     id<CAMetalDrawable> drawable=nil;
     id<MTLTexture> target=nil;
-#if TARGET_OS_VISION
-    if (_curved) target=[self.spatial target:_video using:cmd];
-    else
-#endif
-    {
-#if TARGET_OS_VISION
-        if (_canvas.window)
-#endif
+    if (desktop && _canvas.window) {
+        if (!_presented) [self sizeFlatWindow];
+        if (_curved) target=[self.spatial target:_video using:cmd];
+        else {
+            if (_canvas.hidden) {
+                self.view.backgroundColor=UIColor.clearColor;
+                _canvas.hidden=NO;
+            }
             drawable=[(CAMetalLayer *)_canvas.layer nextDrawable];
-        target=drawable.texture;
+            target=drawable.texture;
+        }
+        if (!target) return;
     }
-#if TARGET_OS_VISION
-    // Spatial panels have their own drawables. Closing the desktop must
-    // not stop consuming their frames or stall the stream's feedback.
-    if (!target && (_curved || !_workspaceData || !_crops.count)) return;
 #else
+    id<MTLCommandBuffer> cmd=[_commands commandBuffer];
+    id<CAMetalDrawable> drawable=[(CAMetalLayer *)_canvas.layer nextDrawable];
+    id<MTLTexture> target=drawable.texture;
     if (!target) return;
 #endif
     CIImage *image;
@@ -1229,6 +1236,18 @@ static double appCPU(void) {
         _repaint=NO;
 #endif
     }
+#if TARGET_OS_VISION
+    // No GPU target exists in Apps-only mode. The decoder has delivered a
+    // complete frame for this epoch; retain it for an idle Open Desktop and
+    // keep the normal ready/feedback ordering, even across link replacement.
+    if (controlsOnly) {
+        if (!repaint) {
+            [self shown:stream];
+            if (_presented) feedback(stream.fd,13,report.pts,report.decodeUS);
+        }
+        return;
+    }
+#endif
     CGColorSpaceRef cs=CGColorSpaceCreateDeviceRGB();
     CIImage *scaled=[image imageByApplyingTransform:CGAffineTransformMakeScale(_video.width/image.extent.size.width,_video.height/image.extent.size.height)];
 #if TARGET_OS_VISION

@@ -51,8 +51,6 @@ static BOOL cropRect(id values, CGSize video, CGRect *out) {
         _crops=crops;
         _repaint=YES;
     } else if (![_crops isEqualToDictionary:crops] || !CGRectEqualToRect(_desktopCrop,desktop)) goto invalid;
-    if (!_presented && !_workspaceData && !crops.count && !_canvas.window)
-        [self.spatial restoreForFirstFrame];
     if (!CGSizeEqualToSize(mode,_desktopMode)) {
         _desktopMode=mode;
         [self.view setNeedsLayout];

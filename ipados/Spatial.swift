@@ -51,10 +51,10 @@ private struct MainWindow: SwiftUI.Scene {
                     }
                 }
                 .onAppear { desktop.workspace.desktopAppeared() }
-                .onDisappear { desktop.workspace.desktopVisible = false }
+                .onDisappear { desktop.workspace.desktopDisappeared() }
         } defaultValue: { .main }
         .windowStyle(.plain)
-        .defaultSize(width: 1358 + SFWindowToolsWidth(), height: 748)
+        .defaultSize(width: 1280 + 2 * SFDesktopInset(), height: 720 + 2 * SFWindowToolsHeight())
     }
 }
 
@@ -68,16 +68,29 @@ private struct SecondaryWindows: SwiftUI.Scene {
         }
         .defaultSize(width: 680, height: 760)
         .windowResizability(.contentSize)
+        .defaultWindowPlacement { _, context in
+            if let app = context.windows.first(where: { $0.id == "app" && $0.phase != .background }) {
+                return WindowPlacement(.trailing(app))
+            }
+            return WindowPlacement()
+        }
 
         WindowGroup("Linux Window", id: "app", for: WorkspaceScene.self) { key in
             WorkspaceWindow(workspace: desktop.workspace, key: key.wrappedValue)
-                .frame(minWidth: 428 + SFWindowToolsWidth(), maxWidth: 2730 + SFWindowToolsWidth(),
-                       minHeight: 240, maxHeight: 1536)
-                .padding(14)
+                .frame(minWidth: 428, maxWidth: 2730,
+                       minHeight: 240 + 2 * SFWindowToolsHeight(), maxHeight: 1536 + 2 * SFWindowToolsHeight())
+                .padding(.horizontal, SFDesktopInset())
         }
         .windowStyle(.plain)
-        .defaultSize(width: 988 + SFWindowToolsWidth(), height: 628)
+        .defaultSize(width: 960 + 2 * SFDesktopInset(), height: 600 + 2 * SFWindowToolsHeight())
         .windowResizability(.contentSize)
+        .defaultWindowPlacement { _, context in
+            if !context.windows.contains(where: { $0.id == "app" && $0.phase != .background }),
+               let controls = context.windows.first(where: { $0.id == "palette" && $0.phase != .background }) {
+                return WindowPlacement(.leading(controls))
+            }
+            return WindowPlacement()
+        }
     }
 }
 
@@ -94,13 +107,11 @@ private struct DesktopWindow: View {
                 if workspace.curved {
                     let mode = workspace.model.desktopSize.map { CGSize(width: $0[0], height: $0[1]) }
                     CurvedSurface(renderer: desktop, viewer: desktop.viewer, app: 0, bend: bend, mode: mode)
-                        .padding(.leading, SFDesktopInset())
-                        .padding(.trailing, SFDesktopRail())
-                        .padding(.vertical, SFDesktopInset())
+                        .padding(.horizontal, SFDesktopInset())
+                        .padding(.vertical, SFWindowToolsHeight())
                 }
             }
-            .padding(.trailing, SFWindowToolsWidth())
-            .overlay(alignment: .trailing) {
+            .overlay(alignment: .top) {
                 if desktop.toolsVisible {
                     DesktopTools(desktop: desktop, curved: workspace.curved)
                 }
@@ -126,7 +137,7 @@ private final class Desktop: CurveRenderer, SpatialDisplay {
     lazy var workspace = Workspace(viewer: viewer)
     func workspaceState(_ json: Data) { workspace.receive(json) }
     func closeWorkspace() { workspace.disconnect() }
-    func restoreForFirstFrame() { workspace.restoreForFirstFrame() }
+    var desktopRequested: Bool { workspace.model.desktopRequested }
     @Published private(set) var toolsVisible = false
     @Published private(set) var appsAvailable = false
     func showWindowTools(_ visible: Bool, apps: Bool) {
@@ -141,9 +152,8 @@ private final class Desktop: CurveRenderer, SpatialDisplay {
 
     func openCurve() {
         guard !workspace.curved else { return }
-        if !workspace.desktopVisible && viewer.viewIfLoaded?.window == nil {
-            workspace.restoreDesktopForCurve()
-        } else if viewer.beginCurve() {
+        guard !workspace.model.connected || workspace.desktopVisible else { return }
+        if viewer.beginCurve() {
             workspace.curved = true
         }
     }
@@ -221,12 +231,12 @@ class CurveRenderer: NSObject, ObservableObject, CurvedTarget {
         }
     }
 
-    func layout(_ bounds: BoundingBox, points: CGSize, size: CGSize, bend: Int, attachments: RealityViewAttachments) {
-        guard let material, points.width > 0, points.height > 0, size.height > 0,
-              let arc = CurveGeometry(window: bounds.extents, aspect: Float(size.width / size.height),
-                                      degrees: bend) else { return }
-        root.position = bounds.center
+    func layout(_ bounds: BoundingBox, points: CGSize, size: CGSize, bend: Int, back: CGFloat, attachments: RealityViewAttachments) {
+        guard let material, points.width > 0, points.height > 0, size.height > 0 else { return }
         let metres = bounds.extents.x / Float(points.width)
+        guard let arc = CurveGeometry(window: bounds.extents, metresPerPoint: metres, backPoints: Float(back),
+                                      aspect: Float(size.width / size.height), degrees: bend) else { return }
+        root.position = bounds.center
         if geometry != arc {
             let data = arc.vertices()
             var descriptor = MeshDescriptor(name: "Screenferry")
@@ -263,6 +273,14 @@ private struct Surface: UIViewRepresentable {
     func updateUIView(_ view: UIView, context: Context) {}
 }
 
+@available(visionOS 26, *)
+private struct WindowDepth<Content: View>: View {
+    @Environment(\.windowClippingMargins) private var margins
+    let content: (CGFloat) -> Content
+
+    var body: some View { content(margins.back) }
+}
+
 struct CurvedSurface: View {
     @ObservedObject var renderer: CurveRenderer
     let viewer: Viewer
@@ -272,29 +290,41 @@ struct CurvedSurface: View {
 
     var body: some View {
         GeometryReader3D { proxy in
-            let frame = proxy.frame(in: .local)
-            let pixels = renderer.pixels
-            RealityView { content, _ in
-                content.add(renderer.root)
-            } update: { content, attachments in
-                let box = content.convert(frame, from: .local, to: .scene)
-                renderer.layout(box, points: CGSize(width: proxy.size.width, height: proxy.size.height),
-                                size: pixels == .zero ? .zero : (mode ?? pixels), bend: bend,
-                                attachments: attachments)
-            } attachments: {
-                ForEach(0..<CurveGeometry.strips, id: \.self) { i in
-                    Attachment(id: i) {
-                        Surface(viewer: viewer, index: i, app: app)
-                            .frame(width: SFStripSize().width, height: SFStripSize().height)
-                            .contentShape(Rectangle())
-                    }
+            if #available(visionOS 26, *) {
+                // A request is not a grant. Relayout when visionOS changes
+                // the available depth, even while the video is completely idle.
+                let sag = CGFloat(proxy.size.width * tan(Double(bend) * Double.pi / 720) / 2)
+                WindowDepth { back in picture(proxy, back: back) }
+                    .preferredWindowClippingMargins(.back, ceil(sag) + 2)
+            } else {
+                picture(proxy, back: 66)
+            }
+        }
+    }
+
+    private func picture(_ proxy: GeometryProxy3D, back: CGFloat) -> some View {
+        let frame = proxy.frame(in: .local)
+        let pixels = renderer.pixels
+        return RealityView { content, _ in
+            content.add(renderer.root)
+        } update: { content, attachments in
+            let box = content.convert(frame, from: .local, to: .scene)
+            renderer.layout(box, points: CGSize(width: proxy.size.width, height: proxy.size.height),
+                            size: pixels == .zero ? .zero : (mode ?? pixels), bend: bend, back: back,
+                            attachments: attachments)
+        } attachments: {
+            ForEach(0..<CurveGeometry.strips, id: \.self) { i in
+                Attachment(id: i) {
+                    Surface(viewer: viewer, index: i, app: app)
+                        .frame(width: SFStripSize().width, height: SFStripSize().height)
+                        .contentShape(Rectangle())
                 }
             }
         }
     }
 }
 
-// This rail belongs to its own window, not to the Apps panel. Only the
+// This toolbar belongs to its own window, not to the Apps panel. Only the
 // session menu model is shared; a UIView cannot be mounted in two windows.
 struct WindowTools: View {
     @Binding var bend: Int
@@ -304,9 +334,9 @@ struct WindowTools: View {
     @State private var choosing = false
 
     var body: some View {
-        VStack(spacing: 6) {
+        HStack(spacing: 6) {
             if choosing {
-                // Keep the choices in the reserved column. A floating Menu
+                // Keep the choices in the reserved row. A floating Menu
                 // can open behind the curve and keep taking input there.
                 ForEach([0] + CurveGeometry.bends, id: \.self) { value in
                     Button {
@@ -352,7 +382,7 @@ struct WindowTools: View {
         .buttonStyle(.plain)
         .padding(8)
         .glassBackgroundEffect(in: Capsule())
-        .frame(width: SFWindowToolsWidth())
+        .frame(height: SFWindowToolsHeight())
     }
 }
 
@@ -444,7 +474,7 @@ private struct DesktopSizing: View {
     var body: some View {
         GeometryReader { proxy in
             let request = Request(size: proxy.size, fit: fit,
-                                  visible: phase != .background,
+                                  visible: phase != .background && workspace.desktopVisible,
                                   supported: workspace.model.desktopSize != nil,
                                   session: workspace.model.session)
             Color.clear.task(id: request) {

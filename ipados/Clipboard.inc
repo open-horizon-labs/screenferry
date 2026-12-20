@@ -57,16 +57,18 @@ enum { ClipReceived=1, ClipUpdate, ClipSent, ClipError, ClipWatchFailed };
 }
 - (void)layoutClipboard {
     ClipboardControls *c=self.clips;
-    CGFloat x=self.view.bounds.size.width-kStrip;
     c.send.hidden=c.receive.hidden=_resolution.hidden;
     if (_sessionBar) {
         _stats.hidden=_resolution.hidden || !_showStats;
         return;
     }
-    c.send.frame=CGRectMake(x+4,kCorner+8,kStrip-8,46);
-    c.receive.frame=CGRectMake(x+4,kCorner+60,kStrip-8,46);
-    _stats.frame=CGRectMake(x+2,kCorner+112,kStrip-4,64);
-    _stats.hidden=_resolution.hidden || !_showStats || CGRectGetMaxY(_stats.frame)+kCorner>self.view.bounds.size.height;
+    CGRect bounds=self.view.bounds;
+    CGFloat y=CGRectGetMaxY(bounds)-kRow/2;
+    CGFloat x=CGRectGetMidX(bounds)-(_showStats ? 120 : 72);
+    c.send.frame=CGRectMake(x,y-24,68,48);
+    c.receive.frame=CGRectMake(x+76,y-24,68,48);
+    _stats.frame=CGRectMake(x+152,y-32,88,64);
+    _stats.hidden=_resolution.hidden || !_showStats;
 }
 - (BOOL)clipboardCommand:(uint8_t)op text:(NSData *)text {
     if (!_presented || !_stream || _pendingPercent) return NO;

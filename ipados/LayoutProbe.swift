@@ -103,7 +103,7 @@ struct LayoutSampler: View {
         .allowsHitTesting(false)
         .onChange(of: phase) {
             // A closed scene can stay in memory in the background.
-            if window == 0 { workspace.desktopVisible = phase != .background }
+            if window == 0 { workspace.desktopMounted = phase != .background }
         }
         .task(id: tracking) {
             if let tracking { await probe.follow(workspace, epoch: tracking.epoch, desktop: tracking.desktop) }

@@ -1,7 +1,6 @@
 import Foundation
 
-// Metres relative to the window. +Z faces the viewer. Keep the ends and
-// input strips behind the window plane so native menus stay in front.
+// Metres relative to the window. +Z faces the viewer.
 struct CurveGeometry: Equatable {
     static let strips = 16
     static let segments = strips * 8
@@ -9,12 +8,13 @@ struct CurveGeometry: Equatable {
     let angle: Float
     let radius: Float
     let height: Float
-    let depth: Float
     let width: Float
+    let front: Float
+    let depthScale: Float
     static let inputLift: Float = 0.0005
 
-    init?(window: SIMD3<Float>, aspect: Float, degrees: Int) {
-        guard window.x > 0, window.y > 0, aspect > 0, (30...120).contains(degrees) else { return nil }
+    init?(window: SIMD3<Float>, metresPerPoint: Float, backPoints: Float, aspect: Float, degrees: Int) {
+        guard window.x > 0, window.y > 0, metresPerPoint > 0, aspect > 0, (30...120).contains(degrees) else { return nil }
         let arc = Float(degrees) * .pi / 180
         let half = arc / 2
         // Plain windows have zero proposed depth. Fit the actual chord and
@@ -24,20 +24,26 @@ struct CurveGeometry: Equatable {
         angle = arc
         height = arc * r / aspect
         width = 2 * r * sin(half)
-        depth = r * (1 - cos(half))
+        // Put the center inside the granted back plane. Use the horizontal
+        // projection margin for a little forward relief before compressing Z.
+        let depth = r * (1 - cos(half))
+        let back = max(0, backPoints - 2) * metresPerPoint
+        front = min(max(0, depth - back), 48 * metresPerPoint, r * 0.03)
+        depthScale = min(1, (front + back) / depth)
     }
 
     func point(_ u: Float, _ v: Float) -> SIMD3<Float> {
         let a = (u - 0.5) * angle
-        return [radius * sin(a), (v - 0.5) * height, radius * (1 - cos(a)) - depth - 2 * Self.inputLift]
+        return [radius * sin(a), (v - 0.5) * height, front + depthScale * radius * (cos(angle / 2) - cos(a))]
     }
 
     // The transparent UIKit surfaces are chords, not tangent planes. Their
     // edges meet exactly. UIKit maps hits into each strip's local coordinates.
     func strip(_ i: Int) -> (center: SIMD3<Float>, width: Float, yaw: Float) {
         let n = Float(Self.strips)
-        let center = (point(Float(i) / n, 0.5) + point(Float(i+1) / n, 0.5)) / 2
-        return (center, 2 * radius * sin(angle / (2*n)), angle * (0.5 - (Float(i)+0.5) / n))
+        let a = point(Float(i) / n, 0.5), b = point(Float(i+1) / n, 0.5)
+        let delta = b - a
+        return ((a + b) / 2, hypot(delta.x, delta.z), atan2(-delta.z, delta.x))
     }
 
     func vertices() -> (positions: [SIMD3<Float>], uv: [SIMD2<Float>], indices: [UInt32]) {

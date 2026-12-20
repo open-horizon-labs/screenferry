@@ -4,8 +4,7 @@
 NS_ASSUME_NONNULL_BEGIN
 static inline CGSize SFStripSize(void) { return CGSizeMake(128, 720); }
 static inline CGFloat SFDesktopInset(void) { return 14; }
-static inline CGFloat SFDesktopRail(void) { return 64; }
-static inline CGFloat SFWindowToolsWidth(void) { return 104; }
+static inline CGFloat SFWindowToolsHeight(void) { return 76; }
 
 // UIKit owns the session, input and display link. SwiftUI owns only the scenes
 // and the destination texture, never another decoder or network connection.
@@ -20,7 +19,7 @@ NS_SWIFT_UI_ACTOR
 @protocol SpatialDisplay <NSObject>
 - (void)workspaceState:(NSData *)json NS_SWIFT_NAME(workspaceState(_:));
 - (void)closeWorkspace;
-- (void)restoreForFirstFrame;
+@property(nonatomic,readonly) BOOL desktopRequested;
 - (void)showWindowTools:(BOOL)visible apps:(BOOL)apps;
 - (void)openCurve;
 - (void)closeCurve;
