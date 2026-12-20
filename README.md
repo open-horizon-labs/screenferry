@@ -35,6 +35,8 @@ Open the **gear** above Desktop and choose **Stream and input settings → Wide*
 
 Select the **grid** above any Linux window or press **Super+P** to open **Apps**. Choose **Bring Here** to move a running window into space, or **Put Away** to send it back without quitting.
 
+When you disconnect, Screenferry returns windows to their original Linux workspaces. New apps go to the workspace you were using when you connected.
+
 Select **Curve** above a window, then choose an angle in the same toolbar. Choose **Flat** to straighten it. Desktop has its own **Curve depth** slider under the gear.
 
 ![Illustration: Browser and Terminal are in space with Put Away buttons. Editor is on the desktop with a Bring Here button.](assets/spatial-workspace.svg)

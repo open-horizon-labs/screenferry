@@ -477,7 +477,15 @@ def main():
             a.width, a.height, a.scale = json.loads(geometry.read_text())
         a.resolution_percent = 100
     with contextlib.ExitStack() as clean:
+        if a.spatial:
+            from spatial_workspace import SessionHomes
+            homes = SessionHomes(a.output)
+            clean.callback(homes.restore)
         sw, sh, w, h = configure(a, clean, stream_size)
+        if a.spatial:
+            # LIFO: release app outputs, collect windows still on the
+            # extension, disconnect it, then restore their physical homes.
+            clean.callback(homes.collect)
         if stream_size:
             w, h = stream_size
         if a.resolution_percent != 100:

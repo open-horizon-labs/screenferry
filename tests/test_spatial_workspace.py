@@ -91,6 +91,84 @@ class Compositor(spatial._Hyprland):
         return self.windows()[key].output
 
 
+class SessionHomeTests(unittest.TestCase):
+    def setUp(self):
+        self.wm = Compositor(DESKTOP)
+        self.enterContext(patch.object(spatial, '_Hyprland', return_value=self.wm))
+        self.active = '2'
+        query = self.wm._json
+
+        def snapshot(command):
+            rows = query(command)
+            if command == 'j/monitors':
+                for m in rows:
+                    m.update(focused=m['name'] == PHYSICAL, activeWorkspace=dict(address=self.active))
+            return rows
+        self.wm._json = snapshot
+        del self.wm.outputs[DESKTOP]
+
+    def plug(self):
+        self.homes = spatial.SessionHomes(DESKTOP)
+        self.wm.outputs[DESKTOP] = 11
+
+    def unplug(self):
+        self.homes.collect()
+        del self.wm.outputs[DESKTOP]
+        for c in self.wm.clients.values():
+            if c['monitor'] == 11:
+                c['monitor'] = self.wm.outputs[PHYSICAL]
+
+    def test_only_screen_and_put_away_do_not_replace_original_homes(self):
+        self.wm.add('1', PHYSICAL, workspace='name:writing', floating=True)
+        self.wm.add('2', PHYSICAL, workspace='4')
+        self.plug()
+        for c in self.wm.clients.values():
+            c.update(monitor=11, workspace=dict(address='115'))
+        space = spatial.SpatialWorkspace(DESKTOP, Atlas(DESKTOP, 2240, 1260).plan, self.wm.layout)
+        space.command(dict(op='bring', window=space.snapshot(True)['windows'][0]['id']))
+        space.command(dict(op='put', id=1))
+        space.close()
+        self.wm.add('3', DESKTOP, workspace='112')
+        self.wm.add('4', FOREIGN, workspace='81')
+        self.wm.add('5', PHYSICAL, workspace='9')
+        self.unplug()
+        self.homes.restore()
+        self.assertEqual({k: w.workspace for k, w in self.wm.windows().items()},
+                         {'1': 'name:writing', '2': '4', '3': '2', '4': '81', '5': '9'})
+
+    def test_empty_hotplug_workspace_returns_to_previous_focus_but_not_over_a_live_window(self):
+        self.wm.add('1', PHYSICAL, workspace='2')
+        self.plug()
+        self.active = '115'
+        self.unplug()
+        self.homes.restore()
+        self.assertEqual(self.wm.focused, '1')
+
+        self.active = '2'
+        self.plug()
+        self.wm.add('2', PHYSICAL, workspace='115')
+        self.wm.focused = '2'
+        self.active = '115'
+        self.unplug()
+        self.homes.restore()
+        self.assertEqual(self.wm.focused, '2')
+
+    def test_unplugged_home_and_recycled_address_never_steal_a_window(self):
+        self.wm.outputs['DP-1'] = 7
+        self.wm.add('1', 'DP-1', workspace='3')
+        self.wm.add('2', PHYSICAL, workspace='7')
+        self.plug()
+        del self.wm.outputs['DP-1']
+        for c in self.wm.clients.values():
+            c.update(monitor=11, workspace=dict(address='115'))
+        self.unplug()
+        del self.wm.clients['2']
+        self.wm.add('3', PHYSICAL, workspace='6', address='0x2')
+        self.homes.restore()
+        self.assertEqual(self.wm.windows()['1'].workspace, '2')
+        self.assertEqual(self.wm.windows()['3'].workspace, '6')
+
+
 class SpatialTest(unittest.TestCase):
     def setUp(self):
         self.wm = Compositor(DESKTOP)

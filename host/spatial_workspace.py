@@ -139,23 +139,25 @@ class _Hyprland:
         if self._request('/eval ' + code).strip() != b'ok':
             raise RuntimeError('Hyprland could not apply the workspace change.')
 
-    def windows(self):
+    def windows(self, *, relations=True):
         self.monitors = self._json('j/monitors')
         monitors = {m['id']: m['name'] for m in self.monitors}
         clients = self._json('j/clients')
         # Lua and `clients` omit xdg_toplevel.parent and WM_TRANSIENT_FOR.
         # Missing entries can occur on close between the two requests. Never
         # infer relations from a shared PID or treat a missing entry as a root.
-        relations = self._json('/screenferry:relations1 ' + self.primary)
+        # Before hotplug and after unplug there is no plugin session to
+        # query. Those snapshots are for placement only, never app picking.
+        links = self._json('/screenferry:relations1 ' + self.primary) if relations else None
         keys = {c['address']: c['stableId'] for c in clients}
         windows = {}
         for c in clients:
             address = c['address']
             monitor = monitors.get(c['monitor'])
             ws = c['workspace']['address']
-            if not (monitor and ws and c['mapped'] and address in relations):
+            if not (monitor and ws and c['mapped']) or (links is not None and address not in links):
                 continue
-            parent, modal, transient, override = relations[address]
+            parent, modal, transient, override = links[address] if links is not None else ('', False, False, False)
             name = c['class'] or c['initialClass']
             if (override or c['hidden'] or not c['acceptsInput'] or c['pinned'] or c['grouped']
                     or ws.startswith('special:') or _SYSTEM.search(name) or _SYSTEM.search(c['initialClass'])):
@@ -290,6 +292,82 @@ hl.dispatch(d.float({{window=w,action="{floating}"}}))
 {placement}
 hl.dispatch(d.fullscreen_state({{window=w,internal={home.fullscreen},client={home.client},layout_aware=false}}))
 hl.dispatch(d.set_prop({{window=w,prop="sync_fullscreen",value="unset"}}))''')
+
+
+class SessionHomes:
+    """One return map per capture, not per viewer, socket or Bring Here."""
+
+    def __init__(self, output):
+        self.hypr = _Hyprland(output)
+        self.homes = self.hypr.windows(relations=False)
+        self.screens = self._physical()
+        self.departing = None
+
+    def _physical(self):
+        return {m['name']: m for m in self.hypr.monitors
+                if not m['name'].startswith(('SCREENFERRY-', 'DAYLIGHT-', 'HEADLESS-'))}
+
+    def collect(self):
+        # Put Away and Only Screen can both leave windows on the extension.
+        # Don't reclaim windows the user moved to a real or unrelated screen.
+        primary = self.hypr.primary
+        prefix = f'SCREENFERRY-APP-{primary[-8:]}-'
+        self.departing = {k: w for k, w in self.hypr.windows().items()
+                          if w.output == primary or w.output.startswith(prefix)}
+
+    def restore(self):
+        if self.departing is None or not self.screens:
+            return
+        # The display socket closes asynchronously. Wait for Hyprland to
+        # migrate the workspaces and for Only Screen to wake a real monitor.
+        deadline = time.monotonic() + 3
+        while True:
+            current = self.hypr.windows(relations=False)
+            screens = self._physical()
+            if screens and all(m['name'] != self.hypr.primary for m in self.hypr.monitors):
+                break
+            if time.monotonic() >= deadline:
+                raise RuntimeError('The laptop display did not return after disconnect.')
+            time.sleep(.05)
+
+        landing = next((m for m in self.screens.values() if m['focused'] and m['name'] in screens), None)
+        if not landing:
+            landing = next((m for m in self.screens.values() if m['name'] in screens), next(iter(screens.values())))
+        failure = None
+        for key, previous in self.departing.items():
+            w = current.get(key)
+            if not w or w.output not in screens:
+                continue
+            home = self.homes.get(key) or self.homes.get(previous.parent)
+            if home and home.output in self.screens and home.output in screens:
+                if home.key != key:
+                    home = replace(w, output=home.output, workspace=home.workspace, at=None)
+                elif home.floating:
+                    old, new = self.screens[home.output], screens[home.output]
+                    home = replace(home, at=tuple(p + new[axis] - old[axis] for p, axis in zip(home.at, 'xy')))
+            else:
+                home = replace(w, output=landing['name'], workspace=landing['activeWorkspace']['address'], at=None)
+            if (w.output, w.workspace) == (home.output, home.workspace) and not home.floating:
+                continue
+            try:
+                self.hypr.restore(w, home, child=not previous.main)
+            except RuntimeError as e:
+                # Closing one window during teardown must not strand its peers.
+                failure = e
+        self.departing = None
+        # Hotplug can leave an empty, newly allocated workspace visible
+        # even when every window made it home. Don't steal a live workspace.
+        returned = self.hypr.windows(relations=False)
+        visible = next((m for m in self.hypr.monitors if m['focused']), None)
+        if visible and visible['name'] == landing['name']:
+            active = visible['activeWorkspace']['address']
+            local = [w for w in returned.values() if w.output == landing['name']]
+            if not any(w.workspace == active for w in local):
+                candidates = [w for w in local if w.workspace == landing['activeWorkspace']['address']]
+                if candidates:
+                    self.hypr.focus(min(candidates, key=lambda w: self.homes.get(w.key, w).rank))
+        if failure:
+            raise failure
 
 
 class SpatialWorkspace:
