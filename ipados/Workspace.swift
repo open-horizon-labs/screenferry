@@ -6,6 +6,7 @@ final class Workspace: ObservableObject {
     @Published private(set) var model = WorkspaceModel()
     @Published var notice: String?
     @Published var curved = false
+    @Published var desktopVisible = false
     private var curveRequested = false
 
     // pushWindow hides the flat scene. Use actions from the visible scene,
@@ -36,11 +37,19 @@ final class Workspace: ObservableObject {
     func openPalette() { apply([model.requestPalette()]) }
 
     func desktopAppeared() {
+        desktopVisible = true
         if curveRequested {
             flatReady()
         } else if model.connected {
             openPalette()
         }
+    }
+
+    // A replacement broker has no app crops. Give its first frame a drawable
+    // before the normal post-presentation workspace handshake can run.
+    func restoreForFirstFrame() {
+        guard !curved, let host else { return }
+        showDesktop(host.open)
     }
 
     func restoreDesktopForCurve() {

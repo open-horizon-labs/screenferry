@@ -53,6 +53,8 @@ static BOOL cropRect(id values, CGSize video, CGRect *out) {
         _crops=crops;
         _repaint=YES;
     } else if (![_crops isEqualToDictionary:crops] || !CGRectEqualToRect(_desktopCrop,desktop)) goto invalid;
+    if (!_presented && !_workspaceData && !crops.count && !_volumeControls && !_canvas.window)
+        [self.spatial restoreForFirstFrame];
     _workspaceData=data;
     if (_presented) [self.spatial workspaceState:data];
     [self updateOverlays];

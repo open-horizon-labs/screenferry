@@ -71,7 +71,7 @@ def enter(key, output):
     path.write_text(json.dumps(dict(profile=profile, monitors=others)))
     if profile:
         # A layout daemon turns a display it expects back on, so the change has to be one of its profiles.
-        saved = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "hyprmoncfg/profiles" / (PROFILE + ".json")
+        saved = _profile_path()
         try:
             if manager("save", PROFILE).returncode:
                 raise OSError("hyprmoncfg could not save the layout")
@@ -92,25 +92,64 @@ def enter(key, output):
         rule(f'output="{m["name"]}",disabled=true')
 
 
-def _follow_apps(events, key, output, stopping):
-    # hyprmoncfg's confirmed selection lasts for one connected monitor set.
-    # An app output changes that set, even though no hardware was plugged in.
+def _profile_path():
+    config = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+    return config / "hyprmoncfg/profiles" / (PROFILE + ".json")
+
+
+def _layout_socket(output):
+    return str(runtime() / (output + ".layout"))
+
+
+def layout_changed(output):
+    # The broker knows when all app modes and positions have settled. A
+    # monitoradded event fires earlier, with the initial headless fallback mode.
+    path = _layout_socket(output)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+        sock.setblocking(False)
+        with contextlib.suppress(FileNotFoundError, ConnectionRefusedError, BlockingIOError):
+            sock.sendto(b"update", path)
+
+
+def _pin_apps(output, screens):
+    # hyprmoncfgd pins a copy, not the file. Leaving app outputs out of that
+    # copy makes every reconciliation extend the desktop in a horizontal row.
+    path = _profile_path()
+    layout = json.loads(path.read_text())
     prefix = "SCREENFERRY-APP-" + output.removeprefix("SCREENFERRY-IPAD-") + "-"
-    for row in events:
-        event, _, name = row.rstrip("\n").partition(">>")
-        if event not in ("monitoradded", "monitorremoved") or not name.startswith(prefix):
+    base = [m for m in layout["outputs"] if not m["name"].startswith(prefix)]
+    desktop = next((m for m in base if m["name"] == output), None)
+    if not desktop:
+        return
+    for m in screens:
+        name = m["name"]
+        if m["disabled"] or not name.startswith(prefix):
             continue
+        w, h, hz = m["width"], m["height"], m["refreshRate"]
+        base.append(dict(desktop, name=name, key=name.lower(), match_key=name.lower(), enabled=True,
+                         mode=f"{w}x{h}@{hz:.2f}Hz", width=w, height=h, refresh=hz,
+                         x=m["x"], y=m["y"], scale=m["scale"], transform=m["transform"]))
+    if layout["outputs"] == base:
+        return
+    layout["outputs"] = base
+    pending = path.with_suffix(".tmp")
+    pending.write_text(json.dumps(layout, indent=2))
+    pending.replace(path)
+    if manager("apply", PROFILE, "--confirm-timeout", "0").returncode:
+        raise OSError("Could not apply the temporary spatial arrangement.")
+
+
+def _follow_apps(sock, key, output, stopping):
+    while not stopping.is_set() and sock.recv(16):
         if stopping.is_set() or not state(key).exists():
             return
         try:
+            screens = monitors()
             # Never darken the laptop during the broker's output teardown.
-            if not any(m["name"] == output and not m["disabled"] for m in monitors()):
+            if stopping.is_set() or not any(m["name"] == output and not m["disabled"] for m in screens):
                 return
-            if stopping.is_set():
-                return
-            if manager("apply", PROFILE, "--confirm-timeout", "0").returncode:
-                print("Could not restore the only-screen profile after app hotplug.", file=sys.stderr)
-        except (OSError, ValueError, sp.SubprocessError) as exc:
+            _pin_apps(output, screens)
+        except (OSError, ValueError, KeyError, sp.SubprocessError) as exc:
             print(f"Only-screen profile unavailable: {exc}", file=sys.stderr)
 
 
@@ -120,21 +159,21 @@ def follow_apps(key, output):
     if not path.exists() or not json.loads(path.read_text()).get("profile"):
         yield
         return
-    ipc = Path(os.environ["XDG_RUNTIME_DIR"]) / "hypr" / os.environ["HYPRLAND_INSTANCE_SIGNATURE"] / ".socket2.sock"
-    with socket.socket(socket.AF_UNIX) as sock:
-        sock.connect(str(ipc))
-        with sock.makefile("r", errors="replace") as events:
-            stopping = threading.Event()
-            worker = threading.Thread(target=_follow_apps, args=(events, key, output, stopping), daemon=True)
-            worker.start()
-            try:
-                yield
-            finally:
-                stopping.set()
-                with contextlib.suppress(OSError):
-                    sock.shutdown(socket.SHUT_RDWR)
-                # Finish any in-flight apply before leave restores the original layout.
-                worker.join()
+    address = Path(_layout_socket(output))
+    address.unlink(missing_ok=True)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+        sock.bind(str(address))
+        stopping = threading.Event()
+        worker = threading.Thread(target=_follow_apps, args=(sock, key, output, stopping), daemon=True)
+        worker.start()
+        try:
+            yield
+        finally:
+            stopping.set()
+            address.unlink(missing_ok=True)
+            sock.shutdown(socket.SHUT_RD)
+            # Finish any in-flight apply before leave restores the original layout.
+            worker.join()
 
 
 def leave(key):

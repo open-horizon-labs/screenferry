@@ -106,6 +106,22 @@ class SpatialTest(unittest.TestCase):
     def picker(self):
         return self.space.snapshot(True)['windows']
 
+    def test_refused_ipc_connection_is_distinct_from_an_uncertain_command_result(self):
+        hypr = Compositor(DESKTOP)
+        hypr.path = "test"
+        with patch.object(spatial.socket, "socket") as connect:
+            sock = connect.return_value.__enter__.return_value
+            sock.connect.side_effect = BlockingIOError()
+            with self.assertRaises(spatial.CompositorBusy):
+                hypr._request("j/monitors")
+            sock.sendall.assert_not_called()
+            sock.connect.side_effect = None
+            sock.sendall.side_effect = BlockingIOError()
+            with self.assertRaises(RuntimeError) as error:
+                hypr._request("/eval command")
+            self.assertNotIsInstance(error.exception, spatial.CompositorBusy)
+            sock.sendall.assert_called_once()
+
     def test_picker_permissions_and_stale_address(self):
         self.wm.add('1', PHYSICAL, address='0x123', floating=True)
         self.wm.add('2', FOREIGN)
@@ -219,6 +235,7 @@ class SpatialTest(unittest.TestCase):
         self.space.tick()
         self.assertEqual(list(self.wm.sizes), [2])
         self.assertEqual(self.apps()[0]['title'], 'Another document')
+        self.assertEqual(self.apps()[0]['name'], 'Browser')
         self.wm.add('3', address='0x1')
         self.space.tick()
         self.assertEqual(self.wm.on('3'), output(3))

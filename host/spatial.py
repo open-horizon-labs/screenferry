@@ -271,7 +271,11 @@ class WorkspaceService:
         self.inbox.put_nowait((owner, record))
 
     def run(self):
+        from spatial_workspace import CompositorBusy
+        from only import layout_changed
         owner = previous = None
+        profile_epoch = 0
+        position_requested = False
         catalog = False
         palette = 0
         palette_query = 'screenferry:palette1 ' + self.atlas.output
@@ -324,6 +328,8 @@ class WorkspaceService:
                                     catalog = op != 'hide'
                                 else:
                                     self.workspace.command(request)
+                                    if op == 'arrange':
+                                        position_requested = True
                                 previous = None
                                 dirty = True
                     if time.monotonic() >= next_tick:
@@ -341,7 +347,12 @@ class WorkspaceService:
                             if count.isdecimal() and int(count) > palette:
                                 palette = int(count)
                                 catalog = True
-                            self.workspace.tick()
+                            try:
+                                self.workspace.tick()
+                            except CompositorBusy:
+                                # The regular tick will retry the observation. Never
+                                # replay a command or stop video for a busy socket.
+                                continue
                             dirty = True
                 except (ValueError, KeyError, TypeError, RecursionError):
                     error = 'Invalid workspace request.'
@@ -353,6 +364,13 @@ class WorkspaceService:
                     snapshot = self.workspace.snapshot(catalog)
                     state = self.atlas.state(snapshot, palette, error)
                     state['focusDesktop'] = desktop
+                    # The sender owns the temporary monitor profile. Notify
+                    # after app creation, removal, resize or a settled move,
+                    # never in response to an external display change.
+                    if profile_epoch != self.atlas.epoch or position_requested:
+                        layout_changed(self.atlas.output)
+                        profile_epoch = self.atlas.epoch
+                        position_requested = False
                     if state == previous:
                         continue
                     payload = json.dumps(state, separators=(',', ':'), ensure_ascii=False).encode('utf-8')
@@ -363,6 +381,9 @@ class WorkspaceService:
                         payload = json.dumps(state).encode()
                     self.publish(owner, struct.pack('>IQ', len(payload), 5) + payload)
                     previous = state
+                except CompositorBusy:
+                    # Keep the last published epoch until the next complete poll.
+                    continue
                 except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
                     # Losing the compositor must not leave a live, stale layout.
                     raise RuntimeError('Unable to publish the spatial layout') from exc

@@ -6,7 +6,7 @@ import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "host"))
 import only
@@ -84,42 +84,74 @@ class OnlyScreenTests(unittest.TestCase):
         self.assertIn(("apply", "desk", "--confirm-timeout", "0"), self.calls)
         self.assertFalse((self.root / "hyprmoncfg/profiles/screenferry-only.json").exists())
 
-    def test_spatial_hotplug_renews_manual_selection_not_the_restore_snapshot(self):
+    def test_daemon_reconciliation_keeps_spatial_positions_and_drops_retired_monitors(self):
         self.profile = "desk"
         only.enter("key", VIRTUAL["name"])
         snapshot = only.state("key").read_bytes()
         self.calls.clear()
-        events = ["monitoradded>>SCREENFERRY-APP-2-1\n", "monitoradded>>HDMI-A-1\n",
-                  "monitorremoved>>SCREENFERRY-APP-10-1\n", "monitoraddedv2>>3,SCREENFERRY-APP-1-1,\n"]
-        only._follow_apps(events, "key", VIRTUAL["name"], threading.Event())
-        self.assertEqual(self.calls, [])
-        for event in ("monitoradded", "monitorremoved"):
-            self.screens[0]["disabled"] = False  # The normal laptop layout took over.
-            only._follow_apps([event + ">>SCREENFERRY-APP-1-1\n"], "key", VIRTUAL["name"], threading.Event())
-            self.assertEqual(self.dark(), ["eDP-1"])
-        self.assertEqual(self.calls, [("apply", "screenferry-only", "--confirm-timeout", "0")] * 2)
+        app = dict(VIRTUAL, name="SCREENFERRY-APP-1-1", x=0, y=-900, width=1440, height=900)
+        self.screens.extend([app, dict(app, name="SCREENFERRY-APP-10-1")])
+
+        def notify():
+            channel = Mock()
+            channel.recv.side_effect = [b"update", b""]
+            only._follow_apps(channel, "key", VIRTUAL["name"], threading.Event())
+            return json.loads(only._profile_path().read_text())["outputs"]
+
+        pinned = notify()
+        self.assertEqual([m["name"] for m in pinned], [PANEL["name"], VIRTUAL["name"],
+                                                       OTHER_TABLET["name"], app["name"]])
+        self.assertEqual((pinned[-1]["x"], pinned[-1]["y"], pinned[-1]["mode"]),
+                         (0, -900, "1440x900@60.00Hz"))
+        self.assertFalse(pinned[0]["enabled"])
+        self.assertEqual(notify(), pinned)
+        app.update(x=-1280, y=50, width=1280)
+        changed = notify()[-1]
+        self.assertEqual((changed["x"], changed["y"], changed["width"]), (-1280, 50, 1280))
+        self.screens.remove(app)
+        self.assertEqual(notify(), pinned[:-1])
+        self.assertEqual(self.calls, [("apply", "screenferry-only", "--confirm-timeout", "0")] * 3)
         self.assertEqual(only.state("key").read_bytes(), snapshot)
         only.leave("key")
         self.assertEqual(self.dark(), [])
-        self.assertIn(("apply", "desk", "--confirm-timeout", "0"), self.calls)
 
     def test_teardown_never_reapplies_dark_profile_without_live_primary(self):
         self.profile = "desk"
         only.enter("key", VIRTUAL["name"])
-        event = ["monitorremoved>>SCREENFERRY-APP-1-1\n"]
+        self.screens.append(dict(VIRTUAL, name="SCREENFERRY-APP-1-1"))
         self.calls.clear()
         stopped = threading.Event()
         stopped.set()
-        only._follow_apps(event, "key", VIRTUAL["name"], stopped)
+        channel = Mock()
+        channel.recv.return_value = b"update"
+        only._follow_apps(channel, "key", VIRTUAL["name"], stopped)
         self.screens.remove(VIRTUAL)
-        only._follow_apps(event, "key", VIRTUAL["name"], threading.Event())
+        only._follow_apps(channel, "key", VIRTUAL["name"], threading.Event())
         self.assertEqual(self.calls, [])
         only.leave("key")
         self.screens.append(dict(VIRTUAL))
         self.calls.clear()
-        only._follow_apps(event, "key", VIRTUAL["name"], threading.Event())
+        only._follow_apps(channel, "key", VIRTUAL["name"], threading.Event())
         self.assertEqual(self.calls, [])
         self.assertEqual(self.dark(), [])
+
+    def test_broker_wakes_only_the_matching_monitor_profile_worker(self):
+        self.profile = "desk"
+        only.enter("key", VIRTUAL["name"])
+        self.screens.append(dict(VIRTUAL, name="SCREENFERRY-APP-1-2", x=-2240))
+        applied = threading.Event()
+        apply = only.manager
+        def manager(*args):
+            result = apply(*args)
+            applied.set()
+            return result
+        self.calls.clear()
+        with patch.object(only, "manager", manager), only.follow_apps("key", VIRTUAL["name"]):
+            only.layout_changed(OTHER_TABLET["name"])
+            only.layout_changed(VIRTUAL["name"])
+            self.assertTrue(applied.wait(1))
+        self.assertEqual(self.calls, [("apply", "screenferry-only", "--confirm-timeout", "0")])
+        self.assertEqual(json.loads(only._profile_path().read_text())["outputs"][-1]["x"], -2240)
 
     def test_a_display_the_daemon_left_dark_is_still_turned_back_on(self):
         self.profile = "desk"

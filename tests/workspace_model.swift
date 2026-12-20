@@ -95,6 +95,8 @@ import Foundation
         let geometry = #", "epoch":3, "monitors":[{"id":0,"x":100,"y":0,"width":2240,"height":1260},{"id":1,"x":2340,"y":0,"width":1440,"height":900},{"id":2,"x":2340,"y":-900,"width":1440,"height":900}]"#
         precondition(layout.receive(state("\(one),\(two)", extra: geometry)).isEmpty)
         precondition(layout.layoutEpoch == 3 && layout.monitors[2].frame.maxY == 0)
+        precondition(layout.visibleMonitors(desktop: false).map(\.id) == [1, 2])
+        precondition(layout.visibleMonitors(desktop: true).map(\.id) == [0, 1, 2])
         var filter = ArrangementFilter()
         let above = [1: CGPoint.zero, 2: CGPoint(x: 22.9, y: -420.7)]
         let right = [1: CGPoint.zero, 2: CGPoint(x: 1019, y: -84.49)]

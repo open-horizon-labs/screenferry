@@ -105,6 +105,10 @@ def _quote(value):
     return '"' + re.sub(rb'[^a-zA-Z0-9_.:-]', lambda m: b'\\%03d' % m[0][0], value.encode()).decode('ascii') + '"'
 
 
+class CompositorBusy(RuntimeError):
+    """No request was delivered: the compositor's IPC listen queue was full."""
+
+
 class _Hyprland:
     def __init__(self, primary):
         self.primary = primary
@@ -114,7 +118,10 @@ class _Hyprland:
         try:
             with socket.socket(socket.AF_UNIX) as sock:
                 sock.settimeout(1)
-                sock.connect(self.path)
+                try:
+                    sock.connect(self.path)
+                except BlockingIOError as exc:
+                    raise CompositorBusy('Hyprland is busy.') from exc
                 sock.sendall(command.encode())
                 with sock.makefile('rb') as reply:
                     return reply.read()
@@ -569,7 +576,8 @@ class SpatialWorkspace:
                     self._polled = None
 
     def snapshot(self, catalog: bool) -> dict:
-        state = dict(active=self._active, apps=[dict(id=i, title=a.title, width=a.size[0], height=a.size[1])
+        state = dict(active=self._active, apps=[dict(id=i, title=a.title, name=a.home.name,
+                                                   width=a.size[0], height=a.size[1])
                                                 for i, a in self._apps.items()])
         polled, self._polled = self._polled, None
         # Reuse the monitor query from tick. Commands invalidate that poll;
@@ -583,6 +591,8 @@ class SpatialWorkspace:
                                      for i, (x, y, w, h) in rects.items()]
                 if self._arrangement_error:
                     state['arrangementError'] = self._arrangement_error
+            except CompositorBusy:
+                raise
             except RuntimeError as exc:
                 state['arrangementError'] = str(exc)[:240]
         if catalog:

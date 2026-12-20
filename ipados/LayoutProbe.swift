@@ -24,11 +24,12 @@ import Spatial
         samples[window] = Sample(space: space, center: center)
     }
 
-    private func measure(_ model: WorkspaceModel) -> [Int: CGPoint] {
+    private func measure(_ model: WorkspaceModel, desktop: Bool) -> [Int: CGPoint] {
         guard let first = model.apps.map(\.id).min(), let reference = samples[first],
               model.apps.allSatisfy({ samples[$0.id] != nil }) else { return [:] }
         var centers: [Int: CGPoint] = [:]
-        for (id, sample) in samples {
+        if desktop && samples[0] == nil { return [:] }
+        for (id, sample) in samples where id != 0 || desktop {
             // Local X/Y follow the window, not the room. Send neither a world
             // position nor depth to the host, even if the wearer turns around.
             guard let p = try? reference.space.convert(value: sample.center, from: sample.space) else { return [:] }
@@ -39,7 +40,7 @@ import Spatial
         return centers
     }
 
-    func follow(_ workspace: Workspace, epoch: Int) async {
+    func follow(_ workspace: Workspace, epoch: Int, desktop: Bool) async {
         var filter = ArrangementFilter()
         let session = workspace.model.session
         while !Task.isCancelled, workspace.model.session == session, workspace.model.layoutEpoch == epoch {
@@ -49,14 +50,12 @@ import Spatial
             try? await Task.sleep(for: .milliseconds(200))
             guard round?.id == ticket.id else { return }
             let current = !Task.isCancelled && workspace.model.session == session && workspace.model.layoutEpoch == epoch
-            let centers = current ? measure(workspace.model) : [:]
+            let centers = current ? measure(workspace.model, desktop: desktop) : [:]
             samples.removeAll(keepingCapacity: true)
             round = nil
             guard current else { return }
             let message: String? = if centers.isEmpty {
                 "Waiting for window positions. Keep your Linux windows visible."
-            } else if centers[0] == nil {
-                "Only app windows are tracked. Open the flat desktop to include it."
             } else { nil }
             if note != message { note = message }
             if let command = filter.settle(centers, epoch: epoch) { workspace.arrange(command) }
@@ -74,11 +73,18 @@ struct LayoutSampler: View {
     let window: Int
     let owner: UUID?
 
+    private struct Tracking: Equatable {
+        let epoch: Int
+        let desktop: Bool
+    }
+
     var body: some View {
         let model = workspace.model
-        let mounted = owner.map { model.owns(model.scene(window), $0) } ?? !workspace.curved
-        let leader = mounted && follow && phase != .background && model.apps.map(\.id).min() == window
-        let epoch = leader ? model.layoutEpoch : nil
+        let desktop = workspace.desktopVisible && !workspace.curved
+        let mounted = owner.map { model.owns(model.scene(window), $0) } ?? desktop
+        let leader = mounted && follow && phase != .background && (desktop || model.apps.count > 1)
+            && model.apps.map(\.id).min() == window
+        let tracking = leader ? model.layoutEpoch.map { Tracking(epoch: $0, desktop: desktop) } : nil
         Color.clear.overlay {
             if mounted, let round = probe.round, round.session == model.session, round.epoch == model.layoutEpoch {
                 GeometryReader3D { proxy in
@@ -95,8 +101,12 @@ struct LayoutSampler: View {
             }
         }
         .allowsHitTesting(false)
-        .task(id: epoch) {
-            if let epoch { await probe.follow(workspace, epoch: epoch) }
+        .onChange(of: phase) {
+            // A closed scene can stay in memory in the background.
+            if window == 0 { workspace.desktopVisible = phase != .background }
+        }
+        .task(id: tracking) {
+            if let tracking { await probe.follow(workspace, epoch: tracking.epoch, desktop: tracking.desktop) }
         }
     }
 }
@@ -125,6 +135,9 @@ private struct ArrangementMap: View {
         if model.layoutEpoch == nil { return "Update the Linux host to use automatic arrangement." }
         if model.apps.isEmpty { return "Choose Bring Here to add a Linux window to this map." }
         if !follow { return "Following paused. Moving a window won’t move its Linux monitor." }
+        if !workspace.desktopVisible && !workspace.curved && model.apps.count == 1 {
+            return "Bring another app here to arrange the two windows. Super+Shift+P brings Desktop back."
+        }
         return model.arrangementError ?? probe.note ?? "Move a window and pause. The pointer crosses where edges touch."
     }
 
@@ -132,7 +145,8 @@ private struct ArrangementMap: View {
         VStack(alignment: .leading, spacing: 16) {
             Text("Arrangement").font(.title2)
             if !model.monitors.isEmpty {
-                MonitorDiagram(model: model).frame(height: 220)
+                MonitorDiagram(model: model, desktop: workspace.desktopVisible || workspace.curved)
+                    .frame(height: 220)
             }
             Toggle("Follow windows", isOn: $follow).disabled(model.layoutEpoch == nil)
             Text(caption).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -143,24 +157,27 @@ private struct ArrangementMap: View {
 
 struct MonitorDiagram: View {
     let model: WorkspaceModel
+    let desktop: Bool
 
     var body: some View {
-        let bounds = model.monitors.reduce(CGRect.null) { $0.union($1.frame) }
+        let visible = model.visibleMonitors(desktop: desktop)
+        let bounds = visible.reduce(CGRect.null) { $0.union($1.frame) }
         GeometryReader { proxy in
             let scale = min(proxy.size.width / bounds.width, proxy.size.height / bounds.height)
-            ForEach(model.monitors) { monitor in
+            ForEach(visible) { monitor in
                 let r = monitor.frame
-                let name = model.apps.first(where: { $0.id == monitor.id })?.title ?? "Desktop"
-                let tag = monitor.id == 0 ? "D" : "#\(monitor.id)"
+                let app = model.apps.first { $0.id == monitor.id }
+                let name = app?.title ?? "Desktop"
                 RoundedRectangle(cornerRadius: 6)
                     .fill(monitor.id == 0 ? Color.accentColor.opacity(0.35) : Color.primary.opacity(0.12))
                     .overlay { RoundedRectangle(cornerRadius: 6).strokeBorder(.primary.opacity(0.65)) }
                     .overlay {
-                        ViewThatFits(in: .horizontal) {
-                            Text(monitor.id == 0 ? name : "\(tag)  \(name)").padding(.horizontal, 8)
-                            Text(tag)
+                        ViewThatFits {
+                            Text(name).fixedSize(horizontal: false, vertical: true)
+                            Text(app?.name ?? name).lineLimit(2).minimumScaleFactor(0.8)
                         }
-                        .font(.callout).lineLimit(1).minimumScaleFactor(0.75)
+                        .multilineTextAlignment(.center)
+                        .font(.callout).padding(4)
                     }
                     .frame(width: max(1, r.width * scale - 2), height: max(1, r.height * scale - 2))
                     .clipped()

@@ -50,6 +50,7 @@ private struct MainWindow: SwiftUI.Scene {
                     }
                 }
                 .onAppear { desktop.workspace.desktopAppeared() }
+                .onDisappear { desktop.workspace.desktopVisible = false }
         } defaultValue: { .main }
         .windowStyle(.plain)
         .defaultSize(width: 1358, height: 748)
@@ -105,6 +106,7 @@ private final class Desktop: NSObject, ObservableObject, SpatialDisplay {
     lazy var workspace = Workspace(viewer: viewer)
     func workspaceState(_ json: Data) { workspace.receive(json) }
     func closeWorkspace() { workspace.disconnect() }
+    func restoreForFirstFrame() { workspace.restoreForFirstFrame() }
     func openPalette() { workspace.openPalette() }
     var open: (() -> Void)?
     var close: (() -> Void)?

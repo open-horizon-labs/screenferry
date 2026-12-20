@@ -10,6 +10,7 @@ NS_SWIFT_UI_ACTOR
 @protocol SpatialDisplay <NSObject>
 - (void)workspaceState:(NSData *)json NS_SWIFT_NAME(workspaceState(_:));
 - (void)closeWorkspace;
+- (void)restoreForFirstFrame;
 - (void)openPalette;
 - (void)openCurve;
 - (void)closeCurve;

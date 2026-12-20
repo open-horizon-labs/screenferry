@@ -57,6 +57,7 @@ struct WorkspaceModel {
     struct App: Decodable, Identifiable {
         let id: Int
         let title: String
+        let name: String?
         let width, height: Int
     }
 
@@ -65,6 +66,10 @@ struct WorkspaceModel {
         let x, y, width, height: Int
 
         var frame: CGRect { CGRect(x: x, y: y, width: width, height: height) }
+    }
+
+    func visibleMonitors(desktop: Bool) -> [Monitor] {
+        desktop ? monitors : monitors.filter { $0.id != 0 }
     }
 
     struct Window: Decodable, Identifiable {

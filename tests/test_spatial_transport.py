@@ -103,6 +103,24 @@ class AtlasTests(unittest.TestCase):
 
 
 class ControlTests(unittest.TestCase):
+    def test_busy_compositor_defers_catalog_without_killing_capture(self):
+        from spatial_workspace import CompositorBusy
+        sent = queue.Queue()
+        with patch('spatial_workspace.SpatialWorkspace') as workspace, patch('spatial.compositor', return_value='0'):
+            workspace.return_value.snapshot.side_effect = [
+                CompositorBusy('Hyprland is busy.'), {'active': True, 'apps': [], 'windows': []}]
+            service = WorkspaceService('SCREENFERRY-IPAD-abcdef01', 2240, 1260,
+                                       lambda owner, packet: sent.put(json.loads(packet[12:])))
+            try:
+                viewer = Viewer()
+                service.post(viewer, None)
+                state = sent.get(timeout=2)
+                self.assertEqual(state['windows'], [])
+                self.assertTrue(service.thread.is_alive())
+                self.assertNotIn('error', state)
+            finally:
+                service.close()
+
     def test_focus_and_palette_shortcuts_are_independent_and_opt_in(self):
         for supported in (True, False):
             sent = queue.Queue()
