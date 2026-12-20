@@ -27,13 +27,13 @@ With Spatial Workspace enabled, you land in **Apps** when you connect. Bring ind
 
 Open the **gear** above Desktop and choose **Stream and input settings → Wide** for two apps side by side. Turn on **Fit Desktop to window** to make Linux reflow when you resize Desktop. Leave it off to magnify the same layout. The laptop display turns off by default while extending to the headset. You can change that in the Linux tray.
 
-**Spatial Workspace** is experimental. Place individual Linux windows alongside native visionOS apps. Widen a browser window in space and the page reflows on Linux. Once you stop resizing, Screenferry sharpens the text automatically.
+**Spatial Workspace** is experimental. Place individual Linux windows alongside native visionOS apps. Make a browser window wider in space and the page reflows on Linux.
 
 ![A native visionOS calculator between a Linux browser and terminal, captured on Apple Vision Pro](assets/linux-and-visionos.png)
 
 ### Move apps between the desktop and your space
 
-Select the **grid** above any Linux window or press **Super+P** to open **Apps**. Choose **Bring Here** to move a running window into space, or **Put Away** to send it back without quitting. If you put away the focused window and another app is still in space, the pointer moves to a remaining app.
+Select the **grid** above any Linux window or press **Super+P** to open **Apps**. Choose **Bring Here** to move a running window into space, or **Put Away** to send it back without quitting.
 
 When you disconnect, Screenferry returns windows to their original Linux workspaces. New apps go to the workspace you were using when you connected.
 
@@ -44,8 +44,7 @@ Select **Curve → Auto** above an app or Desktop to keep small windows flat and
 ![Illustration: Browser and Terminal are in space with Put Away buttons. Editor is on the desktop with a Bring Here button.](assets/spatial-workspace.svg)
 
 - Select **Search** to type. Launch an app again for a second window if it supports it. **Super+Space** stays your normal Linux launcher.
-- **Pinch and drag to scroll** is on by default. Turn on **Pinch to click** in **Settings** if you’d like to click without the mouse or trackpad.
-- Open **Settings** to change resolution, display shape, pointer sharing or clipboard sync. Use **Send** or **Receive** to copy text once. **Disconnect** is inside Settings.
+- **Settings** controls resolution, display shape, pinch gestures, pointer sharing and clipboard sync. Use **Send** or **Receive** to copy text once. **Disconnect** is inside Settings.
 - **×** puts a window back on the desktop. **Super+W** on Omarchy closes the Linux window. Turn off **Open new Linux windows in space** to put them all back.
 
 The desktop and up to eight app windows share one video stream. At 100% resolution, Screenferry uses spare encoder capacity for extra window space without changing your Linux desktop size. Once you run out of pixels, making a window bigger enlarges its contents.
