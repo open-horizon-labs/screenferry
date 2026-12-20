@@ -13,6 +13,8 @@ import subprocess
 import sys
 import time
 
+import spatial_monitors
+
 
 _Size = tuple[int, int]
 _Rects = dict[int, tuple[int, int, int, int]]
@@ -130,7 +132,8 @@ class _Hyprland:
             raise RuntimeError('Hyprland could not apply the workspace change.')
 
     def windows(self):
-        monitors = {m['id']: m['name'] for m in self._json('j/monitors')}
+        self.monitors = self._json('j/monitors')
+        monitors = {m['id']: m['name'] for m in self.monitors}
         clients = self._json('j/clients')
         # Lua and `clients` omit xdg_toplevel.parent and WM_TRANSIENT_FOR.
         # Missing entries can occur on close between the two requests. Never
@@ -271,7 +274,7 @@ hl.dispatch(d.set_prop({{window=w,prop="sync_fullscreen",value="unset"}}))''')
 
 
 class SpatialWorkspace:
-    def __init__(self, output: str, plan: Callable[[dict[int, _Size]], _Rects], layout: Callable[[_Rects], None]):
+    def __init__(self, output: str, plan: Callable[[dict[int, _Size]], _Rects], layout: Callable[[_Rects], int]):
         if not re.fullmatch(r'SCREENFERRY-IPAD-[0-9a-f]{8}', output):
             raise ValueError('Spatial Workspace needs a dedicated extension.')
         self._primary = output
@@ -288,6 +291,8 @@ class SpatialWorkspace:
         self._refresh = 0
         self._polled = None
         self._pending = []
+        self._epoch = 0
+        self._arrangement_error = ''
 
     def _sizes(self):
         return {i: app.size for i, app in self._apps.items()}
@@ -316,7 +321,8 @@ class SpatialWorkspace:
                 if app and app.raster != mode:
                     changed.append(app)
                     self._hypr.mode(app.output, mode)
-            self._layout(rects)
+            self._epoch = self._layout(rects)
+            self._arrangement_error = ''
         except RuntimeError:
             for app in reversed(changed):
                 self._hypr.mode(app.output, app.raster)
@@ -460,16 +466,46 @@ class SpatialWorkspace:
         self._arrange({**self._sizes(), i: size})
         app.size = size
 
+    def _outputs(self):
+        return {0: self._primary, **{i: app.output for i, app in self._apps.items()}}
+
+    def _position(self, epoch, centers):
+        # The client supplies relative points, never monitor names or Linux
+        # coordinates. A put, resize or new window invalidates the whole set.
+        if type(epoch) is not int or not isinstance(centers, list) or not 2 <= len(centers) <= _MAX_APPS + 1:
+            raise ValueError('Invalid spatial arrangement.')
+        if epoch != self._epoch:
+            return
+        points = {}
+        for point in centers:
+            if (not isinstance(point, list) or len(point) != 3
+                    or any(type(n) is not int or abs(n) > 65535 for n in point)
+                    or point[0] in points):
+                raise ValueError('Invalid window center.')
+            points[point[0]] = (point[1], point[2])
+        if points.keys() - {0} != self._apps.keys():
+            raise ValueError('Invalid window set.')
+        try:
+            spatial_monitors.arrange(self._hypr, self._outputs(), points)
+            self._arrangement_error = ''
+        except RuntimeError as exc:
+            # A blocked edge is not a workspace failure. Keep the existing
+            # session and report the problem in Arrangement, not a new window.
+            self._arrangement_error = str(exc)[:240]
+
     def command(self, request: dict) -> None:
         if not isinstance(request, dict):
             raise ValueError('Invalid workspace command.')
         op = request.get('op')
         fields = {'enter': (), 'desktop': (), 'focus': ('id',), 'put': ('id',),
+                  'arrange': ('epoch', 'centers'),
                   'bring': ('window',), 'launch': ('app',), 'resize': ('id', 'width', 'height')}
         if not isinstance(op, str) or op not in fields or request.keys() != {'op', *fields[op]}:
             raise ValueError('Invalid workspace command.')
         self._polled = None
-        if op == 'desktop':
+        if op == 'arrange':
+            self._position(request['epoch'], request['centers'])
+        elif op == 'desktop':
             self._release(set(self._apps))
             self._active = False
             self._pending.clear()
@@ -536,6 +572,19 @@ class SpatialWorkspace:
         state = dict(active=self._active, apps=[dict(id=i, title=a.title, width=a.size[0], height=a.size[1])
                                                 for i, a in self._apps.items()])
         polled, self._polled = self._polled, None
+        # Reuse the monitor query from tick. Commands invalidate that poll;
+        # publish actual monitor edges, never the encoder's packed crop rects.
+        state['monitors'] = []
+        if self._apps:
+            try:
+                monitors = self._hypr.monitors if polled is not None else self._hypr._json('j/monitors')
+                rects = spatial_monitors.read_layout(monitors, self._outputs())
+                state['monitors'] = [dict(id=i, x=x, y=y, width=w, height=h)
+                                     for i, (x, y, w, h) in rects.items()]
+                if self._arrangement_error:
+                    state['arrangementError'] = self._arrangement_error
+            except RuntimeError as exc:
+                state['arrangementError'] = str(exc)[:240]
         if catalog:
             if polled is None:
                 polled = self._hypr.windows()

@@ -44,7 +44,9 @@ class Compositor(spatial._Hyprland):
 
     def _json(self, query):
         if query == 'j/monitors':
-            return [dict(id=number, name=name) for name, number in self.outputs.items()]
+            return [dict(id=number, name=name, x=number * 2240, y=0, scale=1, transform=0,
+                         width=self.modes.get(name, (2240, 1260))[0], height=self.modes.get(name, (2240, 1260))[1])
+                    for name, number in self.outputs.items()]
         if query == 'j/clients':
             return list(self.clients.values())
         if query == '/screenferry:relations1 ' + self.primary:
@@ -222,6 +224,30 @@ class SpatialTest(unittest.TestCase):
         self.assertEqual(self.wm.on('3'), output(3))
         with self.assertRaises(ValueError):
             self.space.focus(1)
+
+    def test_monitor_positions_are_scoped_to_current_windows_and_epoch(self):
+        self.command('enter')
+        self.wm.add('1')
+        self.space.tick()
+        screen = self.space.snapshot(False)
+        self.assertEqual([(m['id'], m['x']) for m in screen['monitors']], [(0, 11*2240), (1, 101*2240)])
+        self.assertNotIn('catalog', screen)
+        pair = [[0, 0, 0], [1, 0, -710]]
+        with patch.object(spatial.spatial_monitors, 'arrange') as arrange:
+            self.command('arrange', epoch=0, centers=pair)
+            for invalid in [[], pair[1:], pair + [pair[0]], pair + [[3, 0, 0]], [[False, 0, 0], pair[1]],
+                            [[0, 0, 0], [1, 1.5, 0]], [[0, 0, 0], [1, 0, 65536]], [pair[0], FOREIGN]]:
+                with self.assertRaises(ValueError):
+                    self.command('arrange', epoch=1, centers=invalid)
+            arrange.assert_not_called()
+            self.command('arrange', epoch=1, centers=pair)
+            arrange.assert_called_once_with(self.wm, {0: DESKTOP, 1: output(1)}, {0: (0, 0), 1: (0, -710)})
+            arrange.side_effect = RuntimeError('Blocked by a monitor.')
+            self.command('arrange', epoch=1, centers=pair)
+            self.assertEqual(self.space.snapshot(False)['arrangementError'], 'Blocked by a monitor.')
+            self.command('put', id=1)
+            self.assertEqual(self.space.snapshot(False)['monitors'], [])
+            self.assertNotIn('arrangementError', self.space.snapshot(False))
 
     def test_resize_bounded_and_atomic(self):
         self.command('enter')

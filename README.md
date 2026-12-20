@@ -37,6 +37,7 @@ Open **Apps** from the sidebar or press **Super+P**. Choose **Bring Here** to mo
 
 - **Apps** opens alongside the desktop when you connect. Search for an app to launch it. Launch it again for a second window if the app supports it. **Super+Space** stays your normal Linux launcher.
 - **Settings** controls resolution, display shape, pinch gestures, pointer sharing and clipboard sync. Use **Send** or **Receive** to copy text once. **Disconnect** is inside Settings.
+- **Arrangement** shows where the pointer can cross between Linux windows. On visionOS 26 or later, move a window and pause. Screenferry lines up its Hyprland monitor with its neighbors, closing the gaps between them. Turn off **Follow windows** to keep the current layout. The desktop stays anchored; other displays never move.
 - Lost the window with the sidebar? **Super+Shift+P** or **Apps → Focus Desktop** brings it back without moving your apps. Both shortcuts work while a Screenferry display has focus and the keys are available. If disconnected, open Screenferry from Home View to reconnect.
 - **×** puts a window back on the desktop. **Super+W** on Omarchy closes the Linux window. Choose **Desktop** to put them all back.
 

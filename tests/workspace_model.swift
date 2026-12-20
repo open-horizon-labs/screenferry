@@ -89,6 +89,27 @@ import Foundation
         let encoded = try JSONEncoder().encode(request)
         let decoded = try JSONSerialization.jsonObject(with: encoded) as! NSDictionary
         precondition(decoded == ["op": "resize", "id": 2, "width": 4096, "height": 360])
-        print("PASS: workspace scene identity, palette edges, delayed closes, reconnect and resize")
+        var layout = WorkspaceModel()
+        _ = layout.receive(state("\(one),\(two)", extra: #", "epoch":2"#))
+        precondition(layout.layoutEpoch == nil)  // Older host: never send an unknown op.
+        let geometry = #", "epoch":3, "monitors":[{"id":0,"x":100,"y":0,"width":2240,"height":1260},{"id":1,"x":2340,"y":0,"width":1440,"height":900},{"id":2,"x":2340,"y":-900,"width":1440,"height":900}]"#
+        precondition(layout.receive(state("\(one),\(two)", extra: geometry)).isEmpty)
+        precondition(layout.layoutEpoch == 3 && layout.monitors[2].frame.maxY == 0)
+        var filter = ArrangementFilter()
+        let above = [1: CGPoint.zero, 2: CGPoint(x: 22.9, y: -420.7)]
+        let right = [1: CGPoint.zero, 2: CGPoint(x: 1019, y: -84.49)]
+        precondition(filter.settle(above, epoch: 3) == nil)
+        precondition(filter.settle(above, epoch: 3) == WorkspaceCommand(op: "arrange", epoch: 3, centers: [[1,0,0],[2,23,-421]]))
+        for _ in 0..<3 {
+            precondition(filter.settle([1: .zero, 2: CGPoint(x: 27, y: -418)], epoch: 3) == nil)
+        }
+        precondition(filter.settle(right, epoch: 3) == nil)
+        precondition(filter.settle([1: .zero], epoch: 3) == nil)
+        precondition(filter.settle(right, epoch: 3) == nil)
+        precondition(filter.settle(right, epoch: 3)?.centers == [[1,0,0],[2,1019,-84]])
+        precondition(filter.settle([1: .zero, 2: CGPoint(x: CGFloat.infinity, y: 0)], epoch: 3) == nil)
+        _ = layout.disconnect()
+        precondition(layout.monitors.isEmpty && layout.layoutEpoch == nil)
+        print("PASS: workspace lifetimes, resize, monitor readback, stable motion, jitter and legacy hosts")
     }
 }

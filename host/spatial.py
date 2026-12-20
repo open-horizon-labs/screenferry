@@ -263,6 +263,7 @@ class WorkspaceService:
         if rects != self.atlas.rects:
             self.pointer.close()
             self.atlas.apply(rects)
+        return self.atlas.epoch
 
     def post(self, owner, record):
         # Never block capture on a client flooding requests. Drop the link rather

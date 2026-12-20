@@ -82,6 +82,11 @@ final class Workspace: ObservableObject {
         }
     }
 
+    func arrange(_ command: WorkspaceCommand) {
+        guard command.epoch == model.layoutEpoch else { return }
+        send(command)
+    }
+
     private func send(_ command: WorkspaceCommand?) {
         guard let command, let data = try? JSONEncoder().encode(command) else { return }
         viewer.workspaceCommand(data)
@@ -304,7 +309,7 @@ private struct Palette: View {
             }
             results
             if #available(visionOS 26, *) {
-                LayoutMeasurement(model: model).padding(.bottom, 8)
+                ArrangementButton(workspace: workspace).padding(.bottom, 12)
             }
         }
         .padding([.top, .horizontal], 24)

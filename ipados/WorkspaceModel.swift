@@ -18,6 +18,39 @@ struct WorkspaceCommand: Encodable, Equatable {
     var window: String?
     var width: Int?
     var height: Int?
+    var epoch: Int?
+    var centers: [[Int]]?
+}
+
+// Wait for consecutive, stable samples. Use relative centers so translating
+// the entire workspace never moves a Linux monitor or sends a packet.
+struct ArrangementFilter {
+    private var previous: [Int: CGPoint]?
+    private var sent: [Int: CGPoint]?
+
+    mutating func settle(_ centers: [Int: CGPoint], epoch: Int) -> WorkspaceCommand? {
+        func close(to sample: [Int: CGPoint]?, within limit: CGFloat) -> Bool {
+            guard let sample, sample.count == centers.count else { return false }
+            return centers.allSatisfy { id, point in
+                guard let p = sample[id] else { return false }
+                return abs(point.x - p.x) <= limit && abs(point.y - p.y) <= limit
+            }
+        }
+        guard centers.count >= 2, centers.values.allSatisfy({
+            abs($0.x) <= 65535 && abs($0.y) <= 65535
+        }) else {
+            previous = nil
+            return nil
+        }
+        defer { previous = centers }
+        guard close(to: previous, within: 16), !close(to: sent, within: 40) else { return nil }
+        sent = centers
+        let points = centers.keys.sorted().map { id in
+            let p = centers[id]!
+            return [id, Int(p.x.rounded()), Int(p.y.rounded())]
+        }
+        return WorkspaceCommand(op: "arrange", epoch: epoch, centers: points)
+    }
 }
 
 struct WorkspaceModel {
@@ -25,6 +58,13 @@ struct WorkspaceModel {
         let id: Int
         let title: String
         let width, height: Int
+    }
+
+    struct Monitor: Decodable, Identifiable {
+        let id: Int
+        let x, y, width, height: Int
+
+        var frame: CGRect { CGRect(x: x, y: y, width: width, height: height) }
     }
 
     struct Window: Decodable, Identifiable {
@@ -42,6 +82,9 @@ struct WorkspaceModel {
         let apps: [App]
         let palette: Int
         let focusDesktop: Int?
+        let epoch: Int?
+        let monitors: [Monitor]?
+        let arrangementError: String?
         let error: String?
         let windows: [Window]?
         let catalog: [Launcher]?
@@ -57,6 +100,9 @@ struct WorkspaceModel {
     static let capacity = 8
     let session = UUID()
     private(set) var active = false
+    private(set) var layoutEpoch: Int?
+    private(set) var monitors: [Monitor] = []
+    private(set) var arrangementError: String?
     private(set) var apps: [App] = []
     private(set) var windows: [Window]?
     private(set) var catalog: [Launcher]?
@@ -113,6 +159,10 @@ struct WorkspaceModel {
         }
         active = next.active
         apps = next.apps
+        // Older hosts have an atlas epoch but no monitor map or arrange command.
+        layoutEpoch = next.monitors == nil ? nil : next.epoch
+        monitors = next.monitors ?? []
+        arrangementError = next.arrangementError
         if let message = next.error, !message.isEmpty {
             error = message
             // A failed put must not strand an app on a headless output.

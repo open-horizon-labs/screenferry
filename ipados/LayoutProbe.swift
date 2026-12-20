@@ -1,137 +1,173 @@
 import SwiftUI
 import Spatial
-import OSLog
 
-// One explicit sample per tap. Never infer placement from app order, size,
-// focus or a transform that happens to return the identity.
+// The lowest numbered app owns the sampling task. Neither Apps nor the
+// desktop has to stay open. Collect each scene in the same short interval:
+// a GeometryProxy's coordinate space is valid only while its view is mounted.
 @available(visionOS 26, *)
 @MainActor final class LayoutProbe: ObservableObject {
-    struct Pair: Equatable {
-        let session: UUID
-        let reference, target: Int
-        var label: String { "#\(target) relative to " + (reference == 0 ? "Desktop" : "#\(reference)") }
-    }
-    struct Request: Identifiable {
+    struct Round: Identifiable {
         let id = UUID()
-        let pair: Pair
+        let session: UUID
+        let epoch: Int
     }
-    struct Sample {
+    private struct Sample {
         let space: GeometryProxyCoordinateSpace3D
         let center: Point3D
-        let size: Size3D
-        let control: Bool
     }
-    @Published private(set) var request: Request?
-    @Published private(set) var readings: [String] = []
-    private var last: Pair?
+    @Published private(set) var round: Round?
+    @Published private(set) var note: String?
     private var samples: [Int: Sample] = [:]
-    private let log = Logger(subsystem: "com.muness.screenferry", category: "LayoutProbe")
 
-    func measure(_ pair: Pair) {
-        if pair != last { readings.removeAll(); last = pair }
-        samples.removeAll()
-        let next = Request(pair: pair)
-        request = next
-        Task { [weak self] in
-            try? await Task.sleep(for: .seconds(2))
-            guard let self, self.request?.id == next.id else { return }
-            self.finish("Missing window. Keep both windows visible and retry.")
-        }
+    func record(_ space: GeometryProxyCoordinateSpace3D, _ center: Point3D, window: Int, ticket: UUID) {
+        guard round?.id == ticket else { return }
+        samples[window] = Sample(space: space, center: center)
     }
 
-    func record(_ sample: Sample, window: Int, ticket: UUID) {
-        guard let request, request.id == ticket else { return }
-        let pair = request.pair
-        samples[window] = sample
-        guard let a = samples[pair.reference], let b = samples[pair.target] else { return }
-        // Report differences only. The world reference and window-local axes
-        // have different units and orientations; compare each with itself.
-        let direct = delta {
-            let p = try a.space.convert(value: b.center, from: b.space)
-            return (p, a.center)
+    private func measure(_ model: WorkspaceModel) -> [Int: CGPoint] {
+        guard let first = model.apps.map(\.id).min(), let reference = samples[first],
+              model.apps.allSatisfy({ samples[$0.id] != nil }) else { return [:] }
+        var centers: [Int: CGPoint] = [:]
+        for (id, sample) in samples {
+            // Local X/Y follow the window, not the room. Send neither a world
+            // position nor depth to the host, even if the wearer turns around.
+            guard let p = try? reference.space.convert(value: sample.center, from: sample.space) else { return [:] }
+            let x = p.x - reference.center.x, y = p.y - reference.center.y
+            guard abs(x) <= 65535, abs(y) <= 65535 else { return [:] }
+            centers[id] = CGPoint(x: x, y: y)
         }
-        let world = delta {
-            (try b.space.convert(value: b.center, to: .worldReference),
-             try a.space.convert(value: a.center, to: .worldReference))
-        }
-        let sizes = [a, b].map { String(format: "%.0fx%.0f", $0.size.width, $0.size.height) }.joined(separator: " ")
-        let control = a.control && b.control ? "ok" : "failed"
-        log.notice("SFLayout \(pair.label, privacy: .public) sizes=\(sizes, privacy: .public) control=\(control, privacy: .public) view=\(direct, privacy: .public) world=\(world, privacy: .public)")
-        finish("View: \(direct)   World: \(world)" + (control == "ok" ? "" : "   Local control failed"))
+        return centers
     }
 
-    private func delta(_ read: () throws -> (Point3D, Point3D)) -> String {
-        do {
-            let (b, a) = try read()
-            let x = b.x - a.x, y = b.y - a.y, z = b.z - a.z
-            guard x.isFinite, y.isFinite, z.isFinite else { return "invalid" }
-            return String(format: "%.4g, %.4g, %.4g", x, y, z)
-        } catch {
-            let e = error as NSError
-            log.notice("SFLayout conversion error: \(e.domain, privacy: .public) \(e.code)")
-            return "unavailable"
+    func follow(_ workspace: Workspace, epoch: Int) async {
+        var filter = ArrangementFilter()
+        let session = workspace.model.session
+        while !Task.isCancelled, workspace.model.session == session, workspace.model.layoutEpoch == epoch {
+            let ticket = Round(session: session, epoch: epoch)
+            samples.removeAll(keepingCapacity: true)
+            round = ticket
+            try? await Task.sleep(for: .milliseconds(200))
+            guard round?.id == ticket.id else { return }
+            let current = !Task.isCancelled && workspace.model.session == session && workspace.model.layoutEpoch == epoch
+            let centers = current ? measure(workspace.model) : [:]
+            samples.removeAll(keepingCapacity: true)
+            round = nil
+            guard current else { return }
+            let message: String? = if centers.isEmpty {
+                "Waiting for window positions. Keep your Linux windows visible."
+            } else if centers[0] == nil {
+                "Only app windows are tracked. Open the flat desktop to include it."
+            } else { nil }
+            if note != message { note = message }
+            if let command = filter.settle(centers, epoch: epoch) { workspace.arrange(command) }
+            try? await Task.sleep(for: .milliseconds(400))
         }
     }
-
-    private func finish(_ result: String) {
-        samples.removeAll()
-        request = nil
-        readings = Array((readings + [result]).suffix(2))
-    }
-
-    func results(for pair: Pair) -> [String] { pair == last ? readings : [] }
 }
 
 @available(visionOS 26, *)
 struct LayoutSampler: View {
     @EnvironmentObject private var probe: LayoutProbe
+    @Environment(\.scenePhase) private var phase
+    @AppStorage("followWindows") private var follow = true
     @ObservedObject var workspace: Workspace
     let window: Int
     let owner: UUID?
 
     var body: some View {
-        if let request = probe.request, request.pair.session == workspace.model.session,
-           owner.map({ workspace.model.owns(workspace.model.scene(window), $0) }) ?? !workspace.curved,
-           window == request.pair.reference || window == request.pair.target {
-            GeometryReader3D { proxy in
-                let size = proxy.size
-                let space = proxy.coordinateSpace3D()
-                let center = Point3D(x: size.width / 2, y: size.height / 2, z: size.depth / 2)
-                let global = proxy.coordinateSpace3D(for: .global)
-                let p = try? global.convert(value: center, from: space)
-                let q = try? global.convert(value: Point3D(x: center.x + 10, y: center.y, z: center.z), from: space)
-                let separation = (q?.x ?? .nan) - (p?.x ?? .nan)
-                let control = separation.isFinite && abs(separation) > 0.01
-                Color.clear.onAppear {
-                    probe.record(.init(space: space, center: center, size: size, control: control),
-                                 window: window, ticket: request.id)
+        let model = workspace.model
+        let mounted = owner.map { model.owns(model.scene(window), $0) } ?? !workspace.curved
+        let leader = mounted && follow && phase != .background && model.apps.map(\.id).min() == window
+        let epoch = leader ? model.layoutEpoch : nil
+        Color.clear.overlay {
+            if mounted, let round = probe.round, round.session == model.session, round.epoch == model.layoutEpoch {
+                GeometryReader3D { proxy in
+                    let size = proxy.size
+                    let space = proxy.coordinateSpace3D()
+                    let center = Point3D(x: size.width / 2, y: size.height / 2, z: size.depth / 2)
+                    Color.clear.onAppear {
+                        if size.width > 0, size.height > 0 {
+                            probe.record(space, center, window: window, ticket: round.id)
+                        }
+                    }
                 }
+                .id(round.id)
             }
-            .id(request.id)
-            .allowsHitTesting(false)
+        }
+        .allowsHitTesting(false)
+        .task(id: epoch) {
+            if let epoch { await probe.follow(workspace, epoch: epoch) }
         }
     }
 }
 
 @available(visionOS 26, *)
-struct LayoutMeasurement: View {
+struct ArrangementButton: View {
+    @ObservedObject var workspace: Workspace
+    @State private var showMap = false
+
+    var body: some View {
+        Button { showMap = true } label: {
+            Label("Arrangement", systemImage: "rectangle.3.group")
+        }
+        .popover(isPresented: $showMap) { ArrangementMap(workspace: workspace) }
+    }
+}
+
+@available(visionOS 26, *)
+private struct ArrangementMap: View {
+    @ObservedObject var workspace: Workspace
     @EnvironmentObject private var probe: LayoutProbe
+    @AppStorage("followWindows") private var follow = true
+    private var model: WorkspaceModel { workspace.model }
+
+    private var caption: String {
+        if model.layoutEpoch == nil { return "Update the Linux host to use automatic arrangement." }
+        if model.apps.isEmpty { return "Choose Bring Here to add a Linux window to this map." }
+        if !follow { return "Following paused. Moving a window won’t move its Linux monitor." }
+        return model.arrangementError ?? probe.note ?? "Move a window and pause. The pointer crosses where edges touch."
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("Arrangement").font(.title2)
+            if !model.monitors.isEmpty {
+                MonitorDiagram(model: model).frame(height: 220)
+            }
+            Toggle("Follow windows", isOn: $follow).disabled(model.layoutEpoch == nil)
+            Text(caption).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(24).frame(width: 460)
+    }
+}
+
+struct MonitorDiagram: View {
     let model: WorkspaceModel
 
     var body: some View {
-        let ids = model.apps.map(\.id).sorted()
-        if let first = ids.first {
-            let pair = LayoutProbe.Pair(session: model.session, reference: ids.count > 1 ? first : 0,
-                                        target: ids.count > 1 ? ids[1] : first)
-            HStack {
-                Button("Measure layout", systemImage: "ruler") { probe.measure(pair) }
-                    .disabled(probe.request != nil)
-                Spacer()
-                Text(pair.label).foregroundStyle(.secondary)
-            }
-            ForEach(Array(probe.results(for: pair).enumerated()), id: \.offset) { index, value in
-                Text("\(index + 1). \(value)").font(.footnote.monospacedDigit())
-                    .frame(maxWidth: .infinity, alignment: .leading)
+        let bounds = model.monitors.reduce(CGRect.null) { $0.union($1.frame) }
+        GeometryReader { proxy in
+            let scale = min(proxy.size.width / bounds.width, proxy.size.height / bounds.height)
+            ForEach(model.monitors) { monitor in
+                let r = monitor.frame
+                let name = model.apps.first(where: { $0.id == monitor.id })?.title ?? "Desktop"
+                let tag = monitor.id == 0 ? "D" : "#\(monitor.id)"
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(monitor.id == 0 ? Color.accentColor.opacity(0.35) : Color.primary.opacity(0.12))
+                    .overlay { RoundedRectangle(cornerRadius: 6).strokeBorder(.primary.opacity(0.65)) }
+                    .overlay {
+                        ViewThatFits(in: .horizontal) {
+                            Text(monitor.id == 0 ? name : "\(tag)  \(name)").padding(.horizontal, 8)
+                            Text(tag)
+                        }
+                        .font(.callout).lineLimit(1).minimumScaleFactor(0.75)
+                    }
+                    .frame(width: max(1, r.width * scale - 2), height: max(1, r.height * scale - 2))
+                    .clipped()
+                    .position(x: proxy.size.width / 2 + (r.midX - bounds.midX) * scale,
+                              y: proxy.size.height / 2 + (r.midY - bounds.midY) * scale)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("\(name), \(monitor.width) by \(monitor.height), x \(monitor.x), y \(monitor.y)")
             }
         }
     }
