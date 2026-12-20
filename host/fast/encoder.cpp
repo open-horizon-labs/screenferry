@@ -34,6 +34,7 @@ constexpr auto raw = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
 constexpr auto coded = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
 constexpr uint64_t timeout_us = 2000000;
 constexpr uint64_t settle_us = 250000;
+constexpr uint64_t refinement_us = 150000;
 static_assert(std::atomic<bool>::is_always_lock_free);
 std::atomic<bool> stopping{false}, request_idr{false};
 
@@ -382,8 +383,8 @@ struct Metrics {
 };
 
 class Recorder final : public sf::Consumer {
-    const int width, height, fps;
-    int bps;
+    const int width, height, fps, maximum;
+    int target, bps;
     const bool gpu, separate, sparse, spatial;
     const unsigned count, all;
     char **const paths;
@@ -391,8 +392,8 @@ class Recorder final : public sf::Consumer {
     std::unique_ptr<sf::Converter> converter;
     std::vector<sf::Target> targets;
     sf::Image last{};
-    unsigned cached = 0, dirty = 0;
-    uint64_t last_change = 0, next_report = now_us() + 1000000;
+    unsigned cached = 0, dirty = 0, refinements = 0;
+    uint64_t refresh_at = 0, next_report = now_us() + 1000000;
     std::string commands;
     Sink sink;
 
@@ -472,12 +473,19 @@ class Recorder final : public sf::Consumer {
             std::rethrow_exception(failure);
     }
 
-    void submit(unsigned mask, bool idr) {
+    void submit(unsigned mask, bool idr, bool refine = false) {
         if (idr || !sparse)
             mask = all;
         std::unique_lock lock(mutex);
         wait_idle(lock);
-        // A force-IDR control must not overtake an older job on either AVE.
+        // A still correction can spend the requested rate on a single frame.
+        // Apply the latest adaptive target again *before* any motion or IDR.
+        int rate = refine && !idr ? maximum : target;
+        if (rate != bps) {
+            bps = rate;
+            for (unsigned i = 0; i < count; ++i)
+                engines[i].bitrate(tile_rate(i));
+        }
         const auto pts = now_us();
         for (unsigned i = 0; i < count; ++i)
             if (mask & (1u << i))
@@ -510,7 +518,7 @@ class Recorder final : public sf::Consumer {
         if (n <= 0)
             return;
         commands.append(bytes, n);
-        int desired = bps;
+        int desired = target;
         for (;;) {
             size_t end = commands.find('\n');
             if (end == std::string::npos)
@@ -522,20 +530,13 @@ class Recorder final : public sf::Consumer {
         }
         if (commands.size() > sizeof(bytes) || desired < int(count))
             throw std::invalid_argument("invalid bitrate");
-        if (desired == bps)
-            return;
-        bps = desired;
-        if (last.width) {
-            std::unique_lock lock(mutex);
-            wait_idle(lock);
-            for (unsigned i = 0; i < count; ++i)
-                engines[i].bitrate(tile_rate(i));
-        }
+        target = desired;
     }
 
 public:
     Recorder(int w, int h, int rate, int bitrate, int flags, unsigned n, char **devices) :
-        width(w), height(h), fps(rate), bps(bitrate), gpu(flags & 1), separate(flags & 2), sparse(flags & 4),
+        width(w), height(h), fps(rate), maximum(bitrate), target(bitrate), bps(bitrate),
+        gpu(flags & 1), separate(flags & 2), sparse(flags & 4),
         spatial(flags & 16),
         count(n), all((1u << n) - 1), paths(devices), converter(gpu ? sf::gpu_converter() : sf::cpu_converter()),
         targets(n) {}
@@ -559,7 +560,10 @@ public:
             start(); // Do not open the AVEs for failed cursor or source negotiation.
         // Even identical pixels must carry the new crop map, including both
         // halves of a sparse pair. Never let an old tile cross a layout change.
-        bool idr = request_idr.exchange(false) || first || image.epoch != last.epoch;
+        bool layout = image.epoch != last.epoch;
+        bool idr = request_idr.exchange(false) || first || layout;
+        if (layout)
+            refinements = image.epoch ? 3 : 0;
         last = image;
         unsigned force = idr ? all : 0;
         auto changes = convert(force, false);
@@ -572,7 +576,7 @@ public:
             return;
         }
         dirty |= mask;
-        last_change = now_us();
+        refresh_at = now_us() + settle_us;
         submit(mask, idr);
     }
 
@@ -583,16 +587,20 @@ public:
         uint64_t now = now_us();
         if (last.width) {
             bool idr = request_idr.exchange(false);
-            unsigned refresh = dirty && now - last_change >= settle_us ? dirty : 0;
-            if (refresh) {
-                // An atlas is filtered during its original GPU conversion.
-                // Reuse that picture for the encoder's stationary quality pass.
+            if (idr) {
+                submit(all, true);
+            } else if (dirty && now >= refresh_at) {
+                // One P picture isn't enough to repair glyphs after a burst
+                // of layout IDRs. Space the corrections out, reuse the current
+                // filtered atlas, and stop entirely once the burst is done.
                 if (!last.epoch)
-                    convert(refresh, true);
-                dirty = 0;
+                    convert(dirty, true);
+                submit(dirty, false, refinements != 0);
+                if (refinements && --refinements)
+                    refresh_at = now + refinement_us;
+                else
+                    dirty = 0;
             }
-            if (refresh || idr)
-                submit(refresh, idr); // Late join can reuse the cached, already sharpened NV12.
         }
         std::unique_lock lock(mutex);
         if (failure)
@@ -605,7 +613,7 @@ public:
             metrics = {};
             metrics.readback = interval.readback;
             lock.unlock();
-            interval.report(saved, bps, gpu, separate);
+            interval.report(saved, target, gpu, separate);
             next_report = now + 1000000;
         }
         return true;
