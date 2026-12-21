@@ -154,6 +154,16 @@ class CompositorBusy(RuntimeError):
     """No request was delivered: the compositor's IPC listen queue was full."""
 
 
+def _app_target(output):
+    # Match the private monitor, not a reusable workspace number or app
+    # class. Hyprland drops the effect automatically when a window leaves.
+    return f'''
+local target=assert(hl.get_monitor({_quote(output)}))
+hl.window_rule({{name="screenferry-app-"..target.id,
+    match={{workspace="m["..target.name.."]"}},border_size=0}})
+'''
+
+
 class _Hyprland:
     def __init__(self, primary):
         self.primary = primary
@@ -311,11 +321,11 @@ hl.dispatch(hl.dsp.focus({{monitor=target.name}}))''' + move)
         # workspace number or steal one assigned to an existing monitor.
         after = ('if w.floating then hl.dispatch(d.center({window=w})) end' if child else
                  'hl.dispatch(d.fullscreen_state({window=w,internal=2,client=w.fullscreen_client,layout_aware=false}))')
+        target = _app_target(output)
         if w.output == output:
-            self._window(w, after)
+            self._window(w, target + after)
             return
-        self._window(w, f'''
-local target=assert(hl.get_monitor("{output}"))
+        self._window(w, target + f'''
 assert(target.active_workspace)
 hl.dispatch(d.move({{window=w,monitor=target.name,follow=false}}))
 assert(w.monitor and w.monitor.name==target.name)
