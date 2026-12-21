@@ -297,7 +297,6 @@ private struct AppWindow: View {
             Group {
                 if bend == 0 {
                     AppSurface(viewer: workspace.viewer, id: key.id)
-                        .glassBackgroundEffect()
                 } else {
                     CurvedApp(viewer: workspace.viewer, id: key.id, bend: bend) { reason in
                         choice = .flat
@@ -315,6 +314,9 @@ private struct AppWindow: View {
                 workspace.perform(request, from: key, owner: owner)
             }
         }
+        // Keep the system's rounded corners outside the Linux picture. The
+        // geometry reader, renderer and input surface all see the same inset.
+        .padding(SFDesktopInset())
         .ornament(attachmentAnchor: .scene(.top), contentAlignment: .bottom) {
             WindowTools(choice: $choice, active: active, revealed: $revealed, windowName: app?.displayName,
                         windowIcon: app?.name.flatMap { workspace.model.icons[$0] }, apps: workspace.openPalette)

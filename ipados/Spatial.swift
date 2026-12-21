@@ -89,17 +89,21 @@ private struct SecondaryWindows: SwiftUI.Scene {
 
     private func appWindow(_ slot: Int) -> some SwiftUI.Scene {
         let group = WindowRoutes.group(slot)
+        let margins = 2 * SFDesktopInset()
         return WindowGroup("Linux Window", id: group, for: WorkspaceScene.self) { key in
             WorkspaceWindow(workspace: desktop.workspace, key: key.wrappedValue)
-                .frame(minWidth: 428, maxWidth: 2730, minHeight: 240, maxHeight: 1536)
+                .frame(minWidth: 428 + margins, maxWidth: 2730 + margins,
+                       minHeight: 240 + margins, maxHeight: 1536 + margins)
         }
         .windowStyle(.plain)
-        .defaultSize(width: 960, height: 600)
+        .defaultSize(width: 960 + margins, height: 600 + margins)
         .windowResizability(.contentSize)
         .defaultWindowPlacement { _, context in
             let visible = context.windows.filter { $0.phase != .background }
             let workspace = desktop.workspace
-            let size = workspace.routes.app(for: group, in: workspace.model)?.initialSize
+            let size = workspace.routes.app(for: group, in: workspace.model)?.initialSize.map {
+                CGSize(width: $0.width + margins, height: $0.height + margins)
+            }
             let placement = workspace.routes.placement(for: group, in: workspace.model,
                                                        visible: Set(visible.compactMap(\.id)))
             let position: WindowPlacement.Position?
