@@ -704,6 +704,26 @@ class SpatialTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.space.focus(1)
 
+    def test_output_focus_tracks_identical_apps_and_their_prompts_without_changing_layout(self):
+        self.assertNotIn('focusedOutput', self.space.snapshot(False))
+        self.command('enter')
+        self.wm.add('1')
+        self.wm.add('2')
+        self.space.tick()
+        self.wm.add('3', output(2), parent='2', modal=True, floating=True)
+        self.wm.clients['1']['focusHistoryID'] = 0
+        layout = self.space.snapshot(False)['monitors']
+        for monitor, expected in [(output(1), 1), (output(2), 2), (DESKTOP, 0),
+                                  (FOREIGN, -1), (PHYSICAL, -1), (output(1), 1)]:
+            self.wm.focused_output = monitor
+            self.space.tick()
+            state = self.space.snapshot(False)
+            self.assertEqual(state['focusedOutput'], expected)
+            self.assertEqual(state['monitors'], layout)
+        self.command('focus', id=2)
+        self.assertEqual(self.wm.focused, '3')
+        self.assertEqual(self.space.snapshot(False)['focusedOutput'], 2)
+
     def test_monitor_positions_are_scoped_to_current_windows_and_epoch(self):
         self.command('enter')
         self.wm.add('1')

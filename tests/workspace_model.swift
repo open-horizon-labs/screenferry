@@ -89,6 +89,50 @@ import Foundation
         precondition(twins.disappeared(sibling, owner: replacement) == WorkspaceCommand(op: "put", id: 6))
         precondition(twins.receive(state(a)) == [.dismiss(sibling)] && twins.owns(original, owner))
 
+        // A host focus edge can raise a mounted twin, never create one.
+        var follow = WorkspaceModel()
+        func observed(_ output: Int, shortcut: Int = 0) -> [WorkspaceModel.Change] {
+            follow.receive(state("\(a),\(b)", shortcut: shortcut, extra: ",\"focusedOutput\":\(output)"))
+        }
+        let leftScene = follow.scene(5), rightScene = follow.scene(6)
+        precondition(observed(5) == [.open(leftScene), .open(rightScene), .open(follow.scene(0))])
+        _ = follow.appeared(leftScene, owner: owner)
+        _ = follow.appeared(rightScene, owner: replacement)
+        precondition(observed(5).isEmpty)
+        precondition(observed(6) == [.raise(6)])
+        precondition(observed(6).isEmpty && observed(5) == [.raise(5)])
+        precondition(observed(0).isEmpty && !follow.desktopRequested)
+        precondition(observed(-1).isEmpty && observed(6) == [.raise(6)])
+        _ = follow.requestDesktop()
+        precondition(observed(0) == [.raise(0)])
+        follow.closeDesktop()
+        precondition(observed(5, shortcut: 1) == [.open(follow.scene(0))])
+        precondition(observed(5, shortcut: 1).isEmpty)
+        precondition(observed(888).isEmpty)
+        _ = follow.disappeared(rightScene, owner: replacement)
+        precondition(observed(6).isEmpty)
+        precondition(follow.receive(state("\(a),\(b)")).isEmpty)
+        precondition(observed(5).isEmpty) // reconnect baseline, not a switch
+        precondition(follow.owns(leftScene, owner) && !follow.desktopRequested)
+        precondition(follow.receive(state("\(a),\(b)", extra: #","focusedOutput":5,"error":"Could not return window""#)) == [.open(rightScene)])
+        _ = follow.appeared(rightScene, owner: replacement)
+        precondition(observed(6) == [.raise(6)])
+        precondition(follow.receive(state(a, extra: #","focusedOutput":5"#)) == [.dismiss(rightScene), .raise(5)])
+        precondition(follow.receive(state(a, extra: #","focusedOutput":0,"focusDesktop":-1"#)) == [.enableShortcuts])
+
+        var relay = FocusRelay()
+        let now = ContinuousClock.now
+        precondition(relay.shouldRaise(5, now: now))
+        precondition(relay.shouldRaise(6, now: now))
+        precondition(!relay.shouldForwardKey(5, now: now) && !relay.shouldForwardKey(6, now: now))
+        precondition(relay.shouldForwardKey(5, now: now))
+        relay.sentFocus(5, now: now)
+        precondition(!relay.shouldRaise(5, now: now))
+        precondition(relay.shouldRaise(0, now: now))
+        precondition(relay.shouldForwardKey(0, now: now + .seconds(1)))
+        relay.sentFocus(6, now: now)
+        precondition(relay.shouldRaise(6, now: now + .seconds(1)))
+
         // A popup from the second identical terminal must not target the
         // first group, even if the first one is listed first in the room.
         var placement = WorkspaceModel(), routes = WindowRoutes()
@@ -113,6 +157,8 @@ import Foundation
         precondition(routes.open(placement.scene(6)) == rightGroup)
         precondition(routes.dismiss(placement.scene(6)) == rightGroup)
         precondition(routes.open(placement.scene(22)) == rightGroup)
+        precondition(routes.existingGroup(for: placement.scene(6)) == nil)
+        precondition(routes.existingGroup(for: placement.scene(5)) == leftGroup)
         precondition(routes.placement(for: popupGroup, in: placement, visible: visible) == nil)
         var fullRoom = WindowRoutes()
         let proxies = Set((1...WorkspaceModel.capacity).map { fullRoom.open(placement.scene($0 * 8)) })

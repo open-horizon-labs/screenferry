@@ -21,6 +21,8 @@ struct WindowRoutes {
 
     static func group(_ slot: Int) -> String { "app-\(slot)" }
 
+    func existingGroup(for key: WorkspaceScene) -> String? { groups[key] }
+
     mutating func open(_ key: WorkspaceScene) -> String {
         if key.id == 0 { return "palette" }
         if let current = groups[key] { return current }
@@ -60,6 +62,31 @@ struct WindowRoutes {
         if !neighbors.contains(where: { $0.frame.minX == parent.frame.maxX }) { return .trailing(anchor) }
         if !neighbors.contains(where: { $0.frame.maxX == parent.frame.minX }) { return .leading(anchor) }
         return .above(anchor)
+    }
+}
+
+// Raising a scene can make it key asynchronously. Consume that notification
+// once, even if another display has already gained focus in the meantime.
+struct FocusRelay {
+    private var raised: [Int: ContinuousClock.Instant] = [:]
+    private var sent: (id: Int, until: ContinuousClock.Instant)?
+
+    mutating func sentFocus(_ id: Int, now: ContinuousClock.Instant = .now) {
+        sent = (id, now + .milliseconds(600))
+    }
+
+    mutating func shouldRaise(_ id: Int, now: ContinuousClock.Instant = .now) -> Bool {
+        defer { sent = nil }
+        if let sent, sent.id == id, now < sent.until { return false }
+        // visionOS need not post a notification if the scene was already key.
+        raised = raised.filter { $0.value > now }
+        raised[id] = now + .milliseconds(600)
+        return true
+    }
+
+    mutating func shouldForwardKey(_ id: Int, now: ContinuousClock.Instant = .now) -> Bool {
+        guard let until = raised.removeValue(forKey: id) else { return true }
+        return now >= until
     }
 }
 
@@ -197,6 +224,7 @@ struct WorkspaceModel {
         let apps: [App]
         let palette: Int
         let focusDesktop: Int?
+        let focusedOutput: Int?
         let supportsDesktopVisibility: Bool?
         let desktopSize: [Int]?
         let epoch: Int?
@@ -212,6 +240,7 @@ struct WorkspaceModel {
     enum Change: Equatable {
         case open(WorkspaceScene)
         case dismiss(WorkspaceScene)
+        case raise(Int)
         case desktop
         case enableShortcuts
     }
@@ -248,6 +277,7 @@ struct WorkspaceModel {
     var error: String?
     private var shortcut = 0
     private var desktopShortcut = 0
+    private var focusedOutput: Int?
     private(set) var connected = false
     private var owners: [Int: UUID] = [:]
     var paletteMounted: Bool { owners[0] != nil }
@@ -338,6 +368,16 @@ struct WorkspaceModel {
             shortcut = max(shortcut, next.palette)
             changes.append(requestPalette())
         }
+        // Only an edge between observations can raise an existing scene.
+        // The first sample after attachment is a baseline. A shortcut, new
+        // window or error panel takes precedence over a simultaneous switch.
+        if let id = next.focusedOutput, let previous = focusedOutput, id != previous,
+           next.error == nil, !apps.isEmpty,
+           (id == 0 ? desktopRequested : owners[id] != nil && !returning.contains(id)),
+           changes.allSatisfy({ if case .dismiss = $0 { true } else { false } }) {
+            changes.append(.raise(id))
+        }
+        focusedOutput = next.focusedOutput
         if paletteRequested {
             if let entries = next.windows { windows = entries }
             if let entries = next.catalog {

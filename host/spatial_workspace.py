@@ -908,7 +908,12 @@ class SpatialWorkspace:
         if self._apps:
             try:
                 monitors = self._hypr.monitors if polled is not None else self._hypr._json('j/monitors')
-                rects = spatial_monitors.read_layout(monitors, self._outputs())
+                outputs = self._outputs()
+                # A dialog and its parent share a display. Follow compositor
+                # focus, not a title, client history or the cursor position.
+                focused = next((m['name'] for m in monitors if m.get('focused') and not m.get('disabled')), None)
+                state['focusedOutput'] = next((i for i, name in outputs.items() if name == focused), -1)
+                rects = spatial_monitors.read_layout(monitors, outputs)
                 state['monitors'] = [dict(id=i, x=x, y=y, width=w, height=h)
                                      for i, (x, y, w, h) in rects.items()]
                 if self._arrangement_error:

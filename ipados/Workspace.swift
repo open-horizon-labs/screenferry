@@ -35,6 +35,7 @@ final class Workspace: ObservableObject {
     fileprivate var flat: Host?
     fileprivate var children: [UUID: Host] = [:]
     private(set) var routes = WindowRoutes()
+    private var focusRelay = FocusRelay()
     private var host: Host? {
         if flat?.anchor?.window != nil { return flat }
         // A native close can remove the desktop before its app windows.
@@ -48,6 +49,7 @@ final class Workspace: ObservableObject {
         notice = nil
         apply(model.disconnect())
         routes = WindowRoutes()
+        focusRelay = FocusRelay()
     }
     func openPalette() { apply([model.requestPalette()]) }
 
@@ -98,6 +100,8 @@ final class Workspace: ObservableObject {
                     children.first { model.owns(model.scene(id), $0.key) && $0.value.anchor?.window != nil }?.value
                 }
                 (opener ?? host).open(id: group, value: key)
+            case .raise(let id):
+                raiseExisting(id)
             case .dismiss(let key):
                 if let group = routes.dismiss(key) { host?.dismiss(id: group, value: key) }
             case .enableShortcuts:
@@ -113,6 +117,21 @@ final class Workspace: ObservableObject {
         }
     }
 
+    private func raiseExisting(_ id: Int) {
+        guard UIApplication.shared.applicationState == .active else { return }
+        if id == 0 {
+            // Desktop is a separate scene. WorkspaceScene(0) is the palette.
+            guard desktopVisible, let flat, flat.anchor?.window != nil, focusRelay.shouldRaise(id) else { return }
+            showDesktop(flat.open)
+        } else {
+            let key = model.scene(id)
+            guard let group = routes.existingGroup(for: key),
+                  let target = children.first(where: { model.owns(key, $0.key) })?.value,
+                  target.anchor?.window != nil, focusRelay.shouldRaise(id) else { return }
+            target.open(id: group, value: key)
+        }
+    }
+
     func resizeDesktop(_ points: CGSize, fit: Bool) {
         send(WorkspaceResize.desktop(points, current: model.desktopSize, fit: fit))
     }
@@ -124,6 +143,7 @@ final class Workspace: ObservableObject {
 
     private func send(_ command: WorkspaceCommand?) {
         guard let command, let data = try? JSONEncoder().encode(command) else { return }
+        if command.op == "focus", let id = command.id { focusRelay.sentFocus(id) }
         viewer.workspaceCommand(data)
     }
 
@@ -142,9 +162,9 @@ final class Workspace: ObservableObject {
     fileprivate func becameKey(_ app: (WorkspaceScene, UUID)?) {
         guard !model.apps.isEmpty else { return }
         if let (key, owner) = app {
-            guard model.owns(key, owner) else { return }
+            guard model.owns(key, owner), focusRelay.shouldForwardKey(key.id) else { return }
             send(WorkspaceCommand(op: "focus", id: key.id))
-        } else if desktopVisible {
+        } else if desktopVisible, focusRelay.shouldForwardKey(0) {
             send(WorkspaceCommand(op: "focus", id: 0))
         }
     }
