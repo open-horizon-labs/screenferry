@@ -139,7 +139,7 @@ private struct DesktopWindow: View {
                 if desktop.toolsVisible && revealed && !workspace.model.paletteMounted {
                     VStack(spacing: 8) {
                         ClipboardMenu(workspace: workspace).labelStyle(.iconOnly)
-                        ConnectionSummary(connection: workspace.connection)
+                        ConnectionSummary(workspace: workspace)
                             .multilineTextAlignment(.center).frame(maxWidth: 108)
                     }
                     .padding(10)

@@ -377,13 +377,20 @@ struct ClipboardMenu: View {
 }
 
 struct ConnectionSummary: View {
-    @ObservedObject var connection: ConnectionInfo
+    @ObservedObject private var connection: ConnectionInfo
     @AppStorage("showStats") private var showStats = true
+    private let desktopSize: [Int]?
+
+    init(workspace: Workspace) {
+        connection = workspace.connection
+        desktopSize = workspace.desktopVisible ? workspace.model.desktopSize : nil
+    }
 
     var body: some View {
         if showStats && !connection.summary.isEmpty {
-            Text(connection.summary).font(.footnote).monospacedDigit().foregroundStyle(.secondary)
-                .accessibilityLabel("Connection: \(connection.summary)")
+            let text = desktopSize.map { "\(connection.summary) · \($0[0])×\($0[1])" } ?? connection.summary
+            Text(text).font(.footnote).monospacedDigit().foregroundStyle(.secondary)
+                .accessibilityLabel("Connection: \(text)")
         }
     }
 }
@@ -428,7 +435,7 @@ struct SessionPreferences: View {
                 Text("This briefly interrupts all Linux windows, not just Desktop.")
             }
             Toggle("Connection stats", isOn: $stats)
-            ConnectionSummary(connection: workspace.connection)
+            ConnectionSummary(workspace: workspace)
         } header: { Text("Shared stream") }
 
         Section {
@@ -659,7 +666,7 @@ private struct Palette: View {
                 HStack { desktopAction; Spacer(); ClipboardMenu(workspace: workspace) }
                 VStack { desktopAction; ClipboardMenu(workspace: workspace) }
             }
-            ConnectionSummary(connection: workspace.connection)
+            ConnectionSummary(workspace: workspace)
         }
         .padding(24)
         .disabled(!workspace.session.ready)

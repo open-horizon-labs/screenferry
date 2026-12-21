@@ -1137,7 +1137,13 @@ static double appCPU(void) {
 #if TARGET_OS_VISION
         if (_sharePointer && !_pendingPercent) [self event:7 point:CGPointZero steps:4];
 #endif
-        NSString *summary=[NSString stringWithFormat:@"%@ · %.0f fps · %.1f Mb/s · %d×%d",_stream.link,_frames/(now-_sampleStart),(received-_receivedStart)*8/(now-_sampleStart)/1e6,(int)_video.width,(int)_video.height];
+        NSString *format=@"%@ · %.0f fps · %.1f Mb/s · %d×%d";
+#if TARGET_OS_VISION
+        // A spatial frame packs multiple windows. SwiftUI adds the Linux
+        // desktop mode when that scene is visible, independently of sampling.
+        if (_workspaceData) format=@"%@ · %.0f fps · %.1f Mb/s";
+#endif
+        NSString *summary=[NSString stringWithFormat:format,_stream.link,_frames/(now-_sampleStart),(received-_receivedStart)*8/(now-_sampleStart)/1e6,(int)_video.width,(int)_video.height];
 #if TARGET_OS_VISION
         if (_showStats) [self.spatial connectionStats:summary];
 #else
