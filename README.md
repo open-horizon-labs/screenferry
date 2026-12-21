@@ -27,7 +27,7 @@ Connect to **Spatial Workspace** to bring individual Linux windows into the room
 
 For two apps side by side, open the **gear** above Desktop and choose **Shape → Wide**. Turn on **Fit Desktop to window** to make Linux reflow when you resize Desktop. Leave it off to magnify the same layout. The laptop display turns off by default while extending to the headset. You can change that in the Linux tray.
 
-**Spatial Workspace** is experimental. Place individual Linux windows alongside native visionOS apps. Make a browser window wider in space and the page reflows on Linux.
+Place individual Linux windows alongside native visionOS apps. Make a browser window wider in space and the page reflows on Linux.
 
 ![A native visionOS calculator between a Linux browser and terminal, captured on Apple Vision Pro](assets/linux-and-visionos.png)
 
