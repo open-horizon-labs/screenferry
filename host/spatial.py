@@ -14,6 +14,8 @@ import subprocess
 import threading
 import time
 
+from spatial_workspace import CompositorBusy, connect_hyprland
+
 ROOT = Path(__file__).resolve().parents[1]
 MAX_APPS = 8
 MAX_STATE = 512 * 1024
@@ -188,11 +190,13 @@ def pack(width, height, sizes, desktop=None):
 def compositor(request):
     # Use the same process that created the display; the plugin checks SO_PEERCRED.
     ipc = Path(os.environ['XDG_RUNTIME_DIR']) / 'hypr' / os.environ['HYPRLAND_INSTANCE_SIGNATURE'] / '.socket.sock'
-    with socket.socket(socket.AF_UNIX) as control:
-        control.settimeout(3)
-        control.connect(str(ipc))
-        control.sendall(('/' + request).encode('ascii'))
-        return control.recv(1024).decode(errors='replace').strip()
+    try:
+        with socket.socket(socket.AF_UNIX) as control:
+            connect_hyprland(control, str(ipc), 3)
+            control.sendall(('/' + request).encode('ascii'))
+            return control.recv(1024).decode(errors='replace').strip()
+    except OSError as exc:
+        raise RuntimeError('Hyprland is unavailable.') from exc
 
 
 class Atlas:
@@ -296,7 +300,6 @@ class WorkspaceService:
         self.inbox.put_nowait((owner, record))
 
     def run(self):
-        from spatial_workspace import CompositorBusy
         from only import layout_changed
         owner = previous = None
         sent_icons = {}
@@ -312,6 +315,7 @@ class WorkspaceService:
         visibility = 'screenferry:desktop1 ' + self.atlas.output + ' '
         supports_visibility = False
         visibility_viewer = None
+        pending_visibility = None
         next_tick = 0
         try:
             while not self.stopping.is_set():
@@ -338,7 +342,8 @@ class WorkspaceService:
                             # A new viewer defaults to a reachable Desktop.
                             # Keep the boundary intact across USB/Wi-Fi handoff.
                             if visibility_viewer is None or client.path != visibility_viewer:
-                                supports_visibility = compositor(visibility + '1') == 'ok'
+                                supports_visibility = False
+                                pending_visibility = True
                                 visibility_viewer = client.path
                             if client.path != catalog_viewer:
                                 catalog_viewer = None
@@ -366,8 +371,8 @@ class WorkspaceService:
                                     if (not supports_visibility or request.keys() != {'op', 'visible'}
                                             or type(request['visible']) is not bool):
                                         raise ValueError('Invalid desktop visibility.')
-                                    if compositor(visibility + str(int(request['visible']))) != 'ok':
-                                        raise RuntimeError('Could not update Desktop pointer access.')
+                                    pending_visibility = request['visible']
+                                    next_tick = 0
                                 elif op in ('palette', 'refresh', 'hide'):
                                     catalog_viewer = None if op == 'hide' else owner.path
                                 else:
@@ -383,23 +388,33 @@ class WorkspaceService:
                     if time.monotonic() >= next_tick:
                         next_tick = time.monotonic() + 0.2
                         if owner is not None:
-                            count = compositor(query)
-                            if query != palette_query:
-                                parts = count.split()
-                                if len(parts) == 2 and all(n.isdecimal() for n in parts):
-                                    count, desktop = parts[0], int(parts[1])
-                                else:
-                                    # The original v2 plugin only supports Super+P.
-                                    query = palette_query
-                                    count = compositor(query)
-                            if count.isdecimal() and int(count) > palette:
-                                palette = int(count)
-                                catalog_viewer = owner.path
+                            if pending_visibility is not None:
+                                visible, pending_visibility = pending_visibility, None
+                                try:
+                                    result = compositor(visibility + str(int(visible)))
+                                except CompositorBusy:
+                                    # Only connect failed: no command reached Hyprland.
+                                    pending_visibility = visible
+                                    continue
+                                if supports_visibility and result != 'ok':
+                                    raise RuntimeError('Could not update Desktop pointer access.')
+                                supports_visibility = result == 'ok'
                             try:
+                                count = compositor(query)
+                                if query != palette_query:
+                                    parts = count.split()
+                                    if len(parts) == 2 and all(n.isdecimal() for n in parts):
+                                        count, desktop = parts[0], int(parts[1])
+                                    else:
+                                        # The original v2 plugin only supports Super+P.
+                                        query = palette_query
+                                        count = compositor(query)
+                                if count.isdecimal() and int(count) > palette:
+                                    palette = int(count)
+                                    catalog_viewer = owner.path
                                 self.workspace.tick()
                             except CompositorBusy:
-                                # The regular tick will retry the observation. Never
-                                # replay a command or stop video for a busy socket.
+                                # Only defer observations, never replay user actions.
                                 continue
                             dirty = True
                 except (ValueError, KeyError, TypeError, RecursionError):

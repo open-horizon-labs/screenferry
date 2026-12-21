@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import secrets
 import socket
+import struct
 import subprocess
 import sys
 import time
@@ -154,6 +155,21 @@ class CompositorBusy(RuntimeError):
     """No request was delivered: the compositor's IPC listen queue was full."""
 
 
+# Linux AF_UNIX returns EAGAIN immediately on a full listen queue when
+# Python's settimeout puts the socket in nonblocking mode. Let the kernel
+# wait for a slot for up to 100 ms, then use the normal I/O timeout.
+_CONNECT_WAIT = struct.pack('@ll', 0, 100_000)
+
+
+def connect_hyprland(sock, path, timeout):
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO, _CONNECT_WAIT)
+    try:
+        sock.connect(path)
+    except BlockingIOError as exc:
+        raise CompositorBusy('Hyprland is busy.') from exc
+    sock.settimeout(timeout)
+
+
 def _app_target(output):
     # Match the private monitor, not a reusable workspace number or app
     # class. Hyprland drops the effect automatically when a window leaves.
@@ -172,11 +188,7 @@ class _Hyprland:
     def _request(self, command):
         try:
             with socket.socket(socket.AF_UNIX) as sock:
-                sock.settimeout(1)
-                try:
-                    sock.connect(self.path)
-                except BlockingIOError as exc:
-                    raise CompositorBusy('Hyprland is busy.') from exc
+                connect_hyprland(sock, self.path, 1)
                 sock.sendall(command.encode())
                 with sock.makefile('rb') as reply:
                     return reply.read()

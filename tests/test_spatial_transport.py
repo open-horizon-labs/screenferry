@@ -1,5 +1,6 @@
 import io
 import json
+import os
 from pathlib import Path
 import queue
 import socket
@@ -159,6 +160,73 @@ class ControlTests(unittest.TestCase):
                     self.assertEqual(state['epoch'], epoch)
                     self.assertEqual(changed.call_count, epoch)
                     self.assertEqual(wm.return_value.mode.call_count, epoch)
+            finally:
+                service.close()
+
+    def test_plugin_only_defers_a_full_listen_queue_before_delivery(self):
+        from spatial import compositor
+        from spatial_workspace import CompositorBusy
+        query = 'screenferry:shortcuts1 SCREENFERRY-IPAD-abcdef01'
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.dict(os.environ, XDG_RUNTIME_DIR=root, HYPRLAND_INSTANCE_SIGNATURE='test'))
+        with socket.socket(socket.AF_UNIX) as server, socket.socket(socket.AF_UNIX) as filler:
+            path = Path(root) / 'hypr/test/.socket.sock'
+            path.parent.mkdir(parents=True)
+            server.bind(str(path))
+            server.listen(0)
+            filler.connect(str(path))
+            with self.assertRaises(CompositorBusy):
+                compositor(query)
+        with patch('spatial.socket.socket') as connect:
+            sock = connect.return_value.__enter__.return_value
+            sock.recv.side_effect = BlockingIOError()
+            with self.assertRaises(RuntimeError) as failure:
+                compositor(query)
+            self.assertNotIsInstance(failure.exception, CompositorBusy)
+            sock.sendall.assert_called_once()
+
+    def test_hidden_desktop_and_shortcuts_recover_without_replaying_a_launch(self):
+        from spatial_workspace import CompositorBusy
+        sent, changes = queue.Queue(), []
+        busy = {'desktop1 1', 'desktop1 0', 'palette1', 'shortcuts1'}
+        def plugin(request):
+            op, _, *args = request.removeprefix('screenferry:').split()
+            key = ' '.join([op, *args])
+            if key in busy:
+                busy.remove(key)
+                raise CompositorBusy('Hyprland is busy.')
+            if op == 'desktop1':
+                changes.append(args[0])
+                return 'ok'
+            return '1 0' if op == 'shortcuts1' else '0'
+
+        with patch('spatial_workspace.SpatialWorkspace') as workspace, \
+             patch('spatial.compositor', side_effect=plugin), patch('discovery.setting', return_value=''):
+            workspace.return_value.snapshot.return_value = {'apps': [], 'windows': [{'id': 'ready'}]}
+            service = WorkspaceService('SCREENFERRY-IPAD-abcdef01', 2240, 1260,
+                                       lambda owner, packet: sent.put(json.loads(packet[12:])))
+            try:
+                viewer = Viewer()
+                viewer.path = Path('first.flow')
+                service.post(viewer, None)
+                initial = sent.get(timeout=2)
+                self.assertNotIn('error', initial)
+                self.assertTrue(initial['supportsDesktopVisibility'])
+                for command in [dict(op='desktopVisibility', visible=False), dict(op='shortcuts')]:
+                    data = json.dumps(command).encode()
+                    service.post(viewer, struct.pack('>BHHH', 14, 0, 0, len(data)) + data)
+                    state = sent.get(timeout=2)
+                    self.assertNotIn('error', state)
+                    self.assertEqual(state['apps'], [])
+                self.assertEqual(changes, ['1', '0'])
+                self.assertEqual((state['palette'], state['focusDesktop']), (1, 0))
+                self.assertEqual(state['windows'], [{'id': 'ready'}])
+                workspace.return_value.command.side_effect = RuntimeError('Could not launch app.')
+                data = b'{"op":"launch","app":"test"}'
+                service.post(viewer, struct.pack('>BHHH', 14, 0, 0, len(data)) + data)
+                self.assertEqual(sent.get(timeout=2)['error'], 'Could not launch app.')
+                self.assertNotIn('error', sent.get(timeout=2))
+                workspace.return_value.command.assert_called_once_with(dict(op='launch', app='test'))
             finally:
                 service.close()
 
