@@ -1,7 +1,9 @@
 import json
 from pathlib import Path
 import queue
+import socket
 import struct
+import tempfile
 import sys
 import unittest
 from unittest.mock import Mock, patch
@@ -703,6 +705,105 @@ class SpatialTest(unittest.TestCase):
         self.assertEqual(self.wm.on('3'), output(3))
         with self.assertRaises(ValueError):
             self.space.focus(1)
+
+    def watch_hidden_desktop(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.wm.path = str(root / '.socket.sock')
+        server = self.enterContext(socket.socket(socket.AF_UNIX))
+        server.bind(str(root / '.socket2.sock'))
+        server.listen()
+        server.settimeout(1)
+        self.space.set_desktop_visible(False)
+        self.addCleanup(self.space.close)
+        return self.enterContext(server.accept()[0])
+
+    def test_picker_activates_one_existing_twin_on_hidden_desktop(self):
+        events = self.watch_hidden_desktop()
+        self.wm.add('a', focusHistoryID=2)
+        self.wm.add('b', focusHistoryID=1, workspace='name:browser')
+        self.command('enter')
+        self.wm.add('c')
+        self.space.tick()
+        del self.wm.clients['c']
+        self.wm.clients['b']['focusHistoryID'] = 0
+        self.wm.focused_output = DESKTOP
+        events.sendall(b'closewindow>>c\nactivewindowv2>>\nurgent>>b\nactivewind')
+        self.space.tick()
+        events.sendall(b'owv2>>b\nactivewindowv2>>b\n')
+        self.space.tick()
+        self.assertEqual((self.wm.on('a'), self.wm.on('b'), self.wm.focused), (DESKTOP, output(2), 'b'))
+        self.command('put', id=2)
+        self.space.tick()
+        self.assertEqual(self.apps(), [])
+        self.assertEqual(self.wm.windows()['b'].workspace, 'name:browser')
+
+    def test_hidden_desktop_activation_survives_seat_return_to_spatial_app(self):
+        events = self.watch_hidden_desktop()
+        self.wm.add('a', focusHistoryID=1)
+        self.command('enter')
+        self.wm.add('b', name='Terminal', pid=999)
+        self.wm.add('c')
+        self.space.tick()
+        del self.wm.clients['c']
+        events.sendall(b'closewindow>>c\nactivewindowv2>>\n')
+        self.space.tick()
+        events.sendall(b'urgent>>a\nactivewindowv2>>a\nactivewindowv2>>b\n')
+        self.space.tick()
+        self.assertEqual(self.wm.on('a'), output(3))
+        self.assertEqual(self.wm.focused, 'a')
+        self.assertEqual(self.wm.on('b'), output(1))
+
+    def test_closing_picker_does_not_import_fallback_focus_or_another_process(self):
+        events = self.watch_hidden_desktop()
+        self.wm.add('a')
+        self.wm.add('b', pid=5678)
+        self.wm.add('d', PHYSICAL)
+        self.command('enter')
+        for index, tail in enumerate((b'activewindowv2>>a\n', b'urgent>>a\n', b'urgent>>a\nactivewindowv2>>b\n',
+                                      b'urgent>>b\nactivewindowv2>>b\n', b'urgent>>d\nactivewindowv2>>d\n',
+                                      b'urgent>>a\nactivewindowv2>>a\nactivewindowv2>>b\n')):
+            key = str(index)
+            self.wm.add(key)
+            self.space.tick()
+            del self.wm.clients[key]
+            events.sendall(f'closewindow>>{key}\n'.encode() + tail)
+            self.space.tick()
+            self.assertEqual(self.apps(), [])
+        self.assertEqual(self.wm.on('d'), PHYSICAL)
+
+    def test_picker_returning_to_an_existing_scene_only_raises_that_scene(self):
+        events = self.watch_hidden_desktop()
+        self.command('enter')
+        self.wm.add('a')
+        self.wm.add('c')
+        self.space.tick()
+        del self.wm.clients['c']
+        self.wm.focused_output = output(1)
+        events.sendall(b'closewindow>>c\nurgent>>a\nactivewindowv2>>a\n')
+        self.space.tick()
+        self.assertEqual(self.space.snapshot(False)['focusedOutput'], 1)
+        self.assertEqual([app['id'] for app in self.apps()], [1])
+
+    def test_visible_desktop_and_expired_choices_stay_put(self):
+        events = self.watch_hidden_desktop()
+        self.wm.add('a')
+        self.command('enter')
+        self.wm.add('c')
+        self.space.tick()
+        del self.wm.clients['c']
+        events.sendall(b'closewindow>>c\n')
+        with patch.object(spatial.time, 'monotonic', return_value=1):
+            self.space.tick()
+        events.sendall(b'urgent>>a\nactivewindowv2>>a\n')
+        self.space.tick()
+        self.assertEqual(self.apps(), [])
+        self.wm.add('d')
+        self.space.tick()
+        events.sendall(b'closewindow>>d\nurgent>>a\nactivewindowv2>>a\n')
+        self.space.set_desktop_visible(True)
+        del self.wm.clients['d']
+        self.space.tick()
+        self.assertEqual(self.wm.on('a'), DESKTOP)
 
     def test_output_focus_tracks_identical_apps_and_their_prompts_without_changing_layout(self):
         self.assertNotIn('focusedOutput', self.space.snapshot(False))

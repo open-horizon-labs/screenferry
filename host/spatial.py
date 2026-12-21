@@ -399,6 +399,7 @@ class WorkspaceService:
                                 if supports_visibility and result != 'ok':
                                     raise RuntimeError('Could not update Desktop pointer access.')
                                 supports_visibility = result == 'ok'
+                                self.workspace.set_desktop_visible(visible or not supports_visibility)
                             try:
                                 count = compositor(query)
                                 if query != palette_query:

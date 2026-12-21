@@ -119,6 +119,7 @@ def _launch(app):
 class _Window:
     key: str                       # Hyprland stableId, not address, PID or app class
     address: str
+    pid: int
     output: str
     workspace: str
     name: str
@@ -239,7 +240,7 @@ class _Hyprland:
             main = bool(name and not (parent or modal or transient))
             rank = c['focusHistoryID']
             windows[c['stableId']] = _Window(
-                c['stableId'], address, monitor, ws, _label(name), title, main, keys.get(parent), modal,
+                c['stableId'], address, c['pid'], monitor, ws, _label(name), title, main, keys.get(parent), modal,
                 rank if rank >= 0 else len(clients), c['floating'], tuple(c['at']), tuple(c['size']),
                 c['fullscreen'], c['fullscreenClient'])
         return windows
@@ -455,6 +456,63 @@ class SessionHomes:
             raise failure
 
 
+class _ActivationWatch:
+    """Distinguish a picker activating an existing window from ordinary close focus."""
+
+    def __init__(self, path):
+        self.stream = socket.socket(socket.AF_UNIX)
+        self.stream.setblocking(False)
+        try:
+            self.stream.connect(str(Path(path).with_name('.socket2.sock')))
+        except OSError:
+            self.stream.close()
+            raise
+        self.partial = b''
+        self.source = self.requested = self.selected = None
+        self.until = 0
+
+    def poll(self, apps, windows, live_ids, primary):
+        now = time.monotonic()
+        if now >= self.until:
+            self.source = self.requested = self.selected = None
+        while True:
+            try:
+                data = self.stream.recv(16384)
+            except BlockingIOError:
+                break
+            if not data:
+                raise ConnectionError('Hyprland event socket closed.')
+            lines = (self.partial + data).split(b'\n')
+            self.partial = lines.pop()
+            for line in lines:
+                event, _, address = line.partition(b'>>')
+                if event == b'closewindow':
+                    self.source = next((a.home for a in apps if a.home.address[2:].encode() == address), None)
+                    self.requested = self.selected = None
+                    self.until = now + .6
+                elif self.source and event == b'urgent':
+                    self.requested = address
+                elif self.source and event == b'activewindowv2' and address:
+                    # Canceling the picker can also focus a browser, but it
+                    # doesn't request activation of that window first.
+                    if address == self.requested:
+                        self.selected = address
+                    elif self.selected and address != self.selected:
+                        # Removing a picker output can park the seat on a
+                        # surviving spatial app before the next broker poll.
+                        if not any(a.home.address[2:].encode() == address for a in apps):
+                            self.selected = None
+                    self.requested = None
+        if not self.selected or self.source.key in live_ids:
+            return None
+        source, address = self.source, self.selected
+        self.source = self.requested = self.selected = None
+        # The address identifies the event, not the window to move. Require
+        # an existing toplevel in the same process on our hidden Desktop.
+        return next((w for w in windows.values() if w.output == primary and w.main
+                     and w.address[2:].encode() == address and w.pid > 0 and w.pid == source.pid), None)
+
+
 class SpatialWorkspace:
     def __init__(self, output: str, plan: Callable[[dict[int, _Size], _Size | None], _Rects],
                  layout: Callable[[_Rects, _Size | None], int], desktop: _Size | None = None):
@@ -479,8 +537,21 @@ class SpatialWorkspace:
         self._refresh = 0
         self._polled = None
         self._pending = []
+        self._activations = None
         self._epoch = 0
         self._arrangement_error = ''
+
+    def set_desktop_visible(self, visible):
+        if visible and self._activations is not None:
+            self._activations.stream.close()
+            self._activations = None
+        elif not visible and self._activations is None:
+            # Losing the optional event stream must not stop capture or
+            # substitute a guess based on focus history.
+            try:
+                self._activations = _ActivationWatch(self._hypr.path)
+            except OSError:
+                pass
 
     def _sizes(self):
         return {i: app.size for i, app in self._apps.items()}
@@ -822,12 +893,23 @@ class SpatialWorkspace:
                 self._hypr.mode(self._primary, self._desktop)
                 if self._active:
                     windows = self._windows()
+        choice = None
+        if self._activations is not None:
+            try:
+                live = self._hypr.client_ids if self._active else ()
+                choice = self._activations.poll(self._apps.values(), windows or {}, live, self._primary)
+            except OSError:
+                self.set_desktop_visible(True)
         if not self._active:
             return
         gone = {i for i, a in self._apps.items()
                 if a.home.key not in windows or windows[a.home.key].output != a.output}
         if gone:
             self._release(gone, windows)
+            windows = self._windows()
+        if (choice and self._auto_open and choice.key in self._known_ids and len(self._apps) < _MAX_APPS
+                and (target := windows.get(choice.key)) and target.output == self._primary and self._pickable(target)):
+            self._bring(target, windows, focus=True)
             windows = self._windows()
         for app in self._apps.values():
             root = windows.get(app.home.key)
@@ -967,6 +1049,7 @@ class SpatialWorkspace:
         return state
 
     def close(self) -> None:
+        self.set_desktop_visible(True)
         self._release(set(self._apps), closing=True)
         self._active = False
         self._known_ids.clear()
