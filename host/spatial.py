@@ -316,6 +316,7 @@ class WorkspaceService:
         supports_visibility = False
         visibility_viewer = None
         pending_visibility = None
+        edge_resistance = pending_edges = None
         next_tick = 0
         try:
             while not self.stopping.is_set():
@@ -344,6 +345,8 @@ class WorkspaceService:
                             if visibility_viewer is None or client.path != visibility_viewer:
                                 supports_visibility = False
                                 pending_visibility = True
+                                edge_resistance = None
+                                pending_edges = False
                                 visibility_viewer = client.path
                             if client.path != catalog_viewer:
                                 catalog_viewer = None
@@ -373,6 +376,12 @@ class WorkspaceService:
                                         raise ValueError('Invalid desktop visibility.')
                                     pending_visibility = request['visible']
                                     next_tick = 0
+                                elif op == 'edgeResistance':
+                                    if (edge_resistance is None or request.keys() != {'op', 'enabled'}
+                                            or type(request['enabled']) is not bool):
+                                        raise ValueError('Invalid edge resistance.')
+                                    pending_edges = request['enabled']
+                                    next_tick = 0
                                 elif op in ('palette', 'refresh', 'hide'):
                                     catalog_viewer = None if op == 'hide' else owner.path
                                 else:
@@ -401,6 +410,13 @@ class WorkspaceService:
                                 supports_visibility = result == 'ok'
                                 self.workspace.set_desktop_visible(visible or not supports_visibility)
                             try:
+                                if pending_edges is not None:
+                                    result = compositor(f'screenferry:edges1 {self.atlas.output} {int(pending_edges)}')
+                                    enabled, pending_edges = pending_edges, None
+                                    if result == 'ok':
+                                        edge_resistance = enabled
+                                    elif edge_resistance is not None:
+                                        raise RuntimeError('Could not change edge resistance.')
                                 count = compositor(query)
                                 if query != palette_query:
                                     parts = count.split()
@@ -430,6 +446,8 @@ class WorkspaceService:
                     state['focusDesktop'] = desktop
                     if supports_visibility:
                         state['supportsDesktopVisibility'] = True
+                    if edge_resistance is not None:
+                        state['edgeResistance'] = edge_resistance
                     # The sender owns the temporary monitor profile. Notify
                     # after app creation, removal, resize or a settled move,
                     # never in response to an external display change.

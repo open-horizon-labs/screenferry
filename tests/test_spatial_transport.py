@@ -301,6 +301,47 @@ class ControlTests(unittest.TestCase):
             finally:
                 service.close()
 
+    def test_edge_resistance_is_viewer_wide_and_survives_only_its_own_failover(self):
+        from spatial_workspace import CompositorBusy
+        sent, changes = queue.Queue(), []
+        def plugin(request):
+            if request.startswith('screenferry:edges1 '):
+                changes.append(request.split()[-1])
+                if len(changes) == 2:
+                    raise CompositorBusy('Hyprland is busy.')
+                return 'ok'
+            return '0'
+
+        with patch('spatial_workspace.SpatialWorkspace') as workspace, patch('spatial.compositor', side_effect=plugin):
+            workspace.return_value.snapshot.return_value = {'active': True, 'apps': []}
+            service = WorkspaceService('SCREENFERRY-IPAD-abcdef01', 2240, 1260,
+                                       lambda owner, packet: sent.put(json.loads(packet[12:])))
+            def send(viewer, **fields):
+                data = json.dumps(dict(op='edgeResistance', **fields)).encode()
+                service.post(viewer, struct.pack('>BHHH', 14, 0, 0, len(data)) + data)
+                return sent.get(timeout=2)
+            try:
+                first, handoff, other = Viewer(), Viewer(), Viewer()
+                first.path = handoff.path = Path('first.flow')
+                other.path = Path('other.flow')
+                service.post(first, None)
+                self.assertIs(sent.get(timeout=2)['edgeResistance'], False)
+                for invalid in (dict(enabled=True, id=2), dict(enabled=1)):
+                    self.assertIn('error', send(first, **invalid))
+                    cleared = sent.get(timeout=2)
+                    self.assertNotIn('error', cleared)
+                    self.assertIs(cleared['edgeResistance'], False)
+                self.assertIs(send(first, enabled=True)['edgeResistance'], True)
+                service.post(handoff, None)
+                self.assertIs(sent.get(timeout=2)['edgeResistance'], True)
+                self.assertIs(send(handoff, enabled=False)['edgeResistance'], False)
+                self.assertIs(send(handoff, enabled=True)['edgeResistance'], True)
+                service.post(other, None)
+                self.assertIs(sent.get(timeout=2)['edgeResistance'], False)
+                self.assertEqual(changes, ['0', '1', '1', '0', '1', '0'])
+            finally:
+                service.close()
+
     def test_fragmented_payload_cannot_inject_or_escape_negotiation(self):
         payload = json.dumps({'op': 'launch', 'app': 'terminal.desktop'}, indent=1).encode()
         record = struct.pack('>BHHH', 14, 0, 0, len(payload)) + payload

@@ -76,6 +76,20 @@ import Foundation
         _ = visibility.receive(state(one))
         precondition(visibility.desktopVisibility == nil)
 
+        // A saved preference must not issue unsupported commands to old hosts,
+        // or re-arm resistance when only the transport changes.
+        precondition(visibility.edgePreference(true) == nil)
+        let edgesOff = state(one, extra: #", "focusDesktop":-1, "edgeResistance":false"#)
+        precondition(visibility.receive(edgesOff).contains(.enableShortcuts))
+        precondition(visibility.edgePreference(false) == nil)
+        precondition(visibility.edgePreference(true) == WorkspaceCommand(op: "edgeResistance", enabled: true))
+        let edgesOn = state(one, extra: #", "focusDesktop":-1, "edgeResistance":true"#)
+        precondition(visibility.receive(edgesOn).contains(.enableShortcuts))
+        precondition(visibility.edgePreference(true) == nil)
+        precondition(visibility.edgePreference(false) == WorkspaceCommand(op: "edgeResistance", enabled: false))
+        _ = visibility.disconnect()
+        precondition(visibility.edgePreference(true) == nil)
+
         var twins = WorkspaceModel()
         let a = #"{"id":5,"name":"so.stencil.tern","label":"Tern 1","title":"Default","width":1440,"height":900}"#
         let b = #"{"id":6,"name":"so.stencil.tern","label":"Tern 2","title":"Default","width":1440,"height":900}"#

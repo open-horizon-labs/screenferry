@@ -107,6 +107,7 @@ final class Workspace: ObservableObject {
             case .enableShortcuts:
                 send(WorkspaceCommand(op: "shortcuts"))
                 send(model.desktopVisibility)
+                send(model.edgePreference(UserDefaults.standard.bool(forKey: "edgeResistance")))
             case .desktop:
                 if model.connected {
                     send(model.desktopVisibility)
@@ -474,6 +475,7 @@ struct SessionPreferences: View {
 private struct WorkspaceSettings: View {
     @ObservedObject var workspace: Workspace
     let send: (WorkspaceCommand) -> Void
+    @AppStorage("edgeResistance") private var edges = false
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -492,6 +494,16 @@ private struct WorkspaceSettings: View {
                         Text(workspace.model.active
                              ? "Only affects future windows. You can still use Bring Here and New Window."
                              : "Starts when you bring or launch a window. You can still open windows manually.")
+                    }
+                }
+                if let enabled = workspace.model.edgeResistance {
+                    Section {
+                        Toggle("Edge resistance", isOn: Binding(get: { enabled }, set: { value in
+                            edges = value
+                            if let command = workspace.model.edgePreference(value) { send(command) }
+                        }))
+                    } header: { Text("Linux pointer") } footer: {
+                        Text("Catch the pointer at window edges. Push through or swipe quickly to cross.")
                     }
                 }
                 SessionPreferences(workspace: workspace)

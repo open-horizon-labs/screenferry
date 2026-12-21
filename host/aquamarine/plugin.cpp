@@ -234,6 +234,48 @@ uint64_t nowUs() {
     return duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count();
 }
 
+// Count only travel through a seam, not travel along it. There is no timer
+// moving the seat after the user stops, and no virtual overshoot to undo.
+struct EdgeResistance {
+    Vector2D previous{};
+    uint64_t last = 0, started = 0;
+    double pressure = 0;
+    int edge = 0;
+
+    bool catchAt(const CBox& from, Vector2D& pos, uint64_t now) {
+        const auto elapsed = now - last;
+        const auto before = previous;
+        last = now;
+        previous = pos;
+        const int horizontal = (pos.x >= from.x + from.w) - (pos.x < from.x);
+        const int vertical = (pos.y >= from.y + from.h) - (pos.y < from.y);
+        const int direction = horizontal + 2 * vertical;
+        const double travel = horizontal ? horizontal * (pos.x - before.x) : vertical * (pos.y - before.y);
+        // Don't turn corner jumps, focus warps or swipes into a stop.
+        if (!from.containsPoint(before) || (horizontal && vertical) || travel <= 0 ||
+            travel >= 7 || (elapsed && travel * 1000 >= elapsed)) {
+            edge = 0;
+            return false;
+        }
+        if (edge != direction || elapsed > 100000) {
+            edge = direction;
+            started = now;
+            pressure = 0;
+        }
+        const double boundary = horizontal ? (horizontal > 0 ? from.x + from.w - 1 : from.x)
+                                           : (vertical > 0 ? from.y + from.h - 1 : from.y);
+        pressure += horizontal ? horizontal * (pos.x - boundary) : vertical * (pos.y - boundary);
+        if (pressure >= 7 || now - started >= 110000) {
+            edge = 0;
+            return false;
+        }
+        if (horizontal) pos.x = boundary;
+        else pos.y = boundary;
+        previous = pos;
+        return true;
+    }
+};
+
 struct Display {
     CFileDescriptor socket;
     wl_event_source *source = nullptr, *timer = nullptr;
@@ -244,6 +286,8 @@ struct Display {
     int width = 0, height = 0, epoch = 0, lastID = 0;
     bool palette = false, desktopShortcut = false;
     CHyprSignalListener hiddenDesktop;
+    CHyprSignalListener edgeMotion, layoutChanged;
+    EdgeResistance resistance;
     uint64_t presses = 0, desktopPresses = 0;
     std::string replaceLauncher;
 
@@ -258,6 +302,8 @@ struct Display {
         if (source) wl_event_source_remove(source);
         if (timer) wl_event_source_remove(timer);
         // Disconnect every callback before Hyprland starts moving workspaces.
+        edgeMotion.reset();
+        layoutChanged.reset();
         hiddenDesktop.reset();
         // Destroy app outputs first so the desktop remains a migration target.
         desktop.commit.reset();
@@ -305,7 +351,46 @@ struct Display {
         return true;
     }
 
+    void setEdgeResistance(bool enabled) {
+        edgeMotion.reset();
+        layoutChanged.reset();
+        resistance = {};
+        if (!enabled) return;
+        layoutChanged = Event::bus()->m_events.monitor.layoutChanged.listen([this] { resistance = {}; });
+        edgeMotion = Event::bus()->m_events.input.mouse.move.listen([this](Vector2D, Event::SCallbackInfo& info) {
+            const auto from = Desktop::focusState()->monitor();
+            if (!owner || apps.empty() || !from || info.cancelled || g_pSessionLockManager->isSessionLocked() ||
+                g_pInputManager->m_lastInputTouch || g_pInputManager->m_lastInputTablet ||
+                g_pInputManager->pointerConstraints().nativeActive()) {
+                resistance = {};
+                return;
+            }
+            auto pos = Pointer::mgr()->position();
+            const auto bounds = from->logicalBox();
+            if (bounds.containsPoint(pos)) {
+                if (pos != resistance.previous) resistance = {.previous = pos, .last = nowUs()};
+                return;
+            }
+            // Only a seam between two visible outputs of this same viewer.
+            // Pinch targeting and keyboard switches focus the destination first.
+            auto visible = [&](auto match) {
+                return (!hiddenDesktop && desktop.active() && match(desktop)) ||
+                       std::ranges::any_of(apps, [&](const Surface& s) { return s.active() && match(s); });
+            };
+            if (!resistance.last || !visible([&](const Surface& s) { return s.monitor.lock() == from; }) ||
+                !visible([&](const Surface& s) { return s.monitor->logicalBox().containsPoint(pos); })) {
+                resistance = {};
+                return;
+            }
+            if (!resistance.catchAt(bounds, pos, nowUs())) return;
+            info.cancelled = true;
+            Pointer::mgr()->warpTo(pos);
+            g_pInputManager->simulateMouseMovement();
+        });
+    }
+
     void showDesktop(bool visible) {
+        resistance = {};
         if (visible) {
             hiddenDesktop.reset();
         } else if (!hiddenDesktop) {
@@ -669,6 +754,13 @@ SResponse control(const SRequest& request) {
             if (!layout.parse(args, d.canvas)) return "Invalid Screenferry layout";
             return d.apply(layout);
         }
+        if (command == "screenferry:edges1") {
+            std::string enabled;
+            if (!(args >> enabled) || (enabled != "0" && enabled != "1") || args >> extra)
+                return "Invalid edge resistance";
+            d.setEdgeResistance(enabled == "1");
+            return "ok";
+        }
         if (command == "screenferry:desktop1") {
             std::string visible;
             if (!(args >> visible) || (visible != "0" && visible != "1") || args >> extra)
@@ -702,7 +794,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     if (!HyprlandAPI::registerHyprCtlCommand(handle, {"screenferry:extend1 ", COMMAND_MATCH_PREFIX, extend}))
         throw std::runtime_error("Cannot register Screenferry display command");
     for (const auto* command : {"screenferry:layout1 ", "screenferry:palette1 ", "screenferry:shortcuts1 ",
-                                "screenferry:relations1 ", "screenferry:desktop1 "})
+                                "screenferry:relations1 ", "screenferry:desktop1 ", "screenferry:edges1 "})
         if (!HyprlandAPI::registerHyprCtlCommand(handle, {command, COMMAND_MATCH_PREFIX, control}))
             throw std::runtime_error("Cannot register Screenferry workspace command");
     return {"screenferry", "Private Aquamarine display output", "Screenferry", "2"};

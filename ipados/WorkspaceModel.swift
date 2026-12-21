@@ -226,6 +226,7 @@ struct WorkspaceModel {
         let focusDesktop: Int?
         let focusedOutput: Int?
         let supportsDesktopVisibility: Bool?
+        let edgeResistance: Bool?
         let desktopSize: [Int]?
         let epoch: Int?
         let monitors: [Monitor]?
@@ -269,6 +270,13 @@ struct WorkspaceModel {
     }
     private(set) var paletteRequested = false
     private(set) var desktopRequested = false
+    private(set) var edgeResistance: Bool?
+
+    func edgePreference(_ enabled: Bool) -> WorkspaceCommand? {
+        guard let edgeResistance, enabled != edgeResistance else { return nil }
+        return WorkspaceCommand(op: "edgeResistance", enabled: enabled)
+    }
+
     private var supportsDesktopVisibility = false
     var desktopVisibility: WorkspaceCommand? {
         supportsDesktopVisibility ? WorkspaceCommand(op: "desktopVisibility", visible: desktopRequested) : nil
@@ -319,6 +327,7 @@ struct WorkspaceModel {
         connected = true
         let lastClosed = !apps.isEmpty && next.apps.isEmpty
         supportsDesktopVisibility = next.supportsDesktopVisibility == true
+        edgeResistance = next.edgeResistance
         if let count = next.focusDesktop, count == -1 {
             desktopShortcut = 0
             changes.append(.enableShortcuts)
