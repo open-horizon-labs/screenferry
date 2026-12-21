@@ -68,6 +68,17 @@ def tablet(adb, serial, model):
     return key, output_name(model, key)
 
 
+def app_output(serial):
+    # A new selection must never subscribe to an earlier capture during its
+    # disconnect grace period. Only a transport handoff reuses this name.
+    prefix = "SCREENFERRY-IPAD-" if serial.startswith("ipad:") else "SCREENFERRY-"
+    return prefix + "APPS-" + os.urandom(8).hex()
+
+
+def is_app_output(name):
+    return bool(re.fullmatch(r"SCREENFERRY-(?:IPAD-)?APPS-[0-9a-f]{16}", name))
+
+
 def output_name(model, key):
     state = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state"))
     primary = state / "daylight-display/primary-dc1"

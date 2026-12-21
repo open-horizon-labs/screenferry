@@ -10,7 +10,13 @@ Use a tablet as a second monitor or place Linux windows around you in Apple Visi
 
 Keep your editor on the laptop and move the browser to an Android tablet or iPad. You can use more than one tablet.
 
-After [setup](#setup), select the tablet in **Screenferry** on Linux. Choose **Extend desktop** for a separate Hyprland workspace or **Mirror display** to show the same screen. Tap to click, drag with two fingers to scroll, or use the laptop’s keyboard and trackpad.
+After [setup](#setup), select the tablet in **Screenferry** on Linux.
+
+- **Send apps:** Pick open windows or launch apps. One fills the tablet; Hyprland tiles several. Disconnect to bring them back. The tablet shows everything that appears on its dedicated display, including pop-ups.
+- **Extend desktop:** Give the tablet its own Hyprland workspace.
+- **Mirror display:** Show the same screen on both devices.
+
+Tap to click, drag with two fingers to scroll, or use the laptop’s keyboard and trackpad.
 
 ### Which would I use?
 

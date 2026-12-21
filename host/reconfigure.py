@@ -7,6 +7,7 @@ from pathlib import Path
 
 from broker import monitors, path_for, runtime
 from discovery import display_status, save_resolution, start_command
+from devices import is_app_output
 
 
 def capture_settings(status):
@@ -39,6 +40,10 @@ def other_viewer(key, output):
 
 def switch(key, original, source, fps, percent=None, reshape=False):
     """Restart a session with new settings. reshape: the receiver wants a different picture size."""
+    if is_app_output(original["output"]) or (source and is_app_output(source)):
+        # Rebuilding a session from its display geometry would lose the window
+        # selection or run application launch actions a second time.
+        raise RuntimeError("Disconnect Send apps before changing the display mode or resolution.")
     unit = "daylight-tablet-" + key
     serial = original["serial"]
     old_source, old_fps, encoder = capture_settings(original)

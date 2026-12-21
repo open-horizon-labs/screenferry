@@ -13,13 +13,15 @@ import gi
 from broker import runtime
 
 gi.require_version("Gtk", "3.0")
-from devices import display_devices, tablet
-from discovery import browse, known_label, remember, start_command, resolution, save_resolution
+from devices import display_devices, is_app_output, tablet
+from discovery import browse, display_status, known_label, remember, start_command, resolution, save_resolution
 from gi.repository import GLib, Gtk
+from tablet_picker import pick_apps
 
 ROOT = Path(__file__).resolve().parents[1]
 PORT = os.environ.get("ANDROID_ADB_SERVER_PORT", "5049")
 ADB = [os.environ.get("ADB", "/usr/bin/adb"), "-P", PORT]
+SEND_APPS = ":send-apps:"
 
 
 def adb_action(cmd, code=None):
@@ -41,10 +43,12 @@ def adb_action(cmd, code=None):
 
 class Control(Gtk.Application):
     def __init__(self):
+        # Give the launcher a distinct Wayland app ID so it cannot pick itself.
+        GLib.set_prgname("screenferry")
         super().__init__(application_id="dev.daylight.DisplayControl")
         self.window = None
         self.cached = {}
-        self.outputs = []
+        self.outputs = None
         self.rows = {}
         self.units = {}
         self.selected = None
@@ -139,19 +143,23 @@ class Control(Gtk.Application):
         if not preferred or not self.transport.set_active_id(preferred):
             self.transport.set_active(0)
 
-    def changed(self, *_):
+    def changed(self, widget=None):
         serial = self.transport.get_active_id()
-        if serial != self.selected:
+        if serial != self.selected or widget is self.source:
             self.error = ""
         self.selected = serial
         row = self.rows.get(serial)
         active = bool(row and row[2] in self.units)
-        mirror = self.source.get_active_id()
+        mode = self.source.get_active_id()
         other = bool(self.units) and not active
+        key = row[2].removeprefix("daylight-tablet-").removesuffix(".service") if row else None
+        sending = active and is_app_output(display_status(key).get("output", ""))
         self.heading.set_markup(
             "<big><b>"
             + (
-                "Sharing your desktop"
+                "Sending apps"
+                if sending
+                else "Sharing your desktop"
                 if active
                 else "Choose a tablet"
                 if row
@@ -165,8 +173,7 @@ class Control(Gtk.Application):
             and sum(r[2] == row[2] for r in self.rows.values()) > 1
             and not active
         )
-        self.live.set_visible(active)
-        key = row[2].removeprefix("daylight-tablet-").removesuffix(".service") if row else None
+        self.live.set_visible(active and not sending)
         if key and (key != self.size_key or active):
             self.size.set_active_id(str(resolution(key)))
         self.size_key = key
@@ -178,8 +185,10 @@ class Control(Gtk.Application):
         self.action.set_label(
             "Disconnect tablet"
             if active
+            else "Choose apps…"
+            if mode == SEND_APPS
             else "Mirror display"
-            if mirror
+            if mode
             else "Extend desktop"
         )
         for widget in (
@@ -194,10 +203,16 @@ class Control(Gtk.Application):
         if active:
             route = self.units[row[2]]
             kind = self.rows.get(route, (None, route))[1]
-            detail = f"Sharing over {kind}. Tap to click, drag to scrub, or scroll with two fingers."
+            detail = (f"Sending apps over {kind}. Disconnect to return the windows to your computer."
+                      if sending else f"Sharing over {kind}. Tap to click, drag to scrub, or scroll with two fingers.")
         elif not row:
             detail = "Connect an Android tablet with a USB data cable and allow USB debugging, or add it over Wi-Fi."
-        elif mirror:
+        elif mode == SEND_APPS:
+            if self.busy:
+                detail = "Starting the display and arranging windows on the tablet…"
+            else:
+                detail = "Move open windows or launch apps on the tablet. One window fills the screen. Several tile automatically."
+        elif mode:
             detail = "Show a copy of this screen. Tablets mirroring the same stream share its encoder."
         elif other:
             detail = "Give this tablet its own workspace. If the hardware encoder is busy, choose Software encoder under Encoding options."
@@ -227,6 +242,7 @@ class Control(Gtk.Application):
                 outputs = [
                     m["name"]
                     for m in json.loads(sp.check_output(["hyprctl", "monitors", "-j"]))
+                    if not is_app_output(m["name"])
                 ]
                 active_units = {
                     l.split()[0]
@@ -283,6 +299,9 @@ class Control(Gtk.Application):
 
     def updated(self, rows, outputs, units, error):
         self.scanning = False
+        # A scan started before the modal picker opened can finish inside dialog.run().
+        if self.busy:
+            return False
         self.units = units
         if rows != self.rows:
             previous = self.device.get_active_id()
@@ -303,6 +322,7 @@ class Control(Gtk.Application):
             self.source.append("", "Extend desktop · separate workspace")
             for name in outputs:
                 self.source.append(name, "Mirror " + name)
+            self.source.append(SEND_APPS, "Send apps · move or launch windows")
             if not old or not self.source.set_active_id(old):
                 self.source.set_active(0)
         if error:
@@ -339,11 +359,21 @@ class Control(Gtk.Application):
 
     def clicked(self, *_):
         serial = self.selected
-        if serial not in self.rows:
+        if self.busy or serial not in self.rows:
             return
         unit = self.rows[serial][2]
         active = unit in self.units
-        mirror = self.source.get_active_id()
+        mode = self.source.get_active_id()
+        apps = None
+        if not active and mode == SEND_APPS:
+            self.busy = True
+            try:
+                apps = pick_apps(self.window, self.device.get_active_text())
+            finally:
+                self.busy = False
+            if not apps:
+                return
+            self.error = ""
         encoder = self.encoder.get_active_id()
         rate = int(self.rate.get_active_id())
         percent = int(self.size.get_active_id())
@@ -362,12 +392,16 @@ class Control(Gtk.Application):
                     )
                 adb_action(["-s", serial, "install", "-r", str(apk)])
             save_resolution(unit.removeprefix("daylight-tablet-").removesuffix(".service"), percent)
-            cmd = start_command(unit, serial, encoder, mirror, rate)
+            if apps:
+                cmd = start_command(unit, serial, encoder, None, rate, apps=apps)
+            else:
+                cmd = start_command(unit, serial, encoder, mode, rate)
             sp.run(cmd, check=True)
             status = runtime() / (
                 unit.removeprefix("daylight-tablet-").removesuffix(".service") + ".json"
             )
-            for _ in range(80):
+            # New apps may take several more seconds to map after display creation.
+            for _ in range(125 if apps else 80):
                 if status.exists():
                     try:
                         info = json.loads(status.read_text())
@@ -385,6 +419,8 @@ class Control(Gtk.Application):
                             and info.get("phase") == "displaying"
                             and Path(f"/proc/{info['pid']}").exists()
                         ):
+                            if apps:
+                                return ""
                             return f"Streaming {info['output']} at {info['width']} × {info['height']}."
                     except (FileNotFoundError, ValueError):
                         pass

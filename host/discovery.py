@@ -136,7 +136,7 @@ def session_status(key):
     return {} if info.get("phase") == "error" else info
 
 
-def start_command(unit, serial, encoder="hardware", mirror=None, fps=60, *, backend=None):
+def start_command(unit, serial, encoder="hardware", mirror=None, fps=60, *, backend=None, apps=None):
     key = unit.removeprefix("daylight-tablet-").removesuffix(".service")
     restore = str(ROOT / "host/only.py").replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
     cmd = [
@@ -145,6 +145,7 @@ def start_command(unit, serial, encoder="hardware", mirror=None, fps=60, *, back
         "--quiet",
         "--collect",
         "--unit=" + unit,
+        "--expand-environment=no",
         "--setenv=WAYLAND_DISPLAY",
         "--setenv=HYPRLAND_INSTANCE_SIGNATURE",
         # However the sender ends, the displays it turned off come back.
@@ -160,7 +161,14 @@ def start_command(unit, serial, encoder="hardware", mirror=None, fps=60, *, back
     cmd += ["--resolution-percent", str(resolution(key)), "--fps", str(fps)]
     if setting("scale", key) in SCALES:
         cmd += ["--scale", setting("scale", key)]
-    if mirror:
+    if apps is not None:
+        if not apps or mirror or backend == "aquamarine":
+            raise ValueError("Send apps needs a selection and its own tablet display.")
+        # Neither a saved private-display choice nor an only-screen preference
+        # applies when moving selected apps off the laptop.
+        for token in apps:
+            cmd += ["--send-app", token]
+    elif mirror:
         cmd += ["--mirror", mirror]
     else:
         if backend is None:

@@ -20,7 +20,7 @@ import time
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "host"))
 from broker import TILED_SIZE, aquamarine_version, encoders, even_size, find, hardware_usable, path_for, runtime, tile_devices
-from devices import SCALES, display_devices, tablet
+from devices import SCALES, app_output, display_devices, is_app_output, tablet
 
 ACTIVITY = "dev.daylight.display/.Viewer"
 
@@ -197,6 +197,10 @@ def open_capture(args, name, dims, legacy, nodes):
     s = join()
     if s:
         return s
+    apps = getattr(args, "apps", None)
+    if apps and args.app_unit:
+        # A handoff can join this session, but must not replay a launch.
+        raise RuntimeError("The tablet app session has ended.")
     isolation = []
     lease = []
     tiled = dims == TILED_SIZE and not args.mirror and args.resolution_percent == 100
@@ -231,6 +235,7 @@ def open_capture(args, name, dims, legacy, nodes):
         "--quiet",
         "--collect",
         "--unit=" + unit,
+        "--expand-environment=no",
         "--setenv=WAYLAND_DISPLAY=" + os.environ["WAYLAND_DISPLAY"],
         "--setenv=HYPRLAND_INSTANCE_SIGNATURE="
         + os.environ["HYPRLAND_INSTANCE_SIGNATURE"],
@@ -238,7 +243,7 @@ def open_capture(args, name, dims, legacy, nodes):
         *lease,
         # The system Python owns the desktop's GIO and GTK bindings. A
         # shell-managed Python on PATH may have neither the catalog nor icons.
-        "/usr/bin/python3" if getattr(args, "spatial", False) else sys.executable,
+        "/usr/bin/python3" if apps or getattr(args, "spatial", False) else sys.executable,
         str(ROOT / "host/broker.py"),
         name,
         *map(str, dims),
@@ -266,11 +271,23 @@ def open_capture(args, name, dims, legacy, nodes):
         cmd.append("--legacy")
     if not args.mirror:
         cmd.append("--extend")
+    if apps:
+        for token in apps:
+            cmd += ["--send-app", token]
+        args.app_unit = unit
     subprocess.run(cmd, stderr=subprocess.DEVNULL)
-    for _ in range(90):
+    for attempt in range(200 if apps else 90):
         s = join()
         if s:
             return s
+        if apps and attempt % 5 == 4 and subprocess.run(
+            ["systemctl", "--user", "is-active", "--quiet", unit]
+        ).returncode:
+            log = subprocess.run(
+                ["journalctl", "--user", "-u", unit, "-o", "cat", "-n", "1", "--no-pager",
+                 "--grep=^Send apps:"], capture_output=True, text=True
+            )
+            raise RuntimeError(log.stdout.strip() or "Send apps stopped. Check the selection and try again.")
         time.sleep(0.1)
     raise RuntimeError(
         f"Capture unavailable. Check journalctl --user -u {unit}. A second independent desktop may require --encoder software."
@@ -364,7 +381,16 @@ def session_state(key, serial, output):
             path.unlink(missing_ok=True)
 
 
+def stop_app_capture(args):
+    if args.app_unit:
+        subprocess.run(["systemctl", "--user", "stop", args.app_unit], stderr=subprocess.DEVNULL)
+
+
 def session(args):
+    if args.apps and (args.mirror or args.only_screen or args.aquamarine):
+        raise RuntimeError("Send apps requires its own display and keeps the laptop screen on.")
+    if args.mirror and is_app_output(args.mirror):
+        raise RuntimeError("Cannot mirror a Send apps display.")
     adb = [os.environ.get("ADB", "/usr/bin/adb"), "-P", args.adb_port]
     available = display_devices(adb)
     serial = args.serial
@@ -380,7 +406,7 @@ def session(args):
             "Select a connected tablet in Screenferry or pass its USB or ADB identifier with --serial"
         )
     key, name = tablet(adb, serial, available[serial][0])
-    output = args.mirror or name
+    output = app_output(serial) if args.apps else args.mirror or name
     adb += ["-s", serial]
     with contextlib.ExitStack() as clean:
         lock = clean.enter_context((runtime() / (key + ".lock")).open("a"))
@@ -391,6 +417,9 @@ def session(args):
                 "This tablet already has an active session on another transport"
             )
         publish = clean.enter_context(session_state(key, serial, output))
+        if args.apps:
+            args.app_unit = None
+            clean.callback(stop_app_capture, args)
         plugin = 0
         if args.aquamarine:
             if args.mirror or not serial.startswith("ipad:") or args.encoder != "hardware":
@@ -478,7 +507,7 @@ def session(args):
                         else 60
                     )
                     metadata = dict(
-                        mode="mirror" if args.mirror else "extend",
+                        mode="apps" if args.apps else "mirror" if args.mirror else "extend",
                         backend="aquamarine" if args.aquamarine else "screencopy",
                         vision=version >= 7,
                         fps=capture_fps,
@@ -634,6 +663,10 @@ def session(args):
                 # A link that could not be reached while another works is left alone for longer.
                 resting[link] = time.monotonic() + 600
             else:
+                # The broker exits when the last selected window goes away.
+                # Restarting the receiver here would launch the apps again.
+                if args.apps:
+                    return
                 attempts += 1
                 if attempts == 3:
                     detail = encoder_detail(output, version < 3, since, args.aquamarine)
@@ -659,6 +692,8 @@ if __name__ == "__main__":
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--mirror", metavar="OUTPUT")
+    p.add_argument("--send-app", dest="apps", action="append", metavar="SELECTION",
+                   help="move window:STABLE_ID or launch app:ID.desktop; repeat to tile")
     p.add_argument("--aquamarine", action="store_true",
                    help="use the optional Hyprland display plugin for a trusted v8 Apple extension; shows private windows")
     p.add_argument("--serial", help="USB serial or wireless ADB endpoint")

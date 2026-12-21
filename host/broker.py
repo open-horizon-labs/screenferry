@@ -15,7 +15,7 @@ import subprocess
 import sys
 import threading
 import time
-from devices import digest
+from devices import digest, is_app_output
 from delivery import Fanout
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -448,7 +448,10 @@ def main():
     p.add_argument("--interactive", action="store_true")
     p.add_argument("--aquamarine", action="store_true")
     p.add_argument("--spatial", action="store_true")
+    p.add_argument("--send-app", dest="apps", action="append")
     a = p.parse_args()
+    if bool(a.apps) != is_app_output(a.output) or (a.apps and (not a.extend or a.aquamarine)):
+        p.error("Send apps requires a dedicated tablet output")
     apple_ave = a.encoder == "hardware" and bool(encoders())
     stream_size = None
     if a.spatial and not a.aquamarine:
@@ -482,6 +485,16 @@ def main():
             homes = SessionHomes(a.output)
             clean.callback(homes.restore)
         sw, sh, w, h = configure(a, clean, stream_size)
+        if a.apps:
+            from tablet_apps import TabletApps
+            # Establish ownership before exposing a socket or a single frame.
+            # On teardown, stop capture, return windows, then remove the output.
+            apps = TabletApps(a.output, a.apps)
+            clean.callback(apps.close)
+            try:
+                apps.start()
+            except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+                sys.exit(f"Send apps: {exc}")
         if a.spatial:
             # LIFO: release app outputs, collect windows still on the
             # extension, disconnect it, then restore their physical homes.
@@ -543,7 +556,7 @@ def main():
         listener.bind(str(sockpath))
         clean.callback(sockpath.unlink, missing_ok=True)
         listener.listen()
-        listener.settimeout(0.4)
+        listener.settimeout(0.2 if a.apps else 0.4)
         header = _stream_header(sw, sh, w, h, interactive=native and a.interactive, spatial=a.spatial)
         fan = Fanout(header, a.fps, a.mbps * 1000000, runtime())
         failures = queue.SimpleQueue()
@@ -609,6 +622,8 @@ def main():
             clean.callback(fan.workspace.close)
         last_restart = -float("inf")
         while True:
+            if a.apps:
+                apps.tick()
             if a.spatial and not fan.workspace.thread.is_alive():
                 raise RuntimeError("Spatial Workspace stopped")
             if "mode" in errors:

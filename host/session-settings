@@ -12,6 +12,7 @@ from gi.repository import GLib, Gtk
 from broker import monitors, runtime
 from discovery import PORT, ROOT, display_status, resolution
 from reconfigure import capture_settings, switch
+from devices import is_app_output
 
 
 class Settings(Gtk.Window):
@@ -26,12 +27,14 @@ class Settings(Gtk.Window):
             raise RuntimeError(
                 "Connect the tablet before opening live display settings."
             )
+        if is_app_output(self.info["output"]):
+            raise RuntimeError("Disconnect Send apps before changing the display settings.")
         source, fps, _ = capture_settings(self.info)
         self.source = Gtk.ComboBoxText()
         self.source.append("", "Extend desktop · separate workspace")
         self.outputs = {m["name"]: m for m in monitors()}
         for name, m in self.outputs.items():
-            if not source and name == self.info["output"]:
+            if is_app_output(name) or (not source and name == self.info["output"]):
                 continue
             self.source.append(
                 name,

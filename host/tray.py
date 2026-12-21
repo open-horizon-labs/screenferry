@@ -13,6 +13,7 @@ gi.require_version("AyatanaAppIndicator3", "0.1")
 from gi.repository import AyatanaAppIndicator3 as Indicator
 from gi.repository import GLib, Gtk
 
+from devices import is_app_output
 from doctor import session_notes
 import ipad_wifi
 
@@ -222,6 +223,7 @@ class Tray:
             size = (
                 f"{status['width']} × {status['height']}" if "width" in status else ""
             )
+            apps = is_app_output(status.get("output", ""))
             phase = status.get("phase", "unconfirmed" if active else "")
             error = status.get("error", "")
             if key in self.launching:
@@ -245,13 +247,16 @@ class Tray:
             if phase == "connecting":
                 entry(sub, "Waiting for the tablet’s first frame")
             elif active:
-                entry(
-                    sub,
-                    "Mirror / extend, frame rate and diagnostics…",
-                    lambda k=key: sp.Popen(
-                        [str(Path(__file__).with_name("session-settings")), k]
-                    ),
-                )
+                if apps:
+                    entry(sub, "Sending apps")
+                else:
+                    entry(
+                        sub,
+                        "Mirror / extend, frame rate and diagnostics…",
+                        lambda k=key: sp.Popen(
+                            [str(Path(__file__).with_name("session-settings")), k]
+                        ),
+                    )
                 entry(
                     sub,
                     "Disconnect",
@@ -266,6 +271,7 @@ class Tray:
                     )
             only = Gtk.CheckMenuItem(label="Turn off other displays while extending")
             only.set_active(self.read_only(key))
+            only.set_sensitive(not apps or not active)
             only.connect("toggled", lambda item, k=key: self.set_only(k, item.get_active()))
             sub.append(only)
             if any(s.startswith("ipad:") for s in routes):
@@ -278,7 +284,9 @@ class Tray:
                     approved.remove(key)
                     entry(sub, "Ask before connecting again", lambda k=key: self.revoke(k))
             sizes = Gtk.Menu()
-            entry(sub, "Resolution", submenu=sizes).set_sensitive(key not in self.resizing and phase != "connecting")
+            entry(sub, "Resolution", submenu=sizes).set_sensitive(
+                not (apps and active) and key not in self.resizing and phase != "connecting"
+            )
             group = None
             for pct in (100, 75, 50):
                 label = "Native" if pct == 100 else f"{pct}%"
