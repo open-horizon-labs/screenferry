@@ -62,20 +62,34 @@ private struct SecondaryWindows: SwiftUI.Scene {
     let desktop: Desktop
 
     var body: some SwiftUI.Scene {
-        WindowGroup("Apps", id: "palette", for: WorkspaceScene.self) { key in
+        WindowGroup("Spatial Workspace", id: "palette", for: WorkspaceScene.self) { key in
             WorkspaceWindow(workspace: desktop.workspace, key: key.wrappedValue)
                 .frame(minWidth: 560, maxWidth: 960, minHeight: 500)
         }
         .defaultSize(width: 680, height: 760)
         .windowResizability(.contentSize)
         .defaultWindowPlacement { _, context in
-            if let app = context.windows.first(where: { $0.id == "app" && $0.phase != .background }) {
+            if let app = context.windows.first(where: { $0.id?.hasPrefix("app-") == true && $0.phase == .active }) {
                 return WindowPlacement(.trailing(app))
             }
             return WindowPlacement()
         }
 
-        WindowGroup("Linux Window", id: "app", for: WorkspaceScene.self) { key in
+        // SceneBuilder has no dynamic loop. Declare one placement anchor per
+        // concurrent app, not one per launch or per application class.
+        appWindow(0)
+        appWindow(1)
+        appWindow(2)
+        appWindow(3)
+        appWindow(4)
+        appWindow(5)
+        appWindow(6)
+        appWindow(7)
+    }
+
+    private func appWindow(_ slot: Int) -> some SwiftUI.Scene {
+        let group = WindowRoutes.group(slot)
+        return WindowGroup("Linux Window", id: group, for: WorkspaceScene.self) { key in
             WorkspaceWindow(workspace: desktop.workspace, key: key.wrappedValue)
                 .frame(minWidth: 428, maxWidth: 2730, minHeight: 240, maxHeight: 1536)
         }
@@ -83,11 +97,19 @@ private struct SecondaryWindows: SwiftUI.Scene {
         .defaultSize(width: 960, height: 600)
         .windowResizability(.contentSize)
         .defaultWindowPlacement { _, context in
-            if !context.windows.contains(where: { $0.id == "app" && $0.phase != .background }),
-               let controls = context.windows.first(where: { $0.id == "palette" && $0.phase != .background }) {
-                return WindowPlacement(.leading(controls))
+            let visible = context.windows.filter { $0.phase != .background }
+            let workspace = desktop.workspace
+            let size = workspace.routes.app(for: group, in: workspace.model)?.initialSize
+            let placement = workspace.routes.placement(for: group, in: workspace.model,
+                                                       visible: Set(visible.compactMap(\.id)))
+            let position: WindowPlacement.Position?
+            switch placement {
+            case .leading(let id): position = visible.first { $0.id == id }.map(WindowPlacement.Position.leading)
+            case .trailing(let id): position = visible.first { $0.id == id }.map(WindowPlacement.Position.trailing)
+            case .above(let id): position = visible.first { $0.id == id }.map(WindowPlacement.Position.above)
+            case nil: position = nil
             }
-            return WindowPlacement()
+            return WindowPlacement(position, size: size)
         }
     }
 }
@@ -98,7 +120,7 @@ private struct DesktopWindow: View {
     @ObservedObject var desktop: Desktop
     @ObservedObject var workspace: Workspace
     @Environment(\.appearsActive) private var active
-    @State private var revealed = false
+    @State private var revealed = true
     var body: some View {
         DesktopController(desktop: desktop)
             .overlay {
@@ -114,13 +136,17 @@ private struct DesktopWindow: View {
                 }
             }
             .ornament(attachmentAnchor: .scene(.trailing), contentAlignment: .leading) {
-                if desktop.toolsVisible && (active || revealed) && !workspace.model.paletteMounted {
-                    SessionControls(viewer: desktop.viewer, vertical: true)
-                        .frame(width: 88, height: 196).padding(8)
-                        .glassBackgroundEffect(in: RoundedRectangle(cornerRadius: 32))
+                if desktop.toolsVisible && revealed && !workspace.model.paletteMounted {
+                    VStack(spacing: 8) {
+                        ClipboardMenu(workspace: workspace).labelStyle(.iconOnly)
+                        ConnectionSummary(connection: workspace.connection)
+                            .multilineTextAlignment(.center).frame(maxWidth: 108)
+                    }
+                    .padding(10)
+                    .glassBackgroundEffect(in: RoundedRectangle(cornerRadius: 28))
                 }
             }
-            .onChange(of: active) { revealed = false }
+            .onChange(of: desktop.toolsVisible) { _, visible in revealed = visible && active }
             .onDisappear { desktop.closeCurve() }
     }
 }
@@ -140,6 +166,21 @@ private struct DesktopController: UIViewControllerRepresentable {
 private final class Desktop: CurveRenderer, SpatialDisplay {
     let viewer = Viewer()
     lazy var workspace = Workspace(viewer: viewer)
+    private var momentum = ScrollMomentum()
+
+    func startMomentum(_ app: Int, at target: CGPoint, velocity: CGFloat, remainder: CGFloat) {
+        momentum.start(app: app, target: target, velocity: velocity, remainder: remainder, now: CACurrentMediaTime())
+    }
+
+    func cancelMomentum() { momentum.cancel() }
+
+    func advanceMomentum(_ time: Double) {
+        let steps = momentum.advance(time)
+        if steps != 0 && !viewer.pinchAction(3, app: momentum.app, at: momentum.target, steps: Int32(steps)) {
+            cancelMomentum()
+        }
+    }
+
     func workspaceState(_ json: Data) { workspace.receive(json) }
     func closeWorkspace() { workspace.disconnect() }
     var desktopRequested: Bool { workspace.model.desktopRequested }
@@ -149,6 +190,15 @@ private final class Desktop: CurveRenderer, SpatialDisplay {
         if visible != toolsVisible { toolsVisible = visible }
         if apps != appsAvailable { appsAvailable = apps }
     }
+    func sessionReady(_ ready: Bool, quality: Int, shape: Int, syncing: Bool) {
+        let state = SessionState(ready: ready, quality: quality, shape: shape, syncing: syncing)
+        if workspace.session != state { workspace.session = state }
+    }
+
+    func connectionStats(_ stats: String) {
+        if workspace.connection.summary != stats { workspace.connection.summary = stats }
+    }
+
     func notice(_ message: String?) {
         if workspace.notice != message { workspace.notice = message }
     }
@@ -182,8 +232,11 @@ private final class Desktop: CurveRenderer, SpatialDisplay {
 @MainActor
 class CurveRenderer: NSObject, ObservableObject, CurvedTarget {
     let root = Entity()
-    private let screen = ModelEntity()
+    fileprivate let screen = ModelEntity()
     private var geometry: CurveGeometry?
+    private var collision: Task<Void, Never>?
+    private var hand: SpatialEventCollection.Event.ID?
+    private var pinch: CurvePinch?
     private var texture: LowLevelTexture?
     private var material: UnlitMaterial?
     private(set) var failure: String?
@@ -193,19 +246,60 @@ class CurveRenderer: NSObject, ObservableObject, CurvedTarget {
     override init() {
         super.init()
         root.addChild(screen)
+        screen.components.set(InputTargetComponent())
     }
 
     func videoPoint(_ hit: CGPoint) -> CGPoint { geometry?.videoPoint(hit) ?? hit }
-    func stripPoint(_ video: CGPoint) -> CGPoint { geometry?.stripPoint(video) ?? video }
+    @objc func surfacePoint(_ video: CGPoint) -> CGPoint { geometry?.surfacePoint(video) ?? video }
 
-    func invalidatePicture() { screen.isEnabled = false }
+    func cancelPinch() {
+        hand = nil
+        pinch = nil
+    }
+
+    func handle(_ value: EntityTargetValue<SpatialEventCollection>, viewer: Viewer, app: Int) {
+        guard let geometry, screen.isEnabled else { cancelPinch(); return }
+        for event in value.gestureValue where event.kind == .indirectPinch || event.kind == .directPinch || event.kind == .touch {
+            if hand == nil, event.phase == .active {
+                let hit = value.convert(event.location3D, from: .local, to: screen)
+                hand = event.id
+                viewer.spatial?.cancelMomentum()
+                pinch = CurvePinch(target: geometry.meshPoint(hit), start: event.location, time: event.timestamp)
+            }
+            guard event.id == hand else { continue }
+            if event.phase == .cancelled { cancelPinch(); continue }
+            guard var gesture = pinch else { continue }
+            let began = !gesture.dragged
+            let steps = gesture.update(event.location, time: event.timestamp)
+            if gesture.dragged {
+                if began { _ = viewer.pinchAction(0, app: app, at: gesture.target, steps: 0) }
+                if steps != 0 {
+                    _ = viewer.pinchAction(3, app: app, at: gesture.target, steps: Int32(clamping: steps))
+                }
+                if event.phase == .ended {
+                    viewer.spatial?.startMomentum(app, at: gesture.target, velocity: gesture.velocity,
+                                                  remainder: gesture.remainder)
+                }
+            } else if event.phase == .ended {
+                _ = viewer.pinchAction(1, app: app, at: gesture.target, steps: 0)
+            }
+            if event.phase == .ended { cancelPinch() } else { pinch = gesture }
+        }
+    }
+
+    func invalidatePicture() {
+        cancelPinch()
+        screen.isEnabled = false
+    }
     func curveRenderFailed() { fail("Couldn’t render the curved display. Back to Flat.") }
     func renderFailed(_ reason: String) { onFailure?(reason) }
 
     func reset() {
         failure = nil
         root.removeFromParent()
-        for child in Array(root.children) where child !== screen { child.removeFromParent() }
+        collision?.cancel()
+        screen.components.remove(CollisionComponent.self)
+        cancelPinch()
         material = nil
         screen.model = nil
         geometry = nil
@@ -247,7 +341,7 @@ class CurveRenderer: NSObject, ObservableObject, CurvedTarget {
         }
     }
 
-    func layout(_ bounds: BoundingBox, points: CGSize, size: CGSize, bend: Int, back: CGFloat, attachments: RealityViewAttachments) {
+    func layout(_ bounds: BoundingBox, points: CGSize, size: CGSize, bend: Int, back: CGFloat) {
         guard let material, points.width > 0, points.height > 0, size.height > 0 else { return }
         let metres = bounds.extents.x / Float(points.width)
         guard let arc = CurveGeometry(window: bounds.extents, metresPerPoint: metres, backPoints: Float(back),
@@ -263,31 +357,35 @@ class CurveRenderer: NSObject, ObservableObject, CurvedTarget {
                 let mesh = try MeshResource.generate(from: [descriptor])
                 screen.model = ModelComponent(mesh: mesh, materials: [material])
                 geometry = arc
+                // A convex hull would bridge the concave screen. Use the same
+                // triangles as the picture, and discard stale resize results.
+                collision?.cancel()
+                screen.components.remove(CollisionComponent.self)
+                pinch = nil
+                collision = Task { [weak self] in
+                    do {
+                        let shape = try await ShapeResource.generateStaticMesh(from: mesh)
+                        guard !Task.isCancelled, let self else { return }
+                        screen.components.set(CollisionComponent(shapes: [shape], filter: .init(group: [], mask: [])))
+                    } catch {
+                        if !Task.isCancelled { self?.fail("Couldn’t enable input on the curve. Back to Flat.") }
+                    }
+                }
             } catch {
                 fail("Couldn’t build the curved display. Back to Flat.")
                 return
             }
         }
         screen.isEnabled = true
-        let panel = SFStripSize()
-        for i in 0..<CurveGeometry.strips {
-            guard let surface = attachments.entity(for: i) else { continue }
-            if surface.parent !== root { root.addChild(surface) }
-            let strip = arc.strip(i)
-            surface.position = strip.center + [0, 0, CurveGeometry.inputLift]
-            surface.orientation = simd_quatf(angle: strip.yaw, axis: [0, 1, 0])
-            surface.scale = [strip.width / (metres * Float(panel.width)), arc.height / (metres * Float(panel.height)), 1]
-        }
     }
 }
 
 private struct Surface: UIViewRepresentable {
     let viewer: Viewer
-    let index: Int
     let app: Int
     let renderer: CurveRenderer
     func makeUIView(context: Context) -> UIView {
-        viewer.inputStrip(index, count: CurveGeometry.strips, app: app, curve: renderer)
+        viewer.curveInput(app, curve: renderer)
     }
     func updateUIView(_ view: UIView, context: Context) {}
 }
@@ -306,6 +404,7 @@ struct CurvedSurface: View {
     let app: Int
     let bend: Int
     var mode: CGSize? = nil
+    @AppStorage("sharePointer") private var sharePointer = false
 
     var body: some View {
         GeometryReader3D { proxy in
@@ -324,44 +423,63 @@ struct CurvedSurface: View {
     private func picture(_ proxy: GeometryProxy3D, back: CGFloat) -> some View {
         let frame = proxy.frame(in: .local)
         let pixels = renderer.pixels
-        return RealityView { content, _ in
+        return RealityView { content in
             content.add(renderer.root)
-        } update: { content, attachments in
+        } update: { content in
             let box = content.convert(frame, from: .local, to: .scene)
             renderer.layout(box, points: CGSize(width: proxy.size.width, height: proxy.size.height),
-                            size: pixels == .zero ? .zero : (mode ?? pixels), bend: bend, back: back,
-                            attachments: attachments)
-        } attachments: {
-            ForEach(0..<CurveGeometry.strips, id: \.self) { i in
-                Attachment(id: i) {
-                    Surface(viewer: viewer, index: i, app: app, renderer: renderer)
-                        .frame(width: SFStripSize().width, height: SFStripSize().height)
-                        .contentShape(Rectangle())
-                }
-            }
+                            size: pixels == .zero ? .zero : (mode ?? pixels), bend: bend, back: back)
+            if app == 0 { viewer.updateCurveCursor() }
+        }
+        .simultaneousGesture(SpatialEventGesture().targetedToEntity(renderer.screen)
+            .onChanged { renderer.handle($0, viewer: viewer, app: app) }
+            .onEnded {
+                renderer.handle($0, viewer: viewer, app: app)
+                renderer.cancelPinch()
+            })
+        .onDisappear {
+            renderer.cancelPinch()
+            viewer.spatial?.cancelMomentum()
+        }
+        .overlay {
+            // Keep the desktop cursor above the picture, without a transparent
+            // UIKit hit plane in front of hand input when sharing is off.
+            Surface(viewer: viewer, app: app, renderer: renderer)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .allowsHitTesting(sharePointer)
         }
     }
 }
 
-// This toolbar belongs to its own window, not to the Apps panel. Only the
-// session menu model is shared; a UIView cannot be mounted in two windows.
+// Each window owns its curvature and collapsible controls.
 struct WindowTools: View {
     @Binding var choice: WindowCurve
     let active: Bool
     @Binding var revealed: Bool
     var showApps = true
+    var windowName: String?
+    var windowIcon: Data?
     var settings: (() -> Void)? = nil
+    var settingsPresented = false
     let apps: () -> Void
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     @State private var choosing = false
 
     var body: some View {
         HStack(spacing: 6) {
-            if !active && !revealed {
+            if !revealed {
                 Button { revealed = true } label: {
-                    Image(systemName: "ellipsis").frame(width: 48, height: 44)
-                        .contentShape(Rectangle())
+                    Group {
+                        if windowName != nil {
+                            WindowIcon(data: windowIcon).frame(width: 32, height: 32)
+                        } else {
+                            Image(systemName: "ellipsis")
+                        }
+                    }
+                    .frame(width: 48, height: 44).contentShape(Rectangle())
                 }
-                .accessibilityLabel("Show window controls").help("Show window controls")
+                .accessibilityLabel(windowName.map { "Show controls for \($0)" } ?? "Show window controls")
+                .help("Show window controls")
             } else if choosing {
                 // Swap in place so a menu can't open behind the curve.
                 ForEach(WindowCurve.choices, id: \.self) { value in
@@ -376,12 +494,22 @@ struct WindowTools: View {
                     .accessibilityAddTraits(value == choice ? .isSelected : [])
                 }
             } else {
+                if let windowName {
+                    HStack(spacing: 8) {
+                        WindowIcon(data: windowIcon).frame(width: 30, height: 30)
+                        Text(windowName).lineLimit(1).truncationMode(.middle)
+                    }
+                    .frame(maxWidth: 146).padding(.leading, 10)
+                }
                 if showApps {
-                    Button(action: apps) {
+                    Button {
+                        revealed = false
+                        apps()
+                    } label: {
                         Image(systemName: "square.grid.2x2").frame(width: 68, height: 48)
                             .contentShape(Rectangle())
                     }
-                    .accessibilityLabel("Open Apps").help("Open Apps")
+                    .accessibilityLabel("Open Spatial Workspace").help("Spatial Workspace")
                 }
                 Button { choosing = true } label: {
                     VStack(spacing: 1) {
@@ -408,7 +536,20 @@ struct WindowTools: View {
         .buttonStyle(.plain)
         .padding(8)
         .glassBackgroundEffect(in: Capsule())
-        .onChange(of: active) { if !active { choosing = false } }
+        .onChange(of: active, initial: true) { _, nowActive in
+            if !nowActive && !settingsPresented {
+                choosing = false
+                revealed = false
+            }
+        }
+        // Multiple visionOS scenes can continue to appear active. Time out
+        // the ornament itself, not the picture, focus or layout updates.
+        .task(id: [revealed, choosing, settingsPresented, voiceOver, choice == .flat]) {
+            guard revealed, !settingsPresented, !voiceOver else { return }
+            do { try await Task.sleep(for: .seconds(choosing ? 12 : 5)) } catch { return }
+            choosing = false
+            revealed = false
+        }
     }
 }
 
@@ -422,7 +563,7 @@ private struct DesktopTools: View {
     var body: some View {
         let selection = Binding(get: { workspace.desktopCurve }, set: workspace.selectDesktopCurve)
         WindowTools(choice: selection, active: active, revealed: $revealed,
-                    showApps: desktop.appsAvailable, settings: { settings = true }) {
+                    showApps: desktop.appsAvailable, settings: { settings = true }, settingsPresented: settings) {
             workspace.openPalette()
         }
         .popover(isPresented: $settings) {
@@ -431,55 +572,64 @@ private struct DesktopTools: View {
     }
 }
 
-private struct StreamMenu: UIViewRepresentable {
-    let viewer: Viewer
-    func makeUIView(context: Context) -> UIButton { viewer.settingsMenu() }
-    func updateUIView(_ view: UIButton, context: Context) {}
-}
-
-private struct DesktopSettings: View {
+struct DesktopSettings: View {
     @ObservedObject var workspace: Workspace
     @AppStorage("curveDegrees") private var manual = 90
     @AppStorage("fitDesktop") private var fit = false
     @Environment(\.dismiss) private var dismiss
+    @State private var requestedShape: Int?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            HStack {
-                Text("Desktop settings").font(.title2)
-                Spacer()
-                Button("Done") { dismiss() }
-            }
-            if let size = workspace.model.desktopSize {
-                Toggle("Fit Desktop to window", isOn: $fit)
-                Text("Linux: \(size[0]) × \(size[1]). " + (fit
-                     ? "Resize this window to reflow apps on Linux."
-                     : "Resizing changes magnification, not the Linux layout."))
-                    .font(.callout).foregroundStyle(.secondary)
-            }
-            let automatic = workspace.desktopCurve == .auto
-            let angle = automatic ? workspace.desktopBend : manual
-            HStack {
-                Text("Curve depth")
-                Spacer()
-                Text(automatic ? "Auto · \(angle)°" : "\(angle)°").monospacedDigit()
-            }
-            Slider(value: Binding(get: { Double(max(30, angle)) }, set: { value in
-                let degrees = Int(value.rounded())
-                if workspace.desktopCurve == .flat { manual = degrees }
-                else { workspace.selectDesktopCurve(.degrees(degrees)) }
-            }), in: 30...120, step: 5)
-                .accessibilityLabel("Curve depth").accessibilityValue("\(angle) degrees")
-            if workspace.desktopCurve == .flat {
-                Button("Curve Desktop") {
-                    dismiss()
-                    workspace.viewer.spatial?.openCurve()
+        let shapes = workspace.viewer.desktopShapes
+        NavigationStack {
+            Form {
+                Section {
+                    Picker("Shape", selection: Binding(get: { workspace.session.shape }, set: { requestedShape = $0 })) {
+                        ForEach(shapes.indices, id: \.self) { Text(shapes[$0]).tag($0) }
+                    }
+                    .pickerStyle(.menu)
+                    if let size = workspace.model.desktopSize {
+                        Toggle("Fit Desktop to window", isOn: $fit)
+                        Text("Linux: \(size[0]) × \(size[1]). " + (fit
+                             ? "Resizing reflows the Linux desktop." : "Resizing only changes magnification."))
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
+                } header: { Text("Desktop size") }
+                Section {
+                    let choice = workspace.desktopCurve
+                    let angle = choice == .auto ? workspace.desktopBend : manual
+                    Picker("Curve", selection: Binding(get: { choice }, set: workspace.selectDesktopCurve)) {
+                        Text("Flat").tag(WindowCurve.flat)
+                        Text("Auto").tag(WindowCurve.auto)
+                        Text("Manual").tag(WindowCurve.degrees(manual))
+                    }
+                    .pickerStyle(.segmented)
+                    if case .degrees = choice {
+                        LabeledContent("Depth", value: "\(angle)°")
+                        Slider(value: Binding(get: { Double(angle) }, set: {
+                            workspace.selectDesktopCurve(.degrees(Int($0.rounded())))
+                        }), in: 30...120, step: 5)
+                        .accessibilityLabel("Curve depth").accessibilityValue("\(angle) degrees")
+                    } else if choice == .auto {
+                        Text("Follows window width · \(angle)°").foregroundStyle(.secondary)
+                    }
+                } header: { Text("Desktop curve") }
+                if !workspace.model.connected {
+                    SessionPreferences(workspace: workspace)
                 }
             }
-            Divider()
-            StreamMenu(viewer: workspace.viewer).frame(height: 54)
+            .disabled(!workspace.session.ready)
+            .navigationTitle("Desktop Settings")
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+            .confirmationDialog("Change Desktop shape?", isPresented: Binding(
+                get: { requestedShape != nil }, set: { if !$0 { requestedShape = nil } }
+            ), titleVisibility: .visible, presenting: requestedShape) { index in
+                Button("Switch to \(shapes[index])") { workspace.viewer.requestShape(index) }
+            } message: { _ in
+                Text("This reconnects the whole session at native resolution, including spatial windows.")
+            }
         }
-        .padding(28).frame(width: 430)
+        .frame(width: 500, height: 540)
     }
 }
 

@@ -1,7 +1,7 @@
 import SwiftUI
 import Spatial
 
-// The lowest numbered app owns the sampling task. Neither Apps nor the
+// The lowest numbered app owns the sampling task. Neither the panel nor the
 // desktop has to stay open. Collect each scene in the same short interval:
 // a GeometryProxy's coordinate space is valid only while its view is mounted.
 @available(visionOS 26, *)
@@ -119,6 +119,7 @@ struct ArrangementButton: View {
     var body: some View {
         Button { showMap = true } label: {
             Label("Arrangement", systemImage: "rectangle.3.group")
+                .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
         }
         .popover(isPresented: $showMap) { ArrangementMap(workspace: workspace) }
     }
@@ -133,11 +134,7 @@ private struct ArrangementMap: View {
 
     private var caption: String {
         if model.layoutEpoch == nil { return "Update the Linux host to use automatic arrangement." }
-        if model.apps.isEmpty { return "Choose Bring Here to add a Linux window to this map." }
         if !follow { return "Following paused. Moving a window won’t move its Linux monitor." }
-        if !workspace.desktopVisible && model.apps.count == 1 {
-            return "Bring another app here to arrange the two windows. Super+Shift+P brings Desktop back."
-        }
         return model.arrangementError ?? probe.note ?? "Move a window and pause. The pointer crosses where edges touch."
     }
 
@@ -167,17 +164,24 @@ struct MonitorDiagram: View {
             ForEach(visible) { monitor in
                 let r = monitor.frame
                 let app = model.apps.first { $0.id == monitor.id }
-                let name = app?.title ?? "Desktop"
+                let name = app?.windowTitle ?? "Desktop"
                 RoundedRectangle(cornerRadius: 6)
                     .fill(monitor.id == 0 ? Color.accentColor.opacity(0.35) : Color.primary.opacity(0.12))
                     .overlay { RoundedRectangle(cornerRadius: 6).strokeBorder(.primary.opacity(0.65)) }
                     .overlay {
+                        let icon = WindowIcon(data: app?.name.flatMap { model.icons[$0] }, desktop: monitor.id == 0)
                         ViewThatFits {
-                            Text(name).fixedSize(horizontal: false, vertical: true)
-                            Text(app?.name ?? name).lineLimit(2).minimumScaleFactor(0.8)
+                            VStack(spacing: 4) {
+                                icon.frame(width: 32, height: 32)
+                                Text(name).fixedSize()
+                            }
+                            HStack(spacing: 4) {
+                                icon.frame(width: 22, height: 22)
+                                Text(app?.displayName ?? name).fixedSize()
+                            }
+                            icon.frame(width: min(28, r.width * scale * 0.7), height: min(28, r.height * scale * 0.7))
                         }
-                        .multilineTextAlignment(.center)
-                        .font(.callout).padding(4)
+                        .multilineTextAlignment(.center).font(.callout).padding(4)
                     }
                     .frame(width: max(1, r.width * scale - 2), height: max(1, r.height * scale - 2))
                     .clipped()

@@ -2,15 +2,14 @@ import Foundation
 
 // Metres relative to the window. +Z faces the viewer.
 struct CurveGeometry: Equatable {
-    static let strips = 16
-    static let segments = strips * 8
+    static let segments = 128
     let angle: Float
     let radius: Float
     let height: Float
     let width: Float
     let front: Float
     let depthScale: Float
-    static let inputLift: Float = 0.0005
+    private let plane: SIMD2<Float>
 
     // For depth the system can't display, use a gentler perspective than
     // viewing from one radius away (which shrank the center by 1/3 at 120°).
@@ -25,6 +24,7 @@ struct CurveGeometry: Equatable {
         let r = min(window.x / (2 * sin(half)), window.y * aspect / arc) * fit
         radius = r
         angle = arc
+        plane = [window.x, window.y]
         height = arc * r / aspect
         width = 2 * r * sin(half)
         // Put the center inside the granted back plane. Use the horizontal
@@ -41,37 +41,28 @@ struct CurveGeometry: Equatable {
         (Self.eyeRadii + depthScale * recession) / (Self.eyeRadii + recession)
     }
 
-    // A UIKit hit interpolates linearly along a chord, not along the
-    // cylinder. Intersect its viewing ray with the projected video instead.
-    private func chord(_ u: Float) -> (index: Float, start: SIMD3<Float>, delta: SIMD3<Float>) {
-        let n = Float(Self.strips)
-        let i = max(0, min(n - 1, floor(u * n)))
-        let start = point(i/n, 0.5)
-        return (i, start, point((i+1)/n, 0.5) - start)
+    // Hardware pointers use the window plane. Pinches hit the mesh directly.
+    // Both maps use the same projection as the rendered video.
+    func meshPoint(_ hit: SIMD3<Float>) -> CGPoint {
+        let eye = Self.eyeRadii * radius + front
+        let factor = eye / (eye - hit.z)
+        return videoPoint(CGPoint(x: CGFloat(0.5 + hit.x * factor / plane.x),
+                                  y: CGFloat(0.5 - hit.y * factor / plane.y)))
     }
-
     func videoPoint(_ hit: CGPoint) -> CGPoint {
-        let u = Float(hit.x), n = Float(Self.strips)
-        let (i, start, delta) = chord(u)
-        let p = start + delta * (u*n - i)
-        let depth = Self.eyeRadii * radius + front - p.z
-        let ray = atan2(p.x, depth)
-        let a = ray + asin((Self.eyeRadii - cos(angle/2)) * sin(ray))
-        let scale = (Self.eyeRadii + cos(a) - cos(angle/2)) * radius / depth
-        return CGPoint(x: CGFloat(0.5 + a/angle), y: 0.5 + (hit.y - 0.5) * CGFloat(scale))
+        let eye = Self.eyeRadii * radius + front
+        let ray = atan2((Float(hit.x) - 0.5) * plane.x, eye)
+        let sine = (Self.eyeRadii - cos(angle/2)) * sin(ray)
+        let a = ray + asin(min(1, max(-1, sine)))
+        let scale = (Self.eyeRadii + cos(a) - cos(angle/2)) * radius / eye
+        return CGPoint(x: CGFloat(0.5 + a/angle), y: 0.5 + (hit.y - 0.5) * CGFloat(scale * plane.y / height))
     }
 
-    // Inverse for the desktop cursor, including a cursor spanning two strips.
-    func stripPoint(_ video: CGPoint) -> CGPoint {
-        let u = Float(video.x)
-        let (i, start, delta) = chord(u)
-        let a = (u - 0.5) * angle
-        let distance = Self.eyeRadii + cos(a) - cos(angle/2)
-        let slope = sin(a) / distance
-        let depth = Self.eyeRadii * radius + front - start.z
-        let t = (slope * depth - start.x) / (delta.x + slope * delta.z)
-        let scale = (depth - t * delta.z) / (radius * distance)
-        return CGPoint(x: CGFloat((i+t)/Float(Self.strips)), y: 0.5 + (video.y - 0.5) * CGFloat(scale))
+    func surfacePoint(_ video: CGPoint) -> CGPoint {
+        let a = (Float(video.x) - 0.5) * angle
+        let scale = (Self.eyeRadii * radius + front) / ((Self.eyeRadii + cos(a) - cos(angle/2)) * radius)
+        return CGPoint(x: CGFloat(0.5 + radius * sin(a) * scale / plane.x),
+                       y: 0.5 + (video.y - 0.5) * CGFloat(height * scale / plane.y))
     }
 
     func point(_ u: Float, _ v: Float) -> SIMD3<Float> {
@@ -80,15 +71,6 @@ struct CurveGeometry: Equatable {
         let scale = columnScale(recession)
         return [radius * sin(a) * scale, (v - 0.5) * height * scale,
                 front - depthScale * radius * recession]
-    }
-
-    // The transparent UIKit surfaces are chords, not tangent planes. Their
-    // edges meet exactly. UIKit maps hits into each strip's local coordinates.
-    func strip(_ i: Int) -> (center: SIMD3<Float>, width: Float, yaw: Float) {
-        let n = Float(Self.strips)
-        let a = point(Float(i) / n, 0.5), b = point(Float(i+1) / n, 0.5)
-        let delta = b - a
-        return ((a + b) / 2, hypot(delta.x, delta.z), atan2(-delta.z, delta.x))
     }
 
     func vertices() -> (positions: [SIMD3<Float>], uv: [SIMD2<Float>], indices: [UInt32]) {
@@ -105,5 +87,78 @@ struct CurveGeometry: Equatable {
             indices += [j, j+2, j+1, j+1, j+2, j+3]
         }
         return (positions, uv, indices)
+    }
+}
+
+// Keep the gaze target from pinch-down. Hand motion is in SwiftUI points,
+// independent of the app resolution, window depth and angle of the mesh.
+struct CurvePinch {
+    let target: CGPoint
+    let start: CGPoint
+    private(set) var dragged = false
+    private var sent = 0
+    private var lastTime: TimeInterval
+    private var lastY: CGFloat
+    private(set) var velocity: CGFloat = 0
+    var remainder: CGFloat { start.y - lastY - CGFloat(sent * 16) }
+
+    init(target: CGPoint, start: CGPoint, time: TimeInterval) {
+        self.target = target
+        self.start = start
+        lastY = start.y
+        lastTime = time
+    }
+
+    mutating func update(_ point: CGPoint, time: TimeInterval) -> Int {
+        let dt = time - lastTime
+        if dt > 0 {
+            // A held pinch is a stop, not a delayed flick. Smooth out the
+            // small, irregular final samples reported by spatial tracking.
+            let speed = (lastY - point.y) / dt
+            if dt > 0.10 { velocity = 0 }
+            else if velocity * speed < 0 { velocity = speed }
+            else { velocity += (speed - velocity) * (1 - exp(-dt / 0.035)) }
+            lastY = point.y
+            lastTime = time
+        }
+        let dy = start.y - point.y
+        if !dragged { dragged = hypot(point.x - start.x, dy) >= 10 }
+        let steps = Int((dy - CGFloat(sent * 16)) / 16)
+        sent += steps
+        return steps
+    }
+}
+
+// Integrate velocity over elapsed time, not frames. Linux takes whole
+// wheel steps, so carry the drag's unspent fraction across release.
+struct ScrollMomentum {
+    private(set) var app = 0
+    private(set) var target = CGPoint.zero
+    private var velocity: CGFloat = 0
+    private var remainder: CGFloat = 0
+    private var lastTime: TimeInterval = 0
+
+    mutating func start(app: Int, target: CGPoint, velocity: CGFloat, remainder: CGFloat, now: TimeInterval) {
+        self.app = app
+        self.target = target
+        self.velocity = abs(velocity) >= 180 ? min(1440, max(-1440, velocity)) : 0
+        self.remainder = remainder
+        lastTime = now
+    }
+
+    mutating func cancel() { velocity = 0 }
+
+    mutating func advance(_ now: TimeInterval) -> Int {
+        guard velocity != 0, now > lastTime else { return 0 }
+        let dt = now - lastTime
+        lastTime = now
+        guard dt <= 0.10 else { cancel(); return 0 }
+        let decay = exp(-6 * dt)
+        remainder += velocity * (1 - decay) / 6
+        velocity *= decay
+        let steps = Int(remainder / 16)
+        remainder -= CGFloat(steps * 16)
+        if abs(velocity) < 48 { cancel() }
+        return steps
     }
 }

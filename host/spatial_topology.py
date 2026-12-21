@@ -38,7 +38,7 @@ def _positions(rect, anchors, blocked):
         for top in (v - h, v + t):
             for left in xs | {u, u + (s - w) // 2, u + s - w}:
                 positions.add((left, top, w, h))
-    return sorted(positions)
+    return positions
 
 
 def _direction(a, b):
@@ -52,6 +52,34 @@ def _center(rect):
     return x + w / 2, y + h / 2
 
 
+def _project(rect, anchor, direction):
+    """Intersect the measured bearing with a touching edge, not a grid cell."""
+    w, h = rect[2:]
+    x, y, s, t = anchor
+    dx, dy = direction
+    if not dx and not dy:
+        return None
+    # Near a diagonal the dominant axis can flip on every sample. Don't
+    # introduce a competing projected edge when the pair already touches.
+    if abs(abs(dx) - abs(dy)) < .03 and _seam(rect, anchor) >= .25:
+        return None
+    # Center separations at edge contact. Ignore small angular jitter and
+    # keep at least a quarter of the shorter edge available for crossing.
+    if abs(dx) * (h + t) >= abs(dy) * (w + s):
+        shift = (w + s) * dy / (2 * abs(dx))
+        if abs(shift) < .06 * min(t, h):
+            return None
+        margin = math.ceil(min(t, h) / 4)
+        top = max(margin - h, min(t - margin, round((t - h) / 2 + shift)))
+        return (x + s if dx > 0 else x - w, y + top, w, h)
+    shift = (h + t) * dx / (2 * abs(dy))
+    if abs(shift) < .06 * min(s, w):
+        return None
+    margin = math.ceil(min(s, w) / 4)
+    left = max(margin - w, min(s - margin, round((s - w) / 2 + shift)))
+    return (x + left, y + t if dy > 0 else y - h, w, h)
+
+
 def _extend(plans, i, rects, centers, blocked):
     # Coincident projections (e.g. windows separated only in depth) give no
     # new direction. Preserve their existing bearing rather than packing them.
@@ -61,7 +89,11 @@ def _extend(plans, i, rects, centers, blocked):
         for j in plans[0][1]
     }
     for score, layout in plans:
-        for candidate in _positions(rects[i], layout.values(), blocked):
+        candidates = _positions(rects[i], layout.values(), blocked)
+        for j, anchor in layout.items():
+            if projected := _project(rects[i], anchor, directions[j]):
+                candidates.add(projected)
+        for candidate in sorted(candidates):
             if any(_seam(candidate, b) < 0 for b in blocked):
                 continue
             seams = [_seam(candidate, r) for r in layout.values()]
@@ -71,7 +103,7 @@ def _extend(plans, i, rects, centers, blocked):
             # Compare bearings, not point distances: neither depth nor the gap
             # between visionOS windows belongs in Linux pointer coordinates.
             # Favor broad crossings, then the current position for small jitter.
-            fit = score + .3 * sum(seams) + (.05 if candidate == rects[i] else 0)
+            fit = score + .12 * sum(seams) + (.025 if candidate == rects[i] else 0)
             center = _center(candidate)
             for j, other in layout.items():
                 fit -= math.dist(directions[j], _direction(center, _center(other)))

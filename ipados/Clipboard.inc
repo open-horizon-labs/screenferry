@@ -5,7 +5,6 @@ enum { ClipSend=1, ClipRequest, ClipWatch, ClipUnwatch, ClipChanged };
 enum { ClipReceived=1, ClipUpdate, ClipSent, ClipError, ClipWatchFailed };
 
 @interface ClipboardControls : NSObject
-@property(nonatomic,strong) UIButton *send, *receive;
 @property(nonatomic,strong) NSTimer *timer;
 @property(nonatomic) NSInteger revision;
 @property(nonatomic) BOOL enabled, watching, requested;
@@ -18,46 +17,11 @@ enum { ClipReceived=1, ClipUpdate, ClipSent, ClipError, ClipWatchFailed };
     return _clips;
 }
 - (void)setupClipboard {
-    ClipboardControls *c=[ClipboardControls new];
-    _clips=c;
-    __weak Viewer *viewer=self;
-    for (int i=0;i<2;i++) {
-        BOOL send=i==0;
-        UIButtonConfiguration *config=UIButtonConfiguration.tintedButtonConfiguration;
-        config.image=[UIImage systemImageNamed:send ? @"arrow.up.doc" : @"arrow.down.doc"];
-        config.title=send ? @"Send" : @"Receive";
-        config.imagePlacement=NSDirectionalRectEdgeTop;
-        config.contentInsets=NSDirectionalEdgeInsetsMake(2,0,2,0);
-        config.attributedTitle=[[NSAttributedString alloc] initWithString:config.title attributes:@{NSFontAttributeName:[UIFont systemFontOfSize:11 weight:UIFontWeightMedium]}];
-        UIButton *button=[UIButton buttonWithConfiguration:config primaryAction:nil];
-        button.accessibilityLabel=send ? @"Send clipboard text to Linux" : @"Receive clipboard text from Linux";
-        button.hidden=YES;
-        [button addAction:[UIAction actionWithHandler:^(UIAction *action){
-            Viewer *v=viewer;
-            if (send) [v sendClipboard:YES];
-            else v.clips.requested=[v clipboardCommand:ClipRequest text:nil];
-        }] forControlEvents:UIControlEventTouchUpInside];
-        if (send) c.send=button; else c.receive=button;
-    }
+    _clips=[ClipboardControls new];
 }
-- (void)moveClipboardTo:(UIStackView *)bar {
-    BOOL inApps=bar.axis==UILayoutConstraintAxisHorizontal;
-    for (UIButton *button in @[self.clips.send,self.clips.receive]) {
-        UIButtonConfiguration *config=button.configuration;
-        config.imagePlacement=inApps ? NSDirectionalRectEdgeLeading : NSDirectionalRectEdgeTop;
-        config.imagePadding=inApps ? 6 : 0;
-        NSString *title=button==self.clips.send ? @"Send" : @"Receive";
-        config.attributedTitle=[[NSAttributedString alloc] initWithString:title attributes:@{
-            NSFontAttributeName:[UIFont systemFontOfSize:inApps ? 16 : 11 weight:UIFontWeightMedium]}];
-        button.configuration=config;
-        [bar addArrangedSubview:button];
-    }
-}
-- (void)updateClipboardVisibility {
-    ClipboardControls *c=self.clips;
-    c.send.hidden=c.receive.hidden=_resolution.hidden;
-    _stats.hidden=_resolution.hidden || !_showStats;
-}
+- (BOOL)clipboardSyncing { return self.clips.watching; }
+- (void)copyToLinux { [self sendClipboard:YES]; }
+- (void)copyFromLinux { self.clips.requested=[self clipboardCommand:ClipRequest text:nil]; }
 - (BOOL)clipboardCommand:(uint8_t)op text:(NSData *)text {
     if (!_presented || !_stream || _pendingPercent) return NO;
     uint16_t n=(uint16_t)text.length;
@@ -87,7 +51,7 @@ enum { ClipReceived=1, ClipUpdate, ClipSent, ClipError, ClipWatchFailed };
     if (kind==ClipWatchFailed) {
         if (!c.watching) return;
         [self stopClipboard];
-        [self configureResolution:_resolutionPercent];
+        [self updateOverlays];
         [self resolutionNotice:text ?: @"Clipboard sync unavailable"];
         return;
     }
@@ -120,19 +84,15 @@ enum { ClipReceived=1, ClipUpdate, ClipSent, ClipError, ClipWatchFailed };
             UIPasteboard.generalPasteboard.changeCount!=v.clips.revision) [v sendClipboard:NO];
     }];
 }
-- (UIAction *)clipboardOption {
-    BOOL sync=self.clips.enabled;
-    __weak Viewer *viewer=self;
-    UIAction *option=[UIAction actionWithTitle:@"Sync clipboard" image:[UIImage systemImageNamed:@"doc.on.clipboard"] identifier:nil handler:^(UIAction *action){
-        Viewer *v=viewer;
-        if (!v) return;
-        v.clips.enabled=!sync;
-        if (sync) { [v stopClipboard]; [v clipboardCommand:ClipUnwatch text:nil]; }
-        else [v startClipboard];
-        [v configureResolution:v->_resolutionPercent];
-    }];
-    option.subtitle=@"Share new text copies both ways for this session, including passwords.";
-    option.state=sync ? UIMenuElementStateOn : UIMenuElementStateOff;
-    return option;
+- (void)syncClipboard:(BOOL)enabled {
+    if (!_presented || _pendingPercent || enabled==self.clips.watching) return;
+    if (enabled) {
+        self.clips.enabled=YES;
+        [self startClipboard];
+    } else {
+        [self stopClipboard];
+        [self clipboardCommand:ClipUnwatch text:nil];
+    }
+    [self updateOverlays];
 }
 @end

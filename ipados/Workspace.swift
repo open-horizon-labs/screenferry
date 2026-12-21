@@ -1,8 +1,23 @@
 import SwiftUI
 
+struct SessionState: Equatable {
+    var ready = false
+    var quality = 100
+    var shape = 0
+    var syncing = false
+}
+
+// A throughput sample shouldn't refilter the launcher or redraw every scene.
+@MainActor
+final class ConnectionInfo: ObservableObject {
+    @Published var summary = ""
+}
+
 @MainActor
 final class Workspace: ObservableObject {
     let viewer: Viewer
+    let connection = ConnectionInfo()
+    @Published var session = SessionState()
     @Published private(set) var model = WorkspaceModel()
     @Published var notice: String?
     @Published var desktopCurve: WindowCurve = .flat
@@ -19,6 +34,7 @@ final class Workspace: ObservableObject {
     }
     fileprivate var flat: Host?
     fileprivate var children: [UUID: Host] = [:]
+    private(set) var routes = WindowRoutes()
     private var host: Host? {
         if flat?.anchor?.window != nil { return flat }
         // A native close can remove the desktop before its app windows.
@@ -31,6 +47,7 @@ final class Workspace: ObservableObject {
     func disconnect() {
         notice = nil
         apply(model.disconnect())
+        routes = WindowRoutes()
     }
     func openPalette() { apply([model.requestPalette()]) }
 
@@ -51,13 +68,17 @@ final class Workspace: ObservableObject {
 
     func desktopDisappeared() {
         desktopMounted = false
-        if model.desktopRequested { model.closeDesktop() }
+        if model.desktopRequested {
+            model.closeDesktop()
+            send(model.desktopVisibility)
+        }
     }
 
     fileprivate func closeDesktop(_ dismiss: DismissWindowAction) {
         guard model.connected, model.paletteMounted else { return }
         viewer.spatial?.closeCurve()
         model.closeDesktop()
+        send(model.desktopVisibility)
         dismiss(id: "desktop")
     }
 
@@ -66,15 +87,28 @@ final class Workspace: ObservableObject {
     }
 
     private func apply(_ changes: [WorkspaceModel.Change]) {
-        guard let host else { return }
+        let host = self.host
         for change in changes {
             switch change {
-            case .open(let key): host.open(id: key.group, value: key)
-            case .dismiss(let key): host.dismiss(id: key.group, value: key)
-            case .enableShortcuts: send(WorkspaceCommand(op: "shortcuts"))
+            case .open(let key):
+                guard let host else { continue }
+                let group = routes.open(key)
+                let source = model.apps.first(where: { $0.id == key.id })?.opener
+                let opener = source.flatMap { id in
+                    children.first { model.owns(model.scene(id), $0.key) && $0.value.anchor?.window != nil }?.value
+                }
+                (opener ?? host).open(id: group, value: key)
+            case .dismiss(let key):
+                if let group = routes.dismiss(key) { host?.dismiss(id: group, value: key) }
+            case .enableShortcuts:
+                send(WorkspaceCommand(op: "shortcuts"))
+                send(model.desktopVisibility)
             case .desktop:
-                if model.connected { send(WorkspaceCommand(op: "focus", id: 0)) }
-                if UIApplication.shared.applicationState != .background { showDesktop(host.open) }
+                if model.connected {
+                    send(model.desktopVisibility)
+                    send(WorkspaceCommand(op: "focus", id: 0))
+                }
+                if let host, UIApplication.shared.applicationState != .background { showDesktop(host.open) }
             }
         }
     }
@@ -95,6 +129,10 @@ final class Workspace: ObservableObject {
 
     fileprivate func appeared(_ key: WorkspaceScene, owner: UUID) {
         send(model.appeared(key, owner: owner))
+        // The key notification can precede both the anchor and scene ownership.
+        if key.id != 0, children[owner]?.anchor?.window?.isKeyWindow == true {
+            becameKey((key, owner))
+        }
     }
 
     fileprivate func disappeared(_ key: WorkspaceScene, owner: UUID) {
@@ -106,14 +144,14 @@ final class Workspace: ObservableObject {
         if let (key, owner) = app {
             guard model.owns(key, owner) else { return }
             send(WorkspaceCommand(op: "focus", id: key.id))
-        } else {
+        } else if desktopVisible {
             send(WorkspaceCommand(op: "focus", id: 0))
         }
     }
 
     fileprivate func perform(_ command: WorkspaceCommand, from key: WorkspaceScene, owner: UUID) {
         guard model.owns(key, owner) else { return }
-        if key.id == 0 { model.error = nil }
+        if key.id == 0 && command.op != "launcherIcons" { model.error = nil }
         if command.op == "focus", command.id == 0 {
             apply([model.requestDesktop()])
         } else {
@@ -134,6 +172,10 @@ struct WorkspaceAnchor: UIViewRepresentable {
     final class Marker: UIView {
         var focus: (() -> Void)?
         var detach: (() -> Void)?
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if window?.isKeyWindow == true { focus?() }
+        }
         @objc func becameKey(_ note: Notification) {
             if let window, window === note.object as? UIWindow { focus?() }
         }
@@ -188,7 +230,7 @@ struct WorkspaceWindow: View {
             .onAppear {
                 workspace.appeared(key, owner: owner)
                 // Retire the connection picker only after its replacement has
-                // mounted. A delayed Apps scene must not close a requested Desktop.
+                // mounted. A delayed panel must not close a requested Desktop.
                 if key.id == 0, !workspace.model.desktopRequested, workspace.desktopMounted {
                     dismissWindow(id: "desktop")
                 }
@@ -242,10 +284,11 @@ private struct AppWindow: View {
     let owner: UUID
     @State private var resize = WorkspaceResize()
     @Environment(\.appearsActive) private var active
-    @State private var revealed = false
+    @State private var revealed = true
     @State private var choice: WindowCurve = .flat
     @State private var bend = 0
     @State private var failure: String?
+    private var app: WorkspaceModel.App? { workspace.model.apps.first { $0.id == key.id } }
 
     var body: some View {
         GeometryReader { geometry in
@@ -273,9 +316,9 @@ private struct AppWindow: View {
             }
         }
         .ornament(attachmentAnchor: .scene(.top), contentAlignment: .bottom) {
-            WindowTools(choice: $choice, active: active, revealed: $revealed, apps: workspace.openPalette)
+            WindowTools(choice: $choice, active: active, revealed: $revealed, windowName: app?.displayName,
+                        windowIcon: app?.name.flatMap { workspace.model.icons[$0] }, apps: workspace.openPalette)
         }
-        .onChange(of: active) { revealed = false }
         .overlay {
             if let failure {
                 Text(failure).padding().glassBackgroundEffect()
@@ -285,39 +328,181 @@ private struct AppWindow: View {
     }
 }
 
-struct SessionControls: UIViewRepresentable {
-    let viewer: Viewer
-    var vertical = false
-    func makeCoordinator() -> Viewer { viewer }
-    func makeUIView(context: Context) -> UIStackView {
-        let bar = UIStackView()
-        bar.axis = vertical ? .vertical : .horizontal
-        bar.distribution = .fillEqually
-        bar.spacing = 8
-        viewer.mountSessionControls(bar)
-        return bar
+struct WindowIcon: View {
+    let data: Data?
+    var desktop = false
+    private static let cache: NSCache<NSData, UIImage> = {
+        let cache = NSCache<NSData, UIImage>()
+        cache.countLimit = 48
+        return cache
+    }()
+
+    private var image: UIImage? {
+        guard let data, !data.isEmpty else { return nil }
+        if let cached = Self.cache.object(forKey: data as NSData) { return cached }
+        guard let icon = UIImage(data: data) else { return nil }
+        Self.cache.setObject(icon, forKey: data as NSData)
+        return icon
     }
-    func updateUIView(_ view: UIStackView, context: Context) {}
-    static func dismantleUIView(_ view: UIStackView, coordinator: Viewer) {
-        coordinator.unmountSessionControls(view)
+
+    var body: some View {
+        Group {
+            if let image {
+                Image(uiImage: image).resizable().scaledToFit()
+            } else {
+                Image(systemName: desktop ? "desktopcomputer" : "macwindow")
+                    .resizable().scaledToFit().padding(4).foregroundStyle(.secondary)
+            }
+        }
+        .accessibilityHidden(true)
     }
 }
 
-private struct DesktopActions: View {
-    let visible: Bool
-    let focus, close: () -> Void
+struct ClipboardMenu: View {
+    @ObservedObject var workspace: Workspace
 
     var body: some View {
-        if visible {
-            Button(action: focus) {
-                Label("Focus Desktop", systemImage: "desktopcomputer").labelStyle(.iconOnly)
+        Menu {
+            Button("Send to Linux", systemImage: "arrow.up.doc") { workspace.viewer.copyToLinux() }
+            Button("Receive from Linux", systemImage: "arrow.down.doc") { workspace.viewer.copyFromLinux() }
+            if workspace.session.syncing {
+                Button("Stop Syncing", systemImage: "pause") { workspace.viewer.syncClipboard(false) }
             }
-            .help("Focus Desktop")
-            Button("Close Desktop", action: close)
-                .help("Keep Apps and individual Linux windows open")
-        } else {
-            Button(action: focus) {
-                Label("Open Desktop", systemImage: "desktopcomputer")
+        } label: {
+            Label(workspace.session.syncing ? "Clipboard · Syncing" : "Clipboard",
+                  systemImage: workspace.session.syncing ? "arrow.triangle.2.circlepath" : "doc.on.clipboard")
+        }
+        .disabled(!workspace.session.ready)
+    }
+}
+
+struct ConnectionSummary: View {
+    @ObservedObject var connection: ConnectionInfo
+    @AppStorage("showStats") private var showStats = true
+
+    var body: some View {
+        if showStats && !connection.summary.isEmpty {
+            Text(connection.summary).font(.footnote).monospacedDigit().foregroundStyle(.secondary)
+                .accessibilityLabel("Connection: \(connection.summary)")
+        }
+    }
+}
+
+struct SessionPreferences: View {
+    @ObservedObject var workspace: Workspace
+    @AppStorage("pinchPointer") private var click = false
+    @AppStorage("pinchScroll") private var scroll = true
+    @AppStorage("sharePointer") private var share = false
+    @AppStorage("showStats") private var stats = true
+    @State private var confirmDisconnect = false
+    @State private var requestedQuality: Int?
+
+    var body: some View {
+        Section {
+            Toggle("Pinch to click", isOn: $click)
+            Toggle("Pinch and drag to scroll", isOn: $scroll)
+            Toggle("Share pointer", isOn: $share)
+        } header: { Text("Input") } footer: {
+            Text("Use a Bluetooth mouse or trackpad connected to Vision Pro across Linux windows and Desktop.")
+        }
+        .onChange(of: [click, scroll, share, stats]) { workspace.viewer.applyPreferences() }
+
+        Section {
+            Toggle("Sync clipboard", isOn: Binding(get: { workspace.session.syncing }, set: workspace.viewer.syncClipboard))
+        } header: { Text("Clipboard") } footer: {
+            Text("Share newly copied text both ways for this connection, including passwords.")
+        }
+
+        Section {
+            Picker("Resolution", selection: Binding(get: { workspace.session.quality }, set: { requestedQuality = $0 })) {
+                Text("Native").tag(100)
+                Text("75%").tag(75)
+                Text("50%").tag(50)
+            }
+            .pickerStyle(.menu)
+            .confirmationDialog("Change stream resolution?", isPresented: Binding(
+                get: { requestedQuality != nil }, set: { if !$0 { requestedQuality = nil } }
+            ), titleVisibility: .visible, presenting: requestedQuality) { percent in
+                Button("Reconnect at \(percent)%") { workspace.viewer.requestQuality(percent) }
+            } message: { _ in
+                Text("This briefly interrupts all Linux windows, not just Desktop.")
+            }
+            Toggle("Connection stats", isOn: $stats)
+            ConnectionSummary(connection: workspace.connection)
+        } header: { Text("Shared stream") }
+
+        Section {
+            Button("Disconnect", role: .destructive) { confirmDisconnect = true }
+                .confirmationDialog("Disconnect from Linux?", isPresented: $confirmDisconnect, titleVisibility: .visible) {
+                    Button("Disconnect", role: .destructive) { workspace.viewer.disconnectSession() }
+                } message: {
+                    Text("End this session and return your windows to Linux. The apps keep running.")
+                }
+        }
+    }
+}
+
+private struct WorkspaceSettings: View {
+    @ObservedObject var workspace: Workspace
+    let send: (WorkspaceCommand) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    if let automatic = workspace.model.autoOpen {
+                        Toggle("Open new Linux windows in space", isOn: Binding(get: { automatic }, set: {
+                            send(WorkspaceCommand(op: "autoOpen", enabled: $0))
+                        }))
+                    } else {
+                        Text("Update the Linux host to change automatic opening independently.")
+                    }
+                } header: { Text("Window placement") } footer: {
+                    if workspace.model.autoOpen != nil {
+                        Text(workspace.model.active
+                             ? "Only affects future windows. You can still use Bring Here and New Window."
+                             : "Starts when you bring or launch a window. You can still open windows manually.")
+                    }
+                }
+                SessionPreferences(workspace: workspace)
+            }
+            .disabled(!workspace.session.ready)
+            .frame(minWidth: 480, minHeight: 420)
+            .navigationTitle("Workspace Settings")
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+        }
+    }
+}
+
+private struct LauncherGrid: View {
+    let results: WorkspaceModel.Results
+    let icons: [String: Data]
+    let primary: WorkspaceCommand?
+    let send: (WorkspaceCommand) -> Void
+    @ScaledMetric(relativeTo: .caption) private var cellWidth = 104.0
+
+    var body: some View {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: cellWidth), spacing: 8)], spacing: 12) {
+            ForEach(results.launchers) { launcher in
+                let command = WorkspaceCommand(op: "launch", app: launcher.id)
+                Button { send(command) } label: {
+                    VStack(spacing: 6) {
+                        WindowIcon(data: icons[launcher.id]).frame(width: 54, height: 54)
+                        Text(launcher.name).font(.caption).lineLimit(2, reservesSpace: true)
+                            .multilineTextAlignment(.center)
+                    }
+                    .padding(.vertical, 8).frame(maxWidth: .infinity)
+                    .overlay(alignment: .topTrailing) {
+                        if primary == command { Image(systemName: "return").font(.caption).foregroundStyle(.secondary) }
+                    }
+                    .contentShape(RoundedRectangle(cornerRadius: 16))
+                }
+                .buttonStyle(.plain)
+                .hoverEffect(.highlight)
+                .accessibilityLabel("Open a new \(launcher.name) window")
+                .help(launcher.name)
+                .disabled(results.full)
             }
         }
     }
@@ -329,160 +514,193 @@ private struct Palette: View {
     @Environment(\.dismissWindow) private var dismissWindow
     let send: (WorkspaceCommand) -> Void
     @State private var query = ""
+    @State private var launching = false
     @FocusState private var searching: Bool
-
-    private var full: Bool { model.apps.count >= WorkspaceModel.capacity }
-    private var mode: Binding<Bool> {
-        Binding(get: { model.active }, set: { send(WorkspaceCommand(op: $0 ? "enter" : "desktop")) })
-    }
+    @State private var settings = false
+    @State private var desktopSettings = false
+    @State private var putAll = false
+    @AppStorage("followWindows") private var follow = true
 
     var body: some View {
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let results = model.results(matching: term, launching: launching)
+        let showGrid = launching || !term.isEmpty
+        let iconRequest = model.launcherIconRequest(for: showGrid ? results.launchers : [])
         VStack(spacing: 12) {
             HStack {
-                Text("Apps").font(.title)
+                Text("Spatial Workspace").font(.title2).fontWeight(.semibold).accessibilityAddTraits(.isHeader)
                 Spacer()
-                if workspace.desktopVisible {
-                    Menu {
-                        ForEach(WindowCurve.choices, id: \.self) { choice in
-                            Button(choice.label) { workspace.selectDesktopCurve(choice) }
+                if #available(visionOS 26, *), model.apps.count + (workspace.desktopVisible ? 1 : 0) >= 2 {
+                    ArrangementButton(workspace: workspace)
+                        .labelStyle(.iconOnly)
+                        .help("Arrangement")
+                        .accessibilityValue(follow ? "Following windows" : "Following paused")
+                        .overlay(alignment: .topTrailing) {
+                            if model.arrangementError != nil || !follow {
+                                Image(systemName: model.arrangementError != nil ? "exclamationmark.triangle.fill" : "pause.circle.fill")
+                                    .font(.caption).allowsHitTesting(false).accessibilityHidden(true)
+                            }
                         }
-                    } label: { Text(workspace.desktopCurve == .flat ? "Curve" : workspace.desktopCurve.label) }
-                    .accessibilityLabel("Desktop curvature")
-                }
-                DesktopActions(visible: model.desktopRequested) {
-                    send(WorkspaceCommand(op: "focus", id: 0))
-                } close: {
-                    workspace.closeDesktop(dismissWindow)
                 }
                 Button { send(WorkspaceCommand(op: "refresh")) } label: {
                     Label("Refresh", systemImage: "arrow.clockwise").labelStyle(.iconOnly)
+                        .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+                }
+                .help("Refresh Linux windows and apps")
+                Button { settings = true } label: {
+                    Label("Workspace Settings", systemImage: "gearshape").labelStyle(.iconOnly)
+                        .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+                }
+                .help("Workspace Settings")
+            }
+            Picker("Browse", selection: $launching) {
+                Text("Windows").tag(false)
+                Text("New Window").tag(true)
+            }
+            .pickerStyle(.segmented)
+            .accessibilityLabel("Browse")
+            HStack {
+                TextField(launching ? "Search apps" : "Search windows and apps", text: $query)
+                    .textFieldStyle(.roundedBorder)
+                    .focused($searching)
+                    .autocorrectionDisabled()
+                    .submitLabel(.go)
+                    .onSubmit {
+                        if !term.isEmpty, let command = results.primary { send(command) }
+                    }
+                if !query.isEmpty {
+                    Button("Clear search", systemImage: "xmark.circle.fill") { query = "" }.labelStyle(.iconOnly)
                 }
             }
-            SessionControls(viewer: workspace.viewer).frame(height: 60)
-            if let notice = workspace.notice {
-                Text(notice).font(.callout).accessibilityAddTraits(.updatesFrequently)
+            List {
+                if let notice = workspace.notice {
+                    Text(notice).font(.callout).accessibilityAddTraits(.updatesFrequently)
+                }
+                if let error = model.error {
+                    Label(error, systemImage: "exclamationmark.triangle")
+                }
+                if let error = model.arrangementError {
+                    Label("Arrangement: \(error)", systemImage: "rectangle.3.group")
+                }
+                if results.full {
+                    Text("8 of 8 windows in space. Put one away to bring or launch another.")
+                }
+                if !results.apps.isEmpty {
+                    Section {
+                        ForEach(results.apps) { app in
+                            HStack {
+                                let command = WorkspaceCommand(op: "focus", id: app.id)
+                                Button { send(command) } label: {
+                                    windowLabel(app.displayName, icon: app.name, title: app.title, action: nil,
+                                                primary: !term.isEmpty && results.primary == command)
+                                }
+                                .tint(.primary)
+                                .accessibilityHint("Focus this window")
+                                Button("Put Away") { send(WorkspaceCommand(op: "put", id: app.id)) }
+                                    .accessibilityLabel("Return \(app.windowTitle) to Linux")
+                            }
+                            .buttonStyle(.borderless)
+                        }
+                    } header: {
+                        HStack {
+                            Text("In Space · \(results.apps.count)")
+                            Spacer()
+                            if model.apps.count > 1 && term.isEmpty {
+                                Button("Put All Away") { putAll = true }
+                                    .confirmationDialog("Return all \(model.apps.count) windows to Linux?",
+                                                        isPresented: $putAll, titleVisibility: .visible) {
+                                        Button("Put All Away") { send(model.putAll()) }
+                                    } message: { Text("Your Linux apps keep running.") }
+                            }
+                        }
+                    }
+                }
+                if !results.windows.isEmpty {
+                    Section("Available Windows") {
+                        ForEach(results.windows) { window in
+                            let command = WorkspaceCommand(op: "bring", window: window.id)
+                            Button { send(command) } label: {
+                                windowLabel(window.label ?? window.name, icon: window.name, title: window.title, action: "Bring Here",
+                                            primary: !term.isEmpty && results.primary == command)
+                            }
+                            .disabled(results.full)
+                        }
+                    }
+                }
+                if showGrid && !results.launchers.isEmpty {
+                    Section {
+                        LauncherGrid(results: results, icons: model.launcherIcons,
+                                     primary: term.isEmpty ? nil : results.primary, send: send)
+                            .listRowInsets(EdgeInsets()).listRowSeparator(.hidden)
+                    } header: {
+                        if !launching { Text("New Window") }
+                    }
+                }
+                if model.windows == nil || model.catalog == nil {
+                    if model.error == nil { ProgressView("Loading Linux windows and apps…") }
+                } else if results.apps.isEmpty && results.windows.isEmpty && (!showGrid || results.launchers.isEmpty) {
+                    if !term.isEmpty {
+                        Text(launching ? "No matching apps." : "No matches. Try another name or window title.")
+                            .foregroundStyle(.secondary)
+                    } else if launching {
+                        Text("No apps available. Refresh to check again.").foregroundStyle(.secondary)
+                    } else {
+                        Button("Open a New Window", systemImage: "square.grid.3x3.fill") { launching = true }
+                    }
+                }
             }
-            Toggle("Open new Linux windows in space", isOn: mode)
-            Text(model.active ? "Turning this off puts all spatial apps back on Linux."
-                              : "Launch an app or choose Bring Here to start Spatial Workspace.")
-                .font(.subheadline).foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            if let error = model.error {
-                Label(error, systemImage: "exclamationmark.triangle")
-                    .frame(maxWidth: .infinity, alignment: .leading)
+            .listStyle(.plain)
+            .id(launching)
+            .onChange(of: iconRequest, initial: true) {
+                if let iconRequest { send(iconRequest) }
             }
-            if full {
-                Text("All eight spaces are in use. Put a window away to open another.")
+            Divider()
+            ViewThatFits(in: .horizontal) {
+                HStack { desktopAction; Spacer(); ClipboardMenu(workspace: workspace) }
+                VStack { desktopAction; ClipboardMenu(workspace: workspace) }
             }
-            results
-            if #available(visionOS 26, *) {
-                ArrangementButton(workspace: workspace).padding(.bottom, 12)
-            }
+            ConnectionSummary(connection: workspace.connection)
         }
-        .padding([.top, .horizontal], 24)
+        .padding(24)
+        .disabled(!workspace.session.ready)
+        .sheet(isPresented: $settings) { WorkspaceSettings(workspace: workspace, send: send) }
+        .popover(isPresented: $desktopSettings) { DesktopSettings(workspace: workspace) }
         .onChange(of: model.searchRequest, initial: true) {
             searching = false
+            launching = false
             query = ""
         }
     }
 
-    @ViewBuilder private var results: some View {
-        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let apps = term.isEmpty ? model.apps : model.apps.filter { $0.title.localizedStandardContains(term) }
-        let windows = term.isEmpty ? model.windows : model.windows?.filter {
-            $0.title.localizedStandardContains(term) || $0.name.localizedStandardContains(term)
+    @ViewBuilder private var desktopAction: some View {
+        if model.desktopRequested {
+            Menu {
+                Button("Focus Desktop") { send(WorkspaceCommand(op: "focus", id: 0)) }
+                Button("Desktop Settings") { desktopSettings = true }
+                Button("Close Desktop") { workspace.closeDesktop(dismissWindow) }
+            } label: { Label("Desktop", systemImage: "desktopcomputer") }
+        } else {
+            Button("Open Desktop", systemImage: "desktopcomputer") { send(WorkspaceCommand(op: "focus", id: 0)) }
         }
-        let launchers = term.isEmpty ? model.catalog : model.catalog?.filter { $0.name.localizedStandardContains(term) }
-        HStack {
-            TextField("Search apps and windows", text: $query)
-                .textFieldStyle(.roundedBorder)
-                .focused($searching)
-                .autocorrectionDisabled()
-                .submitLabel(.go)
-                .onSubmit {
-                    guard !term.isEmpty else { return }
-                    if !full, let launcher = launchers?.first {
-                        send(WorkspaceCommand(op: "launch", app: launcher.id))
-                    } else if let app = apps.first {
-                        send(WorkspaceCommand(op: "focus", id: app.id))
-                    } else if !full, let window = windows?.first {
-                        send(WorkspaceCommand(op: "bring", window: window.id))
-                    }
-                }
-            if !query.isEmpty {
-                Button { query = "" } label: {
-                    Label("Clear search", systemImage: "xmark.circle.fill").labelStyle(.iconOnly)
-                }
-            }
-        }
-        List {
-            if !term.isEmpty { newWindows(launchers) }
-            if !apps.isEmpty {
-                Section {
-                    ForEach(apps) { app in
-                        HStack {
-                            Button { send(WorkspaceCommand(op: "focus", id: app.id)) } label: {
-                                HStack {
-                                    Text("#\(app.id)").monospacedDigit().foregroundStyle(.secondary)
-                                    Text(app.title).lineLimit(2).truncationMode(.middle)
-                                    Spacer()
-                                }
-                                .frame(minHeight: 48).contentShape(Rectangle())
-                            }
-                            .accessibilityHint("Focus this window")
-                            Button("Put Away") { send(WorkspaceCommand(op: "put", id: app.id)) }
-                                .accessibilityLabel("Put window \(app.id) back on Desktop")
-                        }
-                        .buttonStyle(.borderless)
-                    }
-                } header: {
-                    Text("In Space")
-                } footer: {
-                    Text("Closing a spatial window puts it away. Super+W closes the Linux window.")
-                }
-            }
-            if let windows, !windows.isEmpty {
-                Section("On Desktop") {
-                    ForEach(windows) { window in
-                        Button { send(WorkspaceCommand(op: "bring", window: window.id)) } label: {
-                            HStack {
-                                VStack(alignment: .leading) {
-                                    Text(window.title.isEmpty ? window.name : window.title)
-                                        .lineLimit(2).truncationMode(.middle)
-                                    if !window.title.isEmpty && window.title != window.name {
-                                        Text(window.name).font(.subheadline).foregroundStyle(.secondary)
-                                    }
-                                }
-                                Spacer()
-                                Text("Bring Here").fixedSize()
-                            }
-                        }
-                        .disabled(full)
-                    }
-                }
-            }
-            if term.isEmpty { newWindows(launchers) }
-            if windows == nil || launchers == nil {
-                if model.error == nil { ProgressView("Loading Linux apps…") }
-            } else if apps.isEmpty && windows?.isEmpty == true && launchers?.isEmpty == true {
-                Text(term.isEmpty ? "No apps or windows available. Refresh to check again."
-                                  : "No matches. Try another name or window title.")
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .listStyle(.plain)
     }
 
-    @ViewBuilder private func newWindows(_ launchers: [WorkspaceModel.Launcher]?) -> some View {
-        if let launchers, !launchers.isEmpty {
-            Section("New Window") {
-                ForEach(launchers) { launcher in
-                    Button { send(WorkspaceCommand(op: "launch", app: launcher.id)) } label: {
-                        Label(launcher.name, systemImage: "plus")
-                    }
-                    .disabled(full)
+    private var returnHint: some View {
+        Image(systemName: "return").foregroundStyle(.secondary).accessibilityLabel("Default search result")
+    }
+
+    private func windowLabel(_ name: String, icon: String?, title: String, action: String?, primary: Bool) -> some View {
+        HStack(spacing: 12) {
+            WindowIcon(data: icon.flatMap { model.icons[$0] }).frame(width: 36, height: 36)
+            VStack(alignment: .leading) {
+                Text(name).lineLimit(2).truncationMode(.middle)
+                if !title.isEmpty && title != name {
+                    Text(title).font(.subheadline).foregroundStyle(.secondary).lineLimit(2).truncationMode(.middle)
                 }
             }
+            Spacer()
+            if primary { returnHint }
+            if let action { Text(action) }
         }
+        .frame(minHeight: 48).contentShape(Rectangle())
     }
 }

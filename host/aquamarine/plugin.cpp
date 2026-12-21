@@ -12,6 +12,7 @@
 #include <hyprland/src/hotkeys/Manager.hpp>
 #include <hyprland/src/keybinds/Manager.hpp>
 #include <hyprland/src/managers/SessionLockManager.hpp>
+#include <hyprland/src/managers/input/InputManager.hpp>
 #include <hyprland/src/pointer/PointerManager.hpp>
 #include <hyprland/src/render/OpenGL.hpp>
 #include <EGL/egl.h>
@@ -242,6 +243,7 @@ struct Display {
     Rect canvas{};
     int width = 0, height = 0, epoch = 0, lastID = 0;
     bool palette = false, desktopShortcut = false;
+    CHyprSignalListener hiddenDesktop;
     uint64_t presses = 0, desktopPresses = 0;
     std::string replaceLauncher;
 
@@ -256,6 +258,7 @@ struct Display {
         if (source) wl_event_source_remove(source);
         if (timer) wl_event_source_remove(timer);
         // Disconnect every callback before Hyprland starts moving workspaces.
+        hiddenDesktop.reset();
         // Destroy app outputs first so the desktop remains a migration target.
         desktop.commit.reset();
         for (auto& app : apps) app.commit.reset();
@@ -267,6 +270,54 @@ struct Display {
         fprintf(stderr, "Screenferry Aquamarine: %s\n", reason);
         owner = 0;
         shutdown(socket.get(), SHUT_RDWR);
+    }
+
+    // The primary output must stay alive to host the atlas. While its
+    // visionOS window is closed, stop at the nearest visible app edge.
+    // Warp the actual seat, not just its image, so reversing direction
+    // immediately moves the pointer back into the app.
+    bool keepOnApps() {
+        if (!owner || apps.empty() || !desktop.active() || g_pSessionLockManager->isSessionLocked())
+            return false;
+        const auto pos = Pointer::mgr()->position();
+        const auto origin = desktop.monitor->m_position;
+        const auto end = origin + desktop.monitor->m_size;
+        if (pos.x < origin.x || pos.y < origin.y || pos.x >= end.x || pos.y >= end.y)
+            return false;
+        Vector2D nearest;
+        double distance = -1;
+        for (const auto& app : apps) {
+            if (!app.active()) continue;
+            const auto start = app.monitor->m_position;
+            const auto size = app.monitor->m_size;
+            if (size.x < 1 || size.y < 1) continue;
+            Vector2D point{std::clamp(pos.x, start.x, start.x + size.x - 1),
+                           std::clamp(pos.y, start.y, start.y + size.y - 1)};
+            const auto delta = point - pos;
+            const double squared = delta.x * delta.x + delta.y * delta.y;
+            if (distance < 0 || squared < distance) {
+                distance = squared;
+                nearest = point;
+            }
+        }
+        if (distance <= 0) return false;
+        Pointer::mgr()->warpTo(nearest);
+        return true;
+    }
+
+    void showDesktop(bool visible) {
+        if (visible) {
+            hiddenDesktop.reset();
+        } else if (!hiddenDesktop) {
+            hiddenDesktop = Event::bus()->m_events.input.mouse.move.listen([this](Vector2D, Event::SCallbackInfo& info) {
+                if (!keepOnApps()) return;
+                // The pending event still targets the hidden surface. Send
+                // the corrected position so a click lands where the icon is.
+                info.cancelled = true;
+                g_pInputManager->simulateMouseMovement();
+            });
+            if (keepOnApps()) g_pInputManager->refocus();
+        }
     }
 
     void invalidate() {
@@ -574,7 +625,7 @@ void bindShortcut(Keybinds::PBind& key, Display* display, bool desktop) {
         else ++target->presses;
         return {};
     }, {.metadata = {.displayKey = desktop ? "SUPER + SHIFT + P" : "SUPER + P",
-                      .description = desktop ? "Screenferry Desktop" : "Screenferry Apps", .handler = "screenferry"}});
+                      .description = desktop ? "Screenferry Desktop" : "Screenferry Spatial Workspace", .handler = "screenferry"}});
     if (binding) key = registry.add(std::move(*binding));
     else if (desktop) restoreLauncher();
 }
@@ -618,6 +669,13 @@ SResponse control(const SRequest& request) {
             if (!layout.parse(args, d.canvas)) return "Invalid Screenferry layout";
             return d.apply(layout);
         }
+        if (command == "screenferry:desktop1") {
+            std::string visible;
+            if (!(args >> visible) || (visible != "0" && visible != "1") || args >> extra)
+                return "Invalid desktop visibility";
+            d.showDesktop(visible == "1");
+            return "ok";
+        }
         const bool both = command == "screenferry:shortcuts1";
         if (!both && args >> extra) return "Unexpected Screenferry command argument";
         if (command == "screenferry:relations1") return relations();
@@ -643,7 +701,8 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
         throw std::runtime_error("Rebuild Screenferry against the running Hyprland");
     if (!HyprlandAPI::registerHyprCtlCommand(handle, {"screenferry:extend1 ", COMMAND_MATCH_PREFIX, extend}))
         throw std::runtime_error("Cannot register Screenferry display command");
-    for (const auto* command : {"screenferry:layout1 ", "screenferry:palette1 ", "screenferry:shortcuts1 ", "screenferry:relations1 "})
+    for (const auto* command : {"screenferry:layout1 ", "screenferry:palette1 ", "screenferry:shortcuts1 ",
+                                "screenferry:relations1 ", "screenferry:desktop1 "})
         if (!HyprlandAPI::registerHyprCtlCommand(handle, {command, COMMAND_MATCH_PREFIX, control}))
             throw std::runtime_error("Cannot register Screenferry workspace command");
     return {"screenferry", "Private Aquamarine display output", "Screenferry", "2"};

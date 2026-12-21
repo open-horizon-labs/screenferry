@@ -34,7 +34,31 @@ class SpatialTopologyTests(unittest.TestCase):
         row = {0: (-960, 0, 960, 600), 1: (0, 0, 960, 600), 2: (960, 0, 960, 600)}
         above = plan(row, {1: (0, 0), 2: (23, -421)}, [])
         self.assertEqual(above, {**row, 2: (0, -600, 960, 600)})
-        self.assertEqual(plan(above, {1: (0, 0), 2: (1019, -84)}, []), row)
+        after = plan(above, {1: (0, 0), 2: (1019, -84)}, [])
+        self.assertEqual(after[2][0] - after[1][0], 960)
+        self.assertEqual(after[2][1] - after[1][1], -79)
+        self.assert_connected(row, after)
+
+    def test_browser_straddles_both_terminals_without_a_visible_desktop(self):
+        before = {0: (-4096, 0, 4096, 1152), 8: (0, -852, 1364, 852),
+                  9: (1364, 0, 1364, 852), 10: (0, 0, 1364, 852)}
+        centers = {8: (560, 100), 9: (1010, 540), 10: (305, 540)}
+        after = plan(before, centers, [])
+        self.assert_connected(before, after)
+        left, right, top = after[10], after[9], after[8]
+        self.assertEqual(left[0] + left[2], right[0])
+        self.assertEqual(top[1] + top[3], left[1])
+        self.assertEqual(left[1], right[1])
+        self.assertTrue(400 < top[0] - left[0] < 600)
+        self.assertEqual(plan(after, centers, []), after)
+
+    def test_offset_survives_a_visible_desktop_and_mirrored_motion(self):
+        before = {0: (0, 0, 1200, 800), 1: (1200, 0, 1200, 800)}
+        for side in (-1, 1):
+            for sign in (-1, 1):
+                after = plan(before, {0: (0, 0), 1: (600 * side, 125 * sign)}, [])
+                self.assertEqual(after[1][:2], (1200 * side, 250 * sign))
+                self.assert_connected(before, after)
 
     def test_swapped_outputs_follow_centers_not_ids_or_gaps(self):
         before = {0: (-1920, -400, 960, 600), 65535: (-2880, -400, 960, 600), 3: (-960, -400, 960, 600)}

@@ -44,6 +44,7 @@ static BOOL cropRect(id values, CGSize video, CGRect *out) {
         crops[identifier]=[NSValue valueWithCGRect:rect];
     }
     if (!_workspaceData || _epoch!=[state[@"epoch"] integerValue]) {
+        [self.spatial cancelMomentum];
         for (AppPanel *panel in _appSurfaces) panel.hidden=YES;
         _lastImage=nil;
         _epoch=[state[@"epoch"] intValue];
@@ -64,13 +65,14 @@ invalid:
     shutdown(_stream.fd,SHUT_RDWR);
 }
 - (void)workspaceCommand:(NSData *)json {
+    [self.spatial cancelMomentum];
     if (!_workspaceData || !_presented || !_stream || _pendingPercent || !json.length || json.length>4096) return;
     uint16_t n=json.length;
     uint8_t header[]={14,0,0,0,0,n>>8,n&255};
     if (!sendAll(_stream.fd,header,sizeof header) || !sendAll(_stream.fd,json.bytes,n)) shutdown(_stream.fd,SHUT_RDWR);
 }
 - (void)appEvent:(uint8_t)type point:(CGPoint)p steps:(int)steps surface:(InputSurface *)surface {
-    if (!_workspaceData || !_presented || !_stream || _pendingPercent || !_crops[@(surface.appID)] || (!surface.count && surface.superview.hidden)) return;
+    if (!_workspaceData || !_presented || !_stream || _pendingPercent || !_crops[@(surface.appID)] || (!surface.curve && surface.superview.hidden)) return;
     if (type==7) {
         if (steps<4) [self event:7 point:CGPointZero steps:steps];
         return;
@@ -78,12 +80,16 @@ invalid:
     CGSize size=surface.bounds.size;
     if (!size.width || !size.height) return;
     p=[surface contentPoint:p];
-    CGFloat u=p.x/size.width;
-    if (surface.count) u=(surface.strip+u)/surface.count;
-    uint16_t x=lround(MAX(0,MIN(1,u))*65535), y=lround(MAX(0,MIN(1,p.y/size.height))*65535);
-    uint16_t s=(int16_t)steps, i=surface.appID;
+    [self sendApp:surface.appID type:type uv:CGPointMake(p.x/size.width,p.y/size.height) steps:steps];
+}
+- (BOOL)sendApp:(NSInteger)identifier type:(uint8_t)type uv:(CGPoint)uv steps:(int)steps {
+    if (!_workspaceData || !_crops[@(identifier)]) return NO;
+    uint16_t x=lround(MAX(0,MIN(1,uv.x))*65535), y=lround(MAX(0,MIN(1,uv.y))*65535);
+    uint16_t s=(int16_t)steps, i=identifier;
     uint8_t msg[]={15,i>>8,i&255,_epoch>>8,_epoch&255,0,7,type,x>>8,x&255,y>>8,y&255,s>>8,s&255};
-    if (!sendAll(_stream.fd,msg,sizeof msg)) shutdown(_stream.fd,SHUT_RDWR);
+    if (sendAll(_stream.fd,msg,sizeof msg)) return YES;
+    shutdown(_stream.fd,SHUT_RDWR);
+    return NO;
 }
 - (UIView *)appSurface:(NSInteger)identifier curve:(id<CurvedTarget>)curve {
     AppPanel *panel=[AppPanel new];
@@ -103,14 +109,11 @@ invalid:
     layer.framebufferOnly=NO;
     __weak Canvas *weakCanvas=canvas;
     [canvas setupPointer:^(uint8_t type, CGPoint p, int steps){
+        if (type!=7 || steps<4) [viewer.spatial cancelMomentum];
         [viewer appEvent:type point:p steps:steps surface:weakCanvas];
     }];
-    [canvas setSharing:_sharePointer && !_resolution.hidden];
-    UITapGestureRecognizer *tap=[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(tap:)];
-    ScrollPan *pan=[[ScrollPan alloc] initWithTarget:self action:@selector(scroll:)];
-    tap.allowedTouchTypes=pan.allowedTouchTypes=@[@(UITouchTypeDirect),@(UITouchTypeIndirect)];
-    [tap requireGestureRecognizerToFail:pan];
-    [canvas addGestureRecognizer:tap]; [canvas addGestureRecognizer:pan];
+    [canvas setSharing:_sharePointer && _presented && !_pendingPercent];
+    [self attachPinch:canvas];
     return panel;
 }
 - (CIImage *)drawWorkspace:(CIImage *)atlas command:(id<MTLCommandBuffer>)cmd colorSpace:(CGColorSpaceRef)cs {

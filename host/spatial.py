@@ -19,6 +19,29 @@ MAX_APPS = 8
 MAX_STATE = 512 * 1024
 
 
+def _workspace_payload(state, known):
+    # An empty value reuses artwork already sent on this link. A queued
+    # snapshot may be coalesced away, so never depend on its artwork.
+    icons = state.get('icons', {})
+    wire = state.copy()
+    if icons and known:
+        wire['icons'] = {name: '' if known.get(name) == png else png for name, png in icons.items()}
+    payload = json.dumps(wire, separators=(',', ':'), ensure_ascii=False).encode()
+    if len(payload) > MAX_STATE and wire.get('launcherIcons'):
+        del wire['launcherIcons']
+        payload = json.dumps(wire, separators=(',', ':'), ensure_ascii=False).encode()
+    if len(payload) > MAX_STATE and icons:
+        del wire['icons']
+        icons = {}
+        payload = json.dumps(wire, separators=(',', ':'), ensure_ascii=False).encode()
+    if len(payload) > MAX_STATE:
+        wire.pop('catalog', None)
+        wire.pop('windows', None)
+        wire['error'] = 'The application list is too large.'
+        payload = json.dumps(wire).encode()
+    return payload, icons
+
+
 def _fit(w, h, width, height):
     # Prefer a pixel-for-pixel copy. Even a slight upscale switches the
     # compositor from a direct blit to filtering all the glyph edges.
@@ -276,15 +299,19 @@ class WorkspaceService:
         from spatial_workspace import CompositorBusy
         from only import layout_changed
         owner = previous = None
+        sent_icons = {}
         profile_epoch = 0
         position_requested = False
-        # Apps can stay mounted while USB and Wi-Fi replace the socket. Its
+        # The panel can stay mounted while USB and Wi-Fi replace the socket. Its
         # subscription belongs to the viewer, not the current transport.
         catalog_viewer = None
         palette = 0
         palette_query = 'screenferry:palette1 ' + self.atlas.output
         query = palette_query
         desktop = -1  # Offer the shortcut, but never claim it for an older viewer.
+        visibility = 'screenferry:desktop1 ' + self.atlas.output + ' '
+        supports_visibility = False
+        visibility_viewer = None
         next_tick = 0
         try:
             while not self.stopping.is_set():
@@ -307,6 +334,12 @@ class WorkspaceService:
                         if record is None:
                             self.pointer.close()
                             owner, previous = client, None
+                            sent_icons = {}
+                            # A new viewer defaults to a reachable Desktop.
+                            # Keep the boundary intact across USB/Wi-Fi handoff.
+                            if visibility_viewer is None or client.path != visibility_viewer:
+                                supports_visibility = compositor(visibility + '1') == 'ok'
+                                visibility_viewer = client.path
                             if client.path != catalog_viewer:
                                 catalog_viewer = None
                             desktop = -1
@@ -329,6 +362,12 @@ class WorkspaceService:
                                         query += ' ' + launcher
                                     desktop = 0
                                     next_tick = 0
+                                elif op == 'desktopVisibility':
+                                    if (not supports_visibility or request.keys() != {'op', 'visible'}
+                                            or type(request['visible']) is not bool):
+                                        raise ValueError('Invalid desktop visibility.')
+                                    if compositor(visibility + str(int(request['visible']))) != 'ok':
+                                        raise RuntimeError('Could not update Desktop pointer access.')
                                 elif op in ('palette', 'refresh', 'hide'):
                                     catalog_viewer = None if op == 'hide' else owner.path
                                 else:
@@ -373,6 +412,8 @@ class WorkspaceService:
                     snapshot = self.workspace.snapshot(catalog_viewer is not None)
                     state = self.atlas.state(snapshot, palette, error)
                     state['focusDesktop'] = desktop
+                    if supports_visibility:
+                        state['supportsDesktopVisibility'] = True
                     # The sender owns the temporary monitor profile. Notify
                     # after app creation, removal, resize or a settled move,
                     # never in response to an external display change.
@@ -382,12 +423,7 @@ class WorkspaceService:
                         position_requested = False
                     if state == previous:
                         continue
-                    payload = json.dumps(state, separators=(',', ':'), ensure_ascii=False).encode('utf-8')
-                    if len(payload) > MAX_STATE:
-                        state.pop('catalog', None)
-                        state.pop('windows', None)
-                        state['error'] = 'The application list is too large.'
-                        payload = json.dumps(state).encode()
+                    payload, sent_icons = _workspace_payload(state, sent_icons if owner.workspace_state is None else {})
                     self.publish(owner, struct.pack('>IQ', len(payload), 5) + payload)
                     previous = state
                 except CompositorBusy:

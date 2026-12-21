@@ -13,10 +13,34 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'host'))
 import broker
 from delivery import Fanout, Viewer
-from spatial import Atlas, AppPointer, WorkspaceService, pack
+from spatial import Atlas, AppPointer, WorkspaceService, pack, _workspace_payload, MAX_STATE
 
 
 class AtlasTests(unittest.TestCase):
+    def test_artwork_reused_but_not_required_for_window_delivery(self):
+        state = dict(apps=[], windows=[dict(id='first')], icons={'Browser': 'png'})
+        first, known = _workspace_payload(state, {})
+        self.assertEqual(json.loads(first)['icons']['Browser'], 'png')
+        update, _ = _workspace_payload(state, known)
+        self.assertEqual(json.loads(update)['icons']['Browser'], '')
+        reconnect, _ = _workspace_payload(state, {})
+        self.assertEqual(first, reconnect)
+        state['icons'] = {'Browser': 'p' * 16384}
+        state['catalog'] = ['x' * (MAX_STATE - 500)]
+        packet, known = _workspace_payload(state, {})
+        self.assertLessEqual(len(packet), MAX_STATE)
+        self.assertFalse(known)
+        self.assertEqual(json.loads(packet)['windows'], state['windows'])
+        self.assertEqual(json.loads(packet)['catalog'], state['catalog'])
+
+    def test_large_launcher_page_never_displaces_the_picker_or_active_icons(self):
+        state = dict(apps=[], windows=[dict(id='only')], icons={'Browser': 'window-icon'},
+                     catalog=['a' * (MAX_STATE - 500)], launcherIcons={'app.desktop': 'x' * 16384})
+        packet, known = _workspace_payload(state, {})
+        self.assertLessEqual(len(packet), MAX_STATE)
+        self.assertEqual(known, state['icons'])
+        self.assertEqual(json.loads(packet), {k: v for k, v in state.items() if k != 'launcherIcons'})
+
     def test_non_overlapping_420_rects_across_shapes_and_counts(self):
         for width, height in [(1120, 630), (2944, 1260), (4096, 1152), (5120, 1440)]:
             sizes = {}
@@ -181,6 +205,33 @@ class ControlTests(unittest.TestCase):
                     workspace.return_value.command.assert_not_called()
                 finally:
                     service.close()
+
+    def test_hidden_desktop_boundary_survives_failover_and_resets_for_a_new_viewer(self):
+        sent, changes = queue.Queue(), []
+        def plugin(request):
+            if request.startswith('screenferry:desktop1 '):
+                changes.append(request.split()[-1])
+                return 'ok'
+            return '0'
+
+        with patch('spatial_workspace.SpatialWorkspace') as workspace, patch('spatial.compositor', side_effect=plugin):
+            workspace.return_value.snapshot.return_value = {'active': True, 'apps': []}
+            service = WorkspaceService('SCREENFERRY-IPAD-abcdef01', 2240, 1260,
+                                       lambda owner, packet: sent.put(json.loads(packet[12:])))
+            try:
+                for index, name in enumerate(('first', 'first', 'other')):
+                    viewer = Viewer()
+                    viewer.path = Path(name + '.flow')
+                    service.post(viewer, None)
+                    self.assertTrue(sent.get(timeout=2)['supportsDesktopVisibility'])
+                    if index == 0:
+                        for value in (False, 1):
+                            data = json.dumps(dict(op='desktopVisibility', visible=value)).encode()
+                            service.post(viewer, struct.pack('>BHHH', 14, 0, 0, len(data)) + data)
+                            self.assertEqual(bool(sent.get(timeout=2).get('error')), type(value) is int)
+                    self.assertEqual(changes, ['1', '0'] if index != 2 else ['1', '0', '1'])
+            finally:
+                service.close()
 
     def test_fragmented_payload_cannot_inject_or_escape_negotiation(self):
         payload = json.dumps({'op': 'launch', 'app': 'terminal.desktop'}, indent=1).encode()

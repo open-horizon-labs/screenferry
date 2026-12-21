@@ -1,5 +1,6 @@
 // swiftc ipados/CurveGeometry.swift tests/curve_geometry.swift -o build/check-curve && build/check-curve
 import Foundation
+import CoreGraphics
 
 @main struct CheckCurve {
     static func main() {
@@ -22,28 +23,21 @@ import Foundation
                         let c = mesh.positions[Int(mesh.indices[i+2])] - a
                         precondition(b.x * c.y - b.y * c.x > 0, "back-facing triangle")
                     }
-                    for i in 0..<CurveGeometry.strips {
-                        let s = arc.strip(i)
-                        for step in 0...16 {
-                            let t = Float(step) / 16
-                            let x = s.width * (t - 0.5)
-                            let p = s.center + SIMD3<Float>(x*cos(s.yaw), 0, -x*sin(s.yaw))
-                            let u = (Float(i)+t)/Float(CurveGeometry.strips)
-                            let hit = CGPoint(x: CGFloat(u), y: 0.25)
-                            let video = arc.videoPoint(hit)
-                            let target = arc.point(Float(video.x), Float(video.y))
-                            let z = 2.5 * arc.radius + arc.front
-                            let projection = (z-p.z)/(z-target.z)
-                            precondition(abs(target.x*projection-p.x)*width/arc.width < 0.1, "pointer drift")
-                            precondition(abs(target.y*projection/arc.height+0.25)*height < 0.1)
-                            let cursor = arc.stripPoint(video)
-                            precondition(abs(cursor.x-hit.x)*CGFloat(width) < 0.1)
-                            precondition(abs(cursor.y-hit.y)*CGFloat(height) < 0.1)
-                            if step == 0 || step == 16 {
-                                let diff = p - arc.point(u,0.5)
-                                precondition(abs(diff.x) + abs(diff.z) < 0.00001, "input seam")
-                            }
-                        }
+                    // Project the actual mesh through the eye onto the single
+                    // input plane. A round trip alone could hide two wrong maps.
+                    for (p, uv) in zip(mesh.positions, mesh.uv) {
+                        let eye = 2.5 * arc.radius + arc.front
+                        let hit = CGPoint(x: CGFloat(0.5 + p.x * eye / (eye - p.z) / bounds.x),
+                                          y: CGFloat(0.5 + p.y * eye / (eye - p.z) / bounds.y))
+                        let meshHit = arc.meshPoint(p)
+                        precondition(abs(meshHit.x - CGFloat(uv.x)) * CGFloat(width) < 0.1)
+                        precondition(abs(meshHit.y - CGFloat(1 - uv.y)) * CGFloat(height) < 0.1)
+                        let video = arc.videoPoint(hit)
+                        precondition(abs(video.x-CGFloat(uv.x))*CGFloat(width) < 0.1, "pointer drift")
+                        precondition(abs(video.y-CGFloat(uv.y))*CGFloat(height) < 0.1, "scroll target drift")
+                        let cursor = arc.surfacePoint(video)
+                        precondition(abs(cursor.x-hit.x)*CGFloat(width) < 0.1)
+                        precondition(abs(cursor.y-hit.y)*CGFloat(height) < 0.1)
                     }
                 }
             }
@@ -78,10 +72,10 @@ import Foundation
                         precondition(arc.point(0.5,0.5).z / scale >= -back - 0.01)
                         if back == 900 { precondition(arc.depthScale == 1) }
                         if back == 128 && width >= 1428 { precondition(arc.depthScale < 1) }
-                        for i in 0..<CurveGeometry.strips {
-                            let p = arc.strip(i).center
-                            precondition(p.z / scale > -back - 0.01 && p.z / scale < 49)
-                            precondition(p.z > arc.point((Float(i)+0.5)/Float(CurveGeometry.strips),0.5).z)
+                        for uv in [CGPoint(x: 0.02, y: 0.15), CGPoint(x: 0.5, y: 0.5), CGPoint(x: 0.98, y: 0.85)] {
+                            let mapped = arc.videoPoint(arc.surfacePoint(uv))
+                            precondition(abs(mapped.x - uv.x) * CGFloat(width) < 0.01)
+                            precondition(abs(mapped.y - uv.y) * CGFloat(width) < 0.01)
                         }
                     }
                 }
@@ -114,7 +108,8 @@ import Foundation
                         precondition(abs(p.x/z - arc.radius*sin(a)/d) < 0.00001)
                         precondition(abs(p.y/z - (uv.y-0.5)*arc.height/d) < 0.00001)
                         let source = CGPoint(x: CGFloat(uv.x), y: CGFloat(uv.y))
-                        let hit = arc.stripPoint(source)
+                        let hit = arc.surfacePoint(source)
+                        precondition((-0.001...1.001).contains(hit.x), "unreachable horizontal edge")
                         precondition((-0.001...1.001).contains(hit.y), "unreachable edge")
                         let video = arc.videoPoint(hit)
                         precondition(abs(video.x-source.x) * CGFloat(w) < 0.01, "horizontal input drift")
@@ -123,6 +118,44 @@ import Foundation
                 }
             }
         }
-        print("PASS: projected bends, resize, clipping, input seams and vertical mapping at 60/90/120°")
+        let target = CGPoint(x: 0.73, y: 0.35)
+        var pinch = CurvePinch(target: target, start: CGPoint(x: 330, y: 220), time: 0)
+        precondition(pinch.update(CGPoint(x: 331, y: 218), time: 0.01) == 0 && !pinch.dragged)
+        precondition(pinch.update(CGPoint(x: 320, y: 205), time: 0.03) == 0 && pinch.dragged)
+        precondition(pinch.update(CGPoint(x: 110, y: 170), time: 0.06) == 3)
+        precondition(pinch.velocity > 500 && pinch.remainder == 2)
+        precondition(pinch.update(CGPoint(x: 115, y: 170), time: 0.25) == 0 && pinch.velocity == 0)
+        precondition(pinch.update(CGPoint(x: 120, y: 191), time: 0.28) == -1)
+        precondition(pinch.update(CGPoint(x: 300, y: 220), time: 0.31) == -2 && pinch.dragged && pinch.target == target)
+        precondition(pinch.velocity < -500)
+        func coast(_ speed: CGFloat, _ fps: Int, remainder: CGFloat = 0) -> Int {
+            var glide = ScrollMomentum()
+            glide.start(app: 7, target: target, velocity: speed, remainder: remainder, now: 0)
+            var total = 0
+            for frame in 1...fps {
+                let steps = glide.advance(Double(frame) / Double(fps))
+                if steps != 0 {
+                    precondition(glide.app == 7 && glide.target == target)
+                    precondition(CGFloat(steps) * speed > 0 && frame < fps * 2 / 3)
+                }
+                total += steps
+            }
+            return total
+        }
+        for rate in [60, 90, 120] {
+            precondition(coast(150, rate) == 0)
+            precondition(coast(600, rate) == 5 && coast(-600, rate) == -5)
+            precondition(coast(600, rate, remainder: 9) == 6)
+            precondition(coast(50_000, rate) == 14)
+        }
+        var glide = ScrollMomentum()
+        glide.start(app: 0, target: target, velocity: 950, remainder: 0, now: 0)
+        precondition(glide.advance(0.02) == 1)
+        glide.cancel()
+        precondition(glide.advance(0.04) == 0 && glide.advance(0.08) == 0)
+        glide.start(app: 1, target: .zero, velocity: -1400, remainder: -12, now: 1)
+        precondition(glide.advance(1.3) == 0 && glide.advance(1.32) == 0)
+        print("PASS: momentum, reversed flicks, pauses, cancellation and frame stalls at 60/90/120 Hz")
+        print("PASS: projected bends, resize, clipping and continuous input mapping at 60/90/120°")
     }
 }

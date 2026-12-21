@@ -236,7 +236,9 @@ def open_capture(args, name, dims, legacy, nodes):
         + os.environ["HYPRLAND_INSTANCE_SIGNATURE"],
         *isolation,
         *lease,
-        sys.executable,
+        # The system Python owns the desktop's GIO and GTK bindings. A
+        # shell-managed Python on PATH may have neither the catalog nor icons.
+        "/usr/bin/python3" if getattr(args, "spatial", False) else sys.executable,
         str(ROOT / "host/broker.py"),
         name,
         *map(str, dims),

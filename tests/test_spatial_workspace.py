@@ -88,7 +88,9 @@ class Compositor(spatial._Hyprland):
         self.clients[w.key].update(monitor=self.outputs[home.output], workspace=dict(address=home.workspace or '41'),
                                    floating=home.floating, fullscreen=home.fullscreen, fullscreenClient=home.client)
 
-    def focus(self, w=None):
+    def focus(self, w=None, *, if_active=False):
+        if if_active and self.focused != w.key:
+            return
         self.focused = w.key if w else DESKTOP
         self.focused_output = w.output if w else DESKTOP
 
@@ -140,6 +142,42 @@ class SessionHomeTests(unittest.TestCase):
         self.homes.restore()
         self.assertEqual({k: w.workspace for k, w in self.wm.windows().items()},
                          {'1': 'name:writing', '2': '4', '3': '2', '4': '81', '5': '9'})
+
+    def test_waits_through_fallback_and_panel_overlap_before_restoring(self):
+        self.wm.add('1', PHYSICAL, workspace='1')
+        self.wm.add('2', PHYSICAL, workspace='4')
+        self.plug()
+        for c in self.wm.clients.values():
+            c.update(monitor=11, workspace=dict(address='112'))
+        self.homes.collect()
+        self.wm.outputs = {'FALLBACK': 8}
+        for c in self.wm.clients.values():
+            c.update(monitor=8, workspace=dict(address='52'))
+
+        def hotplug(_):
+            if PHYSICAL not in self.wm.outputs:
+                self.wm.outputs[PHYSICAL] = 3
+            else:
+                del self.wm.outputs['FALLBACK']
+                for c in self.wm.clients.values():
+                    c.update(monitor=3, workspace=dict(address='7'))
+
+        with patch.object(spatial.time, 'sleep', side_effect=hotplug):
+            self.homes.restore()
+        self.assertEqual({k: (w.output, w.workspace) for k, w in self.wm.windows().items()},
+                         {'1': (PHYSICAL, '1'), '2': (PHYSICAL, '4')})
+
+    def test_covered_sibling_has_a_home_without_becoming_pickable(self):
+        self.wm.add('1', PHYSICAL, workspace='4', fullscreen=2)
+        self.wm.add('2', PHYSICAL, workspace='4', acceptsInput=False)
+        self.plug()
+        for c in self.wm.clients.values():
+            c.update(monitor=11, workspace=dict(address='113'))
+        self.assertNotIn('2', self.wm.windows())
+        self.unplug()
+        self.homes.restore()
+        self.wm.clients['2']['acceptsInput'] = True
+        self.assertEqual({k: w.workspace for k, w in self.wm.windows().items()}, {'1': '4', '2': '4'})
 
     def test_empty_hotplug_workspace_returns_to_previous_focus_but_not_over_a_live_window(self):
         self.wm.add('1', PHYSICAL, workspace='2')
@@ -208,6 +246,57 @@ class SpatialTest(unittest.TestCase):
                 hypr._request("/eval command")
             self.assertNotIsInstance(error.exception, spatial.CompositorBusy)
             sock.sendall.assert_called_once()
+
+    def test_icon_follows_class_across_bring_and_put_without_identifying_twins(self):
+        self.browser.get_startup_wm_class.return_value = 'WebBrowser'
+        self.wm.add('1', name='webbrowser')
+        self.wm.add('2', name='webbrowser')
+        self.wm.add('3', name='/etc/hostname')
+        with patch.object(spatial, '_app_icon', return_value='png') as icon:
+            initial = self.space.snapshot(True)
+            self.assertEqual(initial['icons'], {'webbrowser': 'png'})
+            icon.assert_called_once_with(self.browser.get_icon())
+            first, second, other = initial['windows']
+            self.assertNotEqual(first['id'], second['id'])
+            self.command('bring', window=second['id'])
+            focused = self.space.snapshot(False)
+            self.assertEqual(focused['icons'], initial['icons'])
+            self.assertEqual(self.wm.on('1'), DESKTOP)
+            self.assertEqual(self.wm.on('2'), output(1))
+            self.command('put', id=1)
+            self.assertEqual(self.space.snapshot(True)['icons'], initial['icons'])
+        with patch.object(spatial, '_app_icon', return_value=None):
+            state = self.space.snapshot(True)
+            self.assertNotIn('icons', state)
+            self.assertEqual(len(state['windows']), 3)
+
+    def test_launcher_icons_start_at_search_match_and_never_execute_entries(self):
+        for i in range(30):
+            app = Mock()
+            app.get_display_name.return_value = f'Editor {i:02}'
+            app.get_icon.return_value = f'icon-{i}'
+            self.catalog.return_value[f'{i}.desktop'] = app
+        with patch.object(spatial, '_app_icon', side_effect=lambda value: value if value != 'icon-11' else None) as icon:
+            self.assertEqual(self.space.snapshot(True)['launcherIcons'], {})
+            self.command('launcherIcons', app='/etc/passwd')
+            self.assertEqual(self.space.snapshot(True)['launcherIcons'], {})
+            icon.assert_not_called()
+            self.command('launcherIcons', app='10.desktop')
+            page = self.space.snapshot(True)['launcherIcons']
+            self.assertEqual(list(page), [f'{i}.desktop' for i in range(10, 22)])
+            self.assertEqual(page['10.desktop'], 'icon-10')
+            self.assertEqual(page['11.desktop'], '')
+            self.assertEqual(page, self.space.snapshot(True)['launcherIcons'])
+            self.assertEqual(icon.call_count, 12)
+            self.command('launcherIcons', app='29.desktop')
+            self.assertEqual(self.space.snapshot(True)['launcherIcons'], {'29.desktop': 'icon-29'})
+            self.command('launcherIcons', app='')
+            self.assertEqual(self.space.snapshot(True)['launcherIcons'], {})
+            self.command('launcherIcons', app='27.desktop')
+            self.assertNotIn('launcherIcons', self.space.snapshot(False))
+            self.assertEqual(self.space.snapshot(True)['launcherIcons'], {})
+            self.assertFalse(self.space.snapshot(True)['apps'])
+            self.assertFalse(self.space._pending)
 
     def test_picker_permissions_and_stale_address(self):
         self.wm.add('1', PHYSICAL, address='0x123', floating=True)
@@ -308,6 +397,207 @@ class SpatialTest(unittest.TestCase):
         self.wm.add('2')
         self.space.tick()
         self.assertEqual([self.wm.on(k) for k in '12'], [output(1), output(2)])
+        self.assertEqual([app['opener'] for app in self.apps()], [0, 0])
+
+    def test_routing_toggle_retains_windows_and_allows_explicit_bring_and_repeat_launch(self):
+        self.command('enter')
+        self.wm.add('1')
+        self.space.tick()
+        self.command('autoOpen', enabled=False)
+        self.wm.add('2')
+        self.space.tick()
+        self.assertEqual(self.wm.on('1'), output(1))
+        self.assertEqual(self.wm.on('2'), DESKTOP)
+        row, = self.picker()
+        self.command('bring', window=row['id'])
+        self.wm.clients['2']['fullscreen'] = 0
+        self.wm.add('3', output(2), fullscreen=2)
+        self.space.tick()
+        self.assertEqual((self.wm.on('3'), self.wm.clients['3']['fullscreen']), (DESKTOP, 0))
+        self.assertEqual(self.wm.clients['2']['fullscreen'], 2)
+        with patch.object(spatial, '_launch_detached'):
+            for key in ('4', '5'):
+                self.command('launch', app='browser.desktop')
+                self.wm.add(key)
+                self.space.tick()
+        self.assertFalse(self.space.snapshot(False)['autoOpen'])
+        self.assertEqual([a['id'] for a in self.apps()], [1, 2, 3, 4])
+        self.command('autoOpen', enabled=True)
+        self.space.tick()
+        self.assertEqual(self.wm.on('3'), DESKTOP)
+        self.command('putAll')
+        self.space.tick()
+        self.assertFalse(self.apps())
+        self.assertTrue(all(self.wm.on(k) == DESKTOP for k in '12345'))
+        self.wm.add('6')
+        self.space.tick()
+        self.assertEqual(self.wm.on('6'), output(5))
+        with self.assertRaises(ValueError):
+            self.command('autoOpen', enabled=1)
+
+    def test_bring_either_fullscreen_twin_never_auto_opens_uncovered_sibling(self):
+        for selected, other in [('1', '2'), ('2', '1')]:
+            with self.subTest(selected=selected):
+                self.command('desktop')
+                for key in (selected, other):
+                    self.wm.add(key, name='so.stencil.tern', title='Default',
+                                acceptsInput=key == selected, fullscreen=2 if key == selected else 0)
+                row, = self.picker()
+                self.command('bring', window=row['id'])
+                self.wm.clients[other]['acceptsInput'] = True
+                for _ in range(3):
+                    self.space.tick()
+                    app, = self.apps()
+                    self.assertEqual(self.wm.on(selected), output(app['id']))
+                    self.assertEqual(self.wm.on(other), DESKTOP)
+                self.command('put', id=app['id'])
+                self.space.tick()
+                self.assertFalse(self.apps())
+
+    def test_put_stays_put_across_coverage_reordering_and_label_changes(self):
+        self.command('enter')
+        for key in ('1', '2'):
+            self.wm.add(key, name='so.stencil.tern', title='Default')
+        self.space.tick()
+        self.command('put', id=1)
+        self.wm.clients['1'].update(acceptsInput=False, focusHistoryID=8)
+        self.space.tick()
+        self.wm.clients['1'].update(acceptsInput=True, title='Renamed', focusHistoryID=0)
+        self.wm.clients['2']['title'] = 'Renamed'
+        self.space.tick()
+        self.assertEqual([self.wm.on(k) for k in '12'], [DESKTOP, output(2)])
+        row, = self.picker()
+        self.assertEqual(row['id'], self.picker()[0]['id'])
+        self.command('bring', window=row['id'])
+        self.assertEqual([self.wm.on(k) for k in '12'], [output(3), output(2)])
+        self.command('put', id=2)
+        self.wm.clients['2']['hidden'] = True
+        self.space.tick()
+        self.wm.clients['2']['hidden'] = False
+        self.space.tick()
+        self.assertEqual([self.wm.on(k) for k in '12'], [output(3), DESKTOP])
+        self.wm.add('3', output(3), name='so.stencil.tern', title='Renamed')
+        self.space.tick()
+        self.assertEqual([self.wm.on(k) for k in '123'], [output(3), DESKTOP, output(4)])
+
+    def test_manual_bring_and_put_between_ticks_consumes_only_the_selected_id(self):
+        self.command('enter')
+        self.wm.add('1')
+        row, = self.picker()
+        self.command('bring', window=row['id'])
+        self.command('put', id=1)
+        self.wm.add('2')
+        self.space.tick()
+        self.assertEqual([self.wm.on(k) for k in '12'], [DESKTOP, output(2)])
+
+    def test_same_process_default_windows_keep_their_number_and_output(self):
+        tern = Mock()
+        tern.get_display_name.return_value = 'Tern'
+        self.catalog.return_value['so.stencil.tern.desktop'] = tern
+        self.wm.add('1', name='so.stencil.tern', title='Default')
+        first, = self.picker()
+        self.command('bring', window=first['id'])
+        self.wm.clients['1'].update(acceptsInput=False, fullscreen=0)
+        self.wm.add('2', output(1), name='so.stencil.tern', title='Default', fullscreen=2, fullscreenClient=2)
+        self.wm.add('3', PHYSICAL, acceptsInput=False)
+        self.space.tick()
+        self.assertEqual(self.wm.clients['1']['fullscreen'], 2)
+        self.wm.clients['1']['acceptsInput'] = True
+        self.assertEqual(self.picker(), [])
+        self.assertEqual([(a['id'], a['label']) for a in self.apps()], [(1, 'Tern 1'), (2, 'Tern 2')])
+        self.assertEqual([app['opener'] for app in self.apps()], [0, 1])
+        self.assertEqual([self.wm.on(k) for k in '12'], [output(1), output(2)])
+        for i in (2, 1):
+            self.space.focus(i)
+            self.assertEqual(self.wm.focused, str(i))
+        self.command('put', id=1)
+        self.space.tick()
+        self.assertEqual(self.apps()[0]['label'], 'Tern 2')
+        returned, = self.picker()
+        self.assertEqual(returned['label'], 'Tern 1')
+        self.command('bring', window=returned['id'])
+        self.assertEqual([(a['id'], a['label']) for a in self.apps()], [(2, 'Tern 2'), (3, 'Tern 1')])
+        self.assertEqual([self.wm.on(k) for k in '12'], [output(3), output(2)])
+        self.command('put', id=2)
+        self.assertEqual(self.wm.clients['2']['fullscreen'], 0)
+        self.assertEqual(self.wm.clients['2']['fullscreenClient'], 0)
+
+    def test_floating_prompt_stays_above_the_actual_opener_without_an_output(self):
+        self.command('enter')
+        self.wm.add('1')
+        self.wm.add('2')
+        self.space.tick()
+        self.wm.clients['2']['focusHistoryID'] = 1
+        self.wm.add('3', output(2), workspace='100', floating=True, size=[620, 550], name='Access', title='Default')
+        for _ in range(2):
+            self.space.tick()
+            self.assertEqual([a['id'] for a in self.apps()], [1, 2])
+            self.assertEqual(self.picker(), [])
+        self.assertEqual(self.wm.on('3'), output(2))
+        self.assertTrue(self.wm.clients['3']['floating'])
+        self.assertEqual(self.wm.clients['3']['fullscreen'], 0)
+        self.assertEqual(self.wm.clients['3']['size'], [620, 550])
+        self.space.focus(1)
+        self.assertEqual(self.wm.focused, '1')
+        self.space.focus(2)
+        self.assertEqual(self.wm.focused, '3')
+        self.wm.clients['2']['focusHistoryID'] = 0
+        self.wm.clients['3']['focusHistoryID'] = 1
+        self.space.focus(2)
+        self.assertEqual(self.wm.focused, '2')
+        del self.wm.clients['3']
+        self.space.tick()
+        self.space.focus(2)
+        self.assertEqual(self.wm.focused, '2')
+
+    def test_new_foreground_prompt_follows_once_without_stealing_focus(self):
+        self.command('enter')
+        self.wm.add('1')
+        self.space.tick()
+        self.wm.clients['1']['focusHistoryID'] = 1
+        self.wm.add('2', output(1), workspace='100', floating=True)
+        self.wm.add('3', output(1), workspace='100', floating=True, focusHistoryID=2)
+        with patch.object(self.wm, 'focus', wraps=self.wm.focus) as follow:
+            self.space.tick()
+            self.space.tick()
+            follow.assert_called_once_with(self.wm.windows()['2'], if_active=True)
+        # The user refocused the opener between querying clients and dispatch.
+        self.assertEqual(self.wm.focused, '1')
+
+    def test_put_with_open_float_returns_both_without_reopening_either(self):
+        self.command('enter')
+        self.wm.add('1')
+        self.space.tick()
+        self.wm.add('2', output(1), floating=True, name='Other process', workspace='100')
+        self.command('put', id=1)
+        self.space.tick()
+        self.assertFalse(self.apps())
+        self.assertEqual([self.wm.on(k) for k in '12'], [DESKTOP, DESKTOP])
+        self.assertTrue(self.wm.clients['2']['floating'])
+
+    def test_standalone_floating_window_on_desktop_fits_its_own_output(self):
+        self.command('enter')
+        self.wm.add('1')
+        self.wm.add('2')
+        self.space.tick()
+        self.wm.add('3', DESKTOP, floating=True, size=[639, 569], name='Access', title='Default')
+        self.space.tick()
+        original, opener, prompt = self.apps()
+        self.assertEqual((original['compact'], opener['compact'], prompt['compact']), (False, False, True))
+        self.assertIsNone(prompt['opener'])
+        self.assertEqual(self.wm.modes[output(3)], (640, 570))
+        self.assertEqual(self.wm.clients['3']['fullscreen'], 0)
+        self.command('resize', id=3, width=1440, height=900)
+        self.command('resize', id=1, width=2240, height=1260)
+        self.assertEqual(self.wm.modes[output(3)], (640, 570))
+        self.wm.add('4', output(3), floating=True, parent='3', modal=True)
+        self.space.tick()
+        self.assertEqual(len(self.apps()), 3)
+        self.space.focus(3)
+        self.assertEqual(self.wm.focused, '4')
+        del self.wm.clients['4'], self.wm.clients['3']
+        self.space.tick()
+        self.assertEqual([a['id'] for a in self.apps()], [1, 2])
 
     def test_same_pid_shortcuts_keep_roots_distinct_and_dialogs_with_owner(self):
         self.wm.add('1')
@@ -323,6 +613,7 @@ class SpatialTest(unittest.TestCase):
         self.space.tick()
         self.assertEqual(self.wm.on('6'), output(2))
         self.assertEqual(self.wm.on('7'), output(2))
+        self.assertEqual([a['opener'] for a in self.apps()], [None, 1])
         self.space.focus(1)
         self.assertEqual(self.wm.focused, '3')
         self.space.focus(2)

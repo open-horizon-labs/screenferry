@@ -8,7 +8,59 @@ enum DesktopScene: String, Codable { case main }
 struct WorkspaceScene: Codable, Hashable {
     let session: UUID
     let id: Int
-    var group: String { id == 0 ? "palette" : "app" }
+}
+
+// visionOS exposes only a WindowGroup ID on a placement proxy, not its
+// bound value. Lease a distinct group to each live app. A recycled group
+// must never become the opener of an older app's child.
+struct WindowRoutes {
+    enum Placement: Equatable {
+        case leading(String), trailing(String), above(String)
+    }
+    private var groups: [WorkspaceScene: String] = [:]
+
+    static func group(_ slot: Int) -> String { "app-\(slot)" }
+
+    mutating func open(_ key: WorkspaceScene) -> String {
+        if key.id == 0 { return "palette" }
+        if let current = groups[key] { return current }
+        for slot in 0..<WorkspaceModel.capacity {
+            let name = Self.group(slot)
+            if !groups.values.contains(name) {
+                groups[key] = name
+                return name
+            }
+        }
+        preconditionFailure("More app windows than workspace slots")
+    }
+
+    mutating func dismiss(_ key: WorkspaceScene) -> String? {
+        key.id == 0 ? "palette" : groups.removeValue(forKey: key)
+    }
+
+    func app(for group: String, in model: WorkspaceModel) -> WorkspaceModel.App? {
+        guard let key = groups.first(where: { $0.value == group })?.key, key.session == model.session else { return nil }
+        return model.apps.first { $0.id == key.id }
+    }
+
+    func placement(for group: String, in model: WorkspaceModel, visible: Set<String>) -> Placement? {
+        guard let app = app(for: group, in: model) else { return nil }
+        guard let source = app.opener else {
+            if model.desktopRequested && visible.contains("desktop") { return .trailing("desktop") }
+            return visible.contains("palette") ? .leading("palette") : nil
+        }
+        if source == 0 { return visible.contains("palette") ? .leading("palette") : nil }
+        guard let anchor = groups[model.scene(source)], visible.contains(anchor) else { return nil }
+        let screens = model.visibleMonitors(desktop: model.desktopRequested)
+        guard let parent = screens.first(where: { $0.id == source }) else { return .trailing(anchor) }
+        let neighbors = screens.filter {
+            $0.id != app.id && $0.id != source &&
+            $0.frame.maxY > parent.frame.minY && $0.frame.minY < parent.frame.maxY
+        }
+        if !neighbors.contains(where: { $0.frame.minX == parent.frame.maxX }) { return .trailing(anchor) }
+        if !neighbors.contains(where: { $0.frame.maxX == parent.frame.minX }) { return .leading(anchor) }
+        return .above(anchor)
+    }
 }
 
 struct WorkspaceCommand: Encodable, Equatable {
@@ -20,6 +72,8 @@ struct WorkspaceCommand: Encodable, Equatable {
     var height: Int?
     var epoch: Int?
     var centers: [[Int]]?
+    var visible: Bool?
+    var enabled: Bool?
 }
 
 // Wait for consecutive, stable samples. Use relative centers so translating
@@ -57,8 +111,21 @@ struct WorkspaceModel {
     struct App: Decodable, Identifiable {
         let id: Int
         let title: String
-        let name: String?
+        let name, label: String?
+        let opener: Int?
+        let compact: Bool?
         let width, height: Int
+
+        var initialSize: CGSize? {
+            guard compact == true, width > 0, height > 0 else { return nil }
+            let scale = max(1 / 1.5, 428 / CGFloat(width), 240 / CGFloat(height))
+            return CGSize(width: CGFloat(width) * scale, height: CGFloat(height) * scale)
+        }
+
+        var displayName: String { label ?? "\(name ?? title) \(id)" }
+        var windowTitle: String {
+            title.isEmpty || title == name || title == displayName ? displayName : "\(displayName) — \(title)"
+        }
     }
 
     struct Monitor: Decodable, Identifiable {
@@ -74,19 +141,63 @@ struct WorkspaceModel {
 
     struct Window: Decodable, Identifiable {
         let id, title, name: String
+        let label: String?
     }
 
     struct Launcher: Decodable, Identifiable {
         let id, name: String
     }
 
+    struct Results {
+        let apps: [App]
+        let windows: [Window]
+        let launchers: [Launcher]
+        let full: Bool
+
+        var primary: WorkspaceCommand? {
+            if let app = apps.first { return WorkspaceCommand(op: "focus", id: app.id) }
+            guard !full else { return nil }
+            if let window = windows.first { return WorkspaceCommand(op: "bring", window: window.id) }
+            if let launcher = launchers.first { return WorkspaceCommand(op: "launch", app: launcher.id) }
+            return nil
+        }
+    }
+
+    func results(matching term: String, launching: Bool = false) -> Results {
+        let available = launching ? [] : windows ?? [], installed = catalog ?? []
+        let apps = launching ? [] : self.apps
+        return Results(
+            apps: term.isEmpty ? apps : apps.filter { $0.windowTitle.localizedStandardContains(term) },
+            windows: term.isEmpty ? available : available.filter {
+                $0.title.localizedStandardContains(term) || ($0.label ?? $0.name).localizedStandardContains(term)
+            },
+            launchers: term.isEmpty ? installed : installed.filter { $0.name.localizedStandardContains(term) },
+            full: self.apps.count >= Self.capacity)
+    }
+
+    // Ask only while browsing apps. The host replies in catalog order, starting
+    // at the first missing match, so a search needn't wait for earlier pages.
+    func launcherIconRequest(for entries: [Launcher]) -> WorkspaceCommand? {
+        guard let hasPage = launcherPage else { return nil }
+        if let missing = entries.first(where: { launcherIcons[$0.id] == nil }) {
+            return WorkspaceCommand(op: "launcherIcons", app: missing.id)
+        }
+        return hasPage ? WorkspaceCommand(op: "launcherIcons", app: "") : nil
+    }
+
+    func putAll() -> WorkspaceCommand {
+        WorkspaceCommand(op: autoOpen == nil ? "desktop" : "putAll")
+    }
+
     // The viewer consumes the atlas geometry. Window lifetimes are independent
     // of the frame epoch: titles, search results and focus can change within it.
     private struct Snapshot: Decodable {
         let active: Bool
+        let autoOpen: Bool?
         let apps: [App]
         let palette: Int
         let focusDesktop: Int?
+        let supportsDesktopVisibility: Bool?
         let desktopSize: [Int]?
         let epoch: Int?
         let monitors: [Monitor]?
@@ -94,6 +205,8 @@ struct WorkspaceModel {
         let error: String?
         let windows: [Window]?
         let catalog: [Launcher]?
+        let icons: [String: String]?
+        let launcherIcons: [String: String]?
     }
 
     enum Change: Equatable {
@@ -106,6 +219,7 @@ struct WorkspaceModel {
     static let capacity = 8
     let session = UUID()
     private(set) var active = false
+    private(set) var autoOpen: Bool?
     private(set) var layoutEpoch: Int?
     private(set) var desktopSize: [Int]?
     private(set) var monitors: [Monitor] = []
@@ -113,8 +227,23 @@ struct WorkspaceModel {
     private(set) var apps: [App] = []
     private(set) var windows: [Window]?
     private(set) var catalog: [Launcher]?
+    private(set) var icons: [String: Data] = [:]
+    private(set) var launcherIcons: [String: Data] = [:]
+    private var launcherPage: Bool?
+
+    private static func png(_ encoded: String) -> Data? {
+        guard encoded.utf8.count <= 16384, let bytes = Data(base64Encoded: encoded), bytes.count >= 24,
+              bytes.starts(with: [137, 80, 78, 71, 13, 10, 26, 10]),
+              bytes[16..<19].allSatisfy({ $0 == 0 }), (1...64).contains(bytes[19]),
+              bytes[20..<23].allSatisfy({ $0 == 0 }), (1...64).contains(bytes[23]) else { return nil }
+        return bytes
+    }
     private(set) var paletteRequested = false
     private(set) var desktopRequested = false
+    private var supportsDesktopVisibility = false
+    var desktopVisibility: WorkspaceCommand? {
+        supportsDesktopVisibility ? WorkspaceCommand(op: "desktopVisibility", visible: desktopRequested) : nil
+    }
     private(set) var searchRequest = 0
     var error: String?
     private var shortcut = 0
@@ -159,6 +288,7 @@ struct WorkspaceModel {
         let first = !connected
         connected = true
         let lastClosed = !apps.isEmpty && next.apps.isEmpty
+        supportsDesktopVisibility = next.supportsDesktopVisibility == true
         if let count = next.focusDesktop, count == -1 {
             desktopShortcut = 0
             changes.append(.enableShortcuts)
@@ -185,7 +315,14 @@ struct WorkspaceModel {
             changes.append(.open(scene(app.id)))
         }
         active = next.active
+        autoOpen = next.autoOpen
         apps = next.apps
+        // Artwork is optional metadata, never a scene or picker identity.
+        var artwork: [String: Data] = [:]
+        for (name, png) in (next.icons ?? [:]).prefix(16) {
+            artwork[name] = png.isEmpty ? icons[name] : Self.png(png)
+        }
+        icons = artwork
         // Older hosts have an atlas epoch but no monitor map or arrange command.
         layoutEpoch = next.monitors == nil ? nil : next.epoch
         desktopSize = next.desktopSize
@@ -203,7 +340,22 @@ struct WorkspaceModel {
         }
         if paletteRequested {
             if let entries = next.windows { windows = entries }
-            if let entries = next.catalog { catalog = entries }
+            if let entries = next.catalog {
+                if !launcherIcons.isEmpty, catalog?.elementsEqual(entries, by: { $0.id == $1.id }) != true {
+                    let ids = Set(entries.map(\.id))
+                    launcherIcons = launcherIcons.filter { ids.contains($0.key) }
+                }
+                catalog = entries
+                launcherPage = next.launcherIcons.map { !$0.isEmpty }
+                if let page = next.launcherIcons, !page.isEmpty {
+                    for entry in entries {
+                        if let png = page[entry.id] {
+                            // Missing data is a completed lookup, not a reason to retry.
+                            launcherIcons[entry.id] = Self.png(png) ?? Data()
+                        }
+                    }
+                }
+            }
         }
         return changes
     }
@@ -293,7 +445,7 @@ struct WorkspaceResize {
     // Ignore initial layout (including restoration), and never derive native
     // geometry from an incoming mode change: that would create a feedback loop.
     mutating func settle(_ viewport: WorkspaceViewport, app: WorkspaceModel.App) -> WorkspaceCommand? {
-        guard viewport.size.width > 0, viewport.size.height > 0 else { return nil }
+        guard app.compact != true, viewport.size.width > 0, viewport.size.height > 0 else { return nil }
         defer { settled = viewport }
         guard settled != viewport, settled != nil || viewport.bend != 0 else { return nil }
         return Self.resize(viewport.unfolded, id: app.id, current: [app.width, app.height])

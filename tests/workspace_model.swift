@@ -13,6 +13,117 @@ import Foundation
             Data("{\"active\":true,\"apps\":[\(apps)],\"palette\":\(shortcut)\(extra)}".utf8)
         }
 
+        var search = WorkspaceModel()
+        let editor = one.replacingOccurrences(of: "Terminal", with: "Editor")
+        _ = search.receive(state(editor, extra: lists + #", "autoOpen":false"#))
+        precondition(search.results(matching: "editor").primary == WorkspaceCommand(op: "focus", id: 1))
+        precondition(search.autoOpen == false && search.putAll().op == "putAll")
+        _ = search.receive(state("", extra: lists))
+        precondition(search.autoOpen == nil && search.putAll().op == "desktop")
+        precondition(search.results(matching: "Editor").primary == WorkspaceCommand(op: "bring", window: "opaque"))
+        precondition(search.results(matching: "unknown").primary == nil)
+        _ = search.receive(state("", extra: #", "windows":[]"#))
+        precondition(search.results(matching: "Editor").primary == WorkspaceCommand(op: "launch", app: "editor.desktop"))
+        let full = (1...8).map { one.replacingOccurrences(of: #""id":1"#, with: "\"id\":\($0)") }.joined(separator: ",")
+        _ = search.receive(state(full, extra: lists))
+        precondition(search.results(matching: "Editor").primary == nil)
+        precondition(search.results(matching: "Terminal").primary == WorkspaceCommand(op: "focus", id: 1))
+
+        // New Window must not focus a namesake or bypass the spatial capacity.
+        precondition(search.results(matching: "Editor", launching: true).primary == nil)
+        _ = search.receive(state(editor, extra: lists))
+        let grid = search.results(matching: "ed", launching: true)
+        precondition(grid.apps.isEmpty && grid.windows.isEmpty)
+        precondition(grid.primary == WorkspaceCommand(op: "launch", app: "editor.desktop"))
+        precondition(search.launcherIconRequest(for: grid.launchers) == nil) // build 26 host
+        _ = search.receive(state(editor, extra: lists + #", "launcherIcons":{}"#))
+        precondition(search.launcherIconRequest(for: grid.launchers) ==
+                     WorkspaceCommand(op: "launcherIcons", app: "editor.desktop"))
+        _ = search.receive(state(editor, extra: lists + #", "launcherIcons":{"editor.desktop":""}"#))
+        precondition(search.launcherIconRequest(for: grid.launchers) == WorkspaceCommand(op: "launcherIcons", app: ""))
+        _ = search.receive(state(editor, extra: lists + #", "launcherIcons":{}"#))
+        precondition(search.launcherIconRequest(for: grid.launchers) == nil)
+        precondition(search.results(matching: "Ed", launching: true).primary == grid.primary)
+
+        var artwork = WorkspaceModel()
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        let twinsGrid = #", "catalog":[{"id":"a.desktop","name":"Editor"},{"id":"b.desktop","name":"Editor"}]"#
+        _ = artwork.receive(state(one, extra: twinsGrid + ", \"launcherIcons\":{\"a.desktop\":\"\(png)\"}"))
+        let matches = artwork.results(matching: "Editor", launching: true).launchers
+        precondition(artwork.launcherIcons["a.desktop"]?.base64EncodedString() == png)
+        precondition(artwork.launcherIconRequest(for: matches)?.app == "b.desktop")
+        _ = artwork.receive(state(one, extra: twinsGrid + #", "launcherIcons":{"b.desktop":"corrupt"}"#))
+        precondition(artwork.launcherIcons["b.desktop"]?.isEmpty == true)
+        precondition(artwork.launcherIcons["a.desktop"]?.base64EncodedString() == png)
+        _ = artwork.receive(state(one, extra: ", \"icons\":{\"term\":\"\(png)\"}"))
+        precondition(artwork.icons["term"]?.base64EncodedString() == png)
+        _ = artwork.receive(state(one + "," + two, extra: #", "icons":{"term":"","unknown":"not png"}"#))
+        precondition(artwork.icons.count == 1 && artwork.icons["term"] != nil && artwork.apps.count == 2)
+        _ = artwork.receive(state(two))
+        precondition(artwork.icons.isEmpty && artwork.apps.first?.id == 2)
+
+        // A single app needs a pointer boundary even with no arrangement
+        // samples. A transport replacement must preserve an open Desktop.
+        var visibility = WorkspaceModel()
+        let handshake = state(one, extra: #", "focusDesktop":-1, "supportsDesktopVisibility":true"#)
+        precondition(visibility.receive(handshake).contains(.enableShortcuts))
+        precondition(visibility.desktopVisibility == WorkspaceCommand(op: "desktopVisibility", visible: false))
+        _ = visibility.requestDesktop()
+        precondition(visibility.receive(handshake).contains(.enableShortcuts))
+        precondition(visibility.desktopVisibility?.visible == true)
+        visibility.closeDesktop()
+        precondition(visibility.desktopVisibility?.visible == false)
+        _ = visibility.receive(state(one))
+        precondition(visibility.desktopVisibility == nil)
+
+        var twins = WorkspaceModel()
+        let a = #"{"id":5,"name":"so.stencil.tern","label":"Tern 1","title":"Default","width":1440,"height":900}"#
+        let b = #"{"id":6,"name":"so.stencil.tern","label":"Tern 2","title":"Default","width":1440,"height":900}"#
+        _ = twins.receive(state(a))
+        let original = twins.scene(5), sibling = twins.scene(6)
+        _ = twins.appeared(original, owner: owner)
+        precondition(twins.receive(state("\(a),\(b)")) == [.open(sibling)])
+        _ = twins.appeared(sibling, owner: replacement)
+        precondition(twins.apps.map(\.windowTitle) == ["Tern 1 — Default", "Tern 2 — Default"])
+        precondition(twins.receive(state("\(b),\(a)")).isEmpty)
+        precondition(twins.disappeared(sibling, owner: replacement) == WorkspaceCommand(op: "put", id: 6))
+        precondition(twins.receive(state(a)) == [.dismiss(sibling)] && twins.owns(original, owner))
+
+        // A popup from the second identical terminal must not target the
+        // first group, even if the first one is listed first in the room.
+        var placement = WorkspaceModel(), routes = WindowRoutes()
+        let popup = #"{"id":14,"opener":6,"title":"Default","compact":true,"width":640,"height":570}"#
+        let manual = #"{"id":15,"opener":0,"title":"Default","width":1440,"height":900}"#
+        _ = placement.receive(state("\(a),\(b),\(popup),\(manual)"))
+        let leftGroup = routes.open(placement.scene(5)), rightGroup = routes.open(placement.scene(6))
+        let popupGroup = routes.open(placement.scene(14)), manualGroup = routes.open(placement.scene(15))
+        let visible: Set<String> = [leftGroup, rightGroup, "palette"]
+        let prompt = routes.app(for: popupGroup, in: placement)!
+        let promptSize = prompt.initialSize!
+        precondition(promptSize.width == 428 && abs(promptSize.height - 381.1875) < 0.01)
+        precondition(routes.app(for: rightGroup, in: placement)?.initialSize == nil)
+        var promptResize = WorkspaceResize()
+        _ = promptResize.settle(WorkspaceViewport(size: promptSize, bend: 0), app: prompt)
+        precondition(promptResize.settle(WorkspaceViewport(size: CGSize(width: 800, height: 600), bend: 0), app: prompt) == nil)
+        precondition(routes.placement(for: popupGroup, in: placement, visible: visible) == .trailing(rightGroup))
+        precondition(routes.placement(for: manualGroup, in: placement, visible: visible) == .leading("palette"))
+        let neighbors = #","monitors":[{"id":6,"x":0,"y":0,"width":600,"height":400},{"id":5,"x":600,"y":0,"width":600,"height":400},{"id":15,"x":-600,"y":0,"width":600,"height":400}]"#
+        _ = placement.receive(state("\(b),\(a),\(popup),\(manual)", extra: neighbors))
+        precondition(routes.placement(for: popupGroup, in: placement, visible: visible) == .above(rightGroup))
+        precondition(routes.open(placement.scene(6)) == rightGroup)
+        precondition(routes.dismiss(placement.scene(6)) == rightGroup)
+        precondition(routes.open(placement.scene(22)) == rightGroup)
+        precondition(routes.placement(for: popupGroup, in: placement, visible: visible) == nil)
+        var fullRoom = WindowRoutes()
+        let proxies = Set((1...WorkspaceModel.capacity).map { fullRoom.open(placement.scene($0 * 8)) })
+        precondition(proxies.count == WorkspaceModel.capacity)
+        let oneNeighbor = #","monitors":[{"id":6,"x":0,"y":0,"width":600,"height":400},{"id":5,"x":600,"y":0,"width":600,"height":400}]"#
+        _ = placement.receive(state("\(a),\(b),\(popup)", extra: oneNeighbor))
+        _ = routes.dismiss(placement.scene(22))
+        _ = routes.open(placement.scene(6))
+        precondition(routes.placement(for: popupGroup, in: placement, visible: visible) == .leading(rightGroup))
+        precondition(routes.placement(for: popupGroup, in: placement, visible: [leftGroup]) == nil)
+
         // Identical titles still produce independent scenes. A title update,
         // reordering or a partial palette response must not re-open either.
         precondition(model.receive(state("\(one),\(two)", shortcut: 1, extra: lists)) ==
