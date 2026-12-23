@@ -17,6 +17,7 @@ enum { kTileWidth=2560, kTileHeight=1440 };
 @class RemoteCursor;
 typedef struct { uint32_t pts; uint16_t decodeUS, epoch; } FrameReport;
 #else
+#import "TabletPicker.h"
 static const char kMagic[]="DCS6";
 #endif
 enum { kMaxAccessUnit=8*1024*1024 };
@@ -427,6 +428,9 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
 #if !TARGET_OS_VISION
     UILabel *_stats;
     UIButton *_resolution;
+    UIButton *_appsButton;
+    __weak SFTabletPicker *_appPicker;
+    BOOL _canPickApps, _appsEmpty, _appRequest;
     CGSize _windowPixels;
     double _resizeAfter;
 #endif
@@ -499,6 +503,15 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
     _resolution.configuration=UIButtonConfiguration.tintedButtonConfiguration;
     _resolution.showsMenuAsPrimaryAction=YES; _resolution.hidden=YES;
     [self.view addSubview:_resolution];
+    _appsButton=[UIButton buttonWithType:UIButtonTypeSystem];
+    UIButtonConfiguration *apps=UIButtonConfiguration.filledButtonConfiguration;
+    apps.title=@"Apps"; apps.image=[UIImage systemImageNamed:@"square.grid.2x2"];
+    apps.imagePadding=6;
+    _appsButton.configuration=apps;
+    _appsButton.accessibilityIdentifier=@"stream.apps";
+    _appsButton.hidden=YES;
+    [_appsButton addTarget:self action:@selector(showApps) forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:_appsButton];
 #endif
     _wifi=[WiFi new];__weak Viewer *viewer=self;
     _wifi.changed=^{[viewer refreshPicker];};_wifi.acceptStream=^BOOL(int fd){Viewer *v=viewer;if(!v)return NO;Stream *s=[[Stream alloc] initWithFD:fd];s.link=@"Wi-Fi";[v receive:s];return YES;};
@@ -709,7 +722,10 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
     [self.spatial sessionReady:ready quality:_resolutionPercent shape:_shape syncing:self.clipboardSyncing];
     [self.spatial notice:_status.text];
 #else
-    _resolution.hidden=!_presented || _overlaysHidden || _pendingPercent;
+    BOOL hidden=!_presented || _overlaysHidden || _pendingPercent;
+    _resolution.hidden=hidden || _appsEmpty;
+    _appsButton.hidden=!_canPickApps || (hidden && !_appsEmpty);
+    _appsButton.enabled=!_appRequest;
     _stats.hidden=_resolution.hidden || !_showStats;
     [self setNeedsStatusBarAppearanceUpdate];
     [self setNeedsUpdateOfHomeIndicatorAutoHidden];
@@ -806,6 +822,58 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
 #endif
 }
 #if !TARGET_OS_VISION
+- (void)resetApps {
+    [_appPicker.navigationController dismissViewControllerAnimated:NO completion:nil];
+    _appPicker=nil;
+    _canPickApps=_appsEmpty=_appRequest=NO;
+    _appsButton.hidden=YES;
+}
+- (BOOL)sendAppRequest:(NSDictionary *)request {
+    if (!_presented || !_canPickApps || _appRequest || !_stream) return NO;
+    NSData *json=[NSJSONSerialization dataWithJSONObject:request options:0 error:nil];
+    if (!json.length || json.length>4096) return NO;
+    uint8_t header[]={16,0,0,0,0,json.length>>8,json.length&255};
+    if (!sendAll(_stream.fd,header,sizeof header) || !sendAll(_stream.fd,json.bytes,json.length)) {
+        shutdown(_stream.fd,SHUT_RDWR);
+        return NO;
+    }
+    _appRequest=YES;
+    _appsButton.enabled=NO;
+    return YES;
+}
+- (void)showApps {
+    if (self.presentedViewController || !_canPickApps) return;
+    __weak Viewer *viewer=self;
+    SFTabletPicker *picker=[[SFTabletPicker alloc] initWithSend:^BOOL(NSDictionary *request){
+        return [viewer sendAppRequest:request];
+    }];
+    _appPicker=picker;
+    UINavigationController *nav=[[UINavigationController alloc] initWithRootViewController:picker];
+    nav.modalPresentationStyle=UIModalPresentationPageSheet;
+    [self presentViewController:nav animated:YES completion:nil];
+}
+- (void)appAvailability:(BOOL)empty stream:(Stream *)stream {
+    if (_stream!=stream) return;
+    if (!_canPickApps) {
+        _canPickApps=YES;
+        [self configureResolution:_resolutionPercent];
+    }
+    if (empty && !_presented) [self shown:stream]; // Rejoined a parked display.
+    _appsEmpty=empty;
+    _canvas.hidden=empty;
+    if (empty) {
+        @synchronized(stream) { stream.pending=nil; }
+        _status.text=@"Choose a window to bring here.";
+    } else _status.text=nil;
+    [self updateOverlays];
+    [self.view setNeedsLayout];
+}
+- (void)appReply:(NSDictionary *)state stream:(Stream *)stream {
+    if (_stream!=stream || !_appRequest) return;
+    _appRequest=NO;
+    _appsButton.enabled=YES;
+    [_appPicker applyState:state];
+}
 - (CGSize)windowPixels {
     CGFloat scale=self.view.window.screen.nativeScale;
     CGSize size=self.view.bounds.size;
@@ -824,6 +892,8 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
         _resizeAfter=CACurrentMediaTime()+0.25;
     }
     _resolution.frame=CGRectMake(bounds.size.width-self.view.safeAreaInsets.right-165,self.view.safeAreaInsets.top+6,155,44);
+    _appsButton.frame=_appsEmpty ? CGRectMake(CGRectGetMidX(bounds)-56,CGRectGetMidY(bounds)+8,112,48)
+        : CGRectMake(CGRectGetMinX(_resolution.frame)-106,CGRectGetMinY(_resolution.frame),98,44);
     _stats.frame=CGRectMake(CGRectGetMaxX(_resolution.frame)-250,CGRectGetMaxY(_resolution.frame)+6,250,20);
 #endif
     _status.frame=CGRectMake(bounds.origin.x+20,CGRectGetMidY(bounds)-105,bounds.size.width-40,100);
@@ -902,6 +972,8 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
     for (AppPanel *panel in _appSurfaces) panel.hidden=YES;
     if (_curved) [self updateCurveCursor];
     stream.cursor=[RemoteCursor new];
+#else
+    [self resetApps];
 #endif
     if (_stream) shutdown(_stream.fd,SHUT_RDWR);
     [_display invalidate];
@@ -970,6 +1042,10 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
 #if TARGET_OS_VISION
                         if (pts>1) { stream.failure=@"Empty stream packet."; break; }
 #else
+                        if (pts==6 || pts==7) {
+                            dispatch_async(dispatch_get_main_queue(), ^{ [self appAvailability:pts==7 stream:stream]; });
+                            continue;
+                        }
                         // The host announces the aligned encoder dimensions
                         // before the keyframe with new H.264 parameter sets.
                         if (pts>>48) {
@@ -1005,10 +1081,20 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
                     if (pts<=10 && pts!=2 && pts!=5) { stream.failure=@"Invalid stream packet."; break; }
                     if (pts==5 && length>512*1024) { stream.failure=@"Invalid workspace packet size."; break; }
                     if (pts==2 && length>65536) { stream.failure=@"Invalid clipboard packet size."; break; }
+#else
+                    if (pts==6 && length>2*1024*1024) { stream.failure=@"App list too large."; break; }
 #endif
                     if (length>limit) { stream.failure=@"Video packet too large."; break; }
                     NSMutableData *data=[NSMutableData dataWithLength:length];
                     if (!readAll(stream.fd,data.mutableBytes,length)) break;
+#if !TARGET_OS_VISION
+                    if (pts==6) {
+                        NSDictionary *state=[NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+                        if (![SFTabletPicker validState:state]) { stream.failure=@"Invalid app list."; break; }
+                        dispatch_async(dispatch_get_main_queue(), ^{ [self appReply:state stream:stream]; });
+                        continue;
+                    }
+#endif
                     CIImage *image;
 #if TARGET_OS_VISION
                     if (pts==2) {
@@ -1075,6 +1161,8 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
             [self->_display invalidate]; self->_display=nil; self->_stream=nil; self->_canvas.hidden=!resume; self->_presented=NO; self->_pressed=NO;
 #if TARGET_OS_VISION
             if (self->_curved) self->_canvas.hidden=YES;
+#else
+            [self resetApps];
 #endif
             if (resume) [self beginSwitch:self->_resolutionPercent status:@"Reconnecting…"];
             [self updateOverlays]; self->_wifi.message=stream.failure; [self refreshPicker];
@@ -1091,9 +1179,9 @@ static double appCPU(void) {
     _resolutionPercent=percent;
 #if !TARGET_OS_VISION
     NSString *current=percent==100 ? @"Native" : [NSString stringWithFormat:@"%d%%", percent];
-    [_resolution setTitle:[@"Resolution · " stringByAppendingString:current] forState:UIControlStateNormal];
+    [_resolution setTitle:_canPickApps ? @"Options" : [@"Resolution · " stringByAppendingString:current] forState:UIControlStateNormal];
     NSMutableArray *items=[NSMutableArray new];
-    for(NSNumber *value in @[@100,@75,@50]){
+    if (!_canPickApps) for(NSNumber *value in @[@100,@75,@50]){
         NSString *label=value.intValue==100 ? @"Native" : [NSString stringWithFormat:@"%@%%",value];
         __weak Viewer *viewer=self;
         UIAction *action=[UIAction actionWithTitle:label image:nil identifier:nil handler:^(UIAction *unused){
@@ -1123,7 +1211,7 @@ static double appCPU(void) {
     NSArray *options=@[option,stats];
     UIMenu *visibility=[UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:options];
     [items addObject:visibility];
-    _resolution.menu=[UIMenu menuWithTitle:@"Stream resolution" children:items];
+    _resolution.menu=[UIMenu menuWithTitle:_canPickApps ? @"" : @"Stream resolution" children:items];
 #endif
 }
 - (void)shown:(Stream *)stream {
@@ -1135,6 +1223,10 @@ static double appCPU(void) {
 #if TARGET_OS_VISION
         _reshaping=NO;
 #else
+        // Pre-picker hosts ignore this resolution subcommand. Don't send
+        // variable-length commands until the Send apps owner responds.
+        uint8_t probe[]={5,0,0,0,0,0,3};
+        if (!sendAll(stream.fd,probe,sizeof probe)) shutdown(stream.fd,SHUT_RDWR);
         // A replacement link may have joined the previous window's capture.
         _resizeAfter=CACurrentMediaTime()+0.25;
 #endif
@@ -1321,6 +1413,9 @@ static double appCPU(void) {
 - (void)event:(uint8_t)type point:(CGPoint)p steps:(int)steps {
     CGSize size=_canvas.bounds.size;
     if (!_presented || !_stream || !size.width || !size.height) return;
+#if !TARGET_OS_VISION
+    if (_appsEmpty && type!=2) return;
+#endif
     if (_pendingPercent && type!=4 && type!=7) return;
     uint16_t x=lround(MAX(0,MIN(1,p.x/size.width))*65535), y=lround(MAX(0,MIN(1,p.y/size.height))*65535);
     uint16_t s=(uint16_t)(int16_t)steps;

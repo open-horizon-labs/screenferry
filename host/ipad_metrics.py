@@ -34,6 +34,17 @@ def reports(pipe, key, sent, seen, left, vision=None, window=None):
                 if len(text) != size:
                     break
                 vision.clipboard(op, text)
+            elif fields[0] == b"apps" and window is not None:
+                size = int(fields[1])
+                if not 7 <= size <= 4103:
+                    break
+                record = pipe.read(size)
+                if len(record) != size:
+                    break
+                try:
+                    window.sendall(record)
+                except OSError:
+                    break
             elif fields[0] == b"window" and window is not None:
                 width, height = map(int, fields[1:])
                 if 320 <= width <= 16384 and 240 <= height <= 16384:

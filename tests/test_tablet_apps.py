@@ -1,3 +1,6 @@
+import contextlib
+import json
+import tempfile
 import sys
 import unittest
 from pathlib import Path
@@ -5,6 +8,8 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'host'))
 import tablet_apps as tablet
+import tablet_control
+from delivery import Fanout, Viewer
 
 
 TABLET = 'SCREENFERRY-IPAD-01234567'
@@ -118,6 +123,114 @@ class TabletAppsTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             tablet.TabletApps(TABLET, ['app:org.test.Edit.desktop']).start()
         self.place.assert_not_called()
+
+    def live(self):
+        self.app.get_icon.return_value = None
+        self.wm.add('1', floating=True, workspace=dict(address='name:notes'))
+        self.wm.add('2')
+        self.wm.add('3')
+        session = tablet.TabletApps(TABLET, ['window:1'])
+        session.start()
+        self.addCleanup(session.close)
+        path = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'test.sock'
+        self.enterContext(patch.object(tablet_control, '_path', return_value=path))
+        self.fan = Fanout(b'')
+        self.control = tablet_control.TabletControl(session, self.fan, self.enterContext(contextlib.ExitStack()))
+        self.owner = Viewer()
+        self.fan.viewers[self.owner] = True
+        with self.fan.lock:
+            self.control.attach(self.owner)
+
+    def action(self, op, key):
+        return json.loads(self.control._handle(json.dumps({'op': op, 'id': key}).encode()))
+
+    def test_live_same_titles_put_only_one_park_then_resume(self):
+        self.live()
+        state = self.action('bring', '2')
+        self.assertEqual({r['id'] for r in state['here']}, {'1', '2'})
+        self.assertEqual(len({r['detail'] for r in state['here']}), 2)
+        self.assertEqual([r['id'] for r in state['windows']], ['3'])
+        self.assertEqual([self.wm.window(k).fullscreen for k in '12'], [0, 0])
+        self.action('put', '1')
+        self.assertEqual(self.wm.window('1').workspace, 'name:notes')
+        self.assertTrue(self.wm.window('1').floating)
+        self.assertEqual(self.wm.window('2').fullscreen, 2)
+        self.assertIn('error', self.action('put', '1'))
+        self.assertIn('error', self.action('put', '2'))  # pre-picker client
+        self.assertEqual(self.wm.window('2').output, TABLET)
+        with self.fan.lock:
+            self.control.probe(self.owner)
+        self.fan.publish(b'old picture', True)
+        self.assertEqual(self.action('put', '2')['here'], [])
+        self.fan.publish(b'bare desktop', True)
+        self.assertTrue(self.owner.empty())
+        self.assertTrue(self.fan.paused)
+        self.assertEqual([self.wm.window(k).output for k in '123'], [DESK] * 3)
+        self.assertNotIn('error', self.action('bring', '1'))
+        self.fan.publish(b'broken delta', False)
+        self.fan.publish(b'new picture', True)
+        self.assertEqual(self.owner.get_nowait(), b'new picture')
+        self.assertEqual(self.wm.window('1').fullscreen, 2)
+        self.assertEqual([self.wm.window(k).output for k in '23'], [DESK, DESK])
+
+    def test_live_stale_id_failed_move_and_untrusted_launch_leave_original_selection(self):
+        self.live()
+        del self.wm.clients['2']
+        self.wm.add('4', address='0x2')
+        self.assertIn('error', self.action('bring', '2'))
+        self.assertIn('error', self.action('launch', '/tmp/fake.desktop'))
+        self.launch.assert_not_called()
+
+        def lost_reply(*args):
+            Display.place(*args)
+            raise RuntimeError('lost reply')
+
+        self.place.side_effect = lost_reply
+        self.assertEqual(self.action('bring', '4')['error'], 'lost reply')
+        self.assertEqual([self.wm.window(k).output for k in '134'], [TABLET, DESK, DESK])
+        self.assertEqual(self.wm.window('1').fullscreen, 2)
+
+    def test_live_launch_repeatedly_only_takes_new_instances(self):
+        self.live()
+        keys = iter(('4', '5'))
+        self.launch.side_effect = lambda key: self.wm.add(next(keys))
+        for _ in range(2):
+            state = self.action('launch', 'org.test.Edit.desktop')
+        self.assertEqual({r['id'] for r in state['here']}, {'1', '4', '5'})
+        self.assertEqual({r['id'] for r in state['windows']}, {'2', '3'})
+        self.control.apps.close()
+        self.assertEqual([self.wm.window(k).output for k in '12345'], [DESK] * 5)
+
+    def test_live_handoff_discards_old_actions_and_never_broadcasts_catalog(self):
+        self.live()
+        new = Viewer()
+        self.fan.viewers[new] = True
+        with self.fan.lock:
+            self.control.probe(self.owner)
+            self.control.post(self.owner, b'{"op":"bring","id":"2"}')
+            self.control.attach(new)
+            self.control.post(new, b'{"op":"bring","id":"3"}')
+        self.control.poll()
+        self.assertEqual([self.wm.window(k).output for k in '23'], [DESK, DESK])
+        self.assertIsNone(new.app_reply)
+        with self.fan.lock:
+            self.control.probe(new)
+            self.control.post(self.owner, b'{"op":"bring","id":"2"}')
+            self.control.post(new, b'{"op":"list"}')
+        self.control.poll()
+        self.assertIsNone(self.owner.app_reply)
+        self.assertEqual([r['id'] for r in json.loads(new.app_reply[12:])['here']], ['1'])
+
+    def test_live_refuses_to_follow_a_switched_empty_workspace(self):
+        self.live()
+        with self.fan.lock:
+            self.control.probe(self.owner)
+        self.action('put', '1')
+        self.wm.workspaces[TABLET] = '99'
+        with self.assertRaisesRegex(RuntimeError, 'switched workspaces'):
+            self.action('bring', '2')
+        self.assertEqual(self.wm.window('2').output, DESK)
+        self.assertTrue(self.fan.paused)
 
     def test_tiles_reflow_to_fullscreen_then_end_without_taking_reused_address(self):
         self.wm.add('1', floating=True)

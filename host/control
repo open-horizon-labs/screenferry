@@ -16,12 +16,20 @@ gi.require_version("Gtk", "3.0")
 from devices import display_devices, is_app_output, tablet
 from discovery import browse, display_status, known_label, remember, start_command, resolution, save_resolution
 from gi.repository import GLib, Gtk
-from tablet_picker import pick_apps
+from tablet_picker import manage_apps, pick_apps
 
 ROOT = Path(__file__).resolve().parents[1]
 PORT = os.environ.get("ANDROID_ADB_SERVER_PORT", "5049")
 ADB = [os.environ.get("ADB", "/usr/bin/adb"), "-P", PORT]
 SEND_APPS = ":send-apps:"
+
+
+def _app_output(key):
+    status = display_status(key)
+    output = status.get("output", "")
+    if status.get("mode") == "apps" and status.get("phase") in ("displaying", "unconfirmed") and is_app_output(output):
+        return output
+    return None
 
 
 def adb_action(cmd, code=None):
@@ -91,7 +99,7 @@ class Control(Gtk.Application):
         for n, label in ((100, "Native"), (75, "75%"), (50, "50%")):
             self.size.append(str(n), label)
         self.sizes = field("Stream resolution", self.size)
-        self.size_key = None
+        self.device_key = None
         self.rate = Gtk.ComboBoxText()
         for fps in (15, 30, 60):
             self.rate.append(str(fps), f"{fps} fps")
@@ -110,6 +118,9 @@ class Control(Gtk.Application):
             ),
         )
         box.pack_start(self.live, False, False, 0)
+        self.manage = Gtk.Button(label="Manage apps…")
+        self.manage.connect("clicked", self._manage_apps)
+        box.pack_start(self.manage, False, False, 0)
         self.advanced = Gtk.Expander(label="Encoding options")
         self.advanced.add(self.encoder)
         box.pack_start(self.advanced, False, False, 0)
@@ -153,7 +164,8 @@ class Control(Gtk.Application):
         mode = self.source.get_active_id()
         other = bool(self.units) and not active
         key = row[2].removeprefix("daylight-tablet-").removesuffix(".service") if row else None
-        sending = active and is_app_output(display_status(key).get("output", ""))
+        self.app_output = _app_output(key) if active else None
+        sending = bool(self.app_output)
         self.heading.set_markup(
             "<big><b>"
             + (
@@ -174,9 +186,10 @@ class Control(Gtk.Application):
             and not active
         )
         self.live.set_visible(active and not sending)
-        if key and (key != self.size_key or active):
+        self.manage.set_visible(sending and self.app_output.startswith("SCREENFERRY-IPAD-"))
+        if key and (key != self.device_key or active):
             self.size.set_active_id(str(resolution(key)))
-        self.size_key = key
+        self.device_key = key
         self.sizes.set_visible(bool(row) and not active)
         self.rates.set_visible(bool(row) and not active)
         self.modes.set_visible(bool(row) and not active)
@@ -196,6 +209,7 @@ class Control(Gtk.Application):
             self.transport,
             self.source,
             self.advanced,
+            self.manage,
             self.action,
             self.wifi_button,
         ):
@@ -356,6 +370,18 @@ class Control(Gtk.Application):
             GLib.idle_add(finish)
 
         threading.Thread(target=task, daemon=True).start()
+
+    def _manage_apps(self, *_):
+        key, output = self.device_key, self.app_output
+        if self.busy or not output:
+            return
+        self.busy = True
+        try:
+            manage_apps(self.window, self.device.get_active_text(), output, lambda: _app_output(key) == output)
+        finally:
+            self.busy = False
+            self.changed()
+            self.refresh()
 
     def clicked(self, *_):
         serial = self.selected

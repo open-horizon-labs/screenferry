@@ -73,6 +73,7 @@ int main(int argc,char **argv) {
     }
     struct zwlr_virtual_pointer_v1 *p =
         zwlr_virtual_pointer_manager_v1_create_virtual_pointer_with_output(manager,NULL,output);
+    int apps = argc == 5 && !strcmp(argv[4], "apps");
     int spatial = argc == 5 && !strcmp(argv[4], "spatial");
     int vision = spatial || (argc == 5 && !strcmp(argv[4], "vision"));
     int pressed = 0, right = 0;
@@ -82,9 +83,11 @@ int main(int argc,char **argv) {
         int steps=(int16_t)word(msg+5);
         uint32_t now=milliseconds();
         if (argc == 5 && (action == 5 || action == 6)) {
-            if (action == 5 && steps == 2) printf("window %d %d\n", x, y);
+            if (apps && action == 5 && steps == 3) puts("apps 7");
+            else if (action == 5 && steps == 2) printf("window %d %d\n", x, y);
             else if (action == 5) printf("resolution %d\n", steps);
             else printf("metrics %d %d %d\n", x, y, word(msg+5));
+            if (apps && action == 5 && steps == 3 && fwrite(msg,1,sizeof msg,stdout) != sizeof msg) break;
             fflush(stdout);
             continue;
         }
@@ -93,11 +96,11 @@ int main(int argc,char **argv) {
             if (fputs("feedback\n",stdout) == EOF || fwrite(msg,1,sizeof msg,stdout) != sizeof msg || fflush(stdout)) break;
             continue;
         }
-        if (spatial && (action == 14 || action == 15)) {
+        if ((spatial && (action == 14 || action == 15)) || (apps && action == 16)) {
             unsigned n = word(msg+5);
             uint8_t data[4096];
             if (!n || n > sizeof data || (action == 15 && n != 7) || !read_record(data, n)) break;
-            printf("workspace %u\n", n + 7);
+            printf("%s %u\n", apps ? "apps" : "workspace", n + 7);
             if (fwrite(msg,1,7,stdout) != 7 || fwrite(data,1,n,stdout) != n || fflush(stdout)) break;
             continue;
         }

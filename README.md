@@ -16,6 +16,8 @@ After [setup](#setup), select the tablet in **Screenferry** on Linux.
 - **Extend desktop:** Give the tablet its own Hyprland workspace.
 - **Mirror display:** Show the same screen on both devices.
 
+On iPad, tap **Apps** to **Bring Here** or **Put Away** a window without disconnecting. You can also choose **Manage apps** in the Linux launcher.
+
 On iPad, put Screenferry beside a native app. Resize its window and Hyprland reflows the Linux apps to fit. A mirrored display keeps its original layout.
 
 Tap to click, drag with two fingers to scroll, or use the laptop’s keyboard and trackpad.

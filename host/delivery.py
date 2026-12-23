@@ -26,6 +26,8 @@ class Viewer(queue.Queue):
         self.cursor = {}
         self.workspace_state = None
         self.window = None
+        self.app_notice = None
+        self.app_reply = None
 
 
 class Fanout:
@@ -43,6 +45,8 @@ class Fanout:
         self.cursor = {}
         self.workspace = None
         self.owner = None
+        self.tablet = None
+        self.paused = False
 
     def workspace_state(self, owner, packet):
         with self.lock:
@@ -110,6 +114,9 @@ class Fanout:
                             if q is self.owner:
                                 self.workspace.post(q, None)
                             del data[:17]
+                        elif data[0] == ord('A') and self.tablet:
+                            self.tablet.attach(q)
+                            del data[:1]
                         elif data[0] == ord('H'):
                             del data[:1]
                         else:
@@ -120,7 +127,18 @@ class Fanout:
                             _, w, h, op = struct.unpack_from(">BHHH", data)
                             if op == 2 and 320 <= w <= 16384 and 240 <= h <= 16384:
                                 q.window = w, h
+                            elif op == 3 and self.tablet:
+                                self.tablet.probe(q)
                             del data[:7]
+                            continue
+                        if self.tablet and data[0] == 16:
+                            n = int.from_bytes(data[5:7], 'big')
+                            if not 0 < n <= 4096:
+                                return
+                            if len(data) < 7 + n:
+                                break
+                            self.tablet.post(q, bytes(data[7:7+n]))
+                            del data[:7+n]
                             continue
                         if q is self.owner and data[0] in (14, 15):
                             n = int.from_bytes(data[5:7], 'big')
@@ -185,6 +203,8 @@ class Fanout:
                 q.cursor.clear()
                 state = q.workspace_state
                 q.workspace_state = None
+                notice, reply = q.app_notice, q.app_reply
+                q.app_notice = q.app_reply = None
                 frame = None
                 if not q.empty() and (not self.workspace or self.owner is q) and not (flow and flow.blocked(now)):
                     frame = q.get_nowait()
@@ -192,7 +212,7 @@ class Fanout:
                         flow.sent(struct.unpack_from('>Q', frame, 4)[0] & ((1 << 48) - 1), now)
                 elif q.heartbeat and now - last >= IDLE_INTERVAL:
                     frame = HEARTBEAT
-                if not (cursor or frame or ping or report or state):
+                if not (cursor or frame or ping or report or state or notice or reply):
                     wait = 0.05 if flow else IDLE_INTERVAL
                     self.lock.wait(wait)
                     continue
@@ -202,6 +222,10 @@ class Fanout:
                 tmp.replace(q.path)
             if state:
                 conn.sendall(state)
+            if notice:
+                conn.sendall(notice)
+            if reply:
+                conn.sendall(reply)
             if ping:
                 conn.sendall(ping)
             for packet in cursor:
@@ -238,6 +262,8 @@ class Fanout:
     def publish(self, frame, random_access):
         dropped = False
         with self.lock:
+            if self.paused:
+                return
             for q in self.viewers:
                 flow = getattr(q, 'flow', None)
                 if q.full() or (flow and q.qsize() >= flow.window):

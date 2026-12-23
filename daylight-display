@@ -528,11 +528,16 @@ def session(args):
                         height=h,
                     )
                     framing = Framing()
+                    live_apps = args.ipad_window and bool(args.apps)
                     if version >= 4:
                         # On a link replacement the first frame may already be
                         # an atlas. Only its owner may receive it and the crop map.
                         if args.spatial:
                             src.sendall(b"W" + key.encode("ascii"))
+                        elif live_apps:
+                            # A parked Send apps session has no video until a
+                            # window is selected. Its empty state is the greeting.
+                            src.sendall(b"A")
                         try:
                             wait_for_render(peer, src, relayed=framing.feed)
                         except (RuntimeError, OSError) as exc:
@@ -542,7 +547,7 @@ def session(args):
                                     f"{args.encoder.capitalize()} encoder failed: {detail}"
                                 ) from exc
                             raise
-                        if version >= 6 and not args.spatial:
+                        if version >= 6 and not args.spatial and not live_apps:
                             # Only negotiated receivers understand empty video packets.
                             src.sendall(b"V" + key.encode("ascii") if version >= 8 else b"H")
                         publish("displaying", serial=link or serial, **metadata)
@@ -566,7 +571,7 @@ def session(args):
                         peer.setblocking(True)
                         touch = subprocess.Popen(
                             [str(ROOT / "build/daylight-touch"), output, str(fx), str(fy),
-                             *(["spatial" if args.spatial else "vision" if vision else "reports"] if version >= 5 else [])],
+                             *(["spatial" if args.spatial else "vision" if vision else "apps" if live_apps else "reports"] if version >= 5 else [])],
                             stdout=subprocess.PIPE if version >= 5 else None,
                             stdin=peer,
                         )

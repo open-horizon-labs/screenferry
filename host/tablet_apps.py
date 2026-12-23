@@ -5,7 +5,7 @@ import re
 import subprocess
 import time
 
-from spatial_workspace import CompositorBusy, _Hyprland, _app_target, _applications, _label, _launch_detached, _quote
+from spatial_workspace import CompositorBusy, _Hyprland, _app_icon, _app_target, _applications, _label, _launch_detached, _quote
 
 
 def _local(name):
@@ -26,20 +26,23 @@ def _windows(hypr):
 
 def choices():
     """Running windows in focus order, then installed desktop entries. No GTK import."""
-    windows = _windows(_Hyprland(''))
-    catalog = _applications()
+    return _choices(_windows(_Hyprland('')), _applications())
+
+
+def _choices(windows, catalog, owned=()):
     by_class = {key.removesuffix('.desktop').casefold(): app for key, app in catalog.items()}
     for app in catalog.values():
         if startup := app.get_startup_wm_class():
             by_class.setdefault(startup.casefold(), app)
     rows = []
     for w in sorted(windows.values(), key=lambda w: w.rank):
-        if not w.main or not _local(w.output):
+        if w.key not in owned and (not w.main or not _local(w.output)):
             continue
         app = by_class.get(w.name.casefold())
         label = _label(app.get_display_name()) if app else w.name
         workspace = w.workspace.removeprefix('name:')
-        rows.append(('window:' + w.key, label, f'{w.title} · Workspace {workspace}', app.get_icon() if app else None))
+        detail = w.title if w.key in owned else f'{w.title} · Workspace {workspace}'
+        rows.append(('window:' + w.key, label, detail, app.get_icon() if app else None))
     rows.extend(('app:' + key, _label(app.get_display_name()), 'New window', app.get_icon())
                 for key, app in sorted(catalog.items(), key=lambda item: item[1].get_display_name().casefold()))
     return rows
@@ -74,6 +77,7 @@ class TabletApps:
         self._hypr = _Hyprland(output)
         self._homes = {}
         self._prompts = {}
+        self._parked = False
 
     def _screen(self):
         m = next((m for m in self._hypr.monitors if m['name'] == self.output), None)
@@ -111,6 +115,8 @@ class TabletApps:
                     return matches[0].key, windows
                 if matches:
                     break
+                if self._homes or self._parked:
+                    self.tick(windows)
                 time.sleep(.05)
         # A successful GIO launch may merely refocus an existing window. Do
         # not take it, a different new window, or guess between siblings.
@@ -164,14 +170,89 @@ class TabletApps:
             self.close()
             raise
 
-    def tick(self):
+    @property
+    def empty(self):
+        return not self._homes
+
+    def is_last(self, key):
+        return len(self._homes) == 1 and key in self._homes
+
+    def catalog(self):
+        rows = _choices(_windows(self._hypr), _applications(), self._homes)
+        result = {'here': [], 'windows': [], 'apps': []}
+        for token, name, detail, icon in rows:
+            kind, key = token.split(':', 1)
+            group = 'apps' if kind == 'app' else 'here' if key in self._homes else 'windows'
+            row = dict(id=key, name=name, detail=detail)
+            if icon and (png := _app_icon(icon)):
+                row['icon'] = png
+            result[group].append(row)
+        for group in result.values():
+            seen = {}
+            for row in group:
+                label = row['name'], row['detail']
+                if label in seen:
+                    # Titles are only labels, never selectors.
+                    for item in (seen[label], row):
+                        item['detail'] = f'{label[1]} · {item["id"]}'
+                seen[label] = row
+        return result
+
+    def bring(self, key, launch=False):
         windows = _windows(self._hypr)
+        if launch:
+            app = _applications().get(key)
+            if not app:
+                raise RuntimeError('That application is no longer available.')
+            key, windows = self._launch(key, app, time.monotonic() + 10)
+        w = windows.get(key)
+        if (not w or not w.main or key in self._homes or self._screen() != self._target
+                or not (_local(w.output) or (launch and w.output == self.output))):
+            raise RuntimeError('That window moved or closed. Choose another window.')
+        home = w
+        if w.output == self.output:
+            landing = self._landing()
+            home = replace(w, output=landing['name'], workspace=landing['activeWorkspace']['address'], at=None)
+        self._homes[key] = home
+        try:
+            _place(self._hypr, w, self.output, self._target[1], len(self._homes) == 1)
+            self.tick()
+            if key not in self._homes:
+                raise RuntimeError('That window closed while moving.')
+        except RuntimeError:
+            self._return({key: home})
+            raise
+        self._parked = False
+
+    def put(self, key):
+        if key not in self._homes:
+            raise RuntimeError('That window is no longer on the tablet.')
+        windows = _windows(self._hypr)
+        if self._screen() != self._target or key not in windows or windows[key].output != self.output:
+            raise RuntimeError('That window moved or closed.')
+        home = self._homes[key]
+        pending = {key: home}
+        for w in windows.values():
+            if w.output != self.output or w.key in self._homes or w.name != windows[key].name:
+                continue
+            if any(windows[k].name == w.name for k in self._homes if k != key and k in windows):
+                raise RuntimeError('Close the extra dialog before putting this window away.')
+            pending[w.key] = self._prompts.get(w.key) or replace(
+                w, output=home.output, workspace=home.workspace, at=None)
+            self._prompts[w.key] = pending[w.key]
+        self._return(pending)
+        self._parked = not self._homes
+        self.tick()
+
+    def tick(self, windows=None):
+        if windows is None:
+            windows = _windows(self._hypr)
         screen = self._screen()
         if screen != self._target:
             # Omarchy may renumber a live workspace after monitor hotplug.
             # A new number alone is safe only if the output and every
             # selected window still identify that same visible selection.
-            if (screen[0] != self._target[0] or not screen[1].isdecimal() or not self._target[1].isdecimal()
+            if (not self._homes or screen[0] != self._target[0] or not screen[1].isdecimal() or not self._target[1].isdecimal()
                     or any(key not in windows or windows[key].output != self.output
                            or windows[key].workspace != screen[1] for key in self._homes)):
                 raise RuntimeError('The tablet switched workspaces.')
@@ -184,7 +265,7 @@ class TabletApps:
                 del self._homes[key]
             elif w.workspace != self._target[1]:
                 raise RuntimeError('A selected app left the tablet workspace.')
-        if not self._homes:
+        if not self._homes and not self._parked:
             raise RuntimeError('The last selected app closed or left the tablet.')
 
         # Without the spatial plugin there is no parent edge. Let newly
@@ -209,9 +290,11 @@ class TabletApps:
                 _place(self._hypr, w, self.output, self._target[1], single)
 
     def close(self):
+        self._return({**self._homes, **self._prompts})
+
+    def _return(self, pending):
         # A failed dispatch can be a lost reply *after* the move. Resample
         # before retrying, and attempt every other return even on failure.
-        pending = {**self._homes, **self._prompts}
         for attempt in range(2):
             if not pending:
                 return

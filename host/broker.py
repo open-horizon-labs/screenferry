@@ -583,6 +583,9 @@ def main():
         listener.settimeout(0.1 if a.ipad_window else 0.2 if a.apps else 0.4)
         header = _stream_header(sw, sh, w, h, interactive=native and a.interactive, spatial=a.spatial)
         fan = Fanout(header, a.fps, a.mbps * 1000000, runtime())
+        if a.apps and a.ipad_window:
+            from tablet_control import TabletControl
+            fan.tablet = TabletControl(apps, fan, clean)
         failures = queue.SimpleQueue()
         errors = set()
         stats = None
@@ -687,6 +690,8 @@ def main():
         while True:
             if a.apps:
                 apps.tick()
+                if fan.tablet:
+                    fan.tablet.poll()
             if a.ipad_window and (size := fan.take_window()):
                 resize_window(size)
             if a.spatial and not fan.workspace.thread.is_alive():
