@@ -53,6 +53,7 @@ class TabletControl:
     def __init__(self, apps, fan, cleanup):
         self.apps = apps
         self.fan = fan
+        fan.paused = apps.empty
         self.owner = None
         self.enabled = False
         self.pending = None
@@ -145,6 +146,9 @@ class TabletControl:
                 if owner is self.owner and not owner.closed:
                     owner.app_reply = struct.pack('>IQ', len(reply), 6) + reply
                     self.fan.lock.notify_all()
+            if self.fan.paused:
+                # Let the broker retire the old encoder before a local bring.
+                return
         try:
             client, _ = self.listener.accept()
         except BlockingIOError:

@@ -13,12 +13,15 @@ import subprocess
 import tempfile
 import threading
 
-from broker import runtime
+from broker import monitors, runtime
 from devices import digest
 from ipad import connect
 
 STATE = Path(os.environ.get("XDG_STATE_HOME", Path.home()/".local/state")) / "daylight-display/ipad-wifi"
 SERVICE = "_sfr-ipad._tcp"
+_APPROVAL_SUFFIX = {"extend": ".approval", "apps": ".apps.approval", "mirror": ".mirror.approval"}
+_REQUESTS = {b"REQUEST\n": "extend", b"REQUEST APPS\n": "apps", b"REQUEST MIRROR\n": "mirror"}
+_CHOICE_TIMEOUT = 60
 
 
 def wireless_rows():
@@ -33,22 +36,123 @@ def label(key):
         return "iPad"
 
 
-def approval_file(key):
-    return STATE / (key + ".approval")
+def approval_file(key, scope="extend"):
+    return STATE / (key + _APPROVAL_SUFFIX[scope])
 
 
-def approve_request(tray, key, record, connection, backend):
+def approved_devices():
+    return {p.name.split(".", 1)[0] for p in STATE.glob("*.approval")}
+
+
+def forget_approvals(key):
+    for scope in _APPROVAL_SUFFIX:
+        approval_file(key, scope).unlink(missing_ok=True)
+
+
+def approve_request(tray, key, record, connection, backend, *, scope="extend"):
     # Only called after CONTROL authentication. A display name, USB serial
     # or old pairing must never be enough to authorize a new session.
-    path = approval_file(key)
-    grant = backend + ":" + hashlib.sha256(record["token"].encode()).hexdigest()
+    # Keep the original path and grant verbatim for an ordinary REQUEST.
+    path = approval_file(key, scope)
+    access = backend if scope == "extend" else scope
+    grant = access + ":" + hashlib.sha256(record["token"].encode()).hexdigest()
     try:
         if path.read_text() == grant:
             return True
     except (OSError, UnicodeError):
         pass
-    return tray.ask(record["name"], "Wi-Fi", False, connection,
+    return tray.ask(record["name"], "Wi-Fi", False, connection, scope=scope,
                     remember=lambda: path.write_text(grant), private=backend == "aquamarine")
+
+
+def _mirror_displays():
+    # Only physical DRM connectors, never a tablet, app, headless or fallback output.
+    # A connector can be reused after unplugging, so bind the choice to its occupant.
+    displays = {}
+    for m in monitors():
+        name = m["name"]
+        if (not re.fullmatch(r"(?:eDP|DP|HDMI-[AB]|LVDS|DSI|DPI|VGA|DVI-[ADI]|USB)(?:-[0-9]+)+", name)
+                or m.get("disabled") or not m.get("dpmsStatus", True)
+                or m.get("mirrorOf") not in (None, "", "none")):
+            continue
+        identity = (name, m["id"], m.get("make"), m.get("model"), m.get("serial"), m.get("description"))
+        label = " ".join(filter(None, (m.get("make"), m.get("model"))))
+        if not label:
+            label = "Built-in display" if name.startswith(("eDP-", "LVDS-", "DSI-")) else "Display"
+        displays[identity] = f"{label} ({name})"
+    return displays
+
+
+async def _control(reader, writer, tray, key, record, start_command):
+    """One authenticated connection. A display offer authorizes one selection here only."""
+    writer.write(b"READY\nMODES\n")
+    choices = {}
+    while True:
+        await writer.drain()
+        try:
+            line = await asyncio.wait_for(reader.readline(), _CHOICE_TIMEOUT if choices else None)
+        except TimeoutError:
+            choices.clear()
+            continue
+        if not line:
+            return
+        offered, choices = choices, {}
+        scope = _REQUESTS.get(line)
+        if scope:
+            # Freeze the approved backend even if the tray preference changes mid-prompt.
+            private = scope == "extend" and tray.trusted_display(key)
+            backend = "aquamarine" if private else "screencopy"
+            if not await asyncio.to_thread(approve_request, tray, key, record,
+                                           writer.get_extra_info("socket"), backend, scope=scope):
+                writer.write(b"DECLINED\n")
+                continue
+            if scope == "extend":
+                options = {"backend": backend}
+            elif scope == "apps":
+                options = {"pick_apps": True}
+        elif line.startswith(b"MIRROR "):
+            match = re.fullmatch(rb"MIRROR ([0-9a-f]{32})\n", line)
+            selected = offered.get(match[1].decode()) if match else None
+            if not selected:
+                writer.write(b"ERROR Choose Mirror again to refresh the display list.\n")
+                continue
+        else:
+            writer.write(b"ERROR Choose a display mode and try again.\n")
+            continue
+
+        if scope in ("mirror", None):
+            try:
+                displays = await asyncio.to_thread(_mirror_displays)
+            except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+                writer.write(b"ERROR Could not read the computer's displays. Try again.\n")
+                continue
+            if scope == "mirror":
+                if not displays:
+                    writer.write(b"ERROR No active physical display is available to mirror.\n")
+                    continue
+                choices = {secrets.token_hex(16): identity for identity in displays}
+                rows = [{"id": token, "name": displays[identity]} for token, identity in choices.items()]
+                reply = b"DISPLAYS " + json.dumps(rows, separators=(",", ":")).encode() + b"\n"
+                if len(reply) >= 16 * 1024:
+                    choices.clear()
+                    writer.write(b"ERROR The display list is too large. Choose another mode.\n")
+                else:
+                    writer.write(reply)
+                continue
+            if selected not in displays:
+                writer.write(b"ERROR That display changed or disconnected. Choose Mirror again.\n")
+                continue
+            options = {"mirror": selected[0]}
+
+        try:
+            command = start_command("daylight-tablet-" + key, "ipad:wifi:" + key, **options)
+            result = await asyncio.to_thread(subprocess.run, command)
+            if not result.returncode:
+                continue
+        except (OSError, subprocess.SubprocessError, ValueError):
+            pass
+        writer.write(b"DECLINED\n" if scope == "extend" else
+                     b"ERROR Could not start sharing. Check Screenferry on the computer.\n")
 
 
 def prepare():
@@ -133,18 +237,8 @@ async def serve(host, tray, stop, start_command):
             path=runtime()/f"wifi-{key}.sock"
             server=await asyncio.start_unix_server(lambda r,w:local(key,r,w),path=str(path))
             controls[key]=writer; registered=True
-            writer.write(b"READY\n"); await writer.drain()
             async with server:
-                while (line:=await reader.readline())==b"REQUEST\n":
-                    serial="ipad:wifi:"+key
-                    # Launch with the same permissions the user approved, even
-                    # if they change the tray setting while the dialog is open.
-                    backend = "aquamarine" if tray.trusted_display(key) else "screencopy"
-                    if await asyncio.to_thread(approve_request, tray, key, record, writer.get_extra_info("socket"), backend):
-                        command = start_command("daylight-tablet-"+key, serial, backend=backend)
-                        result=await asyncio.to_thread(subprocess.run, command)
-                        if not result.returncode: continue
-                    writer.write(b"DECLINED\n"); await writer.drain()
+                await _control(reader, writer, tray, key, record, start_command)
         except (OSError,ValueError,KeyError,TimeoutError):
             pass
         finally:

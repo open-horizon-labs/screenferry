@@ -136,7 +136,8 @@ def session_status(key):
     return {} if info.get("phase") == "error" else info
 
 
-def start_command(unit, serial, encoder="hardware", mirror=None, fps=60, *, backend=None, apps=None):
+def start_command(unit, serial, encoder="hardware", mirror=None, fps=60, *, backend=None, apps=None,
+                  pick_apps=False):
     key = unit.removeprefix("daylight-tablet-").removesuffix(".service")
     restore = str(ROOT / "host/only.py").replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
     cmd = [
@@ -161,7 +162,11 @@ def start_command(unit, serial, encoder="hardware", mirror=None, fps=60, *, back
     cmd += ["--resolution-percent", str(resolution(key)), "--fps", str(fps)]
     if setting("scale", key) in SCALES:
         cmd += ["--scale", setting("scale", key)]
-    if apps is not None:
+    if pick_apps:
+        if not serial.startswith("ipad:") or apps is not None or mirror is not None or backend == "aquamarine":
+            raise ValueError("Choosing apps on iPad needs its own tablet display.")
+        cmd.append("--pick-apps")
+    elif apps is not None:
         if not apps or mirror or backend == "aquamarine":
             raise ValueError("Send apps needs a selection and its own tablet display.")
         # Neither a saved private-display choice nor an only-screen preference

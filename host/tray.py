@@ -19,10 +19,28 @@ import ipad_wifi
 
 
 class Request:
-    def __init__(self, model, route, disconnect):
+    def __init__(self, model, route, disconnect, scope):
         self.model = model
         self.route = route
         self.action = "disconnect" if disconnect else "connect"
+        self.allow = "Stop sharing" if disconnect else "Share workspace and touch"
+        self.details = None
+        if scope == "apps":
+            self.action = "choose Linux apps"
+            self.allow = "Allow app access"
+            self.details = (
+                "This iPad can list installed apps and open window titles, launch apps, "
+                "move windows to the iPad and control them by touch."
+            )
+        elif scope == "mirror":
+            self.action = "mirror a display"
+            self.allow = "Allow mirroring"
+            self.details = (
+                "This iPad can list your physical displays, choose any one of them "
+                "and see and control its contents by touch."
+            )
+        elif scope == "extend":
+            self.action = "extend the desktop"
         self.done = threading.Event()
         self.accepted = False
         self.remember = False
@@ -105,8 +123,8 @@ class Tray:
         self.render()
         return False
 
-    def ask(self, model, route, disconnect, connection, *, remember=None, private=False):
-        req = Request(model, route, disconnect)
+    def ask(self, model, route, disconnect, connection, *, remember=None, private=False, scope=None):
+        req = Request(model, route, disconnect, scope)
 
         def add():
             self.requests.append(req)
@@ -139,19 +157,18 @@ class Tray:
         req.window.set_title("Screenferry")
         always = None
         if can_remember:
-            if private:
+            if req.details:
+                req.window.format_secondary_text(req.details)
+            elif private:
                 req.window.format_secondary_text(
                     "This device can see private windows, including password prompts, and launch apps."
                 )
-            always = Gtk.CheckButton(label="Always allow this device to connect")
+            always = Gtk.CheckButton(label=f"Always allow this device to {req.action}")
             req.window.get_message_area().pack_start(always, False, False, 0)
         req.window.add_button(
             "Keep sharing" if disconnect else "Decline", Gtk.ResponseType.REJECT
         )
-        req.window.add_button(
-            "Stop sharing" if disconnect else "Share workspace and touch",
-            Gtk.ResponseType.ACCEPT,
-        )
+        req.window.add_button(req.allow, Gtk.ResponseType.ACCEPT)
         # The window can appear mid-typing; a stray Enter must not approve.
         req.window.set_default_response(Gtk.ResponseType.REJECT)
         req.window.set_keep_above(True)
@@ -176,7 +193,7 @@ class Tray:
 
     def revoke(self, key):
         try:
-            ipad_wifi.approval_file(key).unlink(missing_ok=True)
+            ipad_wifi.forget_approvals(key)
         except OSError:
             sp.Popen(["notify-send", "Screenferry", "Couldn’t remove automatic approval. Try again."])
         self.render()
@@ -198,20 +215,18 @@ class Tray:
         for req in self.requests:
             disconnect = req.action == "disconnect"
             entry(menu, f"{req.model} wants to {req.action} over {req.route}")
-            entry(
-                menu,
-                f"Stop sharing with {req.model}"
-                if disconnect
-                else f"Share workspace and touch with {req.model}",
-                lambda r=req: self.decide(r, True),
-            )
+            if req.details:
+                # Don't allow a new permission from the menu without showing its scope.
+                entry(menu, "Review request…", lambda r=req: r.window and r.window.present())
+            else:
+                entry(menu, f"{req.allow} with {req.model}", lambda r=req: self.decide(r, True))
             entry(
                 menu,
                 "Keep sharing" if disconnect else "Decline request",
                 lambda r=req: self.decide(r, False),
             )
             menu.append(Gtk.SeparatorMenuItem())
-        approved = {p.stem for p in ipad_wifi.STATE.glob("*.approval")}
+        approved = ipad_wifi.approved_devices()
         if not self.tablets:
             entry(menu, "Waiting for a tablet")
         names = [row[0] for row in self.tablets.values()]

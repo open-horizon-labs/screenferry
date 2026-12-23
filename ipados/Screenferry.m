@@ -429,6 +429,7 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
     UILabel *_stats;
     UIButton *_resolution;
     UIButton *_appsButton;
+    UIScrollView *_computers;
     __weak SFTabletPicker *_appPicker;
     BOOL _canPickApps, _appsEmpty, _appRequest;
     CGSize _windowPixels;
@@ -484,8 +485,9 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
     _switching=[[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleLarge];
     _switching.color=UIColor.whiteColor;
     [self.view addSubview:_switching];
-    _picker=[UIStackView new];_picker.axis=UILayoutConstraintAxisVertical;_picker.spacing=10;[self.view addSubview:_picker];
+    _picker=[UIStackView new];_picker.axis=UILayoutConstraintAxisVertical;_picker.spacing=10;
 #if TARGET_OS_VISION
+    [self.view addSubview:_picker];
     _canvas.clipsToBounds=YES;
     _curveInputs=[NSHashTable weakObjectsHashTable];
     _cursorView=[UIImageView new];
@@ -497,6 +499,10 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
     _shape=(int)MAX(0,MIN(kShapeCount-1,[NSUserDefaults.standardUserDefaults integerForKey:@"shape"]));
     _sharePointer=[NSUserDefaults.standardUserDefaults boolForKey:@"sharePointer"];
 #else
+    _computers=[UIScrollView new];
+    _computers.contentInsetAdjustmentBehavior=UIScrollViewContentInsetAdjustmentNever;
+    [_computers addSubview:_picker];
+    [self.view addSubview:_computers];
     _pointer=_scrolls=YES;
     _overlaysHidden=[NSUserDefaults.standardUserDefaults boolForKey:@"hideStreamOverlays"];
     _resolution=[UIButton buttonWithType:UIButtonTypeSystem];
@@ -723,7 +729,7 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
     [self.spatial notice:_status.text];
 #else
     BOOL hidden=!_presented || _overlaysHidden || _pendingPercent;
-    _resolution.hidden=hidden || _appsEmpty;
+    _resolution.hidden=hidden && !_appsEmpty;
     _appsButton.hidden=!_canPickApps || (hidden && !_appsEmpty);
     _appsButton.enabled=!_appRequest;
     _stats.hidden=_resolution.hidden || !_showStats;
@@ -794,8 +800,88 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
 #endif
     });
 }
+#if !TARGET_OS_VISION
+- (void)choice:(NSString *)title symbol:(NSString *)symbol identifier:(NSString *)identifier action:(void (^)(WiFi *))action {
+    UIButtonConfiguration *style=UIButtonConfiguration.tintedButtonConfiguration;
+    style.title=title; style.image=[UIImage systemImageNamed:symbol]; style.imagePadding=12;
+    style.buttonSize=UIButtonConfigurationSizeLarge;
+    style.titleLineBreakMode=NSLineBreakByWordWrapping;
+    __weak WiFi *wifi=_wifi;
+    UIButton *button=[UIButton buttonWithConfiguration:style primaryAction:[UIAction actionWithHandler:^(UIAction *a){
+        WiFi *connection=wifi;
+        if (connection && !connection.requestTimer) action(connection);
+    }]];
+    button.accessibilityIdentifier=identifier;
+    button.contentHorizontalAlignment=UIControlContentHorizontalAlignmentLeading;
+    [button.heightAnchor constraintGreaterThanOrEqualToConstant:48].active=YES;
+    [_picker addArrangedSubview:button];
+}
+- (void)computerChoices {
+    NSString *host=_wifi.selectedHost;
+    UILabel *heading=[UILabel new];
+    heading.text=host ?: (_wifi.services.count ? @"Choose a computer" : @"Looking for computers on Wi-Fi…");
+    heading.textAlignment=NSTextAlignmentCenter;
+    heading.font=[UIFont preferredFontForTextStyle:UIFontTextStyleTitle2];
+    heading.textColor=UIColor.whiteColor;
+    heading.adjustsFontForContentSizeCategory=YES;
+    heading.numberOfLines=0;
+    heading.accessibilityTraits=UIAccessibilityTraitHeader;
+    [_picker addArrangedSubview:heading];
+    [_picker setCustomSpacing:20 afterView:heading];
+    NSString *message=_wifi.message;
+    if (!message && !host && !_wifi.services.count) message=@"You can also connect by USB.";
+    if (!message && _wifi.displays) message=@"Choose a display to mirror";
+    if (message) {
+        UILabel *notice=[UILabel new];
+        notice.text=message; notice.numberOfLines=0; notice.textAlignment=NSTextAlignmentCenter;
+        notice.font=[UIFont preferredFontForTextStyle:UIFontTextStyleBody];
+        notice.adjustsFontForContentSizeCategory=YES;
+        notice.textColor=UIColor.lightGrayColor;
+        [_picker addArrangedSubview:notice];
+    }
+    if (_wifi.requestTimer) {
+        UIActivityIndicatorView *busy=[[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
+        busy.color=UIColor.whiteColor; [busy startAnimating]; [_picker addArrangedSubview:busy];
+    } else if (!host) {
+        for (NSString *name in [_wifi.services.allKeys sortedArrayUsingSelector:@selector(localizedStandardCompare:)]) {
+            [self choice:name symbol:@"desktopcomputer" identifier:@"connect.host" action:^(WiFi *wifi){
+                if ([wifi.ready containsObject:name]) { wifi.selectedHost=name; wifi.message=nil; }
+                else wifi.message=@"Connect by USB once to pair this computer for Wi-Fi.";
+                wifi.changed();
+            }];
+        }
+    } else if (_wifi.displays) {
+        for (NSDictionary *row in _wifi.displays) {
+            [self choice:row[@"name"] symbol:@"display" identifier:@"connect.display" action:^(WiFi *wifi){
+                [wifi requestMode:[@"MIRROR " stringByAppendingString:row[@"id"]]];
+            }];
+        }
+        [self choice:@"Back" symbol:@"chevron.left" identifier:@"connect.back" action:^(WiFi *wifi){
+            wifi.displays=nil; wifi.changed();
+        }];
+    } else {
+        BOOL modes=[_wifi.modeHosts containsObject:host];
+        if (modes) [self choice:@"Send apps" symbol:@"square.grid.2x2" identifier:@"connect.apps" action:^(WiFi *wifi){
+            [wifi requestMode:@"REQUEST APPS"];
+        }];
+        [self choice:@"Extend desktop" symbol:@"rectangle.badge.plus" identifier:@"connect.extend" action:^(WiFi *wifi){
+            [wifi requestMode:@"REQUEST"];
+        }];
+        if (modes) [self choice:@"Mirror display" symbol:@"rectangle.on.rectangle" identifier:@"connect.mirror" action:^(WiFi *wifi){
+            [wifi requestMode:@"REQUEST MIRROR"];
+        }];
+        [self choice:@"Computers" symbol:@"chevron.left" identifier:@"connect.back" action:^(WiFi *wifi){
+            [wifi clearSelection]; wifi.changed();
+        }];
+    }
+}
+#endif
 - (void)refreshPicker {
-    _picker.hidden=(_stream!=nil || _pendingPercent); if (_picker.hidden) return;
+    _picker.hidden=(_stream!=nil || _pendingPercent);
+#if !TARGET_OS_VISION
+    _computers.hidden=_picker.hidden;
+#endif
+    if (_picker.hidden) return;
 #if TARGET_OS_VISION
     _lastImage=nil;
     self.view.backgroundColor=UIColor.blackColor;
@@ -804,12 +890,18 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
     if (_curved) [self.spatial closeCurve];
 #endif
     for(UIView *v in _picker.arrangedSubviews)[v removeFromSuperview];
+#if TARGET_OS_VISION
     _status.text=_wifi.message ?: (_wifi.services.count ? @"Choose a computer" : @"Looking for computers on Wi-Fi…\nYou can also connect by USB.");
     for(NSString *host in [_wifi.services.allKeys sortedArrayUsingSelector:@selector(compare:)]){
         UIButton *button=[UIButton buttonWithType:UIButtonTypeSystem];button.configuration=UIButtonConfiguration.tintedButtonConfiguration;
         [button setTitle:host forState:UIControlStateNormal];[button addAction:[UIAction actionWithHandler:^(UIAction *a){[self->_wifi request:host];}] forControlEvents:UIControlEventTouchUpInside];
         [_picker addArrangedSubview:button];
     }
+#else
+    _status.text=nil;
+    [self computerChoices];
+    _computers.contentOffset=CGPointZero;
+#endif
     [self.view setNeedsLayout];
 }
 - (void)viewDidAppear:(BOOL)animated {
@@ -858,7 +950,8 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
         _canPickApps=YES;
         [self configureResolution:_resolutionPercent];
     }
-    if (empty && !_presented) [self shown:stream]; // Rejoined a parked display.
+    BOOL startPicking=empty && !_presented;
+    if (startPicking) [self shown:stream]; // The picker is the first screen, not a video frame.
     _appsEmpty=empty;
     _canvas.hidden=empty;
     if (empty) {
@@ -867,6 +960,7 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
     } else _status.text=nil;
     [self updateOverlays];
     [self.view setNeedsLayout];
+    if (startPicking && _presented) [self showApps];
 }
 - (void)appReply:(NSDictionary *)state stream:(Stream *)stream {
     if (_stream!=stream || !_appRequest) return;
@@ -898,7 +992,19 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
 #endif
     _status.frame=CGRectMake(bounds.origin.x+20,CGRectGetMidY(bounds)-105,bounds.size.width-40,100);
     _switching.center=CGPointMake(CGRectGetMidX(bounds),CGRectGetMidY(bounds));
+#if TARGET_OS_VISION
     _picker.frame=CGRectMake(CGRectGetMidX(bounds)-180,CGRectGetMidY(bounds)+12,360,MAX(48,_picker.arrangedSubviews.count*52));
+#else
+    if (!_computers.hidden) {
+        CGRect safe=self.view.safeAreaLayoutGuide.layoutFrame;
+        CGFloat width=MIN(380,MAX(1,safe.size.width-40));
+        CGFloat height=[_picker systemLayoutSizeFittingSize:CGSizeMake(width,0)
+            withHorizontalFittingPriority:UILayoutPriorityRequired verticalFittingPriority:UILayoutPriorityFittingSizeLevel].height;
+        _computers.frame=safe;
+        _picker.frame=CGRectMake((safe.size.width-width)/2,MAX(16,(safe.size.height-height)/2),width,height);
+        _computers.contentSize=CGSizeMake(safe.size.width,CGRectGetMaxY(_picker.frame)+16);
+    }
+#endif
     CGSize mode=_video;
 #if TARGET_OS_VISION
     mode=self.desktopMode;
@@ -974,6 +1080,8 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
     stream.cursor=[RemoteCursor new];
 #else
     [self resetApps];
+    [_wifi clearSelection];
+    _computers.hidden=YES;
 #endif
     if (_stream) shutdown(_stream.fd,SHUT_RDWR);
     [_display invalidate];
@@ -1211,6 +1319,12 @@ static double appCPU(void) {
     NSArray *options=@[option,stats];
     UIMenu *visibility=[UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:options];
     [items addObject:visibility];
+    UIAction *disconnect=[UIAction actionWithTitle:@"Disconnect" image:[UIImage systemImageNamed:@"xmark.circle"] identifier:nil handler:^(UIAction *unused){
+        [viewer leave];
+    }];
+    disconnect.attributes=UIMenuElementAttributesDestructive;
+    disconnect.accessibilityIdentifier=@"stream.disconnect";
+    [items addObject:disconnect];
     _resolution.menu=[UIMenu menuWithTitle:_canPickApps ? @"" : @"Stream resolution" children:items];
 #endif
 }

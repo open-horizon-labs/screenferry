@@ -337,7 +337,7 @@ def ipad_mode(size, percent, apple_ave):
 def set_mode(args, m):
     w, h = args.width, args.height
     x, y = m["x"], m["y"]
-    if getattr(args, "ipad_window", False) and not args.apps:
+    if getattr(args, "ipad_window", False) and not is_app_output(args.output):
         from spatial_monitors import _rect
         from spatial_topology import adjacent
 
@@ -390,7 +390,9 @@ def configure(args, cleanup, stream_size=None):
         w, h = args.width, args.height
         if m:
             mode = m["width"], m["height"], round(m["scale"], 4), round(m["refreshRate"])
-            if mode != (w, h, round(args.scale, 4), args.fps) or (getattr(args, "ipad_window", False) and not args.apps):
+            if mode != (w, h, round(args.scale, 4), args.fps) or (
+                getattr(args, "ipad_window", False) and not is_app_output(args.output)
+            ):
                 m = set_mode(args, m)
     if not m:
         raise RuntimeError("Output disappeared: " + args.output)
@@ -462,8 +464,14 @@ def main():
     p.add_argument("--aquamarine", action="store_true")
     p.add_argument("--spatial", action="store_true")
     p.add_argument("--send-app", dest="apps", action="append")
+    p.add_argument("--pick-apps", action="store_true")
     a = p.parse_args()
-    if bool(a.apps) != is_app_output(a.output) or (a.apps and (not a.extend or a.aquamarine)):
+    if a.apps and not all(a.apps):
+        p.error("Send apps requires a nonempty selection")
+    if a.pick_apps and (a.apps or not a.ipad_window or a.ave):
+        p.error("Choosing apps on the iPad requires an unselected v6 iPad extension")
+    send_apps = a.pick_apps or bool(a.apps)
+    if send_apps != is_app_output(a.output) or (send_apps and (not a.extend or a.aquamarine)):
         p.error("Send apps requires a dedicated tablet output")
     apple_ave = a.encoder == "hardware" and bool(encoders())
     if a.ipad_window and (not a.extend or not a.output.startswith("SCREENFERRY-IPAD-") or
@@ -506,14 +514,14 @@ def main():
             homes = SessionHomes(a.output)
             clean.callback(homes.restore)
         sw, sh, w, h = configure(a, clean, stream_size)
-        if a.apps:
+        if send_apps:
             from tablet_apps import TabletApps
             # Establish ownership before exposing a socket or a single frame.
             # On teardown, stop capture, return windows, then remove the output.
-            apps = TabletApps(a.output, a.apps)
+            apps = TabletApps(a.output, a.apps or [])
             clean.callback(apps.close)
             try:
-                apps.start()
+                apps.start(pick_apps=a.pick_apps)
             except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
                 sys.exit(f"Send apps: {exc}")
         if a.spatial:
@@ -580,21 +588,22 @@ def main():
         listener.bind(str(sockpath))
         clean.callback(sockpath.unlink, missing_ok=True)
         listener.listen()
-        listener.settimeout(0.1 if a.ipad_window else 0.2 if a.apps else 0.4)
+        listener.settimeout(0.1 if a.ipad_window else 0.2 if send_apps else 0.4)
         header = _stream_header(sw, sh, w, h, interactive=native and a.interactive, spatial=a.spatial)
         fan = Fanout(header, a.fps, a.mbps * 1000000, runtime())
-        if a.apps and a.ipad_window:
+        if send_apps and a.ipad_window:
             from tablet_control import TabletControl
             fan.tablet = TabletControl(apps, fan, clean)
         failures = queue.SimpleQueue()
         errors = set()
         stats = None
 
+        proc = None
+
         def finish():
-            if proc.stdout.closed:
+            nonlocal proc
+            if proc is None:
                 return
-            with fan.lock:
-                fan.recorder = None
             proc.terminate()
             try:
                 proc.wait(2)
@@ -602,10 +611,16 @@ def main():
                 proc.kill()
                 proc.wait()
             reader.join()
+            with fan.lock:
+                fan.recorder = None
+            # An intentional stop also ends the packet reader.
+            if not failures.empty():
+                failures.get()
             proc.stdout.close()
             if stats:
                 stats.join()
                 proc.stdin.close()
+            proc = None
             if native:
                 # On some kernels AVE0 returns EAGAIN if reopened while both
                 # engines are still autosuspending. Keep their leases until idle.
@@ -646,7 +661,7 @@ def main():
             return process
 
         def resize_window(size):
-            nonlocal proc, w, h
+            nonlocal w, h
             target = ipad_mode(size, percent, apple_ave)
             if target == (w, h):
                 return
@@ -654,9 +669,6 @@ def main():
             # app homes, encoder lease and receiving socket throughout.
             previous = w, h, a.fps
             finish()
-            # Closing the recorder deliberately ends its packet reader.
-            if not failures.empty():
-                failures.get()
             a.width, a.height = target
             if apple_ave:
                 # Don't run another benchmark on each stop of a live drag.
@@ -678,9 +690,9 @@ def main():
                 for viewer in fan.viewers:
                     viewer.workspace_state = struct.pack(">IHHHH", 0, *size, w, h)
                 fan.lock.notify_all()
-            proc = start_capture()
 
-        proc = start_capture()
+        if not fan.paused:
+            proc = start_capture()
         clean.callback(finish)
         if a.spatial:
             from spatial import WorkspaceService
@@ -688,10 +700,12 @@ def main():
             clean.callback(fan.workspace.close)
         last_restart = -float("inf")
         while True:
-            if a.apps:
+            if send_apps:
                 apps.tick()
                 if fan.tablet:
                     fan.tablet.poll()
+                    if fan.paused:
+                        finish()
             if a.ipad_window and (size := fan.take_window()):
                 resize_window(size)
             if a.spatial and not fan.workspace.thread.is_alive():
@@ -718,6 +732,9 @@ def main():
                 else:
                     raise error
                 fan.reset()
+            # Never encode a bare output, even across a resize. Resume with
+            # a fresh encoder so no buffered pictures precede the selection.
+            if proc is None and not fan.paused:
                 proc = start_capture()
             with fan.lock:
                 if not fan.viewers and time.monotonic() - fan.last_active > (

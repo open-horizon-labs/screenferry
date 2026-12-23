@@ -1,12 +1,14 @@
+import io
 import os
 from pathlib import Path
 import runpy
 import socket
+import struct
 import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'host'))
@@ -47,6 +49,69 @@ class TabletSessionTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 discovery.start_command(self.unit, 'ipad:usb', **kwargs)
 
+    def picker(self, **options):
+        defaults = dict(serial='ipad:wifi:' + self.key, apps=None, pick_apps=True,
+                        mirror=None, only_screen=False, aquamarine=False, adb_port='5037',
+                        encoder='software', resolution_percent=100)
+        return SimpleNamespace(**(defaults | options))
+
+    def test_picker_rejects_mixed_modes_and_empty_host_selections_before_capture(self):
+        for options in [dict(apps=self.selection), dict(mirror='eDP-1'), dict(only_screen=True),
+                        dict(aquamarine=True), dict(pick_apps=False, apps=[]), dict(pick_apps=False, apps=[''])]:
+            with self.subTest(options=options), self.assertRaises(RuntimeError):
+                sender['session'](self.picker(**options))
+
+    def test_picker_requires_ipad_transport_and_v6_on_the_wire(self):
+        subscribe = Mock(side_effect=AssertionError('captured an incompatible display'))
+        for serial, version in [('android', 6), ('ipad:usb', 5), ('ipad:usb', 7), ('ipad:usb', 9)]:
+            with self.subTest(serial=serial, version=version), socket.socket() as peer, \
+                    patch.dict(sender['session'].__globals__, display_devices=lambda _: {serial: ('test', 'USB')},
+                               connect=lambda *_: (peer, version, (1280, 720)), subscribe=subscribe):
+                with self.assertRaisesRegex(RuntimeError, 'v6 iPad'):
+                    sender['session'](self.picker(serial=serial))
+
+    def test_broker_rejects_picker_outside_private_ipad_extension(self):
+        output = devices.app_output('ipad:usb')
+        for name, flags in [(output, ['--extend']), (output, ['--ipad-window']),
+                            (devices.app_output('android'), ['--extend', '--ipad-window']),
+                            ('SCREENFERRY-IPAD-12345678', ['--extend', '--ipad-window']),
+                            (output, ['--extend', '--ipad-window', '--send-app', 'window:1']),
+                            (output, ['--extend', '--ipad-window', '--interactive'])]:
+            argv = ['broker.py', name, '1280', '720', '1.6', '12', 'software', '--pick-apps', *flags]
+            with self.subTest(argv=argv), patch.object(sys, 'argv', argv), patch('sys.stderr', io.StringIO()), \
+                    patch.object(broker, 'configure', side_effect=AssertionError('opened display')):
+                with self.assertRaises(SystemExit) as error:
+                    broker.main()
+                self.assertEqual(error.exception.code, 2)
+
+    def test_parked_sender_accepts_empty_greeting_and_disconnect_without_video(self):
+        args = self.picker()
+        peer, ipad = socket.socketpair()
+        src, capture = socket.socketpair()
+        empty = struct.pack('>IQ', 0, 7)
+
+        def subscribe(options, output, dims, legacy):
+            self.assertTrue(devices.is_app_output(output))
+            self.assertTrue(options.ipad_window)
+            options.app_unit = 'running'
+            return src
+
+        with peer, ipad, src, capture, \
+                patch.dict(sender['session'].__globals__, display_devices=lambda _: {args.serial: ('test', 'Wi-Fi')},
+                           connect=lambda *_: (peer, 6, (1280, 720)), subscribe=subscribe, find=lambda _: None), \
+                patch('select.select', side_effect=[([src], [], []), ([peer], [], []), ([src], [], [])]), \
+                patch('subprocess.Popen') as touch, patch('subprocess.run') as stop:
+            capture.sendall(struct.pack('>HHff', 1280, 720, 1, 1) + empty)
+            ipad.sendall(b'YR')
+            touch.return_value.stdout = io.BytesIO(b'resolution 0\n')
+            touch.return_value.poll.return_value = 0
+            sender['session'](args)
+            self.assertEqual(capture.recv(32), b'A')
+            self.assertEqual(ipad.recv(64), b'DCS6' + struct.pack('>HHB', 1280, 720, 100) + empty)
+            self.assertEqual(touch.call_args.args[0][-1], 'apps')
+            self.assertEqual(stop.call_args.args[0], ['systemctl', '--user', 'stop', 'running'])
+            self.assertFalse((broker.runtime() / (self.key + '.json')).exists())
+
     def test_fresh_selection_cannot_join_the_previous_display(self):
         for serial in ['android', 'ipad:usb']:
             first = devices.app_output(serial)
@@ -68,8 +133,9 @@ class TabletSessionTests(unittest.TestCase):
                 with peer:
                     peer.sendall(b'captured')
                     self.assertEqual(subscriber.recv(8), b'captured')
-        with self.assertRaisesRegex(RuntimeError, 'ended'):
-            sender['open_capture'](args, output, (1280, 720), False, [])
+        for selection in [args, self.picker(app_unit='running')]:
+            with self.assertRaisesRegex(RuntimeError, 'ended'):
+                sender['open_capture'](selection, output, (1280, 720), False, [])
 
     def test_reconfigure_cannot_restart_or_mirror_an_app_session(self):
         chosen = devices.app_output('android')

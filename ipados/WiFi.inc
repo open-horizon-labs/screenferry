@@ -23,12 +23,24 @@ static void lineNW(nw_connection_t conn, NSString *line) {
 @property(nonatomic,strong) NSNetServiceBrowser *browser;
 @property(nonatomic,strong) dispatch_source_t pairing;
 @property(nonatomic,copy) NSString *message;
+#if !TARGET_OS_VISION
+@property(nonatomic,strong) NSMutableSet<NSString *> *modeHosts;
+@property(nonatomic,copy) NSString *selectedHost;
+@property(nonatomic,copy) NSArray<NSDictionary *> *displays;
+@property(nonatomic,strong) NSTimer *requestTimer;
+@property(nonatomic) BOOL awaitingDisplays;
+- (void)clearSelection;
+- (void)requestMode:(NSString *)command;
+#endif
 @end
 
 @implementation WiFi
 - (instancetype)init {
     if ((self=[super init])) {
         _services=[NSMutableDictionary new]; _sightings=[NSMutableDictionary new]; _controls=[NSMutableDictionary new]; _ready=[NSMutableSet new]; _retryDelays=[NSMutableDictionary new];
+#if !TARGET_OS_VISION
+        _modeHosts=[NSMutableSet new];
+#endif
     }
     return self;
 }
@@ -72,6 +84,10 @@ static void lineNW(nw_connection_t conn, NSString *line) {
 }
 - (void)stop {
     [_browser stop]; _browser=nil;
+#if !TARGET_OS_VISION
+    [self clearSelection];
+    [_modeHosts removeAllObjects];
+#endif
     if(_pairing){dispatch_source_cancel(_pairing);_pairing=nil;}
     for(nw_connection_t c in _controls.allValues) nw_connection_cancel(c);
     [_retryDelays removeAllObjects];[_services removeAllObjects];[_sightings removeAllObjects];[_controls removeAllObjects];[_ready removeAllObjects];
@@ -132,7 +148,15 @@ static void lineNW(nw_connection_t conn, NSString *line) {
             [self readControl:c name:name buffer:[NSMutableData new]];
         } else if(state==nw_connection_state_failed || state==nw_connection_state_cancelled) {
             if(self.controls[name]!=c)return;
-            [self.controls removeObjectForKey:name];[self.ready removeObject:name];self.changed();
+            [self.controls removeObjectForKey:name];[self.ready removeObject:name];
+#if !TARGET_OS_VISION
+            [self.modeHosts removeObject:name];
+            if ([self.selectedHost isEqual:name]) {
+                [self clearSelection];
+                self.message=@"Computer disconnected. Choose it again to retry.";
+            }
+#endif
+            self.changed();
             if (!self.services[name]) return;
             NSInteger delay=MIN(60,MAX(5,self.retryDelays[name].integerValue*2));
             self.retryDelays[name]=@(delay);
@@ -142,25 +166,94 @@ static void lineNW(nw_connection_t conn, NSString *line) {
         }
     });nw_connection_start(c);
 }
+#if !TARGET_OS_VISION
+- (void)finishRequest:(NSString *)message {
+    [_requestTimer invalidate]; _requestTimer=nil;
+    _awaitingDisplays=NO;
+    _message=message;
+}
+- (void)clearSelection {
+    [self finishRequest:nil];
+    _selectedHost=nil; _displays=nil;
+}
+- (void)requestMode:(NSString *)command {
+    if (_requestTimer || !_selectedHost) return;
+    nw_connection_t connection=_controls[_selectedHost];
+    if (!connection || ![_ready containsObject:_selectedHost]) {
+        [self clearSelection];
+        self.message=@"Computer disconnected. Choose it again to retry.";
+        self.changed();
+        return;
+    }
+    _displays=nil;
+    _awaitingDisplays=[command isEqual:@"REQUEST MIRROR"];
+    lineNW(connection,[command stringByAppendingString:@"\n"]);
+    self.message=[command hasPrefix:@"MIRROR "] ? @"Connecting…" : @"Waiting for approval on the computer…";
+    __weak WiFi *weakSelf=self;
+    _requestTimer=[NSTimer scheduledTimerWithTimeInterval:65 repeats:NO block:^(NSTimer *timer){
+        WiFi *wifi=weakSelf;
+        if (wifi.requestTimer!=timer) return;
+        [wifi finishRequest:@"No response from the computer. Try again."];
+        wifi.changed();
+    }];
+    self.changed();
+}
+- (void)receiveDisplays:(NSString *)json {
+    if (!_awaitingDisplays) return;
+    NSArray *rows=[NSJSONSerialization JSONObjectWithData:[json dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+    BOOL valid=[rows isKindOfClass:NSArray.class] && rows.count>0;
+    NSCharacterSet *invalid=[NSCharacterSet characterSetWithCharactersInString:@"0123456789abcdef"].invertedSet;
+    if (valid) for (NSDictionary *row in rows) {
+        if (![row isKindOfClass:NSDictionary.class] || ![row[@"name"] isKindOfClass:NSString.class] ||
+            ![row[@"name"] length] || ![row[@"id"] isKindOfClass:NSString.class] ||
+            [row[@"id"] length]!=32 || [row[@"id"] rangeOfCharacterFromSet:invalid].location!=NSNotFound) {
+            valid=NO; break;
+        }
+    }
+    [self finishRequest:valid ? nil : @"No displays available. Try Mirror display again."];
+    _displays=valid ? rows : nil;
+}
+#endif
 - (void)readControl:(nw_connection_t)c name:(NSString *)name buffer:(NSMutableData *)buffer {
-    nw_connection_receive(c,1,512,^(dispatch_data_t data,nw_content_context_t ctx,bool end,nw_error_t err){
+    nw_connection_receive(c,1,4096,^(dispatch_data_t data,nw_content_context_t ctx,bool end,nw_error_t err){
+        if(self.controls[name]!=c)return;
         if(data)[buffer appendData:(NSData *)data];
         while(buffer.length){
             const uint8_t *p=buffer.bytes,*nl=memchr(p,'\n',buffer.length);if(!nl)break;
             NSUInteger n=nl-p;NSString *line=[[NSString alloc] initWithBytes:p length:n encoding:NSUTF8StringEncoding];
             [buffer replaceBytesInRange:NSMakeRange(0,n+1) withBytes:NULL length:0];
-            if([line isEqual:@"READY"]){[self.retryDelays removeObjectForKey:name];[self.ready addObject:name];self.message=nil;}
+            if(!line || n>16384){nw_connection_cancel(c);return;}
+            if([line isEqual:@"READY"]){
+                [self.retryDelays removeObjectForKey:name];[self.ready addObject:name];
+#if !TARGET_OS_VISION
+                if (!self.selectedHost)
+#endif
+                    self.message=nil;
+            }
+#if TARGET_OS_VISION
             else if([line isEqual:@"DECLINED"]){self.message=@"Connection request declined.";}
+#else
+            else if([line isEqual:@"MODES"]){[self.modeHosts addObject:name];}
+            else if([self.selectedHost isEqual:name] && [line hasPrefix:@"DISPLAYS "]){
+                [self receiveDisplays:[line substringFromIndex:9]];
+            } else if([self.selectedHost isEqual:name] && [line isEqual:@"DECLINED"]){
+                [self finishRequest:@"Connection request declined."];
+            } else if([self.selectedHost isEqual:name] && [line hasPrefix:@"ERROR "]){
+                [self finishRequest:[line substringFromIndex:6]];
+            }
+#endif
             else if([line hasPrefix:@"START "]){[self openData:name ticket:[line substringFromIndex:6]];}
             self.changed();
         }
-        if(end||err||buffer.length>512)nw_connection_cancel(c);else [self readControl:c name:name buffer:buffer];
+        if(end||err||buffer.length>16384)nw_connection_cancel(c);else [self readControl:c name:name buffer:buffer];
     });
 }
+#if TARGET_OS_VISION
 - (void)request:(NSString *)name {
     if(![_ready containsObject:name]){self.message=@"Connect by USB once to pair this computer for Wi-Fi.";self.changed();return;}
     lineNW(_controls[name],@"REQUEST\n");self.message=@"Waiting for approval on the computer…";self.changed();
 }
+#endif
 - (void)readData:(nw_connection_t)c fd:(int)fd {
     nw_connection_receive(c,1,128*1024,^(dispatch_data_t data,nw_content_context_t ctx,bool end,nw_error_t err){
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{

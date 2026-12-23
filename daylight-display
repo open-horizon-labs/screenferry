@@ -202,7 +202,9 @@ def open_capture(args, name, dims, legacy, nodes):
     if s:
         return s
     apps = getattr(args, "apps", None)
-    if apps and args.app_unit:
+    pick_apps = getattr(args, "pick_apps", False)
+    send_apps = pick_apps or bool(apps)
+    if send_apps and args.app_unit:
         # A handoff can join this session, but must not replay a launch.
         raise RuntimeError("The tablet app session has ended.")
     isolation = []
@@ -240,6 +242,10 @@ def open_capture(args, name, dims, legacy, nodes):
         "--collect",
         "--unit=" + unit,
         "--expand-environment=no",
+        # Send apps explicitly stops its broker on disconnect. Only signal
+        # the broker: its teardown runs hyprctl to return windows and remove
+        # the output. systemd still kills the whole group on timeout.
+        *(["--property=KillMode=mixed"] if send_apps else []),
         "--setenv=WAYLAND_DISPLAY=" + os.environ["WAYLAND_DISPLAY"],
         "--setenv=HYPRLAND_INSTANCE_SIGNATURE="
         + os.environ["HYPRLAND_INSTANCE_SIGNATURE"],
@@ -247,7 +253,7 @@ def open_capture(args, name, dims, legacy, nodes):
         *lease,
         # The system Python owns the desktop's GIO and GTK bindings. A
         # shell-managed Python on PATH may have neither the catalog nor icons.
-        "/usr/bin/python3" if apps or getattr(args, "spatial", False) else sys.executable,
+        "/usr/bin/python3" if send_apps or getattr(args, "spatial", False) else sys.executable,
         str(ROOT / "host/broker.py"),
         name,
         *map(str, dims),
@@ -277,16 +283,19 @@ def open_capture(args, name, dims, legacy, nodes):
         cmd.append("--extend")
     if getattr(args, "ipad_window", False):
         cmd.append("--ipad-window")
-    if apps:
-        for token in apps:
-            cmd += ["--send-app", token]
+    if send_apps:
+        if pick_apps:
+            cmd.append("--pick-apps")
+        else:
+            for token in apps:
+                cmd += ["--send-app", token]
         args.app_unit = unit
     subprocess.run(cmd, stderr=subprocess.DEVNULL)
-    for attempt in range(200 if apps else 90):
+    for attempt in range(200 if send_apps else 90):
         s = join()
         if s:
             return s
-        if apps and attempt % 5 == 4 and subprocess.run(
+        if send_apps and attempt % 5 == 4 and subprocess.run(
             ["systemctl", "--user", "is-active", "--quiet", unit]
         ).returncode:
             log = subprocess.run(
@@ -395,7 +404,11 @@ def stop_app_capture(args):
 
 
 def session(args):
-    if args.apps and (args.mirror or args.only_screen or args.aquamarine):
+    pick_apps = getattr(args, "pick_apps", False)
+    if args.apps is not None and (pick_apps or not args.apps or not all(args.apps)):
+        raise RuntimeError("Choose apps on the iPad or send a nonempty selection, not both.")
+    send_apps = pick_apps or bool(args.apps)
+    if send_apps and (args.mirror is not None or args.only_screen or args.aquamarine):
         raise RuntimeError("Send apps requires its own display and keeps the laptop screen on.")
     if args.mirror and is_app_output(args.mirror):
         raise RuntimeError("Cannot mirror a Send apps display.")
@@ -413,8 +426,10 @@ def session(args):
         raise RuntimeError(
             "Select a connected tablet in Screenferry or pass its USB or ADB identifier with --serial"
         )
+    if pick_apps and not serial.startswith("ipad:"):
+        raise RuntimeError("Choosing apps on the receiver requires a v6 iPad.")
     key, name = tablet(adb, serial, available[serial][0])
-    output = app_output(serial) if args.apps else args.mirror or name
+    output = app_output(serial) if send_apps else args.mirror or name
     adb += ["-s", serial]
     with contextlib.ExitStack() as clean:
         lock = clean.enter_context((runtime() / (key + ".lock")).open("a"))
@@ -425,7 +440,7 @@ def session(args):
                 "This tablet already has an active session on another transport"
             )
         publish = clean.enter_context(session_state(key, serial, output))
-        if args.apps:
+        if send_apps:
             args.app_unit = None
             clean.callback(stop_app_capture, args)
         plugin = 0
@@ -472,7 +487,9 @@ def session(args):
                     args.interactive = version >= 8
                     args.spatial = version >= 9 and plugin == 2
                     args.ipad_window = bool(link and version == 6 and not args.mirror and not args.aquamarine)
-                    if args.ipad_window and not args.apps and not desktop_resolved:
+                    if pick_apps and not args.ipad_window:
+                        raise RuntimeError("Choosing apps on the receiver requires a v6 iPad.")
+                    if args.ipad_window and not send_apps and not desktop_resolved:
                         # A handoff must rejoin the same capture, even if profiles changed.
                         output = ipad_desktop(name)
                         desktop_resolved = True
@@ -523,7 +540,7 @@ def session(args):
                         else 60
                     )
                     metadata = dict(
-                        mode="apps" if args.apps else "mirror" if args.mirror else "extend",
+                        mode="apps" if send_apps else "mirror" if args.mirror else "extend",
                         backend="aquamarine" if args.aquamarine else "screencopy",
                         vision=version >= 7,
                         fps=capture_fps,
@@ -537,7 +554,7 @@ def session(args):
                         height=h,
                     )
                     framing = Framing()
-                    live_apps = args.ipad_window and bool(args.apps)
+                    live_apps = args.ipad_window and send_apps
                     if version >= 4:
                         # On a link replacement the first frame may already be
                         # an atlas. Only its owner may receive it and the crop map.
@@ -693,7 +710,7 @@ def session(args):
             else:
                 # The broker exits when the last selected window goes away.
                 # Restarting the receiver here would launch the apps again.
-                if args.apps:
+                if send_apps:
                     return
                 attempts += 1
                 if attempts == 3:
@@ -722,6 +739,8 @@ if __name__ == "__main__":
     p.add_argument("--mirror", metavar="OUTPUT")
     p.add_argument("--send-app", dest="apps", action="append", metavar="SELECTION",
                    help="move window:STABLE_ID or launch app:ID.desktop; repeat to tile")
+    p.add_argument("--pick-apps", action="store_true",
+                   help="start Send apps with no windows and choose them on the iPad")
     p.add_argument("--aquamarine", action="store_true",
                    help="use the optional Hyprland display plugin for a trusted v8 Apple extension; shows private windows")
     p.add_argument("--serial", help="USB serial or wireless ADB endpoint")

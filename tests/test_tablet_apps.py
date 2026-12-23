@@ -1,5 +1,7 @@
 import contextlib
 import json
+import os
+import struct
 import tempfile
 import sys
 import unittest
@@ -7,6 +9,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'host'))
+import broker
 import tablet_apps as tablet
 import tablet_control
 from delivery import Fanout, Viewer
@@ -124,13 +127,13 @@ class TabletAppsTests(unittest.TestCase):
             tablet.TabletApps(TABLET, ['app:org.test.Edit.desktop']).start()
         self.place.assert_not_called()
 
-    def live(self):
+    def live(self, *, pick_apps=False):
         self.app.get_icon.return_value = None
         self.wm.add('1', floating=True, workspace=dict(address='name:notes'))
         self.wm.add('2')
         self.wm.add('3')
-        session = tablet.TabletApps(TABLET, ['window:1'])
-        session.start()
+        session = tablet.TabletApps(TABLET, [] if pick_apps else ['window:1'])
+        session.start(pick_apps=pick_apps)
         self.addCleanup(session.close)
         path = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'test.sock'
         self.enterContext(patch.object(tablet_control, '_path', return_value=path))
@@ -143,6 +146,77 @@ class TabletAppsTests(unittest.TestCase):
 
     def action(self, op, key):
         return json.loads(self.control._handle(json.dumps({'op': op, 'id': key}).encode()))
+
+    def test_only_explicit_picker_can_start_empty_and_never_adopts_existing_windows(self):
+        self.wm.add('1')
+        with self.assertRaises(RuntimeError):
+            tablet.TabletApps(TABLET, []).start()
+        with self.assertRaises(RuntimeError):
+            tablet.TabletApps(TABLET, ['window:1']).start(pick_apps=True)
+        self.wm.add('2', screen=TABLET)
+        with self.assertRaisesRegex(RuntimeError, 'already contains'):
+            tablet.TabletApps(TABLET, []).start(pick_apps=True)
+        self.place.assert_not_called()
+        self.launch.assert_not_called()
+
+    def test_parked_picker_handoff_only_greets_owner_and_resumes_on_fresh_keyframe(self):
+        self.live(pick_apps=True)
+        empty = struct.pack('>IQ', 0, 7)
+        self.assertEqual(self.owner.app_notice, empty)
+        self.fan.publish(b'bare desktop', True)
+        self.assertTrue(self.owner.empty())
+        self.place.assert_not_called()
+        self.launch.assert_not_called()
+        hold, new = Viewer(), Viewer()
+        self.fan.viewers.update({hold: False, new: False})
+        with self.fan.lock:
+            self.control.probe(self.owner)
+            self.control.post(self.owner, b'{"op":"bring","id":"2"}')
+            self.control.attach(new)
+            self.control.post(hold, b'{"op":"bring","id":"3"}')
+        self.control.poll()
+        self.fan.reset()
+        self.fan.publish(b'resized desktop', True)
+        self.assertTrue(new.empty())
+        self.assertEqual(new.app_notice, empty)
+        self.assertIsNone(hold.app_notice)
+        with self.fan.lock:
+            self.control.probe(new)
+            self.control.post(new, b'{"op":"list"}')
+        self.control.poll()
+        self.assertEqual(json.loads(new.app_reply[12:])['here'], [])
+        self.assertIsNone(hold.app_reply)
+        self.assertIsNone(self.owner.app_reply)
+        self.assertIn('error', self.action('bring', 'missing'))
+        self.assertTrue(self.fan.paused)
+        self.assertEqual([r['id'] for r in self.action('bring', '1')['here']], ['1'])
+        self.assertEqual(new.app_notice, struct.pack('>IQ', 0, 6))
+        self.fan.publish(b'delta', False)
+        self.fan.publish(b'first selected picture', True)
+        self.assertEqual(new.get_nowait(), b'first selected picture')
+        self.control.apps.close()
+        self.assertEqual(self.wm.window('1').workspace, 'name:notes')
+
+    def test_broker_can_resize_and_exit_parked_without_ever_starting_video(self):
+        output = 'SCREENFERRY-IPAD-APPS-0123456789abcdef'
+        self.wm.screens[output] = 5
+        self.wm.workspaces[output] = '5'
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.dict(os.environ, XDG_RUNTIME_DIR=root, HYPRLAND_INSTANCE_SIGNATURE='test'))
+        argv = ['broker.py', output, '1280', '720', '1.6', '12', 'software',
+                '--extend', '--ipad-window', '--pick-apps']
+        fan = Fanout(b'')
+        fan.last_active = -float('inf')  # expire the broker after one pass
+        with patch.object(sys, 'argv', argv), patch.object(broker, 'Fanout', return_value=fan), \
+                patch.object(broker, 'configure', return_value=(1280, 720, 1280, 720)), \
+                patch.object(broker, 'find', return_value={}), patch.object(broker, 'set_mode'), \
+                patch.object(fan, 'take_window', return_value=(720, 1280)), \
+                patch.object(broker.subprocess, 'Popen', side_effect=AssertionError('captured desktop')):
+            broker.main()
+        self.assertEqual(struct.unpack_from('>HH', fan.header), (720, 1280))
+        self.assertTrue(fan.paused)
+        self.assertFalse(broker.path_for(output).exists())
+        self.assertFalse(tablet_control._path(output).exists())
 
     def test_live_same_titles_put_only_one_park_then_resume(self):
         self.live()

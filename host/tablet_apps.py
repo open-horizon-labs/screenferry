@@ -122,12 +122,16 @@ class TabletApps:
         # not take it, a different new window, or guess between siblings.
         raise RuntimeError(f'Could not identify a new {app.get_display_name()} window. Choose an open window instead.')
 
-    def start(self):
+    def start(self, *, pick_apps=False):
         windows = _windows(self._hypr)
         self._target = self._screen()
         if any(w.output == self.output for w in windows.values()):
             raise RuntimeError('The tablet display already contains other windows.')
-        if not self._tokens or len(set(self._tokens)) != len(self._tokens):
+        if pick_apps:
+            if self._tokens:
+                raise RuntimeError('Cannot choose apps on both the host and the iPad.')
+            self._parked = True
+        elif not self._tokens or len(set(self._tokens)) != len(self._tokens):
             raise RuntimeError('Choose one or more distinct windows or apps.')
         catalog = _applications() if any(t.startswith('app:') for t in self._tokens) else {}
         selected = []
