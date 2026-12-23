@@ -336,7 +336,15 @@ def ipad_mode(size, percent, apple_ave):
 
 def set_mode(args, m):
     w, h = args.width, args.height
-    rule = f'hl.monitor({{output="{args.output}",mode="{w}x{h}@{args.fps}",position="{m["x"]}x{m["y"]}",scale={args.scale}}})'
+    x, y = m["x"], m["y"]
+    if getattr(args, "ipad_window", False) and not args.apps:
+        from spatial_monitors import _rect
+        from spatial_topology import adjacent
+
+        others = [_rect(other) for other in monitors() if other["name"] != args.output]
+        target = _rect(dict(x=x, y=y, width=w, height=h, scale=args.scale, transform=0))
+        x, y = adjacent(_rect(m), target[2:], others)
+    rule = f'hl.monitor({{output="{args.output}",mode="{w}x{h}@{args.fps}",position="{x}x{y}",scale={args.scale}}})'
     subprocess.run(["hyprctl", "eval", rule], check=True)
     for _ in range(30):
         m = find(args.output)
@@ -380,18 +388,10 @@ def configure(args, cleanup, stream_size=None):
         time.sleep(2)
         m = find(args.output)
         w, h = args.width, args.height
-        if m and (
-            m["width"],
-            m["height"],
-            round(m["scale"], 4),
-            round(m["refreshRate"]),
-        ) != (
-            w,
-            h,
-            round(args.scale, 4),
-            args.fps,
-        ):
-            m = set_mode(args, m)
+        if m:
+            mode = m["width"], m["height"], round(m["scale"], 4), round(m["refreshRate"])
+            if mode != (w, h, round(args.scale, 4), args.fps) or (getattr(args, "ipad_window", False) and not args.apps):
+                m = set_mode(args, m)
     if not m:
         raise RuntimeError("Output disappeared: " + args.output)
     sw, sh = m["width"], m["height"]

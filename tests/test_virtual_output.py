@@ -10,7 +10,8 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "host"))
 import broker
-from devices import output_name
+from devices import ipad_desktop, output_name
+from spatial_topology import adjacent
 
 
 class VirtualOutputTests(unittest.TestCase):
@@ -25,6 +26,57 @@ class VirtualOutputTests(unittest.TestCase):
             (profiles / "desk.json").write_text(json.dumps({"outputs": [{"name": legacy}]}))
             self.assertEqual(output_name("A B", "123456789"), legacy)
             self.assertEqual(output_name("A B", "abcdefghi"), "SCREENFERRY-A-B-abcdefgh")
+
+    def test_resizable_ipad_avoids_daemon_owned_connector(self):
+        name = "SCREENFERRY-IPAD-12345678"
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, XDG_CONFIG_HOME=root):
+            profiles = Path(root) / "hyprmoncfg/profiles"
+            profiles.mkdir(parents=True)
+            self.assertEqual(ipad_desktop(name), name)
+            saved = dict(name=name, x=4227, y=640, width=2048, height=1536)
+            (profiles / "dock.json").write_text(json.dumps(dict(outputs=[saved])))
+            output = ipad_desktop(name)
+            self.assertNotEqual(output, name)
+            self.assertEqual(ipad_desktop(name), output)
+            (profiles / "another.json").write_text(json.dumps(dict(outputs=[dict(name=output)])))
+            self.assertNotIn(ipad_desktop(name), (output, name))
+
+    def test_ipad_reaches_laptop_at_half_size_and_after_resize(self):
+        args = SimpleNamespace(output="SCREENFERRY-IPAD-12345678-WINDOW", ipad_window=True, apps=None,
+                               width=1360, height=1016, scale=1.6, fps=60)
+        dock = [
+            dict(name="eDP-1", x=3239, y=1600, width=3024, height=1964, scale=1.3333334, transform=0),
+            dict(name="DP-3", x=-601, y=1473, width=3840, height=1600, scale=1, transform=0),
+            dict(name="DP-6", x=-2041, y=513, width=3840, height=2160, scale=1.5, transform=1),
+        ]
+        current = dict(name=args.output, x=4227, y=640, width=2048, height=1536, scale=1.6, transform=0)
+        for width, height in ((1360, 1016), (1024, 1368), (2720, 2040), (1360, 1016)):
+            args.width, args.height = width, height
+            updated = dict(current, width=width, height=height, y=1600-round(height/1.6))
+            with patch("broker.monitors", return_value=[*dock, current]), patch("broker.find", return_value=updated), \
+                    patch("broker.subprocess.run") as run:
+                current = broker.set_mode(args, current)
+                run.assert_called_once()
+                rule = run.call_args.args[0][-1]
+                self.assertIn(f'output="{args.output}"', rule)
+                self.assertIn(f'position="4227x{updated["y"]}"', rule)
+
+    def test_ipad_stays_centered_on_dock_edge_after_resize(self):
+        args = SimpleNamespace(output="SCREENFERRY-IPAD-12345678-WINDOW", ipad_window=True, apps=None,
+                               width=1360, height=1016, scale=1.6, fps=60)
+        laptop = dict(name="eDP-1", x=3239, y=1600, width=3024, height=1964, scale=1.3333334, transform=0)
+        portrait = dict(name=args.output, x=5507, y=1977, width=864, height=1152, scale=1.6, transform=0)
+        with patch("broker.monitors", return_value=[laptop, portrait]), \
+                patch("broker.find", return_value=dict(width=1360, height=1016)), patch("broker.subprocess.run") as run:
+            broker.set_mode(args, portrait)
+            self.assertIn('position="5507x2019"', run.call_args.args[0][-1])
+
+    def test_ipad_placement_respects_free_edges_and_negative_origins(self):
+        self.assertEqual(adjacent((0, 0, 800, 600), (400, 300), []), (0, 0))
+        self.assertEqual(adjacent((-800, 100, 800, 600), (640, 480), [(0, 0, 1200, 900)]), (-640, 100))
+        # The closest edge on the right is blocked by another monitor.
+        screens = [(0, 0, 1200, 900), (1200, 0, 800, 900)]
+        self.assertEqual(adjacent((1200, 10, 800, 600), (800, 600), screens), (1200, -600))
 
     def test_recovery_only_owns_extended_output(self):
         args = SimpleNamespace(output="test", width=2754, height=1892,

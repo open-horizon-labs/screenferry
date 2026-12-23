@@ -1,4 +1,4 @@
-"""Snap measured window directions to connected Hyprland monitor edges."""
+"""Place virtual displays on connected Hyprland monitor edges."""
 
 import heapq
 import math
@@ -39,6 +39,41 @@ def _positions(rect, anchors, blocked):
             for left in xs | {u, u + (s - w) // 2, u + s - w}:
                 positions.add((left, top, w, h))
     return positions
+
+
+def adjacent(current: _Rect, size: tuple[int, int], screens: list[_Rect]) -> tuple[int, int]:
+    """Keep the touching edge across resizes, or snap a detached display to the nearest free edge."""
+    x, y, old_w, old_h = current
+    if not screens:
+        return x, y
+    w, h = size
+    for left, top, width, height in screens:
+        if _seam(current, (left, top, width, height)) <= 0:
+            continue
+        if x + old_w == left or x == left + width:
+            if x + old_w == left:
+                x = left - w
+            if abs(2 * (y - top) + old_h - height) <= 1:
+                y = top + (height - h) // 2
+        else:
+            if y + old_h == top:
+                y = top - h
+            if abs(2 * (x - left) + old_w - width) <= 1:
+                x = left + (width - w) // 2
+        break
+    rect = (x, y, w, h)
+
+    def reachable(candidate):
+        seams = [_seam(candidate, other) for other in screens]
+        return min(seams) >= 0 and max(seams) >= .25
+
+    if reachable(rect):
+        return x, y
+    # Allow sliding along a partially blocked edge. Corners alone don't
+    # provide a path for the pointer; at least a quarter edge should touch.
+    candidates = _positions(rect, screens, screens)
+    return min((candidate for candidate in candidates if reachable(candidate)),
+               key=lambda r: ((r[0] - x) ** 2 + (r[1] - y) ** 2, r))[:2]
 
 
 def _direction(a, b):

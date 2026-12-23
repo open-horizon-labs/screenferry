@@ -20,7 +20,7 @@ import time
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "host"))
 from broker import TILED_SIZE, aquamarine_version, encoders, even_size, find, hardware_usable, path_for, runtime, tile_devices
-from devices import SCALES, app_output, display_devices, is_app_output, tablet
+from devices import SCALES, app_output, display_devices, ipad_desktop, is_app_output, tablet
 
 ACTIVITY = "dev.daylight.display/.Viewer"
 
@@ -363,6 +363,8 @@ def session_state(key, serial, output):
     path = runtime() / (key + ".json")
 
     def publish(phase, **extra):
+        nonlocal output
+        output = extra.pop("output", output)
         tmp = path.with_suffix(".tmp")
         tmp.write_text(
             json.dumps(
@@ -456,6 +458,7 @@ def session(args):
         attempts = 0
         hold = None  # the capture, kept alive while a lost link is replaced
         only_started = False
+        desktop_resolved = False
         lost_at = None  # when that link was lost
         resting = {}  # link -> when it may be tried again after failing
         while True:
@@ -469,6 +472,12 @@ def session(args):
                     args.interactive = version >= 8
                     args.spatial = version >= 9 and plugin == 2
                     args.ipad_window = bool(link and version == 6 and not args.mirror and not args.aquamarine)
+                    if args.ipad_window and not args.apps and not desktop_resolved:
+                        # A handoff must rejoin the same capture, even if profiles changed.
+                        output = ipad_desktop(name)
+                        desktop_resolved = True
+                        if output != name:
+                            publish("connecting", serial=link, output=output)
                     src = stream.enter_context(subscribe(args, output, dims, version < 3))
                     src.settimeout(10)
                     w, h, fx, fy = struct.unpack(">HHff", exact(src, 12))

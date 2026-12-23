@@ -79,6 +79,34 @@ def is_app_output(name):
     return bool(re.fullmatch(r"SCREENFERRY-(?:IPAD-)?APPS-[0-9a-f]{16}", name))
 
 
+def _profiles():
+    config = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+    for profile in (config / "hyprmoncfg/profiles").glob("*.json"):
+        try:
+            data = json.loads(profile.read_text())
+        except (OSError, ValueError):
+            continue
+        outputs = data.get("outputs") if isinstance(data, dict) else None
+        if isinstance(outputs, list):
+            yield [out for out in outputs if isinstance(out, dict)]
+
+
+def ipad_desktop(name):
+    """A fixed-mode profile must never own the resizable iPad connector."""
+    reserved = {out["name"] for outputs in _profiles() for out in outputs
+                if isinstance(out.get("name"), str) and out["name"].startswith(name)}
+    if name not in reserved:
+        return name
+    # Keep the existing profile intact. hyprmoncfg positions an unclaimed
+    # output beside the desktop without enforcing a stale size on every poll.
+    connector = name + "-WINDOW"
+    index = 1
+    while connector in reserved:
+        index += 1
+        connector = f"{name}-WINDOW-{index}"
+    return connector
+
+
 def output_name(model, key):
     state = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state"))
     primary = state / "daylight-display/primary-dc1"
@@ -87,15 +115,7 @@ def output_name(model, key):
 
     suffix = re.sub(r"[^A-Za-z0-9-]", "-", model)[:32] + "-" + key[:8]
     legacy = "DAYLIGHT-" + suffix
-    config = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
-    for profile in (config / "hyprmoncfg/profiles").glob("*.json"):
-        try:
-            data = json.loads(profile.read_text())
-        except (OSError, ValueError):
-            continue
-        outputs = data.get("outputs") if isinstance(data, dict) else None
-        if isinstance(outputs, list) and any(
-            isinstance(out, dict) and out.get("name") == legacy for out in outputs
-        ):
+    for outputs in _profiles():
+        if any(out.get("name") == legacy for out in outputs):
             return legacy
     return "SCREENFERRY-" + suffix
