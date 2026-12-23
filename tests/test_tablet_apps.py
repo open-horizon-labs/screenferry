@@ -193,6 +193,40 @@ class TabletAppsTests(unittest.TestCase):
         session.close()
         self.assertEqual(self.wm.window('2').output, TABLET)
 
+    def test_renumbered_tablet_keeps_selection_and_restores_original_homes(self):
+        self.wm.add('1')
+        self.wm.add('2', screen='DP-1')
+        homes = [self.wm.window(k) for k in '12']
+        session = tablet.TabletApps(TABLET, ['window:1', 'window:2'])
+        session.start()
+        self.wm.workspaces[TABLET] = '322'
+        for key in '12':
+            self.wm.clients[key]['workspace']['address'] = '322'
+        session.tick()
+        self.wm.clients['1']['floating'] = True
+        session.tick()
+        self.assertFalse(self.wm.window('1').floating)
+        self.assertEqual([self.wm.window(k).workspace for k in '12'], ['322', '322'])
+        session.close()
+        self.assertEqual([self.wm.window(k) for k in '12'], homes)
+
+    def test_renumber_cannot_follow_a_partial_selection_or_a_replaced_output(self):
+        for replaced in (False, True):
+            with self.subTest(replaced=replaced):
+                self.wm.add('1')
+                self.wm.add('2')
+                session = tablet.TabletApps(TABLET, ['window:1', 'window:2'])
+                session.start()
+                self.wm.workspaces[TABLET] = '322' if not replaced else '332'
+                self.wm.clients['1']['workspace']['address'] = self.wm.workspaces[TABLET]
+                if replaced:
+                    self.wm.screens[TABLET] = 5
+                    for key in '12':
+                        self.wm.clients[key].update(monitor=5, workspace=dict(address='332'))
+                with self.assertRaisesRegex(RuntimeError, 'switched'):
+                    session.tick()
+                session.close()
+
     def test_switching_tablet_workspace_stops_capture_and_unplugged_home_falls_back_to_desktop(self):
         self.wm.add('1', screen='DP-1', floating=True)
         session = tablet.TabletApps(TABLET, ['window:1'])

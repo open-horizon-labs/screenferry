@@ -166,8 +166,16 @@ class TabletApps:
 
     def tick(self):
         windows = _windows(self._hypr)
-        if self._screen() != self._target:
-            raise RuntimeError('The tablet switched workspaces.')
+        screen = self._screen()
+        if screen != self._target:
+            # Omarchy may renumber a live workspace after monitor hotplug.
+            # A new number alone is safe only if the output and every
+            # selected window still identify that same visible selection.
+            if (screen[0] != self._target[0] or not screen[1].isdecimal() or not self._target[1].isdecimal()
+                    or any(key not in windows or windows[key].output != self.output
+                           or windows[key].workspace != screen[1] for key in self._homes)):
+                raise RuntimeError('The tablet switched workspaces.')
+            self._target = screen
         for key in list(self._homes):
             w = windows.get(key)
             if not w and key in self._hypr.client_ids:
