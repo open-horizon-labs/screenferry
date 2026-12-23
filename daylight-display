@@ -50,6 +50,7 @@ class Framing:
         self.header = b""
         self.body = 0
         self.torn = False  # a write may have stopped partway
+        self.window = None
 
     @property
     def aligned(self):
@@ -69,7 +70,10 @@ class Framing:
                 n = min(12 - len(self.header), len(view))
                 self.header += bytes(view[:n])
                 if len(self.header) == 12:
-                    self.body = struct.unpack(">IQ", self.header)[0]
+                    self.body = struct.unpack_from(">I", self.header)[0]
+                    if not self.body and self.header[4:6] != b"\0\0":
+                        # iPad window acknowledgement, distinct from heartbeat and goodbye.
+                        self.window = struct.unpack_from(">HHHH", self.header, 4)
                     self.header = b""
             view = view[n:]
         self.torn = False
@@ -271,6 +275,8 @@ def open_capture(args, name, dims, legacy, nodes):
         cmd.append("--legacy")
     if not args.mirror:
         cmd.append("--extend")
+    if getattr(args, "ipad_window", False):
+        cmd.append("--ipad-window")
     if apps:
         for token in apps:
             cmd += ["--send-app", token]
@@ -462,6 +468,7 @@ def session(args):
                 with peer, contextlib.ExitStack() as stream:
                     args.interactive = version >= 8
                     args.spatial = version >= 9 and plugin == 2
+                    args.ipad_window = bool(link and version == 6 and not args.mirror and not args.aquamarine)
                     src = stream.enter_context(subscribe(args, output, dims, version < 3))
                     src.settimeout(10)
                     w, h, fx, fy = struct.unpack(">HHff", exact(src, 12))
@@ -569,7 +576,8 @@ def session(args):
                             reader = threading.Thread(target=reports, daemon=True,
                                                       args=(touch.stdout, key, lambda: sent_bytes,
                                                             lambda: heard.__setitem__(0, time.monotonic()),
-                                                            lambda: left.__setitem__(0, True), vision))
+                                                            lambda: left.__setitem__(0, True), vision,
+                                                            src if args.ipad_window else None))
                             reader.start()
 
                         def release():
@@ -639,6 +647,12 @@ def session(args):
                                     raise
                                 raise Lost(str(exc)) from exc
                             framing.feed(data)
+                            if framing.window and args.ipad_window:
+                                nw, nh, w, h = framing.window
+                                framing.window = None
+                                metadata.update(native_width=nw, native_height=nh, width=w, height=h,
+                                                refresh=round((find(output) or {}).get("refreshRate", capture_fps)))
+                                publish("displaying", serial=link, **metadata)
                             sent_bytes += len(data)
                             if version < 4 and not announced:
                                 publish("unconfirmed", **metadata)

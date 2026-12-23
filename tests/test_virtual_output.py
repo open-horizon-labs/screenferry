@@ -52,6 +52,20 @@ class VirtualOutputTests(unittest.TestCase):
             header = broker._stream_header(1280, 1440, 2560, 1440, interactive=True, spatial=spatial)
             self.assertEqual(struct.unpack(">HHff", header), (2560, 1440, *expected))
 
+    def test_ipad_window_keeps_portrait_shape_and_percent_after_encoder_alignment(self):
+        for pixels in ((1365, 2048), (2048, 2732), (2732, 2048), (666, 1721)):
+            for percent in (50, 75, 100):
+                with self.subTest(pixels=pixels, percent=percent):
+                    width, height = broker.ipad_mode(pixels, percent, True)
+                    self.assertEqual(width % 16, 0)
+                    self.assertEqual(height % 8, 0)
+                    self.assertLessEqual(height, 2304)
+                    self.assertAlmostEqual(width, min(pixels[0], pixels[0]*2304/pixels[1])*percent/100,
+                                           delta=16)
+                    self.assertAlmostEqual(height, width*pixels[1]/pixels[0], delta=6)
+                    self.assertEqual((width, height), broker.ipad_mode(broker.even_size(*pixels), percent, True))
+        self.assertEqual(broker.ipad_mode((900, 1600), 75, False), (672, 1192))
+
     def test_desktop_refresh_follows_what_the_encoder_sustains(self):
         rate = broker.ave_rate
         self.assertEqual(rate(2240, 1260, 60, 180e6), 60)

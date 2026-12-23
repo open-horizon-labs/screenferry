@@ -82,7 +82,8 @@ int main(int argc,char **argv) {
         int steps=(int16_t)word(msg+5);
         uint32_t now=milliseconds();
         if (argc == 5 && (action == 5 || action == 6)) {
-            if (action == 5) printf("resolution %d\n", steps);
+            if (action == 5 && steps == 2) printf("window %d %d\n", x, y);
+            else if (action == 5) printf("resolution %d\n", steps);
             else printf("metrics %d %d %d\n", x, y, word(msg+5));
             fflush(stdout);
             continue;

@@ -9,7 +9,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "host"))
 from broker import ave_size, even_size
-from delivery import Fanout
+from delivery import Fanout, Viewer
 
 
 class MultiviewTests(unittest.TestCase):
@@ -31,6 +31,19 @@ class MultiviewTests(unittest.TestCase):
         self.assertTrue(slow.empty())
         hub.publish(b"key2", True)
         self.assertEqual(slow.get_nowait(), b"key2")
+
+    def test_window_request_waits_for_sole_viewer_and_does_not_outlive_it(self):
+        hub = Fanout(b"header")
+        owner, other = Viewer(), Viewer()
+        hub.viewers = {owner: True, other: True}
+        owner.window = (1040, 1950)
+        self.assertIsNone(hub.take_window())
+        del hub.viewers[other]
+        self.assertEqual(hub.take_window(), (1040, 1950))
+        self.assertIsNone(hub.take_window())
+        owner.window = (1400, 1120)
+        owner.closed = True
+        self.assertIsNone(hub.take_window())
 
     def test_idle_heartbeat_is_opt_in_and_does_not_corrupt_video(self):
         hub = Fanout(b"header")

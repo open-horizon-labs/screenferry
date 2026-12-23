@@ -22,6 +22,17 @@ def packet(payload, pts=7):
 
 
 class LinkChoiceTests(unittest.TestCase):
+    def test_window_header_survives_packet_fragmentation_and_heartbeats(self):
+        framing = sender["Framing"]()
+        marker = struct.pack(">IHHHH", 0, 1340, 2048, 656, 1002)
+        for byte in packet(marker) + bytes(12) + sender["BYE"]:
+            framing.feed(bytes([byte]))
+        self.assertIsNone(framing.window)
+        for byte in marker + packet(b"keyframe"):
+            framing.feed(bytes([byte]))
+        self.assertEqual(framing.window, (1340, 2048, 656, 1002))
+        self.assertTrue(framing.aligned)
+
     def test_usb_is_preferred_until_it_fails_and_again_once_rested(self):
         choose = sender["next_link"]
         self.assertEqual(choose([USB, WIFI], {}, 100), USB)

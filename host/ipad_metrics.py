@@ -2,13 +2,14 @@
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 import time
 
 from broker import path_for, runtime
 
 
-def reports(pipe, key, sent, seen, left, vision=None):
+def reports(pipe, key, sent, seen, left, vision=None, window=None):
     frames = elapsed = cpu = 0
     pid = os.getpid()
     stream = time.monotonic_ns()
@@ -33,6 +34,13 @@ def reports(pipe, key, sent, seen, left, vision=None):
                 if len(text) != size:
                     break
                 vision.clipboard(op, text)
+            elif fields[0] == b"window" and window is not None:
+                width, height = map(int, fields[1:])
+                if 320 <= width <= 16384 and 240 <= height <= 16384:
+                    try:
+                        window.sendall(struct.pack(">BHHH", 5, width, height, 2))
+                    except OSError:
+                        break
             elif fields[0] == b"resolution":
                 percent = int(fields[1])
                 if not percent:

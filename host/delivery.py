@@ -25,6 +25,7 @@ class Viewer(queue.Queue):
         self.path = None
         self.cursor = {}
         self.workspace_state = None
+        self.window = None
 
 
 class Fanout:
@@ -48,6 +49,17 @@ class Fanout:
             if owner is self.owner and not owner.closed:
                 owner.workspace_state = packet
                 self.lock.notify_all()
+
+    def take_window(self):
+        # Never resize a shared capture. Requests belong to the connection
+        # that made them, not the next receiver after a link handoff.
+        with self.lock:
+            if len(self.viewers) == 1:
+                viewer = next(iter(self.viewers))
+                if not viewer.closed and viewer.window:
+                    size, viewer.window = viewer.window, None
+                    return size
+        return None
 
     def request_keyframe(self):
         # Never signal an encoder before it has installed its handlers.
@@ -104,6 +116,12 @@ class Fanout:
                             return
                         q.heartbeat = True
                     while len(data) >= 7:
+                        if data[0] == 5 and not q.flow:
+                            _, w, h, op = struct.unpack_from(">BHHH", data)
+                            if op == 2 and 320 <= w <= 16384 and 240 <= h <= 16384:
+                                q.window = w, h
+                            del data[:7]
+                            continue
                         if q is self.owner and data[0] in (14, 15):
                             n = int.from_bytes(data[5:7], 'big')
                             if not 0 < n <= 4096 or (data[0] == 15 and n != 7):

@@ -27,6 +27,28 @@ def recv(sock):
 
 
 class ControlTests(unittest.TestCase):
+    def test_ipad_resize_is_bounded_coalesced_and_ignored_for_mirrors(self):
+        records = b'window 720 1280\nwindow 1080 1920\nwindow 0 50\nwindow 65535 400\n'
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, XDG_RUNTIME_DIR=root):
+            hub = Fanout(b'hello')
+            server, client = socket.socketpair()
+            with client:
+                worker = threading.Thread(target=hub.serve, args=(server,), daemon=True)
+                worker.start()
+                client.settimeout(2)
+                self.assertEqual(client.recv(5), b'hello')
+                client.sendall(b'H')
+                reports(io.BytesIO(records), 'test', None, None, None)
+                self.assertIsNone(hub.take_window())
+                reports(io.BytesIO(records), 'test', None, None, None, window=client)
+                with hub.lock:
+                    self.assertTrue(hub.lock.wait_for(
+                        lambda: any(q.window == (1080, 1920) for q in hub.viewers), timeout=1))
+                self.assertEqual(hub.take_window(), (1080, 1920))
+                client.shutdown(socket.SHUT_RDWR)
+                worker.join(1)
+                self.assertFalse(worker.is_alive())
+
     def test_skipped_presentations_are_cumulative_across_clock_wrap(self):
         f = Feedback(60, 8_000_000, 4294.)
         for i in range(-2, 2):

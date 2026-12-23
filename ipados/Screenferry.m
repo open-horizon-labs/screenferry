@@ -427,6 +427,8 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
 #if !TARGET_OS_VISION
     UILabel *_stats;
     UIButton *_resolution;
+    CGSize _windowPixels;
+    double _resizeAfter;
 #endif
     uint64_t _receivedStart;
     UIActivityIndicatorView *_switching;
@@ -803,12 +805,24 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
     [self listen];
 #endif
 }
+#if !TARGET_OS_VISION
+- (CGSize)windowPixels {
+    CGFloat scale=self.view.window.screen.nativeScale;
+    CGSize size=self.view.bounds.size;
+    return CGSizeMake(round(size.width*scale),round(size.height*scale));
+}
+#endif
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
     CGRect bounds=self.view.bounds;
 #if TARGET_OS_VISION
     bounds=CGRectInset(bounds,kCorner,kCorner);
 #else
+    CGSize pixels=[self windowPixels];
+    if (!CGSizeEqualToSize(pixels,_windowPixels)) {
+        _windowPixels=pixels;
+        _resizeAfter=CACurrentMediaTime()+0.25;
+    }
     _resolution.frame=CGRectMake(bounds.size.width-self.view.safeAreaInsets.right-165,self.view.safeAreaInsets.top+6,155,44);
     _stats.frame=CGRectMake(CGRectGetMaxX(_resolution.frame)-250,CGRectGetMaxY(_resolution.frame)+6,250,20);
 #endif
@@ -904,10 +918,10 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
     if (_reshaping) _reshapeTried=YES;
     CGSize pixels=CGSizeMake(kShapes[_shape].width,kShapes[_shape].height);
 #else
-    CGSize pixels=self.view.window.screen.nativeBounds.size;
+    _windowPixels=[self windowPixels];
+    CGSize pixels=_windowPixels;
 #endif
-    // Send native landscape dimensions. The host fits both axes with one scale.
-    uint16_t w=MAX(pixels.width,pixels.height), h=MIN(pixels.width,pixels.height);
+    uint16_t w=pixels.width, h=pixels.height;
     uint8_t hello[]={kMagic[3]-'0',w>>8,w&255,h>>8,h&255};
     NSData *greeting=[NSData dataWithBytes:hello length:sizeof hello];
 #if TARGET_OS_VISION
@@ -955,6 +969,21 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
                     if (!length) {
 #if TARGET_OS_VISION
                         if (pts>1) { stream.failure=@"Empty stream packet."; break; }
+#else
+                        // The host announces the aligned encoder dimensions
+                        // before the keyframe with new H.264 parameter sets.
+                        if (pts>>48) {
+                            uint16_t w=pts>>16, h=pts;
+                            if (w<2 || w>4096 || h<2 || h>2304) { stream.failure=@"Invalid window size."; break; }
+                            dispatch_sync(dispatch_get_main_queue(), ^{
+                                if (self->_stream!=stream) return;
+                                @synchronized(stream) { stream.pending=nil; }
+                                self->_video=CGSizeMake(w,h);
+                                [self.view setNeedsLayout];
+                                [self.view layoutIfNeeded];
+                            });
+                            continue;
+                        }
 #endif
                         if (pts!=1) continue; // Heartbeat while the desktop is static.
                         stream.ended=YES; // The computer ended the session.
@@ -1105,6 +1134,9 @@ static double appCPU(void) {
     if (_presented) {
 #if TARGET_OS_VISION
         _reshaping=NO;
+#else
+        // A replacement link may have joined the previous window's capture.
+        _resizeAfter=CACurrentMediaTime()+0.25;
 #endif
         BOOL restored=_pendingPercent && _pendingPercent!=_resolutionPercent;
         [self clearSwitch];
@@ -1131,6 +1163,16 @@ static double appCPU(void) {
     double now=CACurrentMediaTime();
 #if TARGET_OS_VISION
     [self.spatial advanceMomentum:now];
+#else
+    if (_presented && !_pendingPercent && _resizeAfter && now>=_resizeAfter) {
+        _resizeAfter=0;
+        if (_windowPixels.width>=320 && _windowPixels.height>=240) {
+            uint16_t w=_windowPixels.width, h=_windowPixels.height;
+            // Resolution subcommand 2 is ignored by pre-windowing hosts.
+            uint8_t msg[]={5,w>>8,w&255,h>>8,h&255,0,2};
+            if (!sendAll(_stream.fd,msg,sizeof msg)) shutdown(_stream.fd,SHUT_RDWR);
+        }
+    }
 #endif
     if(_presented && now-_sampleStart>=1){
         double cpu=appCPU();

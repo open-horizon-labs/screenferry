@@ -322,6 +322,18 @@ def capture_filters(source, target, fps, apple_ave, extend, budget=AVE_FALLBACK)
     return ",".join(filters) or "null"
 
 
+def ipad_mode(size, percent, apple_ave):
+    # Keep portrait orientation. Bound the native window before applying the
+    # user's stream percentage, just as for the initial receiver greeting.
+    width, height = even_size(*size)
+    width, height = even_size(width * percent / 100, height * percent / 100)
+    # Hyprland picks a different scale if either logical edge is fractional.
+    # Keep both edges on the same eight-pixel grid across window sizes.
+    step = 16 if apple_ave else 8
+    aligned = max(step, width // step * step)
+    return aligned, max(8, round(height * aligned / width / 8) * 8)
+
+
 def set_mode(args, m):
     w, h = args.width, args.height
     rule = f'hl.monitor({{output="{args.output}",mode="{w}x{h}@{args.fps}",position="{m["x"]}x{m["y"]}",scale={args.scale}}})'
@@ -442,6 +454,7 @@ def main():
     p.add_argument("--fps", type=int, choices=(15, 30, 60), default=60)
     p.add_argument("--resolution-percent", type=int, choices=(50, 75, 100), default=100)
     p.add_argument("--extend", action="store_true")
+    p.add_argument("--ipad-window", action="store_true")
     p.add_argument("--legacy", action="store_true")
     p.add_argument("--tiles", nargs=2, metavar=("LEFT", "RIGHT"))
     p.add_argument("--ave", help="Persistent path to a single Apple encoder")
@@ -453,6 +466,10 @@ def main():
     if bool(a.apps) != is_app_output(a.output) or (a.apps and (not a.extend or a.aquamarine)):
         p.error("Send apps requires a dedicated tablet output")
     apple_ave = a.encoder == "hardware" and bool(encoders())
+    if a.ipad_window and (not a.extend or not a.output.startswith("SCREENFERRY-IPAD-") or
+                          a.legacy or a.tiles or a.interactive or a.aquamarine):
+        p.error("Window sizing requires a dedicated iPad output")
+    percent, requested_fps = a.resolution_percent, a.fps
     stream_size = None
     if a.spatial and not a.aquamarine:
         p.error("Spatial Workspace requires a trusted Aquamarine extension")
@@ -466,17 +483,21 @@ def main():
         stream_size = TILED_SIZE
     elif a.extend and not a.legacy and a.output.startswith("SCREENFERRY-IPAD-"):
         # Configure the desktop at the requested streaming resolution to avoid an extra scale.
-        a.width, a.height = even_size(a.width * a.resolution_percent / 100,
-                                      a.height * a.resolution_percent / 100)
+        if a.ipad_window:
+            a.scale = 8 / round(8 / a.scale)
+            a.width, a.height = ipad_mode((a.width, a.height), percent, apple_ave)
+        else:
+            a.width, a.height = even_size(a.width * percent / 100, a.height * percent / 100)
+            if apple_ave:
+                a.width, a.height = ave_size(a.width, a.height)
         if apple_ave:
-            a.width, a.height = ave_size(a.width, a.height)
             budget = ave_budget(a.width, a.height)
             a.fps = ave_rate(a.width, a.height, a.fps, budget)
         stream_size = (a.width, a.height)
         if apple_ave and a.spatial and a.resolution_percent == 100:
             stream_size = spatial_frame(a.width, a.height, a.fps, budget)
         geometry = runtime() / (a.output.removeprefix("SCREENFERRY-IPAD-") + ".desktop")
-        if geometry.exists():
+        if not a.ipad_window and geometry.exists():
             a.width, a.height, a.scale = json.loads(geometry.read_text())
         a.resolution_percent = 100
     with contextlib.ExitStack() as clean:
@@ -548,15 +569,18 @@ def main():
         # halves and the cursor in the picture, even on the new recorder.
         flags = 29 if a.spatial else 13 if a.aquamarine else 7 if a.interactive else 1
         if not a.tiles and not a.aquamarine:
-            cmd += ["-F", capture_filters((sw, sh), (w, h), a.fps, apple_ave, a.extend,
-                                          ave_budget(w, h) if apple_ave else AVE_FALLBACK)]
+            if not apple_ave:
+                budget = AVE_FALLBACK
+            elif not a.ipad_window:
+                budget = ave_budget(w, h)
+            cmd += ["-F", capture_filters((sw, sh), (w, h), a.fps, apple_ave, a.extend, budget)]
         sockpath = path_for(a.output, a.legacy, a.aquamarine)
         listener = clean.enter_context(socket.socket(socket.AF_UNIX))
         sockpath.unlink(missing_ok=True)
         listener.bind(str(sockpath))
         clean.callback(sockpath.unlink, missing_ok=True)
         listener.listen()
-        listener.settimeout(0.2 if a.apps else 0.4)
+        listener.settimeout(0.1 if a.ipad_window else 0.2 if a.apps else 0.4)
         header = _stream_header(sw, sh, w, h, interactive=native and a.interactive, spatial=a.spatial)
         fan = Fanout(header, a.fps, a.mbps * 1000000, runtime())
         failures = queue.SimpleQueue()
@@ -574,6 +598,7 @@ def main():
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait()
+            reader.join()
             proc.stdout.close()
             if stats:
                 stats.join()
@@ -597,8 +622,10 @@ def main():
             except Exception as e:
                 failures.put(e)
 
+        reader = None
+
         def start_capture():
-            nonlocal stats
+            nonlocal stats, reader
             errors.clear()
             stats = None
             if native:
@@ -611,8 +638,44 @@ def main():
                 stats.start()
             else:
                 process = subprocess.Popen(cmd, stdout=subprocess.PIPE)
-            threading.Thread(target=capture, args=(process,), daemon=True).start()
+            reader = threading.Thread(target=capture, args=(process,), daemon=True)
+            reader.start()
             return process
+
+        def resize_window(size):
+            nonlocal proc, w, h
+            target = ipad_mode(size, percent, apple_ave)
+            if target == (w, h):
+                return
+            # Only restart the fixed-size AVI encoder. Keep the output, input,
+            # app homes, encoder lease and receiving socket throughout.
+            previous = w, h, a.fps
+            finish()
+            # Closing the recorder deliberately ends its packet reader.
+            if not failures.empty():
+                failures.get()
+            a.width, a.height = target
+            if apple_ave:
+                # Don't run another benchmark on each stop of a live drag.
+                a.fps = ave_rate(*target, requested_fps, budget)
+            try:
+                set_mode(a, find(a.output))
+            except (RuntimeError, subprocess.CalledProcessError) as exc:
+                print(f"Cannot resize iPad: {exc}; restoring {w}x{h}", flush=True)
+                a.width, a.height, a.fps = previous
+                restore_mode(a)
+            w, h = a.width, a.height
+            cmd[cmd.index("-B") + 1] = str(a.fps)
+            cmd[cmd.index("-F") + 1] = capture_filters((w, h), (w, h), a.fps, apple_ave, True, budget)
+            fan.reset()
+            with fan.lock:
+                fan.header = _stream_header(w, h, w, h, interactive=False, spatial=False)
+                # A zero-length packet with the window and actual encoded
+                # dimensions precedes the new keyframe, never the old video.
+                for viewer in fan.viewers:
+                    viewer.workspace_state = struct.pack(">IHHHH", 0, *size, w, h)
+                fan.lock.notify_all()
+            proc = start_capture()
 
         proc = start_capture()
         clean.callback(finish)
@@ -624,6 +687,8 @@ def main():
         while True:
             if a.apps:
                 apps.tick()
+            if a.ipad_window and (size := fan.take_window()):
+                resize_window(size)
             if a.spatial and not fan.workspace.thread.is_alive():
                 raise RuntimeError("Spatial Workspace stopped")
             if "mode" in errors:
