@@ -10,6 +10,7 @@ ipados)
 <key>UIDeviceFamily</key><array><integer>2</integer></array>
 <key>MinimumOSVersion</key><string>17.0</string>
 <key>LSRequiresIPhoneOS</key><true/><key>UILaunchScreen</key><dict/>
+<key>UIApplicationSceneManifest</key><dict><key>UIApplicationSupportsMultipleScenes</key><false/></dict>
 <key>UISupportedInterfaceOrientations~ipad</key><array><string>UIInterfaceOrientationLandscapeLeft</string><string>UIInterfaceOrientationLandscapeRight</string><string>UIInterfaceOrientationPortrait</string><string>UIInterfaceOrientationPortraitUpsideDown</string></array>'
   ;;
 visionos)
@@ -55,7 +56,7 @@ cat > "$app/Info.plist" <<PLIST
 <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
 <key>NSLocalNetworkUsageDescription</key><string>Find your computer and stream its display and touch over Wi-Fi.</string>
 <key>NSBonjourServices</key><array><string>_sfr-ipad._tcp</string></array>
-<key>CFBundleVersion</key><string>31</string><key>CFBundleShortVersionString</key><string>0.1</string>
+<key>CFBundleVersion</key><string>32</string><key>CFBundleShortVersionString</key><string>0.1</string>
 $keys
 </dict></plist>
 PLIST

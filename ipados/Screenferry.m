@@ -408,6 +408,8 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
 
 #if !TARGET_OS_VISION
 @interface Viewer : UIViewController <UIGestureRecognizerDelegate>
+- (void)listen;
+- (void)stop;
 @end
 #else
 @class ClipboardControls;
@@ -543,8 +545,10 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
     [toggle requireGestureRecognizerToFail:scroll];
     [tap requireGestureRecognizerToFail:toggle];
 #endif
+#if TARGET_OS_VISION
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(listen) name:UIApplicationDidBecomeActiveNotification object:nil];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(stop) name:UIApplicationDidEnterBackgroundNotification object:nil];
+#endif
 }
 #if TARGET_OS_VISION
 - (CGSize)desktopMode {
@@ -796,8 +800,8 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
     _repaint=YES; // A reopened desktop needs its own drawable even when idle.
     [self updateOverlays];
     if (_presented && (!_workspaceData || self.spatial.desktopRequested)) [self sizeDesktopWindow];
-#endif
     [self listen];
+#endif
 }
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
@@ -1355,14 +1359,34 @@ static double appCPU(void) {
 #include "Workspace.inc"
 
 #else
-@interface App : UIResponder <UIApplicationDelegate>
+@interface ReceiverScene : UIResponder <UIWindowSceneDelegate>
 @property(nonatomic,strong) UIWindow *window;
 @end
+@implementation ReceiverScene
+- (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session options:(UISceneConnectionOptions *)options {
+    self.window=[[UIWindow alloc] initWithWindowScene:(UIWindowScene *)scene];
+    self.window.rootViewController=[Viewer new];
+    [self.window makeKeyAndVisible];
+}
+- (void)sceneDidBecomeActive:(UIScene *)scene {
+    [(Viewer *)self.window.rootViewController listen];
+}
+- (void)sceneDidEnterBackground:(UIScene *)scene {
+    [(Viewer *)self.window.rootViewController stop];
+}
+- (void)sceneDidDisconnect:(UIScene *)scene {
+    [(Viewer *)self.window.rootViewController stop];
+    self.window=nil;
+}
+@end
+
+@interface App : UIResponder <UIApplicationDelegate>
+@end
 @implementation App
-- (BOOL)application:(UIApplication *)app didFinishLaunchingWithOptions:(NSDictionary *)opts {
-    self.window=[[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
-    self.window.rootViewController=[Viewer new]; [self.window makeKeyAndVisible];
-    return YES;
+- (UISceneConfiguration *)application:(UIApplication *)app configurationForConnectingSceneSession:(UISceneSession *)session options:(UISceneConnectionOptions *)options {
+    UISceneConfiguration *config=[[UISceneConfiguration alloc] initWithName:nil sessionRole:session.role];
+    config.delegateClass=ReceiverScene.class;
+    return config;
 }
 @end
 int main(int argc,char **argv) { @autoreleasepool { return UIApplicationMain(argc,argv,nil,NSStringFromClass(App.class)); } }
