@@ -55,8 +55,9 @@ final class MediaCamera extends CameraDevice.StateCallback {
         CameraCharacteristics info = manager.getCameraCharacteristics(owner.camera);
         Size best = null;
         for (Size size : info.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP).getOutputSizes(MediaCodec.class)) {
-            int pixels = size.getWidth() * size.getHeight();
-            if (pixels <= 1280 * 720 && (best == null || pixels > best.getWidth() * best.getHeight())) best = size;
+            int w = size.getWidth(), h = size.getHeight(), pixels = w * h;
+            if (w * 9 == h * 16 && pixels <= 1280 * 720
+                    && (best == null || pixels > best.getWidth() * best.getHeight())) best = size;
         }
         if (best == null) throw new IOException("No compatible capture size");
         MediaFormat format = MediaFormat.createVideoFormat("video/avc", best.getWidth(), best.getHeight());

@@ -278,6 +278,36 @@ class DecoderTests(unittest.TestCase):
             self.assertEqual(cam._receive(parent, 13), b'Rabcdefghijkl')
             frame.reformat.assert_called_once_with(width=4, height=2, format='nv12')
 
+        # Host worker rejects upscaled or mismatched-aspect frames from any client.
+        for bad_w, bad_h in ((640, 360), (640, 480), (1920, 1440)):
+            bad_frame = Mock(width=bad_w, height=bad_h, is_corrupt=False)
+            codec = Mock(decode=Mock(return_value=[bad_frame]))
+            a, b = socket.socketpair()
+            a.sendall(struct.pack('!I', len(KEY)) + KEY)
+            a.shutdown(socket.SHUT_WR)
+            with patch('fleet_camera._open_decoder', return_value=(codec, lambda d: d)), \
+                    patch('fleet_camera.socket.socket', return_value=b):
+                with self.assertRaisesRegex(ValueError, 'invalid camera frame'):
+                    cam._worker(1280, 720)
+            a.close()
+        # Larger matching-aspect frame (1920x1080 -> 32x18, 16:9) is accepted cleanly.
+        class Plane32(bytearray):
+            line_size = 32
+
+        good_frame = Mock(width=1920, height=1080, is_corrupt=False)
+        good_frame.reformat.return_value = Mock(planes=[Plane32(32 * 18), Plane32(32 * 9)])
+        codec = Mock(decode=Mock(return_value=[good_frame]))
+        a, b = socket.socketpair()
+        with a, b, patch('fleet_camera._open_decoder', return_value=(codec, lambda d: d)), \
+                patch('fleet_camera.socket.socket', return_value=b):
+            a.sendall(struct.pack('!I', len(KEY)) + KEY)
+            a.shutdown(socket.SHUT_WR)
+            cam._worker(32, 18)
+            self.assertEqual(cam._receive(a, 1), b'R')
+            out = cam._receive(a, 32 * 18 * 3 // 2)
+            self.assertEqual(len(out), 32 * 18 * 3 // 2)
+            good_frame.reformat.assert_called_once_with(width=32, height=18, format='nv12')
+
     def test_decoder_start_failure_reaps_worker(self):
         with patch.object(cam.subprocess, 'Popen') as spawn:
             with self.assertRaises(EOFError):

@@ -112,7 +112,9 @@ def _worker(width, height, codec='h264'):
             if not 0 < size <= MAX_AU:
                 raise ValueError('invalid packet length')
             frame, = codec.decode(packet(_receive(sock, size)))
-            if frame.is_corrupt or frame.width * frame.height > 1920 * 1080:
+            if (frame.is_corrupt or frame.width < width or frame.height < height
+                    or frame.width * height != frame.height * width
+                    or frame.width * frame.height > 1920 * 1080):
                 raise ValueError('invalid camera frame')
             nv12 = frame.reformat(width=width, height=height, format='nv12')
             for plane, rows in zip(nv12.planes, (height, height // 2), strict=True):

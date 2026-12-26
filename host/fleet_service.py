@@ -298,7 +298,7 @@ class Service:
                 if not route or route.target != target or not route.allowed():
                     raise PermissionError
                 await route.accept(reader, writer, args[0])
-            elif (mode == 'AUX1' and 2 <= len(args) <= 4
+            elif (mode == 'AUX1' and 2 <= len(args) <= 5
                   and ((target == 'linux' and args[1] in MEDIA)
                        or (target == 'windows' and args[1] in self.windows_media))
                   and re.fullmatch('[1-9][0-9]{0,19}', args[0])):

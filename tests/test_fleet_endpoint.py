@@ -713,16 +713,17 @@ class EndpointIntegration(unittest.IsolatedAsyncioTestCase):
     @unittest.skipUnless(shutil.which('gst-launch-1.0') and shutil.which('ffmpeg'), 'requires video tools')
     async def test_windows_endpoint_sends_selected_camera_without_audio(self):
         pin, output = tailnet.loopback_camera(self)
+        pin = pin | {'width': 640, 'height': 360}
         self.addAsyncCleanup(self.service.close)
         self.service = tailnet.Service(tailnet.Config(self.settings | {'camera': pin}, self.root))
         server = await self.enterAsyncContext(await self.service.listen(0))
         self.client = Tailnet(tailnet.NAME, 'desk', 'windows', port=server.sockets[0].getsockname()[1])
-        source = await asyncio.to_thread(fleet_pipewire.VideoSource, 'synthetic', 320, 240)
+        source = await asyncio.to_thread(fleet_pipewire.VideoSource, 'synthetic', 640, 360)
         self.addCleanup(source.close)
         camera, = (await asyncio.to_thread(endpoint.inventory, self.remote))['camera']
         session = await self.launch(camera=source.name, expected={'camera': camera['identity']})
         try:
-            pixels = bytes([90]) * (320 * 240) + bytes([128]) * (320 * 120)
+            pixels = bytes([90]) * (640 * 360) + bytes([128]) * (640 * 180)
             async with asyncio.timeout(3):
                 while not output.return_value.write.called:
                     if session.done():
@@ -882,13 +883,13 @@ class EndpointIntegration(unittest.IsolatedAsyncioTestCase):
                 released.append(scope[-1])
 
         self.service.media._camera = dict(width=640, height=360, pipewire=True)
-        source = await asyncio.to_thread(fleet_pipewire.VideoSource, 'synthetic', 320, 240)
+        source = await asyncio.to_thread(fleet_pipewire.VideoSource, 'synthetic', 640, 360)
         self.addCleanup(source.close)
         with patch.object(fleet_media, 'FleetCamera', Receiver):
             camera, = (await asyncio.to_thread(endpoint.inventory, self.remote))['camera']
             self.assertEqual(camera['name'], source.name)
             session = await self.launch(camera=source.name, expected={'camera': camera['identity']})
-            pixels = bytes([90]) * (320 * 240) + bytes([128]) * (320 * 120)
+            pixels = bytes([90]) * (640 * 360) + bytes([128]) * (640 * 180)
             async with asyncio.timeout(3):
                 while len(received) < 3:
                     if session.done():
@@ -899,7 +900,7 @@ class EndpointIntegration(unittest.IsolatedAsyncioTestCase):
             # the next access-unit delimiter would hold this across a pause.
             await asyncio.sleep(.1)
             before = len(received)
-            final = bytes([166]) * (320 * 240) + bytes([128]) * (320 * 120)
+            final = bytes([166]) * (640 * 360) + bytes([128]) * (640 * 180)
             await asyncio.to_thread(source.write, final)
             async with asyncio.timeout(.5):
                 while len(received) == before:
@@ -957,7 +958,7 @@ class EndpointIntegration(unittest.IsolatedAsyncioTestCase):
             demand=True, demand_check=lambda: demanded[0])
         self.service.media._hevc = True
         codec = 'hevc' if endpoint._offer_hevc(endpoint._environment(self.remote)) else 'h264'
-        source = await asyncio.to_thread(fleet_pipewire.VideoSource, 'synthetic', 320, 240)
+        source = await asyncio.to_thread(fleet_pipewire.VideoSource, 'synthetic', 640, 360)
         self.addCleanup(source.close)
         loop = asyncio.get_running_loop()
         started = asyncio.Event()
@@ -981,7 +982,7 @@ class EndpointIntegration(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(capture_streams(), [])
             self.assertEqual(received, [])
 
-            pixels = bytes([110]) * (320 * 240) + bytes([128]) * (320 * 120)
+            pixels = bytes([110]) * (640 * 360) + bytes([128]) * (640 * 180)
 
             async def stream_until(count):
                 demanded[0] = True
@@ -1146,6 +1147,38 @@ class DesktopInventoryTests(unittest.TestCase):
             props={'object.serial': 204}))])
         with self.assertRaises(PermissionError):
             desk.linked()
+
+    def test_camera_native_resolution_enforcement_allows_downscale_refuses_upscale_or_stretch(self):
+        import fleet_camera_sender as sender
+        import fleet_media_control as control
+
+        # Exact match and larger same-aspect downscales are allowed.
+        self.assertTrue(endpoint.supports_camera_mode([(1280, 720)], 1280, 720))
+        self.assertTrue(endpoint.supports_camera_mode([(1920, 1080)], 1280, 720))
+        self.assertTrue(endpoint.supports_camera_mode([(1280, 720)], 640, 360))
+        # Upscaling smaller modes or stretching mismatched aspect ratios is refused.
+        self.assertFalse(endpoint.supports_camera_mode([(640, 360)], 1280, 720))
+        self.assertFalse(endpoint.supports_camera_mode([(640, 480)], 1280, 720))
+        self.assertFalse(endpoint.supports_camera_mode([(640, 480)], 640, 360))
+        self.assertFalse(endpoint.supports_camera_mode([(1920, 1440)], 1280, 720))
+
+        # Mediaferry control maps unsupported resolution to a clear camera_mode error.
+        self.assertEqual(
+            control._failure(ValueError('Camera resolution unsupported for host 1280x720')),
+            b'camera_mode',
+        )
+
+        # Remote-friendly codec-aware bitrate bounds and backpressure adaptation.
+        hevc_720 = sender.bitrate(1280, 720, 15, 'hevc')
+        h264_720 = sender.bitrate(1280, 720, 15, 'h264')
+        self.assertEqual(hevc_720, 1_000_000)
+        self.assertEqual(h264_720, 1_500_000)
+        step1 = sender.adapt_bitrate(hevc_720, hevc_720, congested=True)
+        step2 = sender.adapt_bitrate(step1, hevc_720, congested=True)
+        step3 = sender.adapt_bitrate(step2, hevc_720, congested=True)
+        self.assertLess(step1, hevc_720)
+        self.assertGreaterEqual(step3, 450_000)
+        self.assertGreater(sender.adapt_bitrate(step3, hevc_720, congested=False), step3)
 
 
 if __name__ == '__main__':

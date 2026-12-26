@@ -25,6 +25,7 @@ _FAILURES = {
     b'changed': 'The selected PipeWire device or route changed. Scan again and reselect it.',
     b'pipewire': 'PipeWire could not open the selected route. Check the local graph and audio tools.',
     b'camera': 'The camera stream failed. Check GStreamer, its PipeWire plugin and FFmpeg.',
+    b'camera_mode': 'Selected camera does not natively support the host resolution. Choose a matching camera or update BlurCam.',
     b'timeout': 'Media timed out. Check the host and local devices, then try again.',
     b'tls': 'Secure connection failed. Check the host name and certificate.',
     b'host': 'Cannot reach the workspace. Check Tailscale and the host address.',
@@ -41,6 +42,8 @@ def _failure(error):
     else:
         program = getattr(error, 'filename', None)
     detail = error.args[0] if error.args and isinstance(error.args[0], str) else ''
+    if detail.startswith('Camera resolution unsupported'):
+        return b'camera_mode'
     if (program in ('gst-launch-1.0', 'ffmpeg') or isinstance(error, asyncio.IncompleteReadError)
             or detail.startswith(('PipeWire camera', 'Invalid camera', 'Missing camera'))):
         return b'camera'

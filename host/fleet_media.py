@@ -151,7 +151,7 @@ class FleetMedia:
         blurred = binding.blurred and settings.get('trust_sender_blur') is True
         await asyncio.to_thread(route.camera.select, *route.scope,
                                 codec='hevc' if hevc else 'h264', skip_blur=blurred)
-        if not (binding.offer_hevc or binding.blurred):
+        if not (binding.negotiate or binding.offer_hevc or binding.blurred):
             return b'AUX1 OK\n'
         options = (' hevc' if hevc else '') + (' blurred' if blurred else '')
         fps = settings.get('fps', 30 if settings.get('pipewire') else 15)

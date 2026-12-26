@@ -133,6 +133,7 @@ class _Graph:
         self.activating = set()
         self.defaults = {}
         self.unavailable = set()
+        self.camera_modes = {}
         self.changed = asyncio.Event()
 
     def serial(self, key):
@@ -180,6 +181,7 @@ class _Graph:
                 if key in self.pinned:
                     raise BrokenPipeError('Selected PipeWire node, port or link disappeared')
                 self.objects.pop(key, None)
+                self.camera_modes.pop(key, None)
             elif row['type'] == 'PipeWire:Interface:Core' and key == 0:
                 cookie = info.get('cookie')
                 if (type(cookie) is not int or not 0 <= cookie < 1 << 32
@@ -212,7 +214,18 @@ class _Graph:
                         self.unavailable.add((key, role, dev_idx))
             elif row['type'] in ('PipeWire:Interface:Node', 'PipeWire:Interface:Port', 'PipeWire:Interface:Link',
                                  'PipeWire:Interface:Client'):
-                self.objects[key] = row['type'].rsplit(':', 1)[1], info
+                kind = row['type'].rsplit(':', 1)[1]
+                self.objects[key] = kind, info
+                if kind == 'Node' and (info.get('props') or {}).get('media.class') == 'Video/Source':
+                    modes = []
+                    for fmt in (info.get('params') or {}).get('EnumFormat') or ():
+                        sz = fmt.get('size')
+                        if isinstance(sz, dict) and isinstance(sz.get('width'), int) and isinstance(sz.get('height'), int):
+                            pair = sz['width'], sz['height']
+                            if pair[0] > 0 and pair[1] > 0 and pair not in modes:
+                                modes.append(pair)
+                    if modes:
+                        self.camera_modes[key] = modes
                 if key in self.pinned:
                     self.pin(key)
         return snapshot
@@ -305,6 +318,11 @@ def _inventory(remote):
     for item in choices['camera']:
         item.pop('_order', None)
     return graph, choices
+
+
+def supports_camera_mode(modes, width, height):
+    """True when a camera natively offers >= (width, height) at the exact aspect ratio."""
+    return any(w >= width and h >= height and w * height == h * width for w, h in modes)
 
 
 def _local_blurcam(path):
@@ -963,6 +981,9 @@ async def join(client, remote, *, expected=None, ready=None, **selection):
             for role in sorted(selection, key=('camera', 'mic', 'speaker').index):
                 if role == 'camera':
                     peer, fmt = stack.enter_context(client.camera(generation, hevc=hevc, blurred=blurred))
+                    modes = graph.camera_modes.get(cam_pin[0][0])
+                    if modes and not supports_camera_mode(modes, fmt.width, fmt.height):
+                        raise ValueError(f'Camera resolution unsupported for host {fmt.width}x{fmt.height}')
                     camera_demand = await asyncio.to_thread(_poll_demand, peer, 0.15)
                     opus = False
                 else:

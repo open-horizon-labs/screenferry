@@ -195,8 +195,20 @@ class Hardware:
         return self.crop.apply(unit) if self.crop else unit
 
 
-def bitrate(width, height, fps):
-    return max(700_000, min(3_000_000, 375_000 * width * height * fps // (640 * 360 * 15)))
+def bitrate(width, height, fps, codec='h264'):
+    """Bounded bitrate target per resolution/fps/codec, friendly to off-LAN uplinks."""
+    base = 250_000 if codec == 'hevc' else 375_000
+    floor = 600_000 if codec == 'hevc' else 750_000
+    ceiling = 2_000_000 if codec == 'hevc' else 3_000_000
+    return max(floor, min(ceiling, base * width * height * fps // (640 * 360 * 15)))
+
+
+def adapt_bitrate(current, base, *, congested):
+    """Step down quickly on remote upload congestion and recover gently when clear."""
+    low = max(300_000, base * 45 // 100)
+    if congested:
+        return max(low, current * 70 // 100)
+    return min(base, current + max(50_000, base // 10))
 
 
 def _capture(stack, name, width, height, fps):
@@ -209,8 +221,24 @@ def _capture(stack, name, width, height, fps):
         'appsink name=raw sync=false max-buffers=1 drop=true enable-last-sample=false')
     stack.callback(pipeline.set_state, Gst.State.NULL)
     start = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+    bad_mode = []
 
     def ingress(pad, info):
+        # Verify the camera's actual negotiated native mode once: never upscale
+        # a smaller source or stretch a mismatched aspect ratio to fit the host.
+        if not bad_mode:
+            caps = pad.get_current_caps()
+            if caps and caps.get_size():
+                struct = caps.get_structure(0)
+                ok_w, src_w = struct.get_int('width')
+                ok_h, src_h = struct.get_int('height')
+                if ok_w and ok_h:
+                    if src_w < width or src_h < height or src_w * height != src_h * width:
+                        bad_mode.append(f'{src_w}x{src_h}')
+                        return Gst.PadProbeReturn.DROP
+                    bad_mode.append('ok')
+        elif bad_mode[0] != 'ok':
+            return Gst.PadProbeReturn.DROP
         # A source may stamp a nominal 30 Hz even across pauses. Use real
         # ingress time so videorate doesn't drop the first picture after one.
         buffer = info.get_buffer()
@@ -223,8 +251,12 @@ def _capture(stack, name, width, height, fps):
         raise OSError('Cannot start PipeWire camera')
     bus = pipeline.get_bus()
     while not bus.pop_filtered(Gst.MessageType.ERROR | Gst.MessageType.EOS):
+        if bad_mode and bad_mode[0] != 'ok':
+            raise ValueError(f'Camera resolution unsupported for host ({bad_mode[0]} vs {width}x{height})')
         sample = sink.try_pull_sample(Gst.SECOND // 10)
         if sample:
+            if bad_mode and bad_mode[0] != 'ok':
+                raise ValueError(f'Camera resolution unsupported for host ({bad_mode[0]} vs {width}x{height})')
             # drop-only preserves ingress PTS. A slow encoder can coalesce
             # raw pictures here without breaking the encoded reference chain.
             buffer = sample.get_buffer()
@@ -234,7 +266,10 @@ def _capture(stack, name, width, height, fps):
 
 def run(name, codec, width, height, fps):
     Gst.init(None)
-    options = codec, width, height, fps, bitrate(width, height, fps)
+    base_rate = bitrate(width, height, fps, codec)
+    current_rate = base_rate
+    clean_since = time.monotonic()
+    use_software = False
     with ExitStack() as stack:
         resources = stack.enter_context(ExitStack())
         encoder = None
@@ -243,19 +278,34 @@ def run(name, codec, width, height, fps):
         for stamp, buffer in _capture(stack, name, width, height, fps):
             if stamp <= previous or time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1000 - stamp >= MAX_AGE_NS // 1000:
                 continue
+            now = time.monotonic()
             if select.select([0], [], [], 0)[0]:
                 if not os.read(0, 4096):
                     return
                 force = True
+                clean_since = now
+                lower = adapt_bitrate(current_rate, base_rate, congested=True)
+                if lower < current_rate:
+                    current_rate = lower
+                    resources.close()
+                    encoder = None
+            elif current_rate < base_rate and now - clean_since >= 10.0:
+                current_rate = adapt_bitrate(current_rate, base_rate, congested=False)
+                clean_since = now
+                resources.close()
+                encoder = None
+                force = True
+            options = codec, width, height, fps, current_rate
             try:
                 if encoder is None:
-                    encoder = Hardware(resources, *options)
+                    encoder = Software(resources, *options) if use_software else Hardware(resources, *options)
                 unit = encoder.encode(buffer, force)
                 if force and not _restart(unit, codec):
                     raise ValueError('Missing camera restart')
             except (OSError, ValueError, GLib.Error) as error:
                 if isinstance(encoder, Software):
                     raise
+                use_software = True
                 resources.close()
                 encoder = Software(resources, *options)
                 print(f'Camera: {error}; using {encoder.name}', file=sys.stderr)

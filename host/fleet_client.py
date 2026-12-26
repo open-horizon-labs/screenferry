@@ -147,25 +147,24 @@ class Tailnet:
     @contextmanager
     def camera(self, generation, *, hevc, blurred):
         """Retry bare AUX1 only after a pre-acknowledgement close or denial."""
-        options = (['hevc'] if hevc else []) + (['blurred'] if blurred else [])
-        if options:
-            with self.channel('AUX1', generation, 'camera', *options) as peer:
-                try:
-                    with peer.makefile('rb', buffering=0) as stream:
-                        line = stream.readline(128)
-                except (ConnectionResetError, ssl.SSLEOFError):
-                    line = b''
-                if line not in (b'', b'DENIED\n'):
-                    match = re.fullmatch(
-                        rb'AUX1 OK( hevc)?( blurred)? cam=([1-9][0-9]{0,3})x([1-9][0-9]{0,3})@([1-9][0-9]?)\n', line)
-                    if not match or (match[1] and not hevc) or (match[2] and not blurred):
-                        raise ValueError('Invalid camera negotiation')
-                    width, height, fps = map(int, match.groups()[2:])
-                    if (width % 2 or height % 2 or max(width, height) > 1920
-                            or width * height > 1920 * 1080 or fps > 60):
-                        raise ValueError('Invalid camera dimensions or frame rate')
-                    yield peer, CameraFormat('hevc' if match[1] else 'h264', width, height, fps, bool(match[2]))
-                    return
+        options = (['hevc'] if hevc else []) + (['blurred'] if blurred else []) or ['cam']
+        with self.channel('AUX1', generation, 'camera', *options) as peer:
+            try:
+                with peer.makefile('rb', buffering=0) as stream:
+                    line = stream.readline(128)
+            except (ConnectionResetError, ssl.SSLEOFError):
+                line = b''
+            if line not in (b'', b'DENIED\n'):
+                match = re.fullmatch(
+                    rb'AUX1 OK( hevc)?( blurred)? cam=([1-9][0-9]{0,3})x([1-9][0-9]{0,3})@([1-9][0-9]?)\n', line)
+                if not match or (match[1] and not hevc) or (match[2] and not blurred):
+                    raise ValueError('Invalid camera negotiation')
+                width, height, fps = map(int, match.groups()[2:])
+                if (width % 2 or height % 2 or max(width, height) > 1920
+                        or width * height > 1920 * 1080 or fps > 60):
+                    raise ValueError('Invalid camera dimensions or frame rate')
+                yield peer, CameraFormat('hevc' if match[1] else 'h264', width, height, fps, bool(match[2]))
+                return
         with self.aux(generation, 'camera') as (peer, _):
             yield peer, CameraFormat()
 

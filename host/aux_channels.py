@@ -18,7 +18,7 @@ from fleet_opus import MAX_OPUS, PCM_BYTES
 
 _REQUEST = re.compile(
     rb'AUX1 ([0-9a-f]{16}) ([0-9a-f]{64}) ([A-Za-z0-9_.:-]{1,128}) '
-    rb'([A-Za-z0-9_.:-]{1,128}) (0|[1-9][0-9]{0,19}) ((?:mic|speaker|camera)(?: [a-z]{1,7}){0,2})\n')
+    rb'([A-Za-z0-9_.:-]{1,128}) (0|[1-9][0-9]{0,19}) ((?:mic|speaker|camera)(?: [a-z]{1,7}){0,3})\n')
 _HEADER = struct.Struct('!QI')  # sender monotonic microseconds, payload bytes
 MAX_CAMERA = 2 * 1024 * 1024
 IO_TIMEOUT = 3.0
@@ -31,16 +31,18 @@ class Binding:
     generation: int
     role: str
     offer_opus: bool = field(default=False, compare=False)  # not part of the grant
+    negotiate: bool = field(default=False, compare=False)
     offer_hevc: bool = field(default=False, compare=False)
     blurred: bool = field(default=False, compare=False)
 
     @classmethod
     def from_lane(cls, workspace, device, generation, role, *options):
-        allowed = ('hevc', 'blurred') if role == 'camera' else ('opus',)
+        allowed = ('cam', 'hevc', 'blurred') if role == 'camera' else ('opus',)
         if (role not in ('mic', 'speaker', 'camera') or len(set(options)) != len(options)
                 or any(option not in allowed for option in options)):
             raise ValueError('invalid AUX1 lane')
         return cls(workspace, device, generation, role, offer_opus='opus' in options,
+                   negotiate=bool(options) and role == 'camera',
                    offer_hevc='hevc' in options, blurred='blurred' in options)
 
 
@@ -139,7 +141,7 @@ class AuxChannels:
             if binding.generation >= 1 << 64 or slot in self._active:
                 return
             if ((binding.offer_opus and binding.role not in ('mic', 'speaker'))
-                    or ((binding.offer_hevc or binding.blurred) and binding.role != 'camera')):
+                    or ((binding.negotiate or binding.offer_hevc or binding.blurred) and binding.role != 'camera')):
                 return
 
             def remaining():
