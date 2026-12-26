@@ -159,8 +159,9 @@ class Hardware:
         if right or bottom:
             self.crop = _Crop(stack, codec, right, bottom)
             padding = f'videobox right=-{right} bottom=-{bottom} ! '
-        controls = ('controls,video_b_frames=0,video_gop_size=0,video_bitrate_mode=0,'
-                    f'video_bitrate={rate // 2},video_peak_bitrate={rate}')
+        peak = min(4_000_000, int(rate * 1.5))
+        controls = (f'controls,video_b_frames=0,video_gop_size={fps * 4},video_bitrate_mode=0,'
+                    f'video_bitrate={rate},video_peak_bitrate={peak}')
         pipeline = Gst.parse_launch(
             f'appsrc name=input format=time is-live=true caps=video/x-raw,format=I420,'
             f'width={width},height={height},framerate={fps}/1 ! {padding}'
@@ -195,7 +196,7 @@ class Hardware:
 
 
 def bitrate(width, height, fps):
-    return max(350_000, min(4_000_000, 700_000 * width * height * fps // (640 * 360 * 15)))
+    return max(700_000, min(3_000_000, 375_000 * width * height * fps // (640 * 360 * 15)))
 
 
 def _capture(stack, name, width, height, fps):
