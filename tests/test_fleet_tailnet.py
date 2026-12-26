@@ -300,6 +300,43 @@ class TailnetTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(err.getvalue(), '')
         return json.loads(out.getvalue())
 
+    async def test_camera_options_retry_only_after_legacy_eof_and_preserve_demand(self):
+        client = Tailnet(NAME, 'desk', port=self.port)
+        commands = []
+        offer = b'TAILNET AUX1 desk linux 17 camera hevc blurred\n'
+        legacy = b'TAILNET AUX1 desk linux 17 camera\n'
+
+        async def server(line, reader, writer):
+            commands.append(line)
+            if line == offer and not reply:
+                return
+            writer.write((reply if line == offer else b'AUX1 OK\n') + b'DEMAND 0\n')
+            await writer.drain()
+
+        def receive():
+            with client.camera('17', hevc=True, blurred=True) as (peer, fmt):
+                self.assertEqual(tuple(fmt), expected)
+                with peer.makefile('rb') as stream:
+                    self.assertEqual(stream.readline(), b'DEMAND 0\n')
+                raise BrokenPipeError('after handshake')
+
+        with (patch.object(self.service, '_tailnet', server),
+              patch('socket.gethostbyname', return_value=IP),
+              patch.dict(os.environ, SSL_CERT_FILE=self.settings['cert_file'])):
+            for reply, expected in ((b'', ('h264', 640, 360, 15, False)),
+                                    (b'AUX1 OK hevc blurred cam=1280x720@30\n', ('hevc', 1280, 720, 30, True)),
+                                    (b'AUX1 OK cam=640x360@15\n', ('h264', 640, 360, 15, False))):
+                commands.clear()
+                with self.subTest(reply=reply), self.assertRaisesRegex(BrokenPipeError, 'after handshake'):
+                    await asyncio.to_thread(receive)
+                self.assertEqual(commands, [offer] if reply else [offer, legacy])
+            for reply in (b'AUX1 OK hevc cam=9999x9999@30\n', b'AUX1 OK blurred cam=640x360@0\n',
+                          b'AUX1 OK opus\n'):
+                commands.clear()
+                with self.assertRaises(ValueError):
+                    await asyncio.to_thread(receive)
+                self.assertEqual(commands, [offer])
+
     async def test_aux_opus_fallback_only_reconnects_after_handshake_failure(self):
         client = Tailnet(NAME, 'desk', port=self.port)
         raw = struct.pack('!QI', 42, 1920) + bytes(range(240)) * 8

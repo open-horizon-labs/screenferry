@@ -47,6 +47,17 @@ class BlurCamRegistrationTests(unittest.TestCase):
         self.assertEqual(camera['identity'], '93:3:4')
         self.assertEqual(other['name'], 'webcam')
 
+    def test_blur_offer_requires_the_selected_registered_local_device(self):
+        graph = endpoint._Graph()
+        graph.apply(self.rows)
+        self.assertFalse(endpoint._sender_blurred(graph, 'pipewire-0', 3))
+        self.assertTrue(endpoint.blurcam_registration(register=True)[0])
+        self.assertTrue(endpoint._sender_blurred(graph, 'pipewire-0', 3))
+        self.assertFalse(endpoint._sender_blurred(graph, 'private', 3))
+        self.assertFalse(endpoint._sender_blurred(graph, 'pipewire-0', 1))
+        self.local.return_value = False
+        self.assertFalse(endpoint._sender_blurred(graph, 'pipewire-0', 3))
+
     def test_linked_provider_stays_registered_but_cannot_be_selected_again(self):
         self.assertTrue(endpoint.blurcam_registration(True)[0])
         self.rows.append({'id': 5, 'type': 'PipeWire:Interface:Link',

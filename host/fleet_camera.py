@@ -2,7 +2,7 @@
 
 Use a dedicated camera lane (push is synchronous). Bind identity to the
 authenticated transport, not to packet claims. Each payload is one complete
-low-delay H.264 access unit, with in-band SPS/PPS on restart. No B frames.
+low-delay H.264 or HEVC access unit, with in-band parameter sets on restart.
 """
 
 from contextlib import ExitStack
@@ -23,39 +23,48 @@ MAX_AGE_NS = 250_000_000  # network backlog + decode + processing
 _START = b'\x00\x00\x01'
 
 
-def _restart(payload):
+def _restart(payload, codec='h264'):
     """Check Annex B framing and distinguish a self-contained restart from a delta."""
+    if codec not in ('h264', 'hevc'):
+        raise ValueError('invalid camera codec')
+    hevc = codec == 'hevc'
     if type(payload) is not bytes or not 0 < len(payload) <= MAX_AU:
         raise ValueError('invalid camera payload size or type')
     pos = payload.find(_START)
     if pos < 0 or payload.count(0, 0, pos) != pos:
         raise ValueError('expected Annex B')
-    sps = pps = False
+    vps = sps = pps = False
     picture = None
     for _ in range(256):
         header = pos + 3
         pos = payload.find(_START, header)
         end = len(payload) if pos < 0 else pos
-        if (end <= header + 1 or payload[header] & 0x80
-                or payload.count(0, header + 1, end) == end - header - 1):
+        body = header + (2 if hevc else 1)
+        if (end <= body or payload[header] & 0x80
+                or (hevc and not payload[header + 1] & 7)
+                or payload.count(0, body, end) == end - body):
             raise ValueError('invalid NAL')
-        kind = payload[header] & 31
-        if kind in (1, 5):
-            # first_mb_in_slice is unsigned Exp-Golomb; zero starts with a one.
-            first = bool(payload[header + 1] & 128)
+        kind = (payload[header] >> 1) & 63 if hevc else payload[header] & 31
+        if kind in ((0, 1, 19, 20, 21) if hevc else (1, 5)):
+            # HEVC first_slice_segment_in_pic_flag or H.264 first_mb_in_slice == 0.
+            first = bool(payload[body] & 128)
             if first != (picture is None) or picture not in (None, kind):
                 raise ValueError('expected one complete picture')
             picture = kind
-        elif picture is not None or kind not in (6, 7, 8, 9, 12):
+        elif hevc and kind == 40 and picture is not None:
+            pass  # suffix SEI
+        elif picture is not None or kind not in ((32, 33, 34, 35, 39) if hevc else (6, 7, 8, 9, 12)):
             raise ValueError('unsupported or misplaced NAL')
-        elif kind == 7:
-            sps = True
-        elif kind == 8 and sps:
+        elif hevc and kind == 32:
+            vps = True
+        elif kind == (33 if hevc else 7):
+            sps = vps or not hevc
+        elif kind == (34 if hevc else 8) and sps:
             pps = True
         if pos < 0:
             if picture is None:
                 raise ValueError('missing picture')
-            return picture == 5 and pps
+            return pps and picture in ((19, 20, 21) if hevc else (5,))
     raise ValueError('too many NALs')
 
 
@@ -75,22 +84,24 @@ def _receive(sock, size, deadline=None):
     return data
 
 
-def _open_decoder():
+def _open_decoder(codec='h264'):
+    if codec not in ('h264', 'hevc'):
+        raise ValueError('invalid camera codec')
     # Do not inherit the output FD. Bound native allocations, including reference
     # frames, independently of any dimensions advertised by the sender.
     import resource
     resource.setrlimit(resource.RLIMIT_AS, (768 << 20, 768 << 20))
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     import av
-    codec = av.CodecContext.create('h264', 'r')
+    codec = av.CodecContext.create(codec, 'r')
     codec.thread_count = 1
     codec.options = {'max_pixels': '2228224', 'err_detect': 'explode'}
     codec.open()
     return codec, av.Packet
 
 
-def _worker(width, height):
-    codec, packet = _open_decoder()
+def _worker(width, height, codec='h264'):
+    codec, packet = _open_decoder(codec)
     with socket.socket(fileno=0) as sock:
         sock.sendall(b'R')
         while True:
@@ -121,14 +132,14 @@ def _worker(width, height):
 class _Decoder:
     """One child per consent, one in-flight packet, no stale output queue."""
 
-    def __init__(self, width, height):
+    def __init__(self, width, height, codec='h264'):
         self.size = width * height * 3 // 2
         self.sock, child = socket.socketpair()
         self.proc = None
         try:
             with child:
                 self.proc = subprocess.Popen(
-                    [sys.executable, '-I', __file__, str(width), str(height)],
+                    [sys.executable, '-I', __file__, str(width), str(height), codec],
                     stdin=child, close_fds=True)
             if _receive(self.sock, 1, time.monotonic() + 3) != b'R':
                 raise OSError('camera decoder failed to initialize')
@@ -275,7 +286,7 @@ class FleetCamera:
     """
 
     def __init__(self, workspace_id, *, authorize, width, height, acquire_fd=None, rdev=None,
-                 blurcam=None, pipewire=False):
+                 blurcam=None, pipewire=False, trust_sender_blur=False):
         if any(type(n) is not int or n <= 0 or n % 2 or n > 1920 for n in (width, height)) \
                 or width * height > 1920 * 1080:
             raise ValueError('invalid NV12 dimensions')
@@ -293,6 +304,8 @@ class FleetCamera:
         self._rdev = rdev
         self._dimensions = width, height
         self._blurcam = blurcam
+        self._trust_sender_blur = trust_sender_blur is True
+        self._prepared = None
         self._active = None
         self._latest = {}
         self._lock = threading.Lock()
@@ -301,11 +314,11 @@ class FleetCamera:
         self.visible_until_ns = None
 
     @staticmethod
-    def decoder_available():
+    def decoder_available(codec='h264'):
         # The listener's imports can include PYTHONPATH and user packages
         # unavailable to the isolated worker. Probe before accepting clients.
         try:
-            subprocess.run([sys.executable, '-I', '-B', __file__, '--check-decoder'],
+            subprocess.run([sys.executable, '-I', '-B', __file__, '--check-decoder', codec],
                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                            stderr=subprocess.DEVNULL, check=True, timeout=3)
         except (OSError, subprocess.SubprocessError):
@@ -322,7 +335,36 @@ class FleetCamera:
             from fleet_blurcam import BlurCam
             BlurCam.check_installation(self._blurcam)
 
-    def select(self, workspace_id, device_id, generation, role):
+    def _open_output(self):
+        if self._pipewire:
+            from fleet_pipewire import VideoSource
+            return VideoSource(self._workspace, *self._dimensions)
+        return _Loopback(self._acquire(), self._rdev, *self._dimensions)
+
+    def prepare(self, *scope):
+        """Fail MEDIA1 before granting a broken processor or baseline decoder.
+
+        AUX1 is where we learn the codec and whether to start the processor.
+        """
+        with self._lock:
+            if self._active or self._prepared or self._authorize(*scope) is not True:
+                raise PermissionError('camera preparation denied')
+            if self._blurcam is not None:
+                from fleet_blurcam import BlurCam
+                BlurCam.check_installation(self._blurcam)
+            # Reserve the actual pinned output before GRANTED. Never let a
+            # failed publication look like a working camera to older clients.
+            with ExitStack() as stack:
+                decoder = _Decoder(*self._dimensions)
+                stack.callback(decoder.close)
+                if self._authorize(*scope) is not True:
+                    raise PermissionError('camera consent expired during startup')
+                output = self._open_output()
+                stack.callback(output.close)
+                self._prepared = scope, decoder, output
+                stack.pop_all()
+
+    def select(self, workspace_id, device_id, generation, role, *, codec='h264', skip_blur=False):
         """Host control only. Disconnect the previous selection before switching."""
         scope = _scope(workspace_id, device_id, generation, role)
         with self._lock:
@@ -330,26 +372,34 @@ class FleetCamera:
                     or generation <= self._latest.get(device_id, -1)
                     or self._authorize(*scope) is not True):
                 raise PermissionError('camera selection denied')
-            if self._blurcam is not None:
-                # A preview is not a reservation. If the mandatory processor
-                # disappeared, do not even start a decoder for this join.
+            if codec not in ('h264', 'hevc') or (self._prepared and self._prepared[0] != scope):
+                raise ValueError('invalid camera selection')
+            blur = self._blurcam is not None and not (self._trust_sender_blur and skip_blur is True)
+            if blur:
                 from fleet_blurcam import BlurCam
                 BlurCam.check_installation(self._blurcam)
             with ExitStack() as stack:
-                self._decoder = _Decoder(*self._dimensions)
+                decoder = output = None
+                if self._prepared:
+                    _, decoder, output = self._prepared
+                    self._prepared = None
+                    stack.callback(output.close)
+                    if codec != 'h264':
+                        decoder.close()
+                        decoder = None
+                self._decoder = decoder or _Decoder(*self._dimensions, codec)
+                self._codec = codec
                 stack.callback(self._decoder.close)
                 self._blur = None
-                if self._blurcam is not None:
+                if blur:
                     self._blur = BlurCam(self._blurcam, *self._dimensions)
                     stack.callback(self._blur.close)
                 if self._authorize(*scope) is not True:
                     raise PermissionError('camera consent expired during startup')
-                if self._pipewire:
-                    from fleet_pipewire import VideoSource
-                    self._output = VideoSource(self._workspace, *self._dimensions)
-                else:
-                    self._output = _Loopback(self._acquire(), self._rdev, *self._dimensions)
-                stack.callback(self._output.close)
+                if output is None:
+                    output = self._open_output()
+                    stack.callback(output.close)
+                self._output = output
                 if self._authorize(*scope) is not True:
                     raise PermissionError('camera consent expired during publication setup')
                 self._resources = stack.pop_all()
@@ -368,6 +418,14 @@ class FleetCamera:
         """Also call on consent withdrawal, stream loss, pause and shutdown."""
         scope = _scope(workspace_id, device_id, generation, role)
         with self._lock:
+            if self._prepared and self._prepared[0] == scope:
+                _, decoder, output = self._prepared
+                self._prepared = None
+                try:
+                    output.close()
+                finally:
+                    decoder.close()
+                return True
             if scope != self._active:
                 return False
             self._stop()
@@ -409,7 +467,7 @@ class FleetCamera:
                 if type(timestamp_ns) is not int or not self._timestamp < timestamp_ns < 2**64:
                     raise ValueError('invalid or replayed camera timestamp')
                 self._timestamp = timestamp_ns
-                if not _restart(payload) and self._waiting:
+                if not _restart(payload, self._codec) and self._waiting:
                     return False
                 # Decode even late deltas to preserve the reference chain, but
                 # do not spend a blur pass on them or renew the live lease.
@@ -441,7 +499,7 @@ class FleetCamera:
 
 
 if __name__ == '__main__':
-    if sys.argv[1:] == ['--check-decoder']:
-        _open_decoder()
+    if sys.argv[1:2] == ['--check-decoder']:
+        _open_decoder(*sys.argv[2:])
     else:
-        _worker(int(sys.argv[1]), int(sys.argv[2]))
+        _worker(int(sys.argv[1]), int(sys.argv[2]), *sys.argv[3:])

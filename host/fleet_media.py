@@ -129,6 +129,7 @@ class FleetMedia:
         self.roles = roles
         # Keep native decoder startup off the live audio loop during discovery.
         self._camera = camera if camera and FleetCamera.decoder_available() else None
+        self._hevc = bool(self._camera and FleetCamera.decoder_available('hevc'))
         self._recording = _Recording(recording) if recording is not None else None
         self._routes = {}
         self._owners = {}
@@ -139,7 +140,22 @@ class FleetMedia:
         self._closed = False
         self._aux = AuxChannels(pair, self._authorize, self._consume, self._produce,
                                 self._lost, startup_timeout=STARTUP,
-                                camera_demand=self._camera_demand)
+                                camera_demand=self._camera_demand, camera_start=self._camera_start)
+
+    async def _camera_start(self, binding):
+        route = self._owners['camera']
+        route.camera_binding = binding
+        settings = self._camera
+        # HEVC encoders require at least one 16x16 coding tree unit.
+        hevc = binding.offer_hevc and self._hevc and min(settings['width'], settings['height']) >= 16
+        blurred = binding.blurred and settings.get('trust_sender_blur') is True
+        await asyncio.to_thread(route.camera.select, *route.scope,
+                                codec='hevc' if hevc else 'h264', skip_blur=blurred)
+        if not (binding.offer_hevc or binding.blurred):
+            return b'AUX1 OK\n'
+        options = (' hevc' if hevc else '') + (' blurred' if blurred else '')
+        fps = settings.get('fps', 30 if settings.get('pipewire') else 15)
+        return f"AUX1 OK{options} cam={settings['width']}x{settings['height']}@{fps}\n".encode('ascii')
 
     def _camera_demand(self, binding):
         if binding.role != 'camera' or not self._camera or self._camera.get('pipewire'):
@@ -223,7 +239,6 @@ class FleetMedia:
         route = self._owners[binding.role]
         capture_us = route.clocks[binding.role].capture_us(us, time.monotonic_ns() // 1000)
         if binding.role == 'camera':
-            route.camera_binding = binding
             if route.camera_demanded is False:
                 return
             if await asyncio.to_thread(route.camera.push, *route.scope, us * 1000, payload,
@@ -317,6 +332,9 @@ class FleetMedia:
         if not isinstance(settings, dict) or not {'width', 'height'} <= settings.keys():
             raise ValueError('missing camera pin')
         pipewire = settings.get('pipewire', False)
+        fps = settings.get('fps', 30 if pipewire else 15)
+        if type(fps) is not int or not 1 <= fps <= 60:
+            raise ValueError('invalid camera fps')
         acquire = None
         if pipewire is True:
             if 'path' in settings or 'rdev' in settings:
@@ -336,7 +354,8 @@ class FleetMedia:
         return FleetCamera(workspace, authorize=authorized, acquire_fd=acquire,
                            rdev=settings.get('rdev'), pipewire=pipewire,
                            width=settings['width'], height=settings['height'],
-                           blurcam=settings.get('blurcam'))
+                           blurcam=settings.get('blurcam'),
+                           trust_sender_blur=settings.get('trust_sender_blur', False))
 
     def linux_roles(self, workspace, device):
         """Configured, free directions only. Never open a device or reserve a role."""
@@ -369,7 +388,7 @@ class FleetMedia:
     async def _prepare(self, route):
         if 'camera' in route.leases:
             route.camera = self._camera_output(route.session.workspace_id, route)
-            await asyncio.to_thread(route.camera.select, *route.scope)
+            await asyncio.to_thread(route.camera.prepare, *route.scope)
         needs_audio = not AUDIO.isdisjoint(route.leases)
         if needs_audio:
             self.start_audio(route.session.workspace_id)

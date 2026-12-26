@@ -463,6 +463,46 @@ class MediaTests(MediaHarness):
             self.assertEqual(self.roles.snapshot(), {})
         self.spawned.assert_not_called()
 
+    async def test_camera_options_fail_closed_and_select_one_blur_pass(self):
+        for trust, options, hevc, accepted, skip in (
+                (True, 'hevc blurred', True, ' hevc blurred', True),
+                (True, 'blurred hevc', False, ' blurred', True),
+                (True, 'hevc', True, ' hevc', False),
+                (False, 'hevc blurred', False, '', False),
+                ('true', 'blurred', False, '', False),
+                (True, '', True, '', False)):
+            with (self.subTest(trust=trust, options=options, hevc=hevc),
+                  patch('fleet_camera._Decoder') as decoder, patch('fleet_camera._Loopback') as output,
+                  patch('fleet_media.os.open', return_value=99), patch('fleet_blurcam.BlurCam') as blur):
+                self.media._camera = dict(PIN, width=1280, height=720, fps=30, trust_sender_blur=trust,
+                                          blurcam='/pinned/blurcam-nv12.py')
+                self.media._hevc = hevc
+                camera = await self.join(CAM, 'camera')
+                for invalid in ('opus', 'hevc hevc', 'blurred blurred', 'raw', 'hevc opus'):
+                    await self.aux(camera, 'camera ' + invalid, denied=True)
+                lane = Wire()
+                line = f'AUX1 {CAM} {TOKEN} desk {CAM} {camera.session.generation} camera'
+                line += (' ' + options if options else '') + '\n'
+                task = asyncio.create_task(self.media.serve(line.encode(), lane.rx, lane))
+                self.tasks.append(task)
+                suffix = f'{accepted} cam=1280x720@30' if options else ''
+                self.assertEqual(await asyncio.wait_for(lane.tx.readline(), 1), f'AUX1 OK{suffix}\n'.encode())
+                self.assertEqual(blur.called, not skip)
+                if 'hevc' in accepted:
+                    decoder.assert_called_with(1280, 720, 'hevc')
+                raw = b'decoded'
+                decoder.return_value.decode.return_value = raw
+                blur.return_value.process.return_value = b'filtered'
+                packet = (b''.join(b'\0\0\1' + bytes((k << 1, 1, 128)) for k in (32, 33, 34, 19))
+                          if 'hevc' in accepted else KEYFRAME)
+                lane.send(1, packet)
+                async with asyncio.timeout(1):
+                    while not output.return_value.write.called:
+                        await asyncio.sleep(.005)
+                output.return_value.write.assert_called_once_with(raw if skip else b'filtered')
+                lane.rx.feed_eof()
+                await asyncio.wait_for(asyncio.gather(camera.task, task), 1)
+
     async def test_camera_lane_eof_during_processing_cannot_publish_inflight_frame(self):
         processing = asyncio.Event()
         release = threading.Event()

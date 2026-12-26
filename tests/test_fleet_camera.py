@@ -111,6 +111,16 @@ class CameraTests(unittest.TestCase):
         self.decoder.close.assert_called_once()
         self.os.close.assert_called_once_with(99)
 
+    def test_skip_request_alone_cannot_bypass_configured_host_blur(self):
+        with patch('fleet_blurcam.BlurCam') as factory:
+            route = cam.FleetCamera('workspace', authorize=self.allowed, acquire_fd=self.acquire,
+                                    rdev=RDEV, width=4, height=2, blurcam='/pinned/blurcam-nv12.py')
+            factory.return_value.process.return_value = b'b' * 12
+            route.select(*SCOPE, skip_blur=True)
+            self.assertTrue(route.push(*SCOPE, 1, KEY))
+            self.os.write.assert_called_with(99, b'b' * 12)
+            route.disconnect(*SCOPE)
+
     def test_blur_only_publishes_filtered_frames_and_fails_closed(self):
         blurred = b'b' * 12
         with patch('fleet_blurcam.BlurCam') as factory:
@@ -226,6 +236,30 @@ class CameraTests(unittest.TestCase):
 
 
 class DecoderTests(unittest.TestCase):
+    def test_hevc_annex_b_restart_and_slice_boundaries(self):
+        def nal(kind, data=b'\x80', temporal=1):
+            return b'\0\0\1' + bytes((kind << 1, temporal)) + data
+        config = b'\0' + nal(35) + nal(32) + nal(33) + nal(34) + nal(39)
+        for kind in (19, 20, 21):
+            frame = nal(kind) + nal(kind, b'\x40') + nal(40)
+            self.assertTrue(cam._restart(config + frame, 'hevc'))
+            self.assertFalse(cam._restart(nal(33) + nal(34) + frame, 'hevc'))
+        for kind in (0, 1):
+            self.assertFalse(cam._restart(config + nal(kind), 'hevc'))
+        for bad in (nal(19, temporal=0), nal(64), nal(19, b''), nal(19) + nal(19), nal(20) + nal(32),
+                    nal(2), nal(19, b'\x40'), nal(19) + nal(20, b'\x40')):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                cam._restart(config + bad, 'hevc')
+
+    def test_hevc_decoder_opens_only_the_negotiated_codec(self):
+        av = Mock()
+        with patch.dict(sys.modules, {'av': av, 'resource': Mock()}):
+            codec, packet = cam._open_decoder('hevc')
+        av.CodecContext.create.assert_called_once_with('hevc', 'r')
+        codec.open.assert_called_once_with()
+        self.assertIs(packet, av.Packet)
+        self.assertEqual(codec.thread_count, 1)
+
     def test_worker_packs_padded_planes_without_padding(self):
         class Plane(bytearray):
             line_size = 6

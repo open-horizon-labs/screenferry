@@ -298,12 +298,14 @@ class Service:
                 if not route or route.target != target or not route.allowed():
                     raise PermissionError
                 await route.accept(reader, writer, args[0])
-            elif (mode == 'AUX1' and (len(args) == 2 or
-                                      (len(args) == 3 and args[1] in AUDIO and args[2] == 'opus'))
+            elif (mode == 'AUX1' and 2 <= len(args) <= 4
                   and ((target == 'linux' and args[1] in MEDIA)
                        or (target == 'windows' and args[1] in self.windows_media))
                   and re.fullmatch('[1-9][0-9]{0,19}', args[0])):
-                binding = Binding(self.workspace, device, int(args[0]), args[1], offer_opus=len(args) == 3)
+                try:
+                    binding = Binding.from_lane(self.workspace, device, int(args[0]), *args[1:])
+                except ValueError as exc:
+                    raise PermissionError from exc
                 await self.media.serve_verified(reader, writer, binding)
             elif (mode == 'POINTER1' and target == 'macos' and len(args) == 2
                   and args[0] in ('mouse', 'trackpad')):

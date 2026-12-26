@@ -262,6 +262,21 @@ class MicrophoneTests(unittest.IsolatedAsyncioTestCase):
         camera.feed_data(packet(620, delta) + packet(640, key))
         await self.packet(640, key)
 
+    async def test_stale_hevc_requests_idr_and_discards_dependent_frames_without_aud(self):
+        camera, control = asyncio.StreamReader(), io.BytesIO()
+        key = b''.join(b'\0\0\1' + bytes((kind << 1, 1, 128)) for kind in (32, 33, 34, 20))
+        delta = b'\0\0\0\1\x02\x01\x80'
+        self.clock.monotonic_ns.return_value = 400_000_000
+        for stamp, picture in ((40, key), (350, delta), (380, key), (399, delta)):
+            camera.feed_data(f'{stamp * 1000} {len(picture)}\n'.encode() + picture)
+        camera.feed_eof()
+        with self.assertRaises(asyncio.IncompleteReadError):
+            await endpoint._send(self, endpoint._CameraSource(camera, control, 'hevc'), 'camera')
+        self.assertEqual(control.getvalue(), b'I')
+        await self.packet(380, key)
+        await self.packet(399, delta)
+        self.assertTrue(self.sent.empty())
+
     async def test_camera_queued_across_sleep_needs_a_fresh_restart(self):
         camera = asyncio.StreamReader()
         key = endpoint._AUD + b'\x10\0\0\1\x67\x42\0\0\1\x68\x80\0\0\1\x65\x80'
@@ -845,8 +860,13 @@ class EndpointIntegration(unittest.IsolatedAsyncioTestCase):
             def __init__(self, workspace, *, authorize, **kwargs):
                 self.authorize = authorize
 
-            def select(self, *scope):
+            def prepare(self, *scope):
                 case.assertTrue(self.authorize(*scope))
+
+            def select(self, *scope, codec, skip_blur):
+                case.assertTrue(self.authorize(*scope))
+                case.assertEqual(codec, 'h264')
+                case.assertFalse(skip_blur)
                 self.scope = scope
 
             def push(self, *args, capture_ns):
@@ -886,9 +906,11 @@ class EndpointIntegration(unittest.IsolatedAsyncioTestCase):
                     if session.done():
                         session.result()
                     await asyncio.sleep(.01)
+            route = self.service.media._owners['camera']
             source.close()
             with self.assertRaises((BrokenPipeError, EOFError)):
                 await asyncio.wait_for(session, 2)
+            await asyncio.wait_for(route.finished.wait(), 2)
             await self.released()
         self.assertEqual(released, ['camera'])
         decoded = await asyncio.to_thread(subprocess.check_output, ['ffmpeg', '-loglevel', 'error', '-f', 'h264',
@@ -900,7 +922,7 @@ class EndpointIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertAlmostEqual(decoded[-frame_size], 166, delta=2)
 
     async def test_camera_on_demand_stays_in_standby_then_streams_and_releases(self):
-        received = []
+        received, stamps, negotiated = [], [], []
         demanded = [False]
         blanked = []
 
@@ -912,11 +934,15 @@ class EndpointIntegration(unittest.IsolatedAsyncioTestCase):
             def check_installation(self, _):
                 pass
 
-            def select(self, *scope):
+            def prepare(self, *scope):
                 self.scope = scope
+
+            def select(self, *scope, codec, skip_blur):
+                negotiated.append((codec, skip_blur))
 
             def push(self, *args, **_):
                 if self.authorize(*self.scope):
+                    stamps.append(args[-2])
                     received.append(args[-1])
                 return True
 
@@ -927,8 +953,10 @@ class EndpointIntegration(unittest.IsolatedAsyncioTestCase):
                 pass
 
         self.service.media._camera = dict(
-            path='/dev/video42', rdev=20736, width=640, height=360,
+            path='/dev/video42', rdev=20736, width=640, height=360, trust_sender_blur=True,
             demand=True, demand_check=lambda: demanded[0])
+        self.service.media._hevc = True
+        codec = 'hevc' if endpoint._offer_hevc(endpoint._environment(self.remote)) else 'h264'
         source = await asyncio.to_thread(fleet_pipewire.VideoSource, 'synthetic', 320, 240)
         self.addCleanup(source.close)
         loop = asyncio.get_running_loop()
@@ -941,7 +969,8 @@ class EndpointIntegration(unittest.IsolatedAsyncioTestCase):
                 ready=lambda: loop.call_soon_threadsafe(started.set))
             session = asyncio.create_task(asyncio.to_thread(asyncio.run, attempt))
             await asyncio.wait_for(started.wait(), 4)
-            # In DEMAND 0 standby: no gst-launch/ffmpeg stream node should be created!
+            # DEMAND 0 owns no local camera stream.
+            self.assertEqual(negotiated, [(codec, False)])
             await asyncio.sleep(0.4)
             def capture_streams():
                 snap = json.loads(subprocess.check_output(
@@ -952,16 +981,33 @@ class EndpointIntegration(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(capture_streams(), [])
             self.assertEqual(received, [])
 
-            # Flip to DEMAND 1: capture should start and send real H.264 frames.
-            demanded[0] = True
             pixels = bytes([110]) * (320 * 240) + bytes([128]) * (320 * 120)
-            async with asyncio.timeout(5):
-                while len(received) < 2:
-                    if session.done():
-                        session.result()
-                    await asyncio.to_thread(source.write, pixels)
-                    await asyncio.sleep(0.034)
+
+            async def stream_until(count):
+                demanded[0] = True
+                async with asyncio.timeout(5):
+                    while len(received) < count:
+                        if session.done():
+                            session.result()
+                        await asyncio.to_thread(source.write, pixels)
+                        await asyncio.sleep(.034)
+
+            await stream_until(34)
             self.assertEqual(len(capture_streams()), 1)
+            self.assertTrue(all(b > a for a, b in zip(stamps, stamps[1:])))
+            rate = (len(stamps) - 1) * 1e9 / (stamps[-1] - stamps[0])
+            self.assertTrue(12 <= rate <= 16, rate)
+            self.assertEqual([i for i, unit in enumerate(received) if fleet_camera._restart(unit, codec)], [0])
+            decoded = await asyncio.to_thread(subprocess.check_output,
+                ['ffmpeg', '-v', 'error', '-xerror', '-f', codec, '-i', 'pipe:0', '-pix_fmt', 'yuv420p',
+                 '-f', 'rawvideo', 'pipe:1'], input=b''.join(received), timeout=2)
+            self.assertEqual(len(decoded), len(received) * 640 * 360 * 3 // 2)
+            self.assertAlmostEqual(decoded[0], 110, delta=2)
+            snap = json.loads(subprocess.check_output(['pw-dump', '-r', self.remote, '-N'], timeout=2))
+            owner = capture_streams()[0]['info']['props']['client.id']
+            pid, = [row['info']['props']['application.process.id'] for row in snap if row['id'] == owner]
+            self.assertIn(b'fleet_camera_sender.py', Path(f'/proc/{pid}/cmdline').read_bytes())
+            self.assertFalse(Path(f'/proc/{pid}/task/{pid}/children').read_text().strip())
 
             # Flip back to DEMAND 0: capture should tear down and host should blank!
             demanded[0] = False
@@ -970,6 +1016,10 @@ class EndpointIntegration(unittest.IsolatedAsyncioTestCase):
                     await asyncio.sleep(0.05)
             await asyncio.sleep(0.4)
             self.assertEqual(capture_streams(), [])
+            before = len(received)
+            await stream_until(before + 2)
+            self.assertTrue(fleet_camera._restart(received[before], codec))
+            self.assertFalse(fleet_camera._restart(received[before + 1], codec))
             # End cleanly by revoking on the server side.
             self.service.media._stop(self.service.media._owners['camera'])
             with self.assertRaises((BrokenPipeError, EOFError)):

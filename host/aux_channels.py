@@ -18,7 +18,7 @@ from fleet_opus import MAX_OPUS, PCM_BYTES
 
 _REQUEST = re.compile(
     rb'AUX1 ([0-9a-f]{16}) ([0-9a-f]{64}) ([A-Za-z0-9_.:-]{1,128}) '
-    rb'([A-Za-z0-9_.:-]{1,128}) (0|[1-9][0-9]{0,19}) ((?:mic|speaker)(?: opus)?|camera)\n')
+    rb'([A-Za-z0-9_.:-]{1,128}) (0|[1-9][0-9]{0,19}) ((?:mic|speaker|camera)(?: [a-z]{1,7}){0,2})\n')
 _HEADER = struct.Struct('!QI')  # sender monotonic microseconds, payload bytes
 MAX_CAMERA = 2 * 1024 * 1024
 IO_TIMEOUT = 3.0
@@ -31,6 +31,17 @@ class Binding:
     generation: int
     role: str
     offer_opus: bool = field(default=False, compare=False)  # not part of the grant
+    offer_hevc: bool = field(default=False, compare=False)
+    blurred: bool = field(default=False, compare=False)
+
+    @classmethod
+    def from_lane(cls, workspace, device, generation, role, *options):
+        allowed = ('hevc', 'blurred') if role == 'camera' else ('opus',)
+        if (role not in ('mic', 'speaker', 'camera') or len(set(options)) != len(options)
+                or any(option not in allowed for option in options)):
+            raise ValueError('invalid AUX1 lane')
+        return cls(workspace, device, generation, role, offer_opus='opus' in options,
+                   offer_hevc='hevc' in options, blurred='blurred' in options)
 
 
 def _check_size(role, size, *, opus=False):
@@ -63,7 +74,7 @@ class AuxChannels:
     closed(binding) synchronously mutes/flushes just that route, never reroutes.
     """
     def __init__(self, pair, authorize, consume, produce, closed, *, startup_timeout=None,
-                 camera_demand=None):
+                 camera_demand=None, camera_start=None):
         self.startup_timeout = startup_timeout
         self.pair = pair
         self.authorize = authorize
@@ -71,6 +82,7 @@ class AuxChannels:
         self.produce = produce
         self.closed = closed
         self.camera_demand = camera_demand
+        self.camera_start = camera_start
         self._active = {}
 
     def input_ended(self, binding):
@@ -108,8 +120,11 @@ class AuxChannels:
             writer.transport.abort()
             return
         key, token, workspace, device, generation, lane = (v.decode('ascii') for v in match.groups())
-        role, _, codec = lane.partition(' ')
-        binding = Binding(workspace, device, int(generation), role, offer_opus=codec == 'opus')
+        try:
+            binding = Binding.from_lane(workspace, device, int(generation), *lane.split(' '))
+        except ValueError:
+            writer.transport.abort()
+            return
         await self._serve(reader, writer, binding, (key, token))
 
     async def serve_verified(self, reader, writer, binding):
@@ -123,7 +138,8 @@ class AuxChannels:
             slot = binding.workspace_id, binding.device_id, binding.role
             if binding.generation >= 1 << 64 or slot in self._active:
                 return
-            if binding.offer_opus and binding.role not in ('mic', 'speaker'):
+            if ((binding.offer_opus and binding.role not in ('mic', 'speaker'))
+                    or ((binding.offer_hevc or binding.blurred) and binding.role != 'camera')):
                 return
 
             def remaining():
@@ -165,8 +181,12 @@ class AuxChannels:
                 writer.transport.set_write_buffer_limits(high=2 * PCM_BYTES)
         demanded = None
         standby = None
+        reply = b'AUX1 OK opus\n' if codec is not None else b'AUX1 OK\n'
+        if binding.role == 'camera' and self.camera_start is not None:
+            async with asyncio.timeout(remaining()):
+                reply = await self.camera_start(binding)
         async with asyncio.timeout(min(IO_TIMEOUT, remaining())):
-            writer.write(b'AUX1 OK opus\n' if codec is not None else b'AUX1 OK\n')
+            writer.write(reply)
             if binding.role == 'camera' and self.camera_demand is not None:
                 demanded = self.camera_demand(binding)
                 if demanded is not None:

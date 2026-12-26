@@ -1,0 +1,271 @@
+"""One pinned PipeWire capture/encode child. stdout: boottime-us size LF + Annex B.
+
+Only raw frames may be coalesced. The endpoint requests a new IDR on stdin if
+it has to discard an already encoded access unit. Never switch codecs on a lane.
+"""
+from contextlib import ExitStack
+import ctypes as C
+import os
+import select
+import sys
+import time
+
+import gi
+gi.require_version('Gst', '1.0')
+gi.require_version('GstApp', '1.0')
+gi.require_version('GstVideo', '1.0')
+from gi.repository import GLib, Gst, GstApp, GstVideo
+
+from fleet_camera import MAX_AGE_NS, _restart
+
+
+# Public FFmpeg structure prefixes. The FFmpeg libraries allocate and free the
+# full objects. Use AVOptions, not the private layout of AVCodecContext.
+_P, _I, _Q = C.c_void_p, C.c_int, C.c_int64
+
+
+class _Packet(C.Structure):
+    _fields_ = [('buf', _P), ('pts', _Q), ('dts', _Q), ('data', _P), ('size', _I)]
+
+
+class _Parameters(C.Structure):
+    _fields_ = [('type', _I), ('id', _I)]
+
+
+class _Filter(C.Structure):
+    _fields_ = [('av_class', _P), ('filter', _P), ('private', _P), ('input', C.POINTER(_Parameters))]
+
+
+def _check(result):
+    if result < 0:
+        raise OSError(f'Camera codec error {result}')
+    return result
+
+
+class _FFmpeg:
+    """Small libavcodec binding shared by software encoding and SPS cropping."""
+    def __init__(self, stack):
+        from ctypes.util import find_library
+        lib = self.lib = C.CDLL(find_library('avcodec') or 'libavcodec.so')
+        major = lib.avcodec_version() >> 16
+        if not 59 <= major <= 63:
+            raise OSError('Unsupported libavcodec ABI')
+        for name in ('av_packet_alloc', 'av_bsf_get_by_name', 'avcodec_find_encoder_by_name',
+                     'avcodec_alloc_context3', 'av_frame_alloc'):
+            getattr(lib, name).restype = _P
+        lib.avcodec_descriptor_get_by_name.restype = C.POINTER(_I)
+        lib.av_log_set_level(16)  # AV_LOG_ERROR
+        self.packet = C.cast(lib.av_packet_alloc(), C.POINTER(_Packet))
+        if not self.packet:
+            raise MemoryError
+        stack.callback(lib.av_packet_free, C.byref(self.packet))
+
+    def result(self):
+        packet = self.packet.contents
+        data = C.string_at(packet.data, packet.size)
+        self.lib.av_packet_unref(self.packet)
+        return data
+
+
+class _Crop(_FFmpeg):
+    """Crop macroblock padding with FFmpeg's H.264/HEVC metadata filter."""
+    def __init__(self, stack, codec, right, bottom):
+        super().__init__(stack)
+        lib = self.lib
+        desc = lib.avcodec_descriptor_get_by_name(codec.encode())
+        bsf = _P(lib.av_bsf_get_by_name((codec + '_metadata').encode()))
+        if not desc or not bsf:
+            raise OSError('Missing camera conformance crop filter')
+        self.ctx = C.POINTER(_Filter)()
+        _check(lib.av_bsf_alloc(bsf, C.byref(self.ctx)))
+        stack.callback(lib.av_bsf_free, C.byref(self.ctx))
+        params = self.ctx.contents.input.contents
+        params.type, params.id = 0, desc[0]  # AVMEDIA_TYPE_VIDEO
+        for name, pixels in ((b'crop_right', right), (b'crop_bottom', bottom)):
+            _check(lib.av_opt_set(self.ctx, name, str(pixels).encode(), 1))
+        _check(lib.av_bsf_init(self.ctx))
+
+    def apply(self, unit):
+        _check(self.lib.av_new_packet(self.packet, len(unit)))
+        C.memmove(self.packet.contents.data, unit, len(unit))
+        _check(self.lib.av_bsf_send_packet(self.ctx, self.packet))
+        _check(self.lib.av_bsf_receive_packet(self.ctx, self.packet))
+        return self.result()
+
+
+class Software(_FFmpeg):
+    def __init__(self, stack, codec, width, height, fps, rate):
+        super().__init__(stack)
+        lib = self.lib
+        self.name = 'libx264' if codec == 'h264' else 'libx265'
+        encoder = _P(lib.avcodec_find_encoder_by_name(self.name.encode()))
+        if not encoder:
+            raise OSError('Missing ' + self.name)
+        self.ctx = _P(lib.avcodec_alloc_context3(encoder))
+        if not self.ctx:
+            raise MemoryError
+        stack.callback(lib.avcodec_free_context, C.byref(self.ctx))
+        options = dict(video_size=f'{width}x{height}', pixel_format='yuv420p', time_base=f'1/{fps}',
+                       preset='veryfast', tune='zerolatency', threads=2, g=999999, bf=0, crf=25,
+                       maxrate=rate, bufsize=rate // 2)
+        params = 'repeat-headers=1:scenecut=0:aud=1'
+        if codec == 'hevc':
+            params += ':pools=none:frame-threads=1:log-level=error'
+        options[self.name[3:] + '-params'] = params
+        options['forced-idr'] = 1
+        for name, value in options.items():
+            _check(lib.av_opt_set(self.ctx, name.encode(), str(value).encode(), 1))
+        _check(lib.avcodec_open2(self.ctx, encoder, None))
+
+        class Frame(C.Structure):
+            _fields_ = [('data', _P * 8), ('stride', _I * 8), ('extended_data', _P),
+                        ('width', _I), ('height', _I), ('nb_samples', _I), ('format', _I)]
+            if lib.avutil_version() >> 16 < 60:
+                _fields_.append(('key_frame', _I))  # removed in FFmpeg 8
+            _fields_ += [('pict_type', _I), ('aspect', _I * 2), ('pts', _Q)]
+
+        self.frame = C.cast(lib.av_frame_alloc(), C.POINTER(Frame))
+        if not self.frame:
+            raise MemoryError
+        stack.callback(lib.av_frame_free, C.byref(self.frame))
+        frame = self.frame.contents
+        frame.width, frame.height, frame.format = width, height, 0  # AV_PIX_FMT_YUV420P
+        frame.pts = 0
+
+    def encode(self, buffer, force):
+        frame = self.frame.contents
+        # PyGObject's immutable map is a copy. Keep it alive through send_frame.
+        raw = buffer.extract_dup(0, buffer.get_size())
+        size = _check(self.lib.av_image_fill_arrays(frame.data, frame.stride, raw, frame.format,
+                                                    frame.width, frame.height, 4))
+        if size != len(raw):
+            raise ValueError('Unexpected I420 camera layout')
+        frame.pict_type = 1 if force else 0
+        _check(self.lib.avcodec_send_frame(self.ctx, self.frame))
+        frame.pts += 1
+        _check(self.lib.avcodec_receive_packet(self.ctx, self.packet))
+        return self.result()
+
+
+class Hardware:
+    def __init__(self, stack, codec, width, height, fps, rate):
+        fmt = 'h265' if codec == 'hevc' else 'h264'
+        self.name = f'v4l2{fmt}enc'
+        # AVE exposes NV12 planes rounded to 16 lines. At 640x360 Gst's
+        # multi-plane copy can segfault. Pad before negotiation, never stretch.
+        right, bottom = -width % 16, -height % 16
+        self.crop = None
+        padding = ''
+        if right or bottom:
+            self.crop = _Crop(stack, codec, right, bottom)
+            padding = f'videobox right=-{right} bottom=-{bottom} ! '
+        controls = ('controls,video_b_frames=0,video_gop_size=0,video_bitrate_mode=0,'
+                    f'video_bitrate={rate // 2},video_peak_bitrate={rate}')
+        pipeline = Gst.parse_launch(
+            f'appsrc name=input format=time is-live=true caps=video/x-raw,format=I420,'
+            f'width={width},height={height},framerate={fps}/1 ! {padding}'
+            f'videoconvert ! video/x-raw,format=NV12 ! {self.name} extra-controls="{controls}" ! '
+            f'{fmt}parse config-interval=-1 ! video/x-{fmt},stream-format=byte-stream,alignment=au ! '
+            'appsink name=out sync=false enable-last-sample=false')
+        stack.callback(pipeline.set_state, Gst.State.NULL)
+        self.src = pipeline.get_by_name('input')
+        self.sink = pipeline.get_by_name('out')
+        self.duration = Gst.SECOND // fps
+        self.pts = 0
+        if pipeline.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
+            raise OSError('Cannot start ' + self.name)
+
+    def encode(self, buffer, force):
+        if force and self.pts:
+            event = GstVideo.video_event_new_downstream_force_key_unit(
+                Gst.CLOCK_TIME_NONE, Gst.CLOCK_TIME_NONE, Gst.CLOCK_TIME_NONE, True, 0)
+            if not self.src.get_static_pad('src').push_event(event):
+                raise OSError('Camera encoder refused a keyframe')
+        frame = buffer.copy()
+        frame.pts, frame.duration = self.pts, self.duration
+        if self.src.push_buffer(frame) != Gst.FlowReturn.OK:
+            raise OSError('Camera encoder input failed')
+        sample = self.sink.try_pull_sample(MAX_AGE_NS)
+        if not sample or sample.get_buffer().pts != self.pts:
+            raise OSError('Camera encoder delayed or reordered a picture')
+        self.pts += self.duration
+        encoded = sample.get_buffer()
+        unit = encoded.extract_dup(0, encoded.get_size())
+        return self.crop.apply(unit) if self.crop else unit
+
+
+def bitrate(width, height, fps):
+    return max(350_000, min(4_000_000, 700_000 * width * height * fps // (640 * 360 * 15)))
+
+
+def _capture(stack, name, width, height, fps):
+    props = (f'props,node.name={name},node.autoconnect=false,node.dont-fallback=true,'
+             'node.dont-reconnect=true,node.dont-move=true')
+    pipeline = Gst.parse_launch(
+        f'pipewiresrc name=camera autoconnect=false on-disconnect=error stream-properties="{props}" ! '
+        f'video/x-raw ! videorate drop-only=true skip-to-first=true max-rate={fps} ! videoconvertscale ! '
+        f'video/x-raw,format=I420,width={width},height={height},pixel-aspect-ratio=1/1 ! '
+        'appsink name=raw sync=false max-buffers=1 drop=true enable-last-sample=false')
+    stack.callback(pipeline.set_state, Gst.State.NULL)
+    start = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+
+    def ingress(pad, info):
+        # A source may stamp a nominal 30 Hz even across pauses. Use real
+        # ingress time so videorate doesn't drop the first picture after one.
+        buffer = info.get_buffer()
+        buffer.pts = buffer.dts = time.clock_gettime_ns(time.CLOCK_BOOTTIME) - start
+        return Gst.PadProbeReturn.OK
+
+    pipeline.get_by_name('camera').get_static_pad('src').add_probe(Gst.PadProbeType.BUFFER, ingress)
+    sink = pipeline.get_by_name('raw')
+    if pipeline.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
+        raise OSError('Cannot start PipeWire camera')
+    bus = pipeline.get_bus()
+    while not bus.pop_filtered(Gst.MessageType.ERROR | Gst.MessageType.EOS):
+        sample = sink.try_pull_sample(Gst.SECOND // 10)
+        if sample:
+            # drop-only preserves ingress PTS. A slow encoder can coalesce
+            # raw pictures here without breaking the encoded reference chain.
+            buffer = sample.get_buffer()
+            yield (start + buffer.pts) // 1000, buffer
+    raise BrokenPipeError('PipeWire camera disconnected')
+
+
+def run(name, codec, width, height, fps):
+    Gst.init(None)
+    options = codec, width, height, fps, bitrate(width, height, fps)
+    with ExitStack() as stack:
+        resources = stack.enter_context(ExitStack())
+        encoder = None
+        force = True
+        previous = -1
+        for stamp, buffer in _capture(stack, name, width, height, fps):
+            if stamp <= previous or time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1000 - stamp >= MAX_AGE_NS // 1000:
+                continue
+            if select.select([0], [], [], 0)[0]:
+                if not os.read(0, 4096):
+                    return
+                force = True
+            try:
+                if encoder is None:
+                    encoder = Hardware(resources, *options)
+                unit = encoder.encode(buffer, force)
+                if force and not _restart(unit, codec):
+                    raise ValueError('Missing camera restart')
+            except (OSError, ValueError, GLib.Error) as error:
+                if isinstance(encoder, Software):
+                    raise
+                resources.close()
+                encoder = Software(resources, *options)
+                print(f'Camera: {error}; using {encoder.name}', file=sys.stderr)
+                unit = encoder.encode(buffer, True)
+                if not _restart(unit, codec):
+                    raise ValueError('Missing software camera restart')
+            previous, force = stamp, False
+            sys.stdout.buffer.write(f'{stamp} {len(unit)}\n'.encode('ascii'))
+            sys.stdout.buffer.write(unit)
+            sys.stdout.buffer.flush()
+
+
+if __name__ == '__main__':
+    run(sys.argv[1], sys.argv[2], *map(int, sys.argv[3:]))

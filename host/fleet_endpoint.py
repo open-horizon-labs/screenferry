@@ -18,6 +18,7 @@ from pathlib import Path
 import re
 import secrets
 import select
+import shutil
 import signal
 import socket
 import subprocess
@@ -25,6 +26,7 @@ import sys
 import tempfile
 import termios
 import time
+from typing import NamedTuple
 
 import fleet_opus
 from aux_channels import _HEADER, _check_size, MAX_CAMERA, PCM_BYTES
@@ -371,6 +373,14 @@ def _blurcam(graph, cameras, register):
     return True, 'BlurCam registered. Select it in camera choices to share.'
 
 
+def _sender_blurred(graph, remote, node):
+    props = graph.objects[node][1]['props']
+    if remote != 'pipewire-0' or props.get('api.v4l2.cap.card') != 'BlurCam':
+        return False
+    registered, _ = _blurcam(graph, [{'name': props['node.name']}], False)
+    return registered
+
+
 def blurcam_registration(register=False):
     """Blocking local discovery for a worker thread; only an explicit request writes."""
     try:
@@ -487,31 +497,30 @@ class _Mic(asyncio.Protocol):
                 await asyncio.to_thread(self._write, peer, frame, payload)
 
 
+class _CameraSource(NamedTuple):
+    reader: asyncio.StreamReader
+    control: object
+    codec: str
+
+
+def _offer_hevc(env):
+    return bool(shutil.which('gst-inspect-1.0', path=env['PATH']) and subprocess.run(
+        ['gst-inspect-1.0', '--exists', 'v4l2h265enc'], env=env, timeout=2,
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL).returncode == 0)
+
+
+async def _camera_stream(stack, env, name, fmt):
+    child = _child(stack, env, [
+        '/usr/bin/python3', '-B', str(Path(__file__).with_name('fleet_camera_sender.py')),
+        name, fmt.codec, str(fmt.width), str(fmt.height), str(fmt.fps)], stdin=subprocess.PIPE)
+    return _CameraSource(await _reader(stack, child.stdout, 65536), child.stdin, fmt.codec)
+
+
 async def _stream(stack, env, name, role, *, wireplumber=False):
     # No policy-based routing, even on a graph running WirePlumber. Only our
     # explicit links may connect these streams, and we never recreate a link.
     flags = [f'node.name={name}', 'node.autoconnect=false', 'node.dont-fallback=true',
              'node.dont-reconnect=true', 'node.dont-move=true']
-    if role == 'camera':
-        raw = _child(stack, env, [
-            'gst-launch-1.0', '-q', 'pipewiresrc', 'autoconnect=false', 'on-disconnect=error',
-            'stream-properties=props,' + ','.join(flags), '!', 'video/x-raw', '!', 'videoconvertscale',
-            '!', 'video/x-raw,format=I420,width=640,height=360,pixel-aspect-ratio=1/1',
-            '!', 'fdsink', 'fd=1', 'sync=false'])
-        encoder = _child(stack, env, [
-            'ffmpeg', '-nostdin', '-loglevel', 'error', '-copyts', '-f', 'rawvideo', '-pixel_format', 'yuv420p',
-            '-video_size', '640x360', '-framerate', '30', '-i', 'pipe:0', '-an',
-            # Raw PipeWire bytes have no capture timestamps. Stamp at encoder
-            # ingress, not on a nominal 30 fps clock or after a blocked send.
-            '-vf', 'settb=1/1000000,setpts=time(0)*1000000', '-fps_mode', 'passthrough',
-            '-enc_time_base', '1:1000000', '-c:v', 'libx264',
-            '-preset', 'ultrafast', '-tune', 'zerolatency', '-threads', '2', '-g', '30', '-bf', '0',
-            # Write a size and timestamp immediately before each local packet.
-            # Waiting for the next AUD holds the final picture across a freeze.
-            '-x264-params', 'aud=1:repeat-headers=1', '-stats_mux_pre', 'pipe:1',
-            '-stats_mux_pre_fmt', '{pts} {size}', '-flush_packets', '1', '-f', 'h264', 'pipe:1'], stdin=raw.stdout)
-        raw.stdout.close()
-        return await _reader(stack, encoder.stdout, 65536)
     # WirePlumber sets PortConfig even on unlinked audio streams. Let it
     # create the first port: configuring one here too would publish a
     # temporary port, which it destroys and replaces under the same ID.
@@ -564,8 +573,13 @@ def _poll_demand(peer, wait=0.0):
 
 def _write_camera(peer, stamp, unit, *, check_demand=False):
     # Check for standby before writing so a DEMAND 0 immediately stops sends.
-    if check_demand and _poll_demand(peer, 0.0) is False:
-        return 'standby'
+    if check_demand:
+        change = _poll_demand(peer)
+        if change is False:
+            return 'standby'
+        if change is True:
+            # A rapid 0 → 1 may already be queued. Restart the reference chain.
+            return False
     # A queued executor job can outlive the frame, including an initial IDR
     # for which the remote receiver has no clock reference yet.
     if _now_us() - stamp >= MAX_AGE_NS // 1000:
@@ -575,9 +589,15 @@ def _write_camera(peer, stamp, unit, *, check_demand=False):
 
 
 async def _send_camera_frames(peer, source, *, check_demand=False):
-    # Translate FFmpeg's epoch once. Do not rebase a backlog on every read.
-    epoch_us = time.time_ns() // 1000 - _now_us()
-    waiting = False
+    # Capture children stamp CLOCK_BOOTTIME at ingress. Raw framed readers
+    # use wall-clock PTS; translate that epoch once, never rebase a backlog.
+    if isinstance(source, _CameraSource):
+        source, control, codec = source
+        epoch_us = 0
+    else:
+        control, codec = None, 'h264'
+        epoch_us = time.time_ns() // 1000 - _now_us()
+    waiting = control is not None
     while True:
         if check_demand:
             read_task = asyncio.create_task(source.readuntil(b'\n'))
@@ -587,10 +607,14 @@ async def _send_camera_frames(peer, source, *, check_demand=False):
                     if done:
                         line = read_task.result()
                         break
-                    if await asyncio.to_thread(_poll_demand, peer, 0.0) is False:
+                    change = await asyncio.to_thread(_poll_demand, peer, 0.0)
+                    if change is False:
                         read_task.cancel()
                         await asyncio.gather(read_task, return_exceptions=True)
                         return False
+                    if change is True:
+                        waiting = True
+                        control.write(b'I')
             except BaseException:
                 read_task.cancel()
                 await asyncio.gather(read_task, return_exceptions=True)
@@ -600,11 +624,11 @@ async def _send_camera_frames(peer, source, *, check_demand=False):
         if not re.fullmatch(rb'[0-9]{1,19} [0-9]{1,7}\n', line):
             raise ValueError('Invalid camera packet header')
         pts, size = map(int, line.split())
-        if not len(_AUD) < size <= MAX_CAMERA:
+        if not 4 < size <= MAX_CAMERA:
             raise ValueError('Invalid camera packet size')
         unit = await source.readexactly(size)
-        if not unit.startswith(_AUD):
-            raise ValueError('Missing camera access unit delimiter')
+        if not unit.startswith((b'\0\0\1', b'\0\0\0\1')):
+            raise ValueError('Expected Annex B camera packet')
         stamp = pts - epoch_us
         age = _now_us() - stamp
         if stamp < 0 or age < 0:
@@ -612,21 +636,25 @@ async def _send_camera_frames(peer, source, *, check_demand=False):
         if age >= MAX_AGE_NS // 1000:
             # Even the first packet can be stale before the host learns our
             # clock. Never send deltas referencing a picture we discarded.
-            waiting = True
-            continue
-        if waiting and not _restart(unit):
-            continue
-        if check_demand:
-            result = await asyncio.to_thread(_write_camera, peer, stamp, unit, check_demand=True)
-            if result == 'standby':
-                return False
-            waiting = not result
+            result = False
         else:
-            waiting = not await asyncio.to_thread(_write_camera, peer, stamp, unit)
+            if control is not None or waiting:
+                restart = _restart(unit, codec)
+                if waiting and not restart:
+                    continue
+            if check_demand:
+                result = await asyncio.to_thread(_write_camera, peer, stamp, unit, check_demand=True)
+                if result == 'standby':
+                    return False
+            else:
+                result = await asyncio.to_thread(_write_camera, peer, stamp, unit)
+        waiting = not result
+        if waiting and control is not None:
+            control.write(b'I')
 
 
-async def _send_camera_on_demand(peer, graph, env, cam_target, cam_identity, initial_demand):
-    """Run gst-launch + ffmpeg only while the remote host reports DEMAND 1."""
+async def _send_camera_on_demand(peer, graph, env, cam_target, cam_identity, initial_demand, fmt):
+    """Own the pinned capture child only while the host reports DEMAND 1."""
     demanded = initial_demand
     while True:
         while demanded is False:
@@ -639,7 +667,7 @@ async def _send_camera_on_demand(peer, graph, env, cam_target, cam_identity, ini
         name = f'fleet.{secrets.token_hex(12)}.camera'
         own_node = own_ports = pairs = None
         with ExitStack() as burst:
-            source = await _stream(burst, env, name, 'camera', wireplumber=False)
+            source = await _camera_stream(burst, env, name, fmt)
             deadline = asyncio.get_running_loop().time() + STARTUP
             try:
                 async with asyncio.timeout_at(deadline):
@@ -799,18 +827,18 @@ def _guest_links(graph, remote, guest, pids):
 
 async def guest_audio(media, workspace, guest, reader, writer, device, roles, valid, *, camera):
     """Observe the same graph from admission to disconnect. Never wire a guest here."""
-    from fleet_pipewire import remote_name
+    from fleet_pipewire import listening, remote_name
     remote = remote_name(workspace)
     pids = media.endpoint_pids() if guest else {}
     with ExitStack() as stack:
-        if pids:
+        if pids and listening(workspace):
             monitor = _child(stack, _environment(remote), ['pw-dump', '-m', '-N'])
             graph = _Graph(await _reader(stack, monitor.stdout, 16 << 20))
             await asyncio.wait_for(graph.initial(), 2)
             links = _guest_links(graph, remote, guest, pids)
         else:
             links = {}
-        if guest and pids != media.endpoint_pids():
+        if links and pids != media.endpoint_pids():
             raise PermissionError
         if not roles:
             available = sorted(r for r in links if media.available(device, r))
@@ -886,6 +914,7 @@ async def join(client, remote, *, expected=None, ready=None, **selection):
         nodes = _Nodes(graph)
         targets = {}
         cam_pin = None
+        blurred = hevc = False
         for role, name in selection.items():
             node, ports = nodes.resolve(name, role)
             ident = graph.identity(node, ports)
@@ -895,6 +924,10 @@ async def join(client, remote, *, expected=None, ready=None, **selection):
             targets[role] = graph.select(node, ports, shared=shared)
             if role == 'camera':
                 cam_pin = (node, list(ports)), ident
+                # Resolve registration against this same live registry and the
+                # selected node, never a description or an unrelated BlurCam.
+                blurred = _sender_blurred(graph, remote, node)
+                hevc = await asyncio.to_thread(_offer_hevc, env)
         # Bound sleep during admission separately from normal TLS latency.
         # Sample monotonic outside the two boottime reads so a scheduling
         # delay cannot be mistaken for suspend.
@@ -921,18 +954,21 @@ async def join(client, remote, *, expected=None, ready=None, **selection):
                     for target in targets[role]:
                         graph.links.add((own, target) if role == 'speaker' else (target, own))
         except TimeoutError as error:
-            # A failed gst-launch or pw-cat may never register a node.
+            # A failed pw-cat may never register a node.
             raise TimeoutError(f'PipeWire {role} stream did not start') from error
         async with asyncio.timeout_at(deadline):
             peers = {}
             speaker_opened = None
             camera_demand = None
-            for role in sorted(selection, key=lambda r: r == 'speaker'):
-                peer, opus = stack.enter_context(client.aux(generation, role))
-                if role == 'speaker':
-                    speaker_opened = _now_us()
-                elif role == 'camera':
+            for role in sorted(selection, key=('camera', 'mic', 'speaker').index):
+                if role == 'camera':
+                    peer, fmt = stack.enter_context(client.camera(generation, hevc=hevc, blurred=blurred))
                     camera_demand = await asyncio.to_thread(_poll_demand, peer, 0.15)
+                    opus = False
+                else:
+                    peer, opus = stack.enter_context(client.aux(generation, role))
+                    if role == 'speaker':
+                        speaker_opened = _now_us()
                 peer.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 65536 if role == 'camera' else 4 * PCM_BYTES)
                 # During a brief outage the mic keeps draining into a single
                 # latest slot. The receiver enforces capture age separately;
@@ -953,10 +989,10 @@ async def join(client, remote, *, expected=None, ready=None, **selection):
             if camera_demand is not None:
                 cam_target, cam_identity = cam_pin
                 streams['camera'] = lambda peer: _send_camera_on_demand(
-                    peer, graph, env, cam_target, cam_identity, camera_demand)
+                    peer, graph, env, cam_target, cam_identity, camera_demand, fmt)
             else:
                 cam_name = f'fleet.{secrets.token_hex(12)}.camera'
-                streams['camera'] = await _stream(stack, env, cam_name, 'camera', wireplumber=nodes.wireplumber)
+                streams['camera'] = await _camera_stream(stack, env, cam_name, fmt)
                 try:
                     async with asyncio.timeout_at(deadline):
                         while not (stream := nodes.resolve(cam_name, 'camera', stream=True)):
