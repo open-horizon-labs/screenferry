@@ -34,6 +34,18 @@ class EndpointTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             asyncio.run(endpoint.join(None, 'pipewire-0'))
 
+    def test_reused_port_id_on_a_surviving_stream_is_still_fatal(self):
+        graph = endpoint._Graph()
+        node = dict(id=9, type='PipeWire:Interface:Node', info={'props': {'object.serial': 30}})
+        port = dict(id=10, type='PipeWire:Interface:Port', info={'props': {'object.serial': 31, 'node.id': 9}})
+        graph.apply([node, port])
+        graph.select(9, [10])
+        replacement = dict(port, info={'props': {'object.serial': 32, 'node.id': 9}})
+        with self.assertRaisesRegex(BrokenPipeError, 'disappeared'):
+            graph.apply([{'id': 10}, replacement])
+        with self.assertRaisesRegex(BrokenPipeError, 'replaced'):
+            graph.apply([replacement])
+
     def test_speaker_malformed_truncated_or_replayed(self):
         for record in (b'', struct.pack('!QI', 1, 1920) + bytes(4), struct.pack('!QI', 1, 65535)):
             with self.assertRaises((ValueError, OSError)):
@@ -525,6 +537,57 @@ class EndpointIntegration(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(ready.is_set())
             await self.released()
             self.assertEqual(await asyncio.to_thread(endpoint.inventory, self.remote), options)
+
+    @unittest.skipUnless(shutil.which('pw-cli'), 'needs pw-cli to set PortConfig')
+    async def test_managed_duplex_waits_for_the_managers_first_ports(self):
+        # Model only the manager's registry marker and PortConfig writes on
+        # our private graph. Never run hardware discovery in the test.
+        initial = endpoint._Graph.initial
+
+        async def managed(graph):
+            await initial(graph)
+            graph.apply([dict(id=9999, type='PipeWire:Interface:Client',
+                              info={'props': {'wireplumber.daemon': True}})])
+
+        async def configure(graph):
+            directions = {'mic': 'Input', 'speaker': 'Output'}
+            while directions:
+                await graph.update()
+                for name, key in endpoint._Nodes(graph).named.items():
+                    role = name.rpartition('.')[2]
+                    info = graph.objects[key][1]
+                    if role not in directions or not info['props'].get('media.class', '').startswith('Stream/'):
+                        continue
+                    # A temporary DSP port would be destroyed by the write
+                    # below, even if the resulting channel is also MONO.
+                    self.assertEqual(info['params']['PortConfig'][0]['mode'], 'none')
+                    config = ('{ direction: ' + directions.pop(role) + ', mode: dsp, monitor: true, '
+                              'format: { mediaType: audio, mediaSubtype: raw, format: F32P, '
+                              'channels: 1, position: [ MONO ] } }')
+                    await asyncio.to_thread(subprocess.run, ['pw-cli', '-r', self.remote, 'set-param',
+                                            str(key), 'PortConfig', config], timeout=1, check=True,
+                                            stdout=subprocess.DEVNULL)
+
+        async def join():
+            task = asyncio.current_task()
+            await endpoint.join(self.client, self.remote, ready=task.cancel,
+                                mic=bridge.mic_node, speaker=bridge.speaker_node)
+
+        with FleetAudio('synthetic') as bridge, ExitStack() as stack:
+            await trial.ready(bridge)
+            monitor = endpoint._child(stack, endpoint._environment(self.remote), ['pw-dump', '-m', '-N'])
+            graph = endpoint._Graph(await endpoint._reader(stack, monitor.stdout, 16 << 20))
+            await graph.initial()
+            with patch.object(endpoint._Graph, 'initial', managed):
+                session = asyncio.create_task(asyncio.to_thread(asyncio.run, join()))
+                async with asyncio.timeout(5):
+                    await configure(graph)
+                    while not session.done():
+                        bridge.tick()
+                        await asyncio.sleep(.02)
+                with self.assertRaises(asyncio.CancelledError):
+                    await session
+            await self.released()
 
     async def test_cancel_at_ready_releases_duplex_and_all_links(self):
         async def join_until_ready(devices):

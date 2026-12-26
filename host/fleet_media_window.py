@@ -236,15 +236,19 @@ class MediaWindow(Gtk.Window):
 
         self.controller.start(self.remote.get_text().strip(), selected, ready, self.ended)
 
-    def ended(self):
-        message = {'connecting': 'Could not connect.', 'live': 'Connection lost.',
-                   'stopping': 'Sharing stopped.'}[self.phase]
+    def ended(self, reason=None):
+        message = {'connecting': 'Could not connect', 'live': 'Connection lost',
+                   'stopping': 'Sharing stopped'}[self.phase]
+        if reason and self.phase != 'stopping':
+            message += f': {reason}'
+        else:
+            message += '. Scan again to choose devices.'
         self.phase = 'idle'
         self.set_title(TITLE)
         self.action.set_label('_Start sharing')
         self.action.get_style_context().remove_class('destructive-action')
         self.reset()
-        self.status.set_text(f'{message} Scan again to choose devices.')
+        self.status.set_text(message)
         if self.on_end:
             self.on_end()
 

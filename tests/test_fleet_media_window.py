@@ -132,8 +132,9 @@ def exercise():
     assert not window.scan.get_sensitive() and not window.action.get_sensitive()
     controller.ended()
     off()
+    assert window.status.get_text() == 'Sharing stopped. Scan again to choose devices.'
 
-    for outcome in ('cancel', 'failure', 'loss', 'destroy'):
+    for outcome in ('cancel', 'failure', 'unknown', 'loss', 'destroy'):
         window.scan.clicked()
         controller.done(dict(mic=[], speaker=[], camera=[camera]))
         off()
@@ -145,14 +146,23 @@ def exercise():
             assert controller.calls[-1] == 'stop'
             controller.ready()  # Stop wins even when the live notification was already in flight.
             assert 'Live' not in window.get_title()
-        elif outcome != 'failure':
+        elif outcome not in ('failure', 'unknown'):
             controller.ready()
             assert 'Camera' in window.status.get_text()
         if outcome == 'destroy':
             window.destroy()
             assert controller.calls[-1] == 'close'
             break
-        controller.ended()
+        if outcome == 'unknown':
+            controller.ended()
+            assert window.status.get_text() == 'Could not connect. Scan again to choose devices.'
+        else:
+            controller.ended('Check GStreamer.')
+            assert window.status.get_text() == {
+                'cancel': 'Sharing stopped. Scan again to choose devices.',
+                'failure': 'Could not connect: Check GStreamer.',
+                'loss': 'Connection lost: Check GStreamer.',
+            }[outcome]
         off()
         assert window.scan.get_sensitive()
 

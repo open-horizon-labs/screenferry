@@ -4,6 +4,7 @@ import ctypes
 import json
 import os
 import signal
+import ssl
 import subprocess
 import sys
 import threading
@@ -15,6 +16,49 @@ from fleet_client import Tailnet
 
 
 _COMMAND = (sys.executable, '-B', os.path.abspath(__file__))
+
+# Only these codes cross the child status pipe. Never display a subprocess
+# diagnostic, a remote reply, a command line or an exception's raw text.
+_FAILURES = {
+    b'denied': 'The workspace denied the media request. Check permissions and available roles.',
+    b'busy': 'The selected PipeWire device is busy or linked elsewhere. Choose a free device.',
+    b'changed': 'The selected PipeWire device or route changed. Scan again and reselect it.',
+    b'pipewire': 'PipeWire could not open the selected route. Check the local graph and audio tools.',
+    b'camera': 'The camera stream failed. Check GStreamer, its PipeWire plugin and FFmpeg.',
+    b'timeout': 'Media timed out. Check the host and local devices, then try again.',
+    b'tls': 'Secure connection failed. Check the host name and certificate.',
+    b'host': 'Cannot reach the workspace. Check Tailscale and the host address.',
+    b'ended': 'The media channel closed. Check the workspace and reconnect.',
+    b'invalid': 'Invalid media response. Check the host version and device selection.',
+}
+
+
+def _failure(error):
+    if isinstance(error, ssl.SSLError):
+        return b'tls'
+    if isinstance(error, subprocess.CalledProcessError):
+        program = error.cmd[0] if isinstance(error.cmd, (tuple, list)) else error.cmd
+    else:
+        program = getattr(error, 'filename', None)
+    detail = error.args[0] if error.args and isinstance(error.args[0], str) else ''
+    if (program in ('gst-launch-1.0', 'ffmpeg') or isinstance(error, asyncio.IncompleteReadError)
+            or detail.startswith(('PipeWire camera', 'Invalid camera', 'Missing camera'))):
+        return b'camera'
+    if detail == 'Occupied or unexpected PipeWire route':
+        return b'busy'
+    if detail.startswith(('Selected PipeWire', 'Expected exactly one ', 'PipeWire object was replaced')):
+        return b'changed'
+    if isinstance(error, (TimeoutError, subprocess.TimeoutExpired)) and not detail.startswith('PipeWire'):
+        return b'timeout'
+    if isinstance(error, (subprocess.SubprocessError, FileNotFoundError)) or 'PipeWire' in detail:
+        return b'pipewire'
+    if isinstance(error, PermissionError):
+        return b'denied'
+    if isinstance(error, (EOFError, BrokenPipeError, ConnectionResetError)):
+        return b'ended'
+    if isinstance(error, OSError):
+        return b'host'
+    return b'invalid'
 
 
 def _share(parent):
@@ -29,10 +73,13 @@ def _share(parent):
     signal.signal(signal.SIGTERM, revoke)
     if ctypes.CDLL(None).prctl(1, signal.SIGTERM, 0, 0, 0) or os.getppid() != parent:  # PR_SET_PDEATHSIG
         return
-    host, workspace, target, port, remote, selection, expected = json.load(sys.stdin)
-    client = Tailnet(host, workspace, target, port)
-    asyncio.run(fleet_endpoint.join(client, remote, expected=expected,
-                                    ready=lambda: os.write(1, b'R'), **selection))
+    try:
+        host, workspace, target, port, remote, selection, expected = json.load(sys.stdin)
+        client = Tailnet(host, workspace, target, port)
+        asyncio.run(fleet_endpoint.join(client, remote, expected=expected,
+                                        ready=lambda: os.write(1, b'R\n'), **selection))
+    except (OSError, ValueError, EOFError, asyncio.LimitOverrunError, subprocess.SubprocessError) as error:
+        os.write(1, _failure(error) + b'\n')
 
 
 class MediaController:
@@ -101,7 +148,7 @@ class MediaController:
             proc = subprocess.Popen([*_COMMAND, str(os.getpid())], stdin=subprocess.PIPE,
                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         except OSError:
-            ended()
+            ended('Could not start Mediaferry. Check the local installation.')
             return
         self._active = proc
         self._stopping = False
@@ -110,22 +157,26 @@ class MediaController:
             if not self._closed and not self._stopping and self._active is proc and proc.poll() is None:
                 ready()
 
-        def finished():
+        def finished(reason):
             self._active = None
             if not self._closed:
-                ended()
+                ended(None if self._stopping else reason)
 
         def supervise():
+            reason = None
             try:
                 with proc:
                     with proc.stdin:
                         proc.stdin.write(payload)
-                    if proc.stdout.read(1) == b'R':
+                    status = proc.stdout.readline(64)
+                    if status == b'R\n':
                         GLib.idle_add(connected)
+                        status = proc.stdout.readline(64)
+                    reason = _FAILURES.get(status.rstrip(b'\n'))
             except BrokenPipeError:
                 pass  # Stop or launcher teardown while Python was starting.
             finally:
-                GLib.idle_add(finished)
+                GLib.idle_add(finished, reason)
 
         threading.Thread(target=supervise, daemon=True).start()
 

@@ -60,6 +60,7 @@ class _Nodes:
         self.named = {}
         self.ports = {}
         self.occupied = set()
+        self.wireplumber = False
         for key, (kind, info) in graph.objects.items():
             props = info.get('props', {})
             if kind == 'Node':
@@ -71,6 +72,8 @@ class _Nodes:
                 self.ports.setdefault(address, []).append((key, props.get('audio.channel')))
             elif kind == 'Link':
                 self.occupied.update((info['output-node-id'], info['input-node-id']))
+            elif kind == 'Client' and props.get('wireplumber.daemon') is True:
+                self.wireplumber = True
 
     def resolve(self, name, role, *, stream=False):
         if stream and name not in self.named:
@@ -164,7 +167,11 @@ class _Graph:
 
     async def update(self):
         # pw-dump -m prints a sequence of pretty-printed top-level arrays.
-        return self.apply(json.loads(await self.reader.readuntil(b'\n]\n')))
+        try:
+            batch = await self.reader.readuntil(b'\n]\n')
+        except asyncio.IncompleteReadError as error:
+            raise BrokenPipeError('PipeWire monitor disconnected') from error
+        return self.apply(json.loads(batch))
 
     async def initial(self):
         # Clients exiting during the first registry sync can emit tombstone
@@ -403,7 +410,7 @@ class _Mic(asyncio.Protocol):
                 await asyncio.to_thread(self._write, peer, self.latest)
 
 
-async def _stream(stack, env, name, role):
+async def _stream(stack, env, name, role, *, wireplumber=False):
     # No policy-based routing, even on a graph running WirePlumber. Only our
     # explicit links may connect these streams, and we never recreate a link.
     flags = [f'node.name={name}', 'node.autoconnect=false', 'node.dont-fallback=true',
@@ -428,8 +435,12 @@ async def _stream(stack, env, name, role):
             '-stats_mux_pre_fmt', '{pts} {size}', '-flush_packets', '1', '-f', 'h264', 'pipe:1'], stdin=raw.stdout)
         raw.stdout.close()
         return await _reader(stack, encoder.stdout, 65536)
-    props = ('{ ' + ' '.join(flags) +
-             ' adapter.auto-port-config = { mode = dsp monitor = false position = preserve } }')
+    # WirePlumber sets PortConfig even on unlinked audio streams. Let it
+    # create the first port: configuring one here too would publish a
+    # temporary port, which it destroys and replaces under the same ID.
+    if not wireplumber:
+        flags.append('adapter.auto-port-config = { mode = dsp monitor = false position = preserve }')
+    props = '{ ' + ' '.join(flags) + ' }'
     args = ['stdbuf', '-i0', '-o0', 'pw-cat', *pcm_options(), '--properties', props]
     if role == 'speaker':
         proc = _child(stack, env, [*args, '--playback', '-'], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
@@ -691,15 +702,22 @@ async def join(client, remote, *, expected=None, ready=None, **selection):
         control.settimeout(None)
         stack.callback(_shutdown, control)
         names = {role: f'fleet.{secrets.token_hex(12)}.{role}' for role in selection}
-        streams = {r: await _stream(stack, env, names[r], r) for r in selection}
-        async with asyncio.timeout(STARTUP):
-            for role, name in names.items():
-                while not (stream := nodes.resolve(name, role, stream=True)):
-                    await graph.update()
-                    nodes = _Nodes(graph)
-                own, = graph.select(*stream)
-                for target in targets[role]:
-                    graph.links.add((own, target) if role == 'speaker' else (target, own))
+        streams = {r: await _stream(stack, env, names[r], r, wireplumber=nodes.wireplumber)
+                   for r in selection}
+        deadline = asyncio.get_running_loop().time() + STARTUP
+        try:
+            async with asyncio.timeout_at(deadline):
+                for role, name in names.items():
+                    while not (stream := nodes.resolve(name, role, stream=True)):
+                        await graph.update()
+                        nodes = _Nodes(graph)
+                    own, = graph.select(*stream)
+                    for target in targets[role]:
+                        graph.links.add((own, target) if role == 'speaker' else (target, own))
+        except TimeoutError as error:
+            # A failed gst-launch or pw-cat may never register a node.
+            raise TimeoutError(f'PipeWire {role} stream did not start') from error
+        async with asyncio.timeout_at(deadline):
             peers = {}
             speaker_opened = None
             for role in sorted(selection, key=lambda r: r == 'speaker'):
@@ -719,7 +737,8 @@ async def join(client, remote, *, expected=None, ready=None, **selection):
             if slept >= MAX_AGE_MS * 1000:
                 raise TimeoutError('Media setup interrupted by sleep; reconnect')
             for out, inp in graph.links:
-                subprocess.run(['pw-link', link_option(), str(out), str(inp)], env=env, timeout=1, check=True)
+                subprocess.run(['pw-link', link_option(), str(out), str(inp)], env=env, timeout=1,
+                               stdout=subprocess.DEVNULL, check=True)
         await _race(asyncio.to_thread(control.recv, 1),
                     _run(graph, peers, streams, client.workspace, generation, ready, speaker_opened))
 

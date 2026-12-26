@@ -2,6 +2,7 @@
 import asyncio
 from pathlib import Path
 import shutil
+import socket
 import ssl
 import subprocess
 import sys
@@ -79,17 +80,61 @@ class MediaControlTests(unittest.IsolatedAsyncioTestCase):
         with endpoint.FleetAudio('synthetic') as bridge:
             await endpoint.trial.ready(bridge)
             selected = await self.select('speaker')
-            controller.start(self.remote, selected, lambda: events.append('live'), lambda: events.append('end'))
+            controller.start(self.remote, selected, lambda: events.append('live'), events.append)
             await self.until(lambda: events)
-        self.assertEqual(events, ['end'])
+        self.assertEqual(len(events), 1)
+        self.assertIn('denied', events[0])
         self.assertEqual(requests, [b'TAILNET MEDIA1 guest windows speaker\n'])
+
+    async def test_unreachable_workspace_reports_host_not_device_error(self):
+        with socket.socket() as unavailable, endpoint.FleetAudio('synthetic') as bridge:
+            unavailable.bind(('127.0.0.1', 0))  # Reserve a port without listening.
+            await endpoint.trial.ready(bridge)
+            selected = await self.select('speaker')
+            self.client.port = unavailable.getsockname()[1]
+            events = []
+            self.controller.start(self.remote, selected, lambda: events.append('live'), events.append)
+            await self.until(lambda: events)
+            self.assertIn('Tailscale', events[0])
+
+    async def test_child_sends_only_safe_bounded_failure_reasons(self):
+        for failure, hint in (
+                ("TimeoutError(detail)", 'timed out'),
+                ("subprocess.CalledProcessError(1, ['pw-link', detail])", 'PipeWire'),
+                ("FileNotFoundError(2, detail, 'gst-launch-1.0')", 'GStreamer'),
+                ("TimeoutError('PipeWire camera stream did not start')", 'GStreamer'),
+                ("asyncio.IncompleteReadError(b'', 10)", 'GStreamer'),
+                ("asyncio.LimitOverrunError(detail, 100)", 'Invalid'),
+                ("ValueError(detail)", 'Invalid'),
+                ("EOFError(detail)", 'closed')):
+            script = f'''
+import asyncio, runpy, subprocess, sys
+sys.path.insert(0, sys.argv.pop(1))
+import fleet_endpoint
+async def fail(*args, **kwargs):
+    detail = 'private-value\\n' * 1000
+    raise {failure}
+fleet_endpoint.join = fail
+runpy.run_module('fleet_media_control', run_name='__main__')
+'''
+            command = (sys.executable, '-B', '-c', script, str(Path(control.__file__).parent))
+            with self.subTest(failure=failure), patch.object(control, '_COMMAND', command):
+                events = []
+                selected = {'speaker': dict(name='synthetic', identity='graph:port')}
+                self.controller.start(self.remote, selected, lambda: events.append('live'), events.append)
+                await self.until(lambda: events)
+                reason, = events
+                self.assertIn(hint, reason)
+                self.assertNotIn('private-value', reason)
+                self.assertNotIn('\n', reason)
+                self.assertLess(len(reason.encode()), 512)
 
     async def test_stop_then_rejoin_and_lose_node(self):
         events = []
         with endpoint.FleetAudio('synthetic') as bridge:
             await endpoint.trial.ready(bridge)
             selected = await self.select('mic', 'speaker')
-            self.controller.start(self.remote, selected, lambda: events.append('live'), lambda: events.append('end'))
+            self.controller.start(self.remote, selected, lambda: events.append('live'), events.append)
             await self.until(lambda: events, bridge)
             self.assertEqual(events, ['live'])
             await asyncio.to_thread(subprocess.run, ['pw-link', '-r', self.host, fleet_pipewire.link_option(),
@@ -98,15 +143,17 @@ class MediaControlTests(unittest.IsolatedAsyncioTestCase):
             count, span, _ = await asyncio.wait_for(endpoint.trial.markers(bridge, 50), 2)
             self.assertGreaterEqual(count, span * .8)
             self.controller.stop()
-            await self.until(lambda: 'end' in events)
+            await self.until(lambda: len(events) == 2)
+            self.assertEqual(events, ['live', None])
             await self.released()
             selected = await self.select('speaker')
-            self.controller.start(self.remote, selected, lambda: events.append('speaker'), lambda: events.append('lost'))
+            self.controller.start(self.remote, selected, lambda: events.append('speaker'), events.append)
             await self.until(lambda: len(events) == 3, bridge)
             self.assertEqual(set(self.service.roles.snapshot()), {('speaker', None)})
-        await self.until(lambda: 'lost' in events)
+        await self.until(lambda: len(events) == 4)
         await self.released()
-        self.assertEqual(events, ['live', 'end', 'speaker', 'lost'])
+        self.assertEqual(events[2], 'speaker')
+        self.assertIn('PipeWire', events[3])
 
     async def test_close_during_start_cannot_publish_or_notify_destroyed_window(self):
         events = []
@@ -114,7 +161,7 @@ class MediaControlTests(unittest.IsolatedAsyncioTestCase):
             await endpoint.trial.ready(bridge)
             selected = await self.select('mic')
             self.requests.clear()  # The availability query already verified membership.
-            self.controller.start(self.remote, selected, lambda: events.append('live'), lambda: events.append('end'))
+            self.controller.start(self.remote, selected, lambda: events.append('live'), events.append)
             self.controller.close()
             await self.until(lambda: self.controller._active is None)
             self.assertEqual(events, [])
