@@ -193,9 +193,13 @@ def main(argv=None):
     parser.add_argument('host', nargs='?', help='Full MagicDNS hostname')
     parser.add_argument('workspace', nargs='?', help='Workspace ID')
     parser.add_argument('--target', choices=('linux', 'windows'), default='linux')
+    parser.add_argument('--scan', action='store_true',
+                        help='Scan available devices immediately when HOST and WORKSPACE are given')
     args = parser.parse_args(argv)
     if (args.host is None) != (args.workspace is None):
         parser.error('Provide both HOST and WORKSPACE, or neither to choose a destination.')
+    if args.scan and args.host is None:
+        parser.error('--scan requires both HOST and WORKSPACE.')
     try:
         client = Tailnet(args.host, args.workspace, args.target) if args.host is not None else None
     except ValueError as error:
@@ -209,6 +213,8 @@ def main(argv=None):
         window = DestinationWindow(args.target)
     window.connect('destroy', Gtk.main_quit)
     window.show_all()
+    if client and args.scan:
+        GLib.idle_add(window.discover)
     Gtk.main()
     return 0
 

@@ -243,6 +243,37 @@ def exercise():
         GLib.idle_add(inspect_picker)
         mediaferry.main([client.host, client.workspace, '--target', 'windows'])
         assert opened == [(client.host, client.workspace, 'windows', set(devices), {}, True, True)]
+        roles_query.assert_not_called()
+        inventory.assert_not_called()
+
+        scanned = []
+
+        def inspect_scanned():
+            for picker in Gtk.Window.list_toplevels():
+                if isinstance(picker, MediaWindow) and picker.get_visible():
+                    if picker.devices is None:
+                        return True
+                    scanned.append((picker.selected(), picker.choices['mic'].get_sensitive(),
+                                    picker.choices['speaker'].get_sensitive(),
+                                    picker.choices['camera'].get_sensitive()))
+                    picker.destroy()
+                    return False
+            Gtk.main_quit()
+            return False
+
+        GLib.timeout_add(10, inspect_scanned)
+        mediaferry.main([client.host, client.workspace, '--target', 'windows', '--scan'])
+        assert scanned == [({}, True, False, True)]
+        roles_query.assert_called_once()
+        inventory.assert_called_once_with('pipewire-0')
+        roles_query.reset_mock()
+        inventory.reset_mock()
+        try:
+            mediaferry.main(['--scan'])
+        except SystemExit as exc:
+            assert exc.code == 2
+        else:
+            raise AssertionError('--scan without HOST and WORKSPACE should fail')
 
         destination = mediaferry.DestinationWindow()
         destination.show_all()
