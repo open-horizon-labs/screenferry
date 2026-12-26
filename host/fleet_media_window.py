@@ -4,6 +4,7 @@ from collections import Counter
 import json
 import os
 from pathlib import Path
+import socket
 import tempfile
 
 import gi
@@ -55,78 +56,109 @@ def _write_live_status(phase, *, client=None, roles=(), hidden=False):
     _write_json(live_status_file(), payload)
 
 
-class _MediaTray:
-    """StatusNotifier tray icon shown only while Mediaferry is connecting or live."""
+def read_live_status():
+    """Return active live Mediaferry status dict if its PID is alive, else None."""
+    try:
+        data = json.loads(live_status_file().read_text())
+    except (FileNotFoundError, OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get('phase') not in ('connecting', 'live'):
+        return None
+    pid = data.get('pid')
+    if not isinstance(pid, int) or pid <= 0:
+        return None
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return None
+    roles = [r for r in data.get('roles', ()) if r in ROLES]
+    if not roles:
+        return None
+    return {
+        'pid': pid,
+        'phase': data['phase'],
+        'roles': roles,
+        'workspace': str(data.get('workspace') or ''),
+        'host': str(data.get('host') or ''),
+        'hidden': bool(data.get('hidden')),
+    }
+
+
+def send_instance_command(command):
+    path = control_socket_path()
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(0.5)
+            sock.connect(str(path))
+            sock.sendall((command + '\n').encode('ascii'))
+            return sock.recv(16).strip() == b'OK'
+    except OSError:
+        return False
+
+
+class InstanceServer:
+    """Single-instance local control socket for SHOW/STOP across standalone and Receive-hosted windows."""
 
     def __init__(self, on_show, on_stop):
         self._on_show = on_show
         self._on_stop = on_stop
-        self._item = None
-        self._menu = None
-        self._Indicator = None
-        self._tried = False
-
-    def _ensure(self):
-        if self._item is not None or self._tried:
-            return self._item is not None
-        self._tried = True
-        if not os.environ.get('DBUS_SESSION_BUS_ADDRESS'):
-            return False
+        self._path = control_socket_path()
+        self._sock = None
+        self._watch = None
         try:
-            gi.require_version('AyatanaAppIndicator3', '0.1')
-            from gi.repository import AyatanaAppIndicator3 as Indicator
-            self._Indicator = Indicator
-            item = Indicator.Indicator.new(
-                'mediaferry',
-                'audio-input-microphone-symbolic',
-                Indicator.IndicatorCategory.APPLICATION_STATUS,
-            )
-            item.set_title(TITLE)
-            item.set_status(Indicator.IndicatorStatus.PASSIVE)
-            self._item = item
-            return True
-        except (ImportError, ValueError, RuntimeError):
-            return False
+            self._path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            self._path.unlink(missing_ok=True)
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sock.bind(str(self._path))
+            os.chmod(self._path, 0o600)
+            sock.listen(4)
+            sock.setblocking(False)
+            self._sock = sock
+            self._watch = GLib.io_add_watch(sock.fileno(), GLib.IO_IN, self._accept)
+        except OSError:
+            self.close()
 
-    def update(self, phase, *, client=None, roles=()):
-        if phase not in ('connecting', 'live'):
-            if self._item:
-                self._item.set_status(self._Indicator.IndicatorStatus.PASSIVE)
-            return
-        if not self._ensure():
-            return
-        Indicator = self._Indicator
-        Indicator = self._Indicator
-        if 'camera' in roles:
-            icon = 'camera-web-symbolic'
-        elif 'mic' in roles:
-            icon = 'audio-input-microphone-symbolic'
-        else:
-            icon = 'audio-speakers-symbolic'
-        self._item.set_icon_full(icon, TITLE)
-        labels = ', '.join(ROLES[r].replace('_', '') for r in roles if r in ROLES)
-        prefix = 'Live' if phase == 'live' else 'Connecting'
-        dest = f' · {client.workspace}' if client else ''
-        summary = f'{prefix}: {labels}{dest}' if labels else f'{prefix}{dest}'
-        menu = Gtk.Menu()
-        header = Gtk.MenuItem(label=summary)
-        header.set_sensitive(False)
-        menu.append(header)
-        menu.append(Gtk.SeparatorMenuItem())
-        show_item = Gtk.MenuItem(label='Show Mediaferry')
-        show_item.connect('activate', lambda *_: self._on_show())
-        menu.append(show_item)
-        stop_item = Gtk.MenuItem(label='Stop sharing')
-        stop_item.connect('activate', lambda *_: self._on_stop())
-        menu.append(stop_item)
-        menu.show_all()
-        self._item.set_menu(menu)
-        self._menu = menu
-        self._item.set_status(Indicator.IndicatorStatus.ACTIVE)
+    def _accept(self, *_):
+        if not self._sock:
+            return False
+        while True:
+            try:
+                conn, _ = self._sock.accept()
+            except BlockingIOError:
+                break
+            except OSError:
+                return False
+            with conn:
+                conn.settimeout(0.2)
+                try:
+                    cmd = conn.recv(32).decode('ascii', errors='ignore').strip()
+                except OSError:
+                    continue
+                try:
+                    if cmd == 'SHOW':
+                        GLib.idle_add(self._on_show)
+                        conn.sendall(b'OK\n')
+                    elif cmd == 'STOP':
+                        GLib.idle_add(self._on_stop)
+                        conn.sendall(b'OK\n')
+                except OSError:
+                    pass
+        return True
 
     def close(self):
-        if self._item:
-            self._item.set_status(self._Indicator.IndicatorStatus.PASSIVE)
+        if self._watch is not None:
+            GLib.source_remove(self._watch)
+            self._watch = None
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+            self._sock = None
+        try:
+            self._path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def _prefs_file():
@@ -167,7 +199,8 @@ def _save_prefs(client, remote, selected):
 
 
 class MediaWindow(Gtk.Window):
-    def __init__(self, client, controller, *, available, on_end=None, allow_registration=False):
+    def __init__(self, client, controller, *, available, on_end=None, allow_registration=False,
+                 external_server=False):
         # Keep the independent stop window above a floating, fixed-size launcher
         # without making it transient (the launcher hides when video connects).
         super().__init__(title=TITLE, border_width=18, default_width=460, resizable=False)
@@ -180,7 +213,8 @@ class MediaWindow(Gtk.Window):
         self.devices = None
         self._active_roles = ()
         self._hidden = False
-        self._tray = _MediaTray(self.present_window, self.stop_sharing)
+        self._external_server = external_server
+        self._server = None
 
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12,
                       valign=Gtk.Align.CENTER, halign=Gtk.Align.CENTER)
@@ -374,10 +408,15 @@ class MediaWindow(Gtk.Window):
     def _sync_live(self):
         live = self.phase in ('connecting', 'live')
         self.hide_button.set_visible(live)
+        if not self._external_server:
+            if live and self._server is None:
+                self._server = InstanceServer(self.present_window, self.stop_sharing)
+            elif not live and self._server is not None:
+                self._server.close()
+                self._server = None
         roles = self._active_roles if live else ()
         _write_live_status(self.phase if live else 'idle', client=self.client if live else None,
                            roles=roles, hidden=self._hidden if live else False)
-        self._tray.update(self.phase if live else 'idle', client=self.client if live else None, roles=roles)
 
     def hide_live(self, *_):
         if self.phase not in ('connecting', 'live'):
@@ -470,6 +509,8 @@ class MediaWindow(Gtk.Window):
     def shutdown(self, *_):
         self._active_roles = ()
         self._hidden = False
+        if self._server is not None:
+            self._server.close()
+            self._server = None
         _write_live_status('idle')
-        self._tray.close()
         self.controller.close()

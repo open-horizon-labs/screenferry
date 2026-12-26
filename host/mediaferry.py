@@ -1,90 +1,21 @@
 """Choose local devices for a Linux or Windows workspace without a viewer."""
 
 import argparse
-import os
-import socket
 import threading
 import time
 
 from fleet_client import Tailnet
 from fleet_media_control import MediaController
-from fleet_media_window import GLib, Gtk, MediaWindow, Pango, TITLE, control_socket_path
+from fleet_media_window import (
+    GLib,
+    Gtk,
+    InstanceServer,
+    MediaWindow,
+    Pango,
+    TITLE,
+    send_instance_command,
+)
 from fleet_tether import fleet_offers
-
-
-def send_instance_command(command):
-    path = control_socket_path()
-    try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-            sock.settimeout(0.5)
-            sock.connect(str(path))
-            sock.sendall((command + '\n').encode('ascii'))
-            return sock.recv(16).strip() == b'OK'
-    except OSError:
-        return False
-
-
-class _InstanceServer:
-    def __init__(self, on_show, on_stop):
-        self._on_show = on_show
-        self._on_stop = on_stop
-        self._path = control_socket_path()
-        self._sock = None
-        self._watch = None
-        try:
-            self._path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            self._path.unlink(missing_ok=True)
-            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            sock.bind(str(self._path))
-            os.chmod(self._path, 0o600)
-            sock.listen(4)
-            sock.setblocking(False)
-            self._sock = sock
-            self._watch = GLib.io_add_watch(sock.fileno(), GLib.IO_IN, self._accept)
-        except OSError:
-            self.close()
-
-    def _accept(self, *_):
-        if not self._sock:
-            return False
-        while True:
-            try:
-                conn, _ = self._sock.accept()
-            except BlockingIOError:
-                break
-            except OSError:
-                return False
-            with conn:
-                conn.settimeout(0.2)
-                try:
-                    cmd = conn.recv(32).decode('ascii', errors='ignore').strip()
-                except OSError:
-                    continue
-                try:
-                    if cmd == 'SHOW':
-                        GLib.idle_add(self._on_show)
-                        conn.sendall(b'OK\n')
-                    elif cmd == 'STOP':
-                        GLib.idle_add(self._on_stop)
-                        conn.sendall(b'OK\n')
-                except OSError:
-                    pass
-        return True
-
-    def close(self):
-        if self._watch is not None:
-            GLib.source_remove(self._watch)
-            self._watch = None
-        if self._sock is not None:
-            try:
-                self._sock.close()
-            except OSError:
-                pass
-            self._sock = None
-        try:
-            self._path.unlink(missing_ok=True)
-        except OSError:
-            pass
 
 
 class DestinationWindow(Gtk.Window):
@@ -258,7 +189,8 @@ class DestinationWindow(Gtk.Window):
         self._request = None
         self.search.set_sensitive(True)
         self.media_window = window = MediaWindow(client, MediaController(client), available=self.available,
-                                                 on_end=self.available, allow_registration=True)
+                                                 on_end=self.available, allow_registration=True,
+                                                 external_server=True)
         window.connect('destroy', closed)
         self.hide()
         window.show_all()
@@ -297,7 +229,8 @@ def main(argv=None):
         parser.exit(1, 'Mediaferry needs a local graphical session.\n')
     GLib.set_application_name(TITLE)
     if client:
-        window = MediaWindow(client, MediaController(client), available=lambda: True, allow_registration=True)
+        window = MediaWindow(client, MediaController(client), available=lambda: True,
+                             allow_registration=True, external_server=True)
     else:
         window = DestinationWindow(args.target)
 
@@ -316,7 +249,7 @@ def main(argv=None):
             target.stop_sharing()
         return False
 
-    server = _InstanceServer(show_running, stop_running)
+    server = InstanceServer(show_running, stop_running)
 
     def finished(*_):
         server.close()

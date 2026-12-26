@@ -628,7 +628,7 @@ class ReceivePanel(Gtk.Box):
 
     def open_media(self, _button=None, role='mic'):
         if self.media_window:
-            self.media_window.present()
+            self.media_window.present_window()
             self.media_window.focus_role(role)
             return
         if not self._media_destination():

@@ -15,6 +15,7 @@ from gi.repository import GLib, Gtk
 
 from devices import is_app_output
 from doctor import session_notes
+from fleet_media_window import ROLES as MEDIA_ROLES, read_live_status as read_media_status
 import ipad_wifi
 
 
@@ -59,6 +60,7 @@ class Tray:
         self.resizing = set()
         self.launching = {}
         self.tablets = {}
+        self.live_media = None
         GLib.timeout_add(250, self.refresh_status)
         self.requests = []
         self.dimensions = {}
@@ -89,8 +91,10 @@ class Tray:
                     serial,
                 )
                 changed = True
-        if changed or tablets != self.tablets:
+        live_media = read_media_status()
+        if changed or tablets != self.tablets or live_media != self.live_media:
             self.tablets = tablets
+            self.live_media = live_media
             self.render()
         return False
 
@@ -325,6 +329,15 @@ class Tray:
             entry(menu, "Ask before connecting again", submenu=offline)
             for key in sorted(approved):
                 entry(offline, f"{ipad_wifi.label(key)} · {key[-6:]}", lambda k=key: self.revoke(k))
+        if self.live_media:
+            menu.append(Gtk.SeparatorMenuItem())
+            roles = ", ".join(MEDIA_ROLES[r].replace("_", "") for r in self.live_media["roles"])
+            prefix = "Live" if self.live_media["phase"] == "live" else "Connecting"
+            dest = f" · {self.live_media['workspace']}" if self.live_media["workspace"] else ""
+            entry(menu, f"Mediaferry · {prefix}: {roles}{dest}")
+            media_bin = str(Path(__file__).with_name("mediaferry.py"))
+            entry(menu, "Show Mediaferry", lambda: sp.Popen(["/usr/bin/python3", media_bin, "--show"]))
+            entry(menu, "Stop Mediaferry", lambda: sp.Popen(["/usr/bin/python3", media_bin, "--stop"]))
         menu.append(Gtk.SeparatorMenuItem())
         entry(
             menu,
