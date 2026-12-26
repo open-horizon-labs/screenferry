@@ -7,6 +7,7 @@ import gi
 gi.require_version('Gtk', '3.0')
 from gi.repository import GLib, Gtk, Pango
 
+from blurcam_settings import settings_button
 from fleet_client import preview_error
 
 
@@ -36,9 +37,10 @@ class MediaWindow(Gtk.Window):
         system = 'Windows VM' if windows else 'Linux workspace'
         destination.set_markup(f'<b>{TITLE}</b>\n{system}: {target}')
         box.add(destination)
-        description = ('Send your microphone to Windows or play Windows audio on this computer.'
-                       if windows else 'Send your microphone or camera to the workspace, '
-                       'or play its sound on this computer.')
+        system = 'Windows' if windows else 'Linux'
+        self.media_name = f'{system} media'
+        description = (f'Send your microphone or camera to {system}, '
+                       f'or play {system} audio on this computer.')
         box.add(Gtk.Label(label=description, xalign=0, wrap=True, max_width_chars=50))
 
         grid = Gtk.Grid(column_spacing=12, row_spacing=8)
@@ -54,13 +56,10 @@ class MediaWindow(Gtk.Window):
         self.scan = Gtk.Button.new_with_mnemonic('Sca_n devices')
         grid.attach(self.remote, 1, 0, 1, 1)
         grid.attach(self.scan, 2, 0, 1, 1)
-        system = 'Windows' if windows else 'Linux'
         directions = {'mic': f'Audio _input to {system}', 'speaker': f'Audio _output from {system}',
-                      'camera': '_Camera to Linux'}
+                      'camera': f'_Camera to {system}'}
         self.choices = {}
         for row, role in enumerate(ROLES, 1):
-            if windows and role == 'camera':
-                continue
             choice = Gtk.ComboBoxText()
             choice.get_cells()[0].set_property('ellipsize', Pango.EllipsizeMode.MIDDLE)
             choice.get_cells()[0].set_property('max-width-chars', 32)
@@ -70,11 +69,13 @@ class MediaWindow(Gtk.Window):
             grid.attach(choice, 1, row, 2, 1)
 
         self.blurcam = None
-        if allow_registration and not windows:
+        if allow_registration:
             self.blurcam = Gtk.Button.new_with_mnemonic('Register local _BlurCam')
             self.blurcam.set_tooltip_text('List BlurCam first on pipewire-0. You still choose whether to share it.')
             self.blurcam.connect('clicked', self.register)
-            grid.attach(self.blurcam, 1, 4, 2, 1)
+            grid.attach(self.blurcam, 0, 4, 2, 1)
+        self.blur_settings = settings_button()
+        grid.attach(self.blur_settings, 2, 4, 1, 1)
 
         self.status = Gtk.Label(xalign=0, wrap=True, max_width_chars=50)
         self.status.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
@@ -157,8 +158,7 @@ class MediaWindow(Gtk.Window):
         self.phase = 'scanning'
         self.populate(None)
         self.scan_controls(False)
-        self.status.set_text('Checking Windows audio and local devices…' if self.client.target == 'windows'
-                             else 'Checking Linux media and local devices…')
+        self.status.set_text(f'Checking {self.media_name} and local devices…')
         remote = self.remote.get_text().strip()
 
         def done(devices):
@@ -171,16 +171,14 @@ class MediaWindow(Gtk.Window):
             self.scan_controls(True)
             if isinstance(devices, Exception):
                 self.populate(None)
-                name = 'Windows audio' if self.client.target == 'windows' else 'Linux media'
-                self.status.set_text(preview_error(name, devices))
+                self.status.set_text(preview_error(self.media_name, devices))
                 return
             if devices is None:
                 self.status.set_text('Could not scan PipeWire. Check the local graph and scan again.')
                 return
             self.populate(devices)
             if not devices:
-                media = 'Windows audio' if self.client.target == 'windows' else 'Linux media'
-                self.status.set_text(f'{media} is unavailable. Check the workspace and scan again.')
+                self.status.set_text(f'{self.media_name} is unavailable. Check the workspace and scan again.')
             elif any(devices.values()):
                 self.choose()
             else:

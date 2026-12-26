@@ -167,7 +167,7 @@ final class Tailnet implements Closeable {
                 case "ROLES mic,camera":
                 case "ROLES speaker,camera":
                 case "ROLES mic,speaker,camera":
-                    if (target.equals("linux"))
+                    if (target.equals("linux") || target.equals("windows"))
                         return new HashSet<>(Arrays.asList(line.substring("ROLES ".length()).split(",")));
             }
             throw new ProtocolException("Invalid media selection.");

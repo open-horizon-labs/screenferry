@@ -35,7 +35,7 @@ class DestinationWindow(Gtk.Window):
 
         self.target = Gtk.ComboBoxText(hexpand=True)
         self.target.append('linux', 'Linux workspace')
-        self.target.append('windows', 'Windows VM (audio only)')
+        self.target.append('windows', 'Windows VM')
         self.target.set_active_id(target)
         field(0, '_Destination', self.target)
         self.offers = Gtk.ComboBoxText(hexpand=True)

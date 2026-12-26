@@ -322,15 +322,22 @@ class FleetMedia:
             if not self._audio and not self._standby:
                 self._standby = FleetAudio(workspace)
             roles.extend(role for role in ('mic', 'speaker') if self.available(device, role))
-        if (self._camera and (graph or not self._camera.get('pipewire'))
-                and self.available(device, 'camera')):
-            try:
-                self._camera_output(workspace).check_installation(self._camera.get('path'))
-            except (ValueError, OSError, ImportError):
-                pass
-            else:
-                roles.append('camera')
+        if self.camera_available(workspace, device, graph):
+            roles.append('camera')
         return roles
+
+    def camera_available(self, workspace, device, graph=None):
+        """Check the pinned camera without starting or probing any audio routes."""
+        if not self._camera or not self.available(device, 'camera'):
+            return False
+        try:
+            output = self._camera_output(workspace)
+            if self._camera.get('pipewire') and not (fleet_pipewire.listening(workspace) if graph is None else graph):
+                return False
+            output.check_installation(self._camera.get('path'))
+        except (ValueError, OSError, ImportError):
+            return False
+        return True
 
     async def _prepare(self, route):
         if 'camera' in route.leases:

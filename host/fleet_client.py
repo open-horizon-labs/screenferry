@@ -180,7 +180,7 @@ class Tailnet:
             raise ValueError('Choose a Linux or Windows workspace')
         match = re.fullmatch(rb'ROLES (-|mic|speaker|mic,speaker|(?:mic,)?(?:speaker,)?camera)\n',
                              self._preview('MEDIA1'))
-        if not match or (self.target == 'windows' and match[1].endswith(b'camera')):
+        if not match:
             raise ValueError('Invalid media availability reply')
         roles = match[1]
         return frozenset() if roles == b'-' else frozenset(roles.decode('ascii').split(','))

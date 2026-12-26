@@ -4,7 +4,7 @@ python3 host/fleet_endpoint.py HOST.ts.net WORKSPACE --remote REMOTE \
     --mic SOURCE_NAME --speaker SINK_NAME [--camera VIDEO_SOURCE_NAME]
 
 Use exact node.name values (see pw-dump -r REMOTE), not defaults or descriptions.
-For a dedicated Windows workspace use --target windows and only mic or speaker.
+For a dedicated Windows workspace use --target windows with the configured roles.
 Select any subset. Use a trusted graph; an occupied node, changed link, lost
 channel or device ends the selection. Rejoin explicitly. Ctrl-C releases it.
 """
@@ -29,7 +29,7 @@ from aux_channels import _HEADER, MAX_CAMERA, PCM_BYTES
 from fleet_audio import FRAME_MS, LEASE_MS, MAX_AGE_MS, pcm_options
 from fleet_camera import MAX_AGE_NS, _restart
 from fleet_client import Tailnet
-from fleet_media import _CaptureClock, STARTUP
+from fleet_media import AUDIO, _CaptureClock, STARTUP
 from fleet_pipewire import link_option
 
 
@@ -278,7 +278,7 @@ def _blurcam(graph, cameras, register):
         try:
             saved = json.loads(file.read_text())
         except FileNotFoundError:
-            return False, 'List BlurCam first in Linux camera choices.'
+            return False, 'List BlurCam first in camera choices.'
         except (OSError, ValueError):
             return False, 'Cannot read the BlurCam registration. Register it again.'
         if saved != pin:
@@ -288,7 +288,7 @@ def _blurcam(graph, cameras, register):
         cameras.remove(camera)
         camera['label'] = 'BlurCam (registered)'
         cameras.insert(0, camera)
-    return True, 'BlurCam registered. Select it in Linux camera choices to share.'
+    return True, 'BlurCam registered. Select it in camera choices to share.'
 
 
 def blurcam_registration(register=False):
@@ -593,11 +593,11 @@ def _guest_links(graph, remote, guest, pids):
     return {role: link for role, link in result.items() if shared.isdisjoint(link[1:3])}
 
 
-async def guest_audio(media, workspace, guest, reader, writer, device, roles, valid):
+async def guest_audio(media, workspace, guest, reader, writer, device, roles, valid, *, camera):
     """Observe the same graph from admission to disconnect. Never wire a guest here."""
     from fleet_pipewire import remote_name
     remote = remote_name(workspace)
-    pids = media.endpoint_pids()
+    pids = media.endpoint_pids() if guest else {}
     with ExitStack() as stack:
         if pids:
             monitor = _child(stack, _environment(remote), ['pw-dump', '-m', '-N'])
@@ -606,16 +606,19 @@ async def guest_audio(media, workspace, guest, reader, writer, device, roles, va
             links = _guest_links(graph, remote, guest, pids)
         else:
             links = {}
-        if pids != media.endpoint_pids():
+        if guest and pids != media.endpoint_pids():
             raise PermissionError
         if not roles:
             available = sorted(r for r in links if media.available(device, r))
+            if camera and media.camera_available(workspace, device):
+                available.append('camera')
             writer.write(('ROLES ' + (','.join(available) or '-') + '\n').encode('ascii'))
             await writer.drain()
             return
-        if not roles <= links.keys():
+        audio = roles & AUDIO
+        if not audio or not audio <= links.keys():
             raise PermissionError
-        for role in roles:
+        for role in audio:
             key, source, sink, out, into = links[role]
             graph.select(source, [out])
             graph.select(sink, [into])
@@ -660,8 +663,6 @@ async def join(client, remote, *, expected=None, ready=None, **selection):
     """Recheck any inventory pins before requesting MEDIA1; own all resources until cancellation."""
     if not selection or not selection.keys() <= _CLASSES.keys() or sys.byteorder != 'little':
         raise ValueError('Select mic, speaker or camera on little-endian Linux')
-    if client.target == 'windows' and 'camera' in selection:
-        raise ValueError('Windows guest media supports only mic and speaker')
     if expected is not None and (not isinstance(expected, dict) or expected.keys() != selection.keys()):
         raise ValueError('Expected one identity per selected role')
     env = _environment(remote)

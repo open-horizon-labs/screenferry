@@ -277,9 +277,10 @@ class AndroidTailnetTests(unittest.TestCase):
                         self.assertTrue(2.4 < time.monotonic() - started < 4.5)
 
     def test_windows_audio_discovery_only_accepts_live_directions(self):
-        cases = [('ROLES ' + roles, roles) for roles in ('-', 'mic', 'speaker', 'mic,speaker')]
-        cases += [(reply, 'denied') for reply in ('DENIED', 'ERROR unsupported', 'GRANTED 3', 'ROLES camera',
-                  'ROLES mic,camera', 'ROLES speaker,mic', 'ROLES mic,mic', 'ROLES mic ', 'ROLES ')]
+        cases = [('ROLES ' + roles, roles) for roles in ('-', 'mic', 'speaker', 'camera', 'mic,speaker',
+                  'mic,camera', 'speaker,camera', 'mic,speaker,camera')]
+        cases += [(reply, 'denied') for reply in ('DENIED', 'ERROR unsupported', 'GRANTED 3', 'ROLES ',
+                  'ROLES camera,mic', 'ROLES camera,camera', 'ROLES speaker,mic', 'ROLES mic,mic', 'ROLES mic ')]
         self.check_roles('windows', cases)
 
     def test_linux_media_discovery_requires_one_canonical_reply(self):

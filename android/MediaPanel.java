@@ -193,15 +193,15 @@ final class MediaPanel {
         form.addView(destination);
         Choice<AudioDeviceInfo> mic = roles.contains("mic") ? audioChoice(form, true) : null;
         Choice<AudioDeviceInfo> speaker = roles.contains("speaker") ? audioChoice(form, false) : null;
-        Choice<String> lens = !windows && roles.contains("camera") ? cameraChoice(form) : null;
+        Choice<String> lens = roles.contains("camera") ? cameraChoice(form) : null;
         TextView note = new TextView(viewer);
         String destinationName = windows ? "Windows" : "Linux";
         note.setText((mic == null ? "" : "A selected microphone sends live audio to " + destinationName + ". ") +
-                (lens == null ? "" : "A selected camera sends live video to Linux. ") +
+                (lens == null ? "" : "A selected camera sends live video to " + destinationName + ". ") +
                 "Disconnecting the display keeps sharing on. Leaving Screenferry stops sharing.");
         form.addView(note);
         AlertDialog dialog = viewer.showFleetDialog(new AlertDialog.Builder(viewer)
-                .setView(scroll(form)).setTitle(windows ? "Windows audio" : "Linux media")
+                .setView(scroll(form)).setTitle(windows ? "Windows media" : "Linux media")
                 .setNegativeButton("Cancel", null).setPositiveButton("Start sharing", null));
         Button start = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
         start.setEnabled(false);

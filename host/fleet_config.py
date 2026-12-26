@@ -74,6 +74,9 @@ class Config:
         self.remote = {}
         self.windows_mirrors = {}
         self.windows_audio = None
+        # A camera on a mixed listener belongs to Linux, not the guest.
+        dedicated = self.tailnet and 'windows' in settings and not {'linux', 'macos', 'android'} & settings.keys()
+        self.windows_camera = dedicated and 'camera' in settings
         if 'windows' in settings:
             target = settings['windows']
             if (not isinstance(target, dict)
@@ -83,8 +86,7 @@ class Config:
                 raise ValueError('Expected [windows] host, domain and at most one of head or heads.')
             if 'audio_uuid' in target:
                 guest = target['audio_uuid']
-                if (not self.tailnet or {'linux', 'macos', 'camera', 'android'} & settings.keys()
-                        or not isinstance(guest, str) or str(uuid.UUID(guest)) != guest):
+                if not dedicated or not isinstance(guest, str) or str(uuid.UUID(guest)) != guest:
                     raise ValueError('Guest audio requires a dedicated Windows tailnet workspace and canonical audio_uuid')
                 self.windows_audio = guest
             if 'heads' in target:
@@ -130,7 +132,7 @@ class Config:
         if not self.tailnet:
             with self.lock('identity'):
                 self.pin = ipad_wifi.prepare(self.directory)
-        self.targets = ('windows',) if self.windows_audio else ('linux', *self.remote)
+        self.targets = ('windows',) if self.windows_audio or self.windows_camera else ('linux', *self.remote)
 
     @contextmanager
     def lock(self, name):

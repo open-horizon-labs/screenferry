@@ -530,9 +530,9 @@ def exercise():
         assert panel.clipboard.get_active() and not panel.clip_ctrl_v.get_active()
         panel.keyboard.set_active(False)
         assert not panel.clipboard.get_active() and not panel.clip_ctrl_v.get_active()
-        assert panel.devices.get_mapped() and not panel.blurcam.get_visible()
-        assert not panel.blur_state.get_visible() and panel.blur_request is None
-        probe.assert_not_called()
+        assert panel.devices.get_mapped() and panel.blurcam.get_mapped() and panel.blur_settings.get_mapped()
+        eventually(lambda: panel.blur_state.get_text() == 'Available', pump)
+        probe.assert_called_once_with(register=False)
         panel.kind.set_active_id('fleet')
         eventually(lambda: panel.blur_state.get_text() == 'Available' and panel.search.get_sensitive(), pump)
         assert panel.keyboard.get_active() and panel.mouse.get_active() and not panel.clip_box.get_visible()
@@ -845,7 +845,8 @@ def exercise():
         window.present()
         assert panel.add_app.get_visible() and not panel.settings.get_sensitive()
         assert panel.media.is_sensitive() and panel.device_buttons['speaker'].is_sensitive()
-        assert not panel.blurcam.get_visible() and not panel.blur_state.get_visible()
+        assert panel.blurcam.get_visible() and panel.blur_state.get_visible()
+        assert panel.device_buttons['camera'].get_label() == 'Camera to Windows…'
         panel.add_app.clicked()
         picker = panel.app_picker.get_child()
         with patch.object(time, 'clock_gettime', return_value=time.clock_gettime(time.CLOCK_BOOTTIME) + 31):

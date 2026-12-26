@@ -61,7 +61,8 @@ class MediaRolesTests(unittest.TestCase):
             return roles
 
     def test_all_ordered_subsets(self):
-        for target, allowed in [('linux', ('mic', 'speaker', 'camera')), ('windows', ('mic', 'speaker'))]:
+        allowed = ('mic', 'speaker', 'camera')
+        for target in ('linux', 'windows'):
             for count in range(len(allowed) + 1):
                 for roles in combinations(allowed, count):
                     names = ','.join(roles) or '-'
@@ -74,7 +75,7 @@ class MediaRolesTests(unittest.TestCase):
                       b'ROLES mic,speaker,camera\nROLES -\n'):
             with self.subTest(reply=reply), self.assertRaises(ValueError):
                 self.query('linux', reply)
-        for reply in (b'ROLES camera\n', b'ROLES mic,speaker,camera\n', b'ROLES speaker\n '):
+        for reply in (b'ROLES camera,mic\n', b'ROLES mic,camera,camera\n', b'ROLES speaker\n '):
             with self.subTest(reply=reply), self.assertRaises(ValueError):
                 self.query('windows', reply)
 

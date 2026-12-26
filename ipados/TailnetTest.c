@@ -40,7 +40,7 @@ int main(void) {
     const char *targets[]={"linux","windows"};
     for (int windows=0;windows<=1;windows++) {
         const char *target=targets[windows];
-        assert(SFMediaTargetRoles(target,true)==(windows ? 3u : 7u));
+        assert(SFMediaTargetRoles(target,true)==7u);
         int n=snprintf(expected,sizeof expected,"TAILNET ID desk %s\n",target);
         assert(SFTailnetMediaID(buf,sizeof buf,"desk",target)==(size_t)n && !strcmp(buf,expected));
         assert(!SFTailnetMediaID(buf,n,"desk",target));
@@ -52,15 +52,11 @@ int main(void) {
         for (int i=0;i<=7;i++) {
             n=snprintf(buf,sizeof buf,"ROLES %s\n",i ? sets[i] : "-");
             const uint8_t *p=(const uint8_t *)buf;
-            assert(SFTailnetMediaRoles(p,n,target)==(windows && (i & 4) ? -1 : i));
+            assert(SFTailnetMediaRoles(p,n,target)==i);
             for (int len=0;len<n;len++) assert(SFTailnetMediaRoles(p,len,target)==-1);
             assert(SFTailnetMediaRoles(p,n+1,target)==-1);
         }
         for (unsigned i=1;i<=7;i++) {
-            if (windows && (i & 4)) {
-                assert(!SFTailnetMedia(buf,sizeof buf,"desk",target,i));
-                continue;
-            }
             n=snprintf(expected,sizeof expected,"TAILNET MEDIA1 desk %s %s\n",target,sets[i]);
             assert(SFTailnetMedia(buf,sizeof buf,"desk",target,i)==(size_t)n && !strcmp(buf,expected));
             assert(!SFTailnetMedia(buf,n,"desk",target,i));
@@ -69,10 +65,6 @@ int main(void) {
         assert(!SFTailnetMedia(buf,sizeof buf,"desk",target,8));
         assert(!SFTailnetMedia(buf,sizeof buf,"desk linux mic",target,1));
         for (int role=1;role<=3;role++) {
-            if (windows && role==SFAuxCamera) {
-                assert(!SFTailnetAux(buf,sizeof buf,"desk",target,1,role));
-                continue;
-            }
             n=snprintf(expected,sizeof expected,"TAILNET AUX1 desk %s 18446744073709551615 %s\n",
                        target,sets[1<<(role-1)]);
             assert(SFTailnetAux(buf,sizeof buf,"desk",target,UINT64_MAX,role)==(size_t)n && !strcmp(buf,expected));

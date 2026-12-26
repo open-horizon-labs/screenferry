@@ -1,5 +1,6 @@
 """Drive the media picker on an isolated Wayland display with synthetic devices only."""
 
+import json
 import os
 from pathlib import Path
 import shutil
@@ -167,6 +168,51 @@ def exercise():
             assert time.monotonic() < deadline
             Gtk.main_iteration_do(False)
 
+    # Settings here and in Receive use the same isolated HOME. Device discovery,
+    # BRIO controls and preview must never touch actual hardware.
+    import blurcam_settings as blurcam
+    folder = Path.home() / '.config/blurcam'
+    folder.mkdir(parents=True)
+    config, source = folder / 'config.json', folder / 'source'
+    config.write_text('{"blur": 35, "extra": {"preserve": true}}')
+    source.write_text('BRIO 4K\n')
+    cameras = {'BRIO 4K': '/dev/video9', 'Webcam': '/dev/video2'}
+    with patch.object(blurcam, '_cameras', return_value=cameras), patch.object(blurcam, '_zoom', return_value=150) as zoom:
+        dialog = blurcam.BlurCamSettingsDialog(None)
+        dialog.show_all()
+        until(dialog.zoom.get_sensitive)
+        assert dialog.source.get_active_id() == 'BRIO 4K' and dialog.blur.get_active()
+        assert dialog.zoom.get_value_as_int() == 150
+        dialog.zoom.set_value(200)
+        dialog.blur.set_active(False)
+        config.write_text('{"extra": {"preserve": true}, "updated": 2}')
+        with config.open() as previous, source.open() as old_source:
+            dialog.apply.clicked()
+            zoom.assert_called_with('/dev/video9', 'BRIO 4K', 200)
+            assert json.loads(config.read_text()) == {'blur': 1, 'extra': {'preserve': True}, 'updated': 2}
+            assert 'blur' not in json.load(previous)
+            dialog.source.set_active_id('Webcam')
+            assert not dialog.zoom.get_sensitive()
+            dialog.blur.set_active(True)
+            dialog.apply.clicked()
+            assert source.read_text().strip() == 'Webcam' and old_source.read().strip() == 'BRIO 4K'
+            assert json.loads(config.read_text())['blur'] == 151
+        dialog.source.set_active_id('off')
+        dialog.apply.clicked()
+        dialog.destroy()
+        assert blurcam.load_settings() == ('off', True)
+        assert zoom.call_count == 2
+        zoom.side_effect = subprocess.CalledProcessError(1, 'v4l2-ctl')
+        dialog = blurcam.BlurCamSettingsDialog(None)
+        dialog.show_all()
+        until(dialog.source.get_sensitive)
+        assert dialog.source.get_active_id() == 'off' and not dialog.zoom.get_sensitive()
+        dialog.source.set_active_id('BRIO 4K')
+        until(lambda: 'Zoom unavailable' in dialog.status.get_text())
+        assert not dialog.zoom.get_sensitive()
+        dialog.destroy()
+        assert blurcam.load_settings() == ('off', True)
+
     # The direct CLI opens the right picker, not a viewer or a device stream.
     opened = []
 
@@ -174,7 +220,8 @@ def exercise():
         for picker in Gtk.Window.list_toplevels():
             if isinstance(picker, MediaWindow) and picker.get_visible():
                 opened.append((picker.client.host, picker.client.workspace, picker.client.target,
-                               set(picker.choices), picker.selected(), picker.blurcam))
+                               set(picker.choices), picker.selected(), picker.blurcam.get_visible(),
+                               picker.blur_settings.get_visible()))
                 picker.destroy()
                 return
         Gtk.main_quit()
@@ -185,7 +232,7 @@ def exercise():
           patch.object(fleet_tether, '_snapshot') as lookup):
         GLib.idle_add(inspect_picker)
         mediaferry.main([client.host, client.workspace, '--target', 'windows'])
-        assert opened == [(client.host, client.workspace, 'windows', {'mic', 'speaker'}, {}, None)]
+        assert opened == [(client.host, client.workspace, 'windows', set(devices), {}, True, True)]
 
         destination = mediaferry.DestinationWindow()
         destination.show_all()
@@ -319,15 +366,17 @@ def exercise():
         assert panel.media.get_sensitive() and 'Windows' in panel.media.get_label()
         assert 'input' in panel.device_states['mic'].get_text()
         assert 'output' in panel.device_states['speaker'].get_text()
-        assert not panel.device_buttons['camera'].get_visible()
-        panel.device_buttons['speaker'].clicked()
+        assert panel.device_buttons['camera'].get_visible() and panel.blur_settings.get_visible()
+        assert panel.device_buttons['camera'].get_label() == 'Camera to Windows…'
+        panel.device_buttons['camera'].clicked()
         window = panel.media_window
         choices = window.choices
-        assert set(choices) == {'mic', 'speaker'} and not queries and not panel.cancel
+        assert set(choices) == set(devices) and not queries and not panel.cancel
         off()
         roles = frozenset({'mic'})
         scan()
         assert choices['mic'].get_sensitive() and not choices['speaker'].get_sensitive()
+        assert choices['camera'].get_active_text() == 'Off — unavailable on this workspace'
         assert len(choices['speaker'].get_model()) == 1
         choices['mic'].set_active(2)
         assert window.action.get_sensitive()
@@ -343,7 +392,11 @@ def exercise():
             assert message in window.status.get_text() and 'private' not in window.status.get_text()
         for roles in (frozenset(), PermissionError(), EOFError(), OSError()):
             scan()
-        roles = frozenset({'mic', 'speaker'})
+        roles = frozenset({'camera'})
+        scan()
+        choices['camera'].set_active(1)
+        assert window.selected() == {'camera': camera}
+        roles = frozenset(devices)
         scan()
         assert all(c.get_sensitive() for c in choices.values())
         choices['mic'].set_active(1)
@@ -370,7 +423,8 @@ def exercise():
             panel.kind.set_active_id('fleet')
             panel.fleet_host.set_text(client.host)
             assert 'Windows' in panel.media.get_label()
-            assert not panel.blurcam.get_visible() and not panel.blur_state.get_visible()
+            assert panel.blurcam.get_visible() and panel.blur_state.get_visible()
+            assert panel.device_buttons['camera'].get_label() == 'Camera to Windows…'
             panel.media.clicked()
             assert panel.media_window is window and window.phase == 'live'
             assert window.client.host == 'second.example.ts.net' and window.client.target == 'windows'
@@ -407,7 +461,7 @@ def exercise():
             panel.stop_media.clicked()
             controller.ended()
         assert panel.media_window is None and 'Windows' in panel.media.get_label()
-        assert not panel.blurcam.get_visible() and not panel.device_buttons['camera'].get_visible()
+        assert panel.blurcam.get_visible() and panel.device_buttons['camera'].get_visible()
         panel.destroy()
 
         # Before GLib runs its expiry timer after suspend, an already-open

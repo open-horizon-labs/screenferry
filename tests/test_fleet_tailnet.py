@@ -40,6 +40,19 @@ IP = '127.0.0.1'
 PAD, PHONE, TABLET = '127.0.0.2', '127.0.0.3', '127.0.0.4'
 
 
+def loopback_camera(case):
+    """Exercise FleetCamera with no device file, decoder process or physical camera."""
+    pin = dict(path='/dev/video42', rdev=os.makedev(81, 42), width=4, height=2)
+    case.enterContext(patch('fleet_camera.FleetCamera.decoder_available', return_value=True))
+    devices = case.enterContext(patch('fleet_camera.os', wraps=os))
+    devices.stat.return_value = os.stat_result((0o020600,) + (0,) * 9, {'st_rdev': pin['rdev']})
+    devices.access.return_value = True
+    case.enterContext(patch('fleet_media.os', wraps=os)).open.return_value = 99
+    case.enterContext(patch('fleet_camera._Decoder')).return_value.decode.return_value = bytes(range(12))
+    output = case.enterContext(patch('fleet_camera._Loopback'))
+    return pin, output
+
+
 class TailnetTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -449,12 +462,15 @@ class TailnetTests(unittest.IsolatedAsyncioTestCase):
         await self.denied('TAILNET MEDIA1 desk windows mic')
         await self.denied('TAILNET MEDIA1 desk windows speaker')
         await self.denied('TAILNET MEDIA1 desk windows mic,speaker')
+        await self.denied('TAILNET MEDIA1 desk windows camera')
+        await self.denied('TAILNET MEDIA1 desk windows mic,camera')
+        await self.denied('TAILNET AUX1 desk windows 1 camera')
         self.assertFalse(self.service.roles.snapshot())
         self.assertFalse(self.service.media.endpoint_pids())
         await self.denied('TAILNET AUX1 desk windows 1 speaker')
         windows = self.settings['windows'] | {'audio_uuid': 'cc382cb7-fa36-4824-a2e3-9e806ce00d21'}
         settings = self.settings | {'windows': windows}
-        for incompatible in [{'admission': 'profile'}, {'linux': {}}, {'camera': {}},
+        for incompatible in [{'admission': 'profile'}, {'linux': {}}, {'macos': {}}, {'android': {}},
                              {'windows': windows | {'audio_uuid': 'guest'}}]:
             with self.assertRaises(ValueError):
                 Config(settings | incompatible, self.root)
@@ -472,6 +488,44 @@ class TailnetTests(unittest.IsolatedAsyncioTestCase):
                          'MEDIA1 desk windows mic,mic', 'AUX1 desk windows 1 camera', 'AUX1 desk linux 1 mic'):
                 await self.denied('TAILNET ' + line)
             self.assertFalse(service.roles.snapshot())
+
+    async def test_windows_camera_without_audio_publishes_only_the_granted_lane(self):
+        pin, output = loopback_camera(self)
+        config = Config(self.settings | {'camera': pin}, self.root)
+        self.assertEqual(config.targets, ('windows',))
+        service = Service(config)
+        self.addAsyncCleanup(service.close)
+        server = await self.enterAsyncContext(await service.listen(0))
+        self.port = server.sockets[0].getsockname()[1]
+        with patch('fleet_pipewire.listening', side_effect=AssertionError('queried Linux graph')):
+            reader, _ = await self.send('TAILNET MEDIA1 desk windows')
+            self.assertEqual(await asyncio.wait_for(reader.read(), 1), b'ROLES camera\n')
+        for line in ('MEDIA1 desk linux camera', 'MEDIA1 desk windows mic,camera',
+                     'MEDIA1 desk windows camera,camera', 'AUX1 desk windows 1 mic'):
+            await self.denied('TAILNET ' + line)
+        output.assert_not_called()
+        self.assertFalse(service.roles.snapshot())
+
+        reader, control = await self.send('TAILNET MEDIA1 desk windows camera')
+        reply = await asyncio.wait_for(reader.readline(), 1)
+        self.assertRegex(reply, rb'^GRANTED [1-9][0-9]*\n$')
+        lease = int(reply.split()[1])
+        output.assert_called_once_with(99, pin['rdev'], 4, 2)
+        busy, _ = await self.send('TAILNET MEDIA1 desk windows', PHONE)
+        self.assertEqual(await asyncio.wait_for(busy.read(), 1), b'ROLES -\n')
+        await self.denied('TAILNET MEDIA1 desk windows camera', PHONE)
+        delivered = threading.Event()
+        output.return_value.write.side_effect = lambda frame: delivered.set()
+        lane, peer = await self.send(f'TAILNET AUX1 desk windows {lease} camera')
+        self.assertEqual(await asyncio.wait_for(lane.readline(), 1), b'AUX1 OK\n')
+        keyframe = b'\0\0\1\x67\x42\0\0\1\x68\x80\0\0\1\x65\x80'
+        peer.write(struct.pack('!QI', 1, len(keyframe)) + keyframe)
+        self.assertTrue(await asyncio.to_thread(delivered.wait, 1))
+        output.return_value.write.assert_any_call(bytes(range(12)))
+        control.close()
+        self.assertEqual(await asyncio.wait_for(lane.read(), 1), b'')
+        self.assertFalse(service.roles.snapshot())
+        self.assertFalse(service.media.endpoint_pids())
 
     async def test_public_client_checks_tls_then_both_legs_without_a_display(self):
         with patch('socket.gethostbyname', return_value=IP), patch.dict(os.environ, SSL_CERT_FILE=self.settings['cert_file']):

@@ -30,7 +30,7 @@ final class MediaWire implements Closeable {
 
     MediaWire(Tailnet route, boolean mic, boolean speaker, boolean camera, LongSupplier clock) {
         if (route.input != 0 || !(mic || speaker || camera) ||
-                !(route.target.equals("linux") || (route.target.equals("windows") && !camera)))
+                !(route.target.equals("linux") || route.target.equals("windows")))
             throw new IllegalArgumentException("Choose supported media without display input.");
         this.route = route;
         this.mic = mic;

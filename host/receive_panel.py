@@ -6,6 +6,7 @@ import time
 
 from gi.repository import GLib, Gtk, Pango
 
+from blurcam_settings import settings_button
 import clipferry_windows
 import receiver
 
@@ -142,12 +143,14 @@ class ReceivePanel(Gtk.Box):
         self.blurcam.connect('clicked', lambda *_: self.check_blurcam(True))
         self.blur_state = Gtk.Label(xalign=0, wrap=True, max_width_chars=26)
         routes.attach(self.blurcam, 0, 3, 1, 1)
-        routes.attach(self.blur_state, 1, 3, 1, 1)
+        self.blur_settings = settings_button()
+        routes.attach(self.blur_settings, 0, 4, 1, 1)
+        routes.attach(self.blur_state, 1, 3, 1, 2)
         self.blur_request = None
         self.blurcam.connect('map', lambda *_: self.check_blurcam(False))
         self.devices.show_all()
         for widget in (self.devices, self.stop_media, self.media, self.device_buttons['camera'],
-                       self.device_states['camera'], self.blurcam, self.blur_state):
+                       self.device_states['camera'], self.blurcam, self.blur_settings, self.blur_state):
             widget.set_no_show_all(True)
         for group in (self.ssh, self.guest_row, self.vm, self.displays, self.fleet_settings):
             group.set_no_show_all(True)
@@ -484,9 +487,8 @@ class ReceivePanel(Gtk.Box):
             self.blurcam.set_sensitive(not registered)
             self.blurcam.set_label('BlurCam registered' if registered else 'Register _BlurCam')
             self.blur_state.set_text(message)
-            self.blur_state.set_tooltip_text('A local provider for Linux workspaces. Windows does not accept camera input.')
             if (register and registered and self.media_window and self.media_window.phase == 'idle'
-                    and self.media_window.client.target == 'linux' and not self.media_window.selected()):
+                    and not self.media_window.selected()):
                 self.media_window.reset()
 
         def check():
@@ -591,14 +593,16 @@ class ReceivePanel(Gtk.Box):
         self.device_title.set_tooltip_text(where)
         selected = window.selected() if window and window.devices else {}
         labels = {'mic': f'Microphone to {system}…', 'speaker': f'{system} sound here…',
-                  'camera': 'Camera to Linux…'}
+                  'camera': f'Camera to {system}…'}
         for role, button in self.device_buttons.items():
             state = self.device_states[role]
             button.set_label(labels[role])
             button.set_sensitive(bool(window or self.has_destination()))
             if role == 'camera':
-                for widget in (button, state, self.blurcam, self.blur_state):
-                    widget.set_visible(visible and target == 'linux')
+                button.set_tooltip_text('The host must configure a camera route to this Windows VM.'
+                                        if target == 'windows' else 'Choose a camera for this Linux workspace.')
+                for widget in (button, state, self.blurcam, self.blur_settings, self.blur_state):
+                    widget.set_visible(visible)
             if role in selected:
                 phase = {'idle': 'Selected', 'connecting': 'Connecting', 'live': 'Live', 'stopping': 'Stopping'}
                 text = f'{phase[window.phase]} · {selected[role]["label"]}'

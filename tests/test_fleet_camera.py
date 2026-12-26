@@ -1,4 +1,5 @@
 """No device, capture, codec or real media required."""
+import mmap
 import os
 import socket
 import stat
@@ -37,7 +38,7 @@ class CameraTests(unittest.TestCase):
         self.os.write.return_value = 12
         self.driver = b'v4l2 loopback'
         self.features = 0x01000002
-        self.adjust = False
+        self.adjust = {}
         ctl = self.enterContext(patch.object(cam, 'fcntl'))
         ctl.fcntl.return_value = os.O_WRONLY | os.O_NONBLOCK
         ctl.ioctl.side_effect = self.ioctl
@@ -54,8 +55,8 @@ class CameraTests(unittest.TestCase):
         else:
             self.assertEqual(request, 0xC0D05605)
             self.assertEqual(struct.unpack_from('=II4sIII', buf, 8), (4, 2, b'NV12', 1, 4, 12))
-            if self.adjust:
-                buf[24] = 8  # driver requires a padded stride
+            for offset, value in self.adjust.items():  # driver's negotiated v4l2_pix_format
+                struct.pack_into('=I', buf, offset, value)
 
     def test_camera_not_implied_by_phone_duplex_or_extended_displays(self):
         for device, role in [('phone', 'mic'), ('phone', 'speaker'), ('ipad', 'display'),
@@ -171,10 +172,10 @@ class CameraTests(unittest.TestCase):
             cam._receive(sock, 1, time.monotonic() - 1)
 
     def test_deny_physical_wrong_pin_capture_only_and_format_substitution(self):
-        for driver, pin, features, adjust in [(b'uvcvideo', RDEV, 0x01000002, False),
-                (b'v4l2loopback', RDEV + 1, 0x01000002, False),
-                (b'v4l2loopback', RDEV, 0x01000001, False),
-                (b'v4l2loopback', RDEV, 0x01000002, True)]:
+        for driver, pin, features, adjust in [(b'uvcvideo', RDEV, 0x01000002, {}),
+                (b'v4l2loopback', RDEV + 1, 0x01000002, {}),
+                (b'v4l2loopback', RDEV, 0x01000001, {}),
+                (b'v4l2loopback', RDEV, 0x01000002, {24: 8})]:  # padded stride
             self.driver, self.features, self.adjust = driver, features, adjust
             self.os.fstat.return_value.st_rdev = pin
             with self.assertRaises(OSError):
@@ -182,6 +183,21 @@ class CameraTests(unittest.TestCase):
         self.os.write.assert_not_called()
         self.assertEqual(self.os.close.call_count, 4)
         self.assertEqual(self.decoder.close.call_count, 4)
+
+    def test_page_rounded_sizeimage_accepted_without_relaxing_layout(self):
+        for generation, self.adjust in enumerate(({}, {28: mmap.PAGESIZE})):
+            scope = ('workspace', 'phone', generation, 'camera')
+            self.route.select(*scope)
+            self.assertEqual(self.os.write.call_args, call(99, b'\x10' * 8 + b'\x80' * 4))
+            self.route.disconnect(*scope)
+        self.os.write.reset_mock()
+        # width, height, pixel format, stride, short and oversized sizeimage
+        for generation, self.adjust in enumerate((
+                {8: 8}, {12: 4}, {16: int.from_bytes(b'YUYV', sys.byteorder)}, {24: 8},
+                {28: 11}, {28: 13}, {28: 2 * mmap.PAGESIZE}), start=2):
+            with self.subTest(adjust=self.adjust), self.assertRaises(OSError):
+                self.route.select('workspace', 'phone', generation, 'camera')
+        self.os.write.assert_not_called()
 
     def test_invalid_input_revokes_before_decode(self):
         for i, payload in enumerate((b'', b'avcc', START, CONFIG, KEY + DELTA, KEY + IDR,

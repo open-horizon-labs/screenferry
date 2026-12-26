@@ -122,6 +122,9 @@ class Service:
             recording = Recording(self.workspace, **settings['recording'])
         self.recording = recording
         self.media = FleetMedia(self.roles, self.pair, camera=settings.get('camera'), recording=recording)
+        self.windows_media = set(AUDIO) if config.windows_audio else set()
+        if config.windows_camera:
+            self.windows_media.add('camera')
 
     def pair(self, key):
         grant = self.grants.get(key)
@@ -255,20 +258,20 @@ class Service:
             elif mode == 'APPS1' and target in self.config.applications:
                 from fleet_apps import serve
                 await serve(reader, writer, target, self.config.applications[target], args, valid)
-            elif mode == 'MEDIA1' and not args and (
-                    target == 'linux' or (target == 'windows' and not self.config.windows_audio)):
-                # An unbound Windows guest has no media routes. Answer discovery
-                # without consulting the Linux graph or granting a channel.
-                roles = self.media.linux_roles(self.workspace, device) if target == 'linux' else ()
+            elif mode == 'MEDIA1' and not args and target == 'linux':
+                roles = self.media.linux_roles(self.workspace, device)
                 writer.write(('ROLES ' + (','.join(roles) or '-') + '\n').encode('ascii'))
                 await writer.drain()
-            elif mode == 'MEDIA1' and target == 'windows' and self.config.windows_audio and len(args) <= 1:
-                from fleet_endpoint import guest_audio
+            elif mode == 'MEDIA1' and target == 'windows' and len(args) <= 1:
                 roles = frozenset(args[0].split(',')) if args else frozenset()
-                if args and (not roles <= AUDIO or len(roles) != args[0].count(',') + 1):
+                if args and (not roles <= self.windows_media or len(roles) != args[0].count(',') + 1):
                     raise PermissionError
-                await guest_audio(self.media, self.workspace, self.config.windows_audio,
-                                  reader, writer, device, roles, valid)
+                if not roles or roles & AUDIO:
+                    from fleet_endpoint import guest_audio
+                    await guest_audio(self.media, self.workspace, self.config.windows_audio,
+                                      reader, writer, device, roles, valid, camera=self.config.windows_camera)
+                else:
+                    await self.media.session(reader, writer, device, roles, valid)
             elif mode in ('CONTROL', 'MEDIA1') and len(args) == 1:
                 roles = frozenset(args[0].split(','))
                 if len(roles) != args[0].count(',') + 1:
@@ -297,7 +300,7 @@ class Service:
                 await route.accept(reader, writer, args[0])
             elif (mode == 'AUX1' and len(args) == 2
                   and ((target == 'linux' and args[1] in MEDIA)
-                       or (target == 'windows' and self.config.windows_audio and args[1] in AUDIO))
+                       or (target == 'windows' and args[1] in self.windows_media))
                   and re.fullmatch('[1-9][0-9]{0,19}', args[0])):
                 binding = Binding(self.workspace, device, int(args[0]), args[1])
                 await self.media.serve_verified(reader, writer, binding)

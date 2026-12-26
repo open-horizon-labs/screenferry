@@ -7,6 +7,7 @@ low-delay H.264 access unit, with in-band SPS/PPS on restart. No B frames.
 
 from contextlib import ExitStack
 import fcntl
+import mmap
 import os
 import socket
 import stat
@@ -187,7 +188,11 @@ class _Loopback:
             layout = (_OUTPUT, width, height, b'NV12', 1, width, self.size)
             struct.pack_into('=I4xII4sIII', fmt, 0, *layout)
             fcntl.ioctl(fd, _S_FMT, fmt)
-            if struct.unpack_from('=I4xII4sIII', fmt) != layout:
+            # v4l2loopback 0.12 reports its page-rounded buffer as sizeimage.
+            # Frames written stay exactly packed NV12.
+            got = struct.unpack_from('=I4xII4sIII', fmt)
+            if got[:6] != layout[:6] or got[6] not in (
+                    self.size, (self.size + mmap.PAGESIZE - 1) & -mmap.PAGESIZE):
                 raise OSError('loopback rejected packed NV12')
             self.black = b'\x10' * pixels + b'\x80' * (pixels // 2)
             self.write(self.black)

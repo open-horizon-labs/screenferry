@@ -427,7 +427,7 @@ public final class AndroidTailnetHarness {
         for (boolean input : new boolean[]{false, true}) {
             try (Tailnet route = new Tailnet(host, "desk", true, input, false, NO_DNS)) {
                 for (int mask = 0; mask < 8; ++mask) {
-                    if (!input && mask >= 1 && mask <= 3) continue;
+                    if (!input && mask >= 1 && mask <= 7) continue;
                     try {
                         new MediaWire(route, (mask & 1) != 0, (mask & 2) != 0, (mask & 4) != 0, () -> 0);
                         throw new AssertionError("Invalid Windows media selection " + mask);

@@ -547,10 +547,10 @@ class EndpointIntegration(unittest.IsolatedAsyncioTestCase):
             await self.released()
             self.assertEqual(await asyncio.to_thread(endpoint.inventory, self.remote), options)
 
-    async def test_guest_audio_requires_live_wiring_and_never_rejoins_a_replaced_link(self):
+    async def guest_streams(self, streams, **settings):
         guest = 'cc382cb7-fa36-4824-a2e3-9e806ce00d21'
         windows = self.settings['windows'] | {'audio_uuid': guest}
-        config = tailnet.Config(self.settings | {'windows': windows}, self.root)
+        config = tailnet.Config(self.settings | {'windows': windows} | settings, self.root)
         service = tailnet.Service(config)
         self.addAsyncCleanup(service.close)
         server = await self.enterAsyncContext(await service.listen(0))
@@ -563,22 +563,73 @@ class EndpointIntegration(unittest.IsolatedAsyncioTestCase):
             await asyncio.to_thread(subprocess.run, ['pw-link', '-r', self.host, option, *pair],
                                     check=True, timeout=2)
 
+        await endpoint._stream(streams, endpoint._environment(self.host), name, 'mic')
+        playback = await endpoint._stream(streams, endpoint._environment(self.host), name, 'speaker')
+        mic = [self.host + '.mic:capture_MONO', name + ':input_MONO']
+        async with asyncio.timeout(2):
+            while True:
+                outputs = await asyncio.to_thread(subprocess.check_output, ['pw-link', '-r', self.host, '-o'])
+                inputs = await asyncio.to_thread(subprocess.check_output, ['pw-link', '-r', self.host, '-i'])
+                if ports[0].encode() in outputs and mic[1].encode() in inputs:
+                    return service, client, wire, playback, mic, ports
+                await asyncio.sleep(.01)
+
+    @unittest.skipUnless(shutil.which('gst-launch-1.0') and shutil.which('ffmpeg'), 'requires video tools')
+    async def test_windows_endpoint_sends_selected_camera_without_audio(self):
+        pin, output = tailnet.loopback_camera(self)
+        self.addAsyncCleanup(self.service.close)
+        self.service = tailnet.Service(tailnet.Config(self.settings | {'camera': pin}, self.root))
+        server = await self.enterAsyncContext(await self.service.listen(0))
+        self.client = Tailnet(tailnet.NAME, 'desk', 'windows', port=server.sockets[0].getsockname()[1])
+        source = await asyncio.to_thread(fleet_pipewire.VideoSource, 'synthetic', 320, 240)
+        self.addCleanup(source.close)
+        camera, = (await asyncio.to_thread(endpoint.inventory, self.remote))['camera']
+        session = await self.launch(camera=source.name, expected={'camera': camera['identity']})
+        try:
+            pixels = bytes([90]) * (320 * 240) + bytes([128]) * (320 * 120)
+            async with asyncio.timeout(3):
+                while not output.return_value.write.called:
+                    if session.done():
+                        session.result()
+                    await asyncio.to_thread(source.write, pixels)
+                    await asyncio.sleep(.034)
+            output.return_value.write.assert_any_call(bytes(range(12)))
+        finally:
+            source.close()
+            with self.assertRaises((BrokenPipeError, EOFError)):
+                await asyncio.wait_for(session, 2)
+            await self.released()
+    async def test_windows_camera_and_audio_grant_requires_both_guest_links(self):
+        pin, output = tailnet.loopback_camera(self)
+        with ExitStack() as streams:
+            service, client, wire, playback, mic, speaker = await self.guest_streams(streams, camera=pin)
+            await wire(fleet_pipewire.link_option(), *speaker)
+            os.write(playback, bytes(endpoint.PCM_BYTES))
+            command = 'TAILNET MEDIA1 desk windows mic,speaker,camera'
+            denied, _ = await tailnet.TailnetTests.send(self, command)
+            self.assertEqual(await asyncio.wait_for(denied.read(), 2), b'DENIED\n')
+            output.assert_not_called()
+            await wire(fleet_pipewire.link_option(), *mic)
+            self.assertEqual(await asyncio.to_thread(client.media_roles), {'mic', 'speaker', 'camera'})
+            control, _ = await tailnet.TailnetTests.send(self, command)
+            reply = await asyncio.wait_for(control.readline(), 2)
+            self.assertRegex(reply, rb'^GRANTED [1-9][0-9]*\n$')
+            lane, _ = await tailnet.TailnetTests.send(self, f'TAILNET AUX1 desk windows {int(reply.split()[1])} camera')
+            self.assertEqual(await asyncio.wait_for(lane.readline(), 1), b'AUX1 OK\n')
+            await wire('-d', *mic)
+            self.assertEqual(await asyncio.wait_for(control.read(), 2), b'')
+            self.assertEqual(await asyncio.wait_for(lane.read(), 2), b'')
+            self.assertFalse(service.roles.snapshot())
+            output.return_value.close.assert_called_once()
+
+    async def test_guest_audio_requires_live_wiring_and_never_rejoins_a_replaced_link(self):
         async def request(ip, suffix=''):
             reader, _ = await tailnet.TailnetTests.send(self, 'TAILNET MEDIA1 desk windows' + suffix, ip)
             return await asyncio.wait_for(reader.readline(), 2), reader
 
         with ExitStack() as streams, FleetAudio('synthetic') as device:
+            service, client, wire, playback, mic, ports = await self.guest_streams(streams)
             await trial.ready(device)
-            await endpoint._stream(streams, endpoint._environment(self.host), name, 'mic')
-            playback = await endpoint._stream(streams, endpoint._environment(self.host), name, 'speaker')
-            mic = [self.host + '.mic:capture_MONO', name + ':input_MONO']
-            async with asyncio.timeout(2):
-                while True:
-                    outputs = await asyncio.to_thread(subprocess.check_output, ['pw-link', '-r', self.host, '-o'])
-                    inputs = await asyncio.to_thread(subprocess.check_output, ['pw-link', '-r', self.host, '-i'])
-                    if ports[0].encode() in outputs and mic[1].encode() in inputs:
-                        break
-                    await asyncio.sleep(.01)
             self.assertFalse(await asyncio.to_thread(client.media_roles))
             await wire(fleet_pipewire.link_option(), *ports)
             # Clock both ends as in a running guest. A silent pw-cat with

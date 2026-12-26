@@ -29,7 +29,7 @@ static inline const char *SFMediaRoles(unsigned roles) {
 
 static inline unsigned SFMediaTargetRoles(const char *target, bool tailnet) {
     if (target && !strcmp(target, "linux")) return 7;
-    if (tailnet && target && !strcmp(target, "windows")) return 3;
+    if (tailnet && target && !strcmp(target, "windows")) return 7;
     return 0;
 }
 
