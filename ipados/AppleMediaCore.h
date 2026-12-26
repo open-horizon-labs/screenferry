@@ -5,8 +5,21 @@
 #include <string.h>
 
 // Power of two so indexing stays continuous when unsigned counters wrap.
-enum { SFFrames = 960, SFDepth = 4, SFMaxSlice = 4096, SFMaxVideo = 2 * 1024 * 1024 };
+enum { SFFrames = 960, SFDepth = 4, SFMaxSlice = 4096, SFMaxVideo = 2 * 1024 * 1024,
+       SFMaxOpus = 4000 };
 #define SFPacketNS UINT64_C(20000000)
+
+// Opus TOC (RFC 6716 §3.1): exactly one 20 ms quantum, even for packets
+// containing multiple frames. Do not let a longer packet spill into the next.
+static inline bool sf_opus_quantum(const uint8_t *p, size_t n) {
+    if (!n || n > SFMaxOpus) return false;
+    unsigned config = p[0] >> 3, code = p[0] & 3;
+    unsigned count = code == 0 ? 1 : code != 3 ? 2 : n > 1 ? p[1] & 63 : 0;
+    unsigned samples = config >= 16 ? 120u << (config & 3) :
+                       config >= 12 ? 480u << (config & 1) :
+                       (config & 3) == 3 ? 2880 : 480u << (config & 3);
+    return count * samples == SFFrames;
+}
 
 static inline bool sf_grant(uint64_t roles, uint64_t generation, uint64_t previous,
                             bool micAllowed, bool cameraAllowed) {
@@ -148,6 +161,23 @@ static inline void sf_play(SFQueue *q, int16_t *dst, unsigned count, uint64_t no
     }
 }
 
+typedef struct {
+    int width, height, fps;
+    bool hevc;
+} SFCameraFormat;
+
+static inline bool sf_camera_valid(SFCameraFormat f) {
+    return f.width > 0 && f.height > 0 && f.width <= 1920 && f.height <= 1920 &&
+           !((f.width | f.height) & 1) && f.width * f.height <= 1920 * 1080 &&
+           f.fps > 0 && f.fps <= 60 && (!f.hevc || (f.width >= 16 && f.height >= 16));
+}
+
+// For equal aspect ratios, ordering by width orders by area as well.
+static inline bool sf_camera_mode(SFCameraFormat f, int width, int height) {
+    return width >= f.width && height >= f.height &&
+           (int64_t)width * f.height == (int64_t)height * f.width;
+}
+
 // Camera timestamps are converted to the host clock before compression.
 // Compare by subtraction to avoid wrapping a deadline near UINT64_MAX.
 static inline bool sf_picture_fresh(uint64_t captured, uint64_t now) {
@@ -161,20 +191,23 @@ static inline bool sf_picture_follows(uint64_t accepted, uint64_t sequence, bool
 }
 
 // VideoToolbox supplies parameter sets separately from the encoded sample.
-static inline bool sf_parameter(uint8_t *dst, size_t capacity, size_t *used,
-                                const uint8_t *src, size_t n, unsigned *seen) {
-    if (!n || *used > capacity || capacity - *used < 4 || n > capacity - *used - 4) return false;
-    if ((*src & 31) == 7) *seen |= 1;
-    if ((*src & 31) == 8) *seen |= 2;
+static inline bool sf_video_parameter(bool hevc, uint8_t *dst, size_t capacity, size_t *used,
+                                      const uint8_t *src, size_t n, unsigned *seen) {
+    if (!n || *used > capacity || capacity - *used < 4 || n > capacity - *used - 4 ||
+        (*src & 0x80) || (hevc && (n < 2 || !(src[1] & 7)))) return false;
+    unsigned kind = hevc ? (*src >> 1) & 63 : *src & 31;
+    if (hevc && kind == 32) *seen |= 4;
+    if (kind == (hevc ? 33u : 7u) && (!hevc || (*seen & 4))) *seen |= 1;
+    if (kind == (hevc ? 34u : 8u) && (*seen & 1)) *seen |= 2;
     memcpy(dst + *used, "\0\0\0\1", 4);
     memcpy(dst + *used + 4, src, n);
     *used += 4 + n;
     return true;
 }
 
-// Validate before publishing. A sample is one AVCC access unit, not a NAL.
-static inline bool sf_annex(const uint8_t *src, size_t size, unsigned width,
-                            uint8_t *dst, size_t capacity, size_t *used, bool *idr) {
+// Validate before publishing. Each sample is one length-prefixed access unit.
+static inline bool sf_video_annex(bool hevc, const uint8_t *src, size_t size, unsigned width,
+                                  uint8_t *dst, size_t capacity, size_t *used, bool *idr) {
     *used = 0;
     *idr = false;
     if (!size || (width != 1 && width != 2 && width != 4)) return false;
@@ -184,7 +217,11 @@ static inline bool sf_annex(const uint8_t *src, size_t size, unsigned width,
         for (unsigned i = 0; i < width; i++) n = (n << 8) | *src++;
         size -= width;
         if (!n || n > size || capacity < 4 || n > capacity - 4 || (*src & 0x80)) return false;
-        if ((*src & 31) == 5) *idr = true;
+        if (hevc) {
+            if (n < 2 || !(src[1] & 7)) return false;
+            unsigned kind = (*src >> 1) & 63;
+            if (kind == 19 || kind == 20 || kind == 21) *idr = true;
+        } else if ((*src & 31) == 5) *idr = true;
         memcpy(dst, "\0\0\0\1", 4);
         memcpy(dst + 4, src, n);
         *used += 4 + n;
@@ -194,4 +231,14 @@ static inline bool sf_annex(const uint8_t *src, size_t size, unsigned width,
         size -= n;
     }
     return true;
+}
+
+// The macOS display sender uses H.264 exclusively.
+static inline bool sf_parameter(uint8_t *dst, size_t capacity, size_t *used,
+                                const uint8_t *src, size_t n, unsigned *seen) {
+    return sf_video_parameter(false, dst, capacity, used, src, n, seen);
+}
+static inline bool sf_annex(const uint8_t *src, size_t size, unsigned width,
+                            uint8_t *dst, size_t capacity, size_t *used, bool *idr) {
+    return sf_video_annex(false, src, size, width, dst, capacity, used, idr);
 }

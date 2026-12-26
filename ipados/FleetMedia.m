@@ -145,7 +145,8 @@ void SFSetDisplayAwake(BOOL awake) {
 
 - (void)toggleMute {
     if (!SFPhoneMute(&_state,!_state.micMuted)) return;
-    if ([_media setMicMuted:_state.micMuted]) _changed(nil);
+    // Opus lookahead must not leak pre-mute samples into silence.
+    if ([_media setMicMuted:_state.micMuted] && [_channels[SFAuxMic] resetMicCodec]) _changed(nil);
     else [self lost:_state.attempt];
 }
 
@@ -165,9 +166,11 @@ void SFSetDisplayAwake(BOOL awake) {
     // Generations may restart when the host restarts. Each engine belongs
     // to exactly one authenticated attempt and never accepts a second grant.
     _media=[SFAppleMedia new];
+    SFAuxChannel *camera=_channels[SFAuxCamera];
     BOOL started=[_media startWithWorkspaceID:_profile[@"workspace"] deviceID:_device
-        generation:_generation roles:_opened send:^BOOL(NSString *workspace, NSString *device, uint64_t generation,
-                                                       NSString *role, uint64_t ns, NSData *data) {
+        generation:_generation roles:_opened cameraFormat:camera.cameraFormat demanded:camera.cameraDemanded
+        send:^BOOL(NSString *workspace, NSString *device, uint64_t generation,
+                   NSString *role, uint64_t ns, NSData *data) {
             SFFleetSession *s=weak;
             if (!s || s->_state.attempt!=attempt || s->_state.phase!=SFPhoneLive ||
                 s->_generation!=generation || ![workspace isEqual:s->_profile[@"workspace"]] ||
@@ -202,6 +205,10 @@ void SFSetDisplayAwake(BOOL awake) {
         _channels[role]=[[SFAuxChannel alloc] initWithProfile:_profile generation:_generation role:role
             ready:^{ [weak opened:bit attempt:attempt]; }
             receive:^(uint64_t ns, NSData *pcm) { [weak play:pcm localNS:ns attempt:attempt]; }
+            demand:^(BOOL demanded) {
+                SFFleetSession *s=weak;
+                if (s && s->_state.attempt==attempt) [s->_media setCameraDemanded:demanded];
+            }
             closed:^{ [weak lost:attempt]; }];
         if (!_channels[role]) { [self lost:attempt]; return; }
     }

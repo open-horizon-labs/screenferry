@@ -5,24 +5,33 @@ import java.net.*;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.function.LongSupplier;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import javax.net.ssl.SSLSocketFactory;
 
 // One use only. The host derives identity from each TLS connection; the
 // generation binds all requested lanes to this MEDIA1 grant, never to a display.
 final class MediaWire implements Closeable {
-    static final int PCM = 1920, MAX_VIDEO = 2 * 1024 * 1024;
+    static final int PCM = 1920, MAX_OPUS = 4000, MAX_VIDEO = 2 * 1024 * 1024;
     static final long FRESH_US = 60000;
     private static final long AUDIO_STALL_US = 750000;
     final Tailnet route;
     private final LongSupplier clock;
     private final boolean mic, speaker, camera;
-    private Socket control;
+    private Socket control, cameraSocket;
+    CameraFormat format;
+    interface Opus {
+        int convert(byte[] input, int offset, int size, byte[] output, int start) throws IOException;
+    }
+    Opus encoder, decoder;
+    private byte[] encoded, compressed;
     private DataInputStream incoming;
     private OutputStream capture, video;
     private long received = -1, lastCapture = -1, lastVideo = -1, offset = Long.MAX_VALUE, arrival;
     private volatile long startupDeadline = Long.MAX_VALUE;
-    private volatile long cameraDeadline = Long.MAX_VALUE;
-    private boolean needsKey = true;
+    private volatile long cameraWriteDeadline = Long.MAX_VALUE;
+    private volatile Burst demand;
+    private boolean stopped;
     private volatile long micDeadline = Long.MAX_VALUE;
     private long speakerOpened;
     private volatile long speakerDeadline = Long.MAX_VALUE;
@@ -50,10 +59,10 @@ final class MediaWire implements Closeable {
         if (startupExpired(clock.getAsLong())) throw new SocketTimeoutException("Media startup timed out");
     }
 
-    void connect() throws IOException {
-        open(route.resolve(), (SSLSocketFactory)SSLSocketFactory.getDefault());
+    void connect(boolean hevc) throws IOException {
+        open(route.resolve(), (SSLSocketFactory)SSLSocketFactory.getDefault(), hevc);
     }
-    void open(InetSocketAddress address, SSLSocketFactory factory) throws IOException {
+    void open(InetSocketAddress address, SSLSocketFactory factory, boolean hevc) throws IOException {
         checkStartup();
         String roles = (mic ? "mic," : "") + (speaker ? "speaker," : "") + (camera ? "camera," : "");
         control = route.channel(address, factory, "MEDIA1", roles.substring(0, roles.length()-1));
@@ -65,24 +74,53 @@ final class MediaWire implements Closeable {
         if (generation.length() == 20 && generation.compareTo("18446744073709551615") > 0)
             throw new ProtocolException("Invalid media generation");
         control.setSoTimeout(0);
-        if (mic) capture = lane(address, factory, generation, "mic").getOutputStream();
-        if (camera) video = lane(address, factory, generation, "camera").getOutputStream();
+        if (mic) {
+            Socket audio = audioLane(address, factory, generation, "mic", encoder != null);
+            capture = audio.getOutputStream();
+            if (encoder != null) encoded = new byte[12 + MAX_OPUS];
+        }
+        if (camera) {
+            cameraSocket = route.channel(address, factory, "AUX1", generation + " camera cam" + (hevc ? " hevc" : ""));
+            format = CameraFormat.parse(Tailnet.reply(cameraSocket), hevc);
+            video = cameraSocket.getOutputStream();
+            // The host sends its initial demand alongside OK only for a monitored
+            // loopback. PipeWire and unmonitored outputs send no line at all.
+            if (format.negotiated) {
+                cameraSocket.setSoTimeout(150);
+                try {
+                    int first = cameraSocket.getInputStream().read();
+                    if (first != 'D') throw new ProtocolException("Missing camera demand");
+                    cameraSocket.setSoTimeout(0);
+                    readDemand("D" + Tailnet.reply(cameraSocket));
+                } catch (SocketTimeoutException noDemand) {
+                    cameraSocket.setSoTimeout(0);
+                    setDemand(true);
+                }
+            } else setDemand(true);
+            checkStartup();
+        }
         if (speaker) {
-            Socket audio = lane(address, factory, generation, "speaker");
+            Socket audio = audioLane(address, factory, generation, "speaker", decoder != null);
+            if (decoder != null) compressed = new byte[MAX_OPUS];
             speakerOpened = clock.getAsLong();
             speakerDeadline = speakerOpened + AUDIO_STALL_US;
             audio.setSoTimeout((int)(AUDIO_STALL_US / 1000));
             incoming = new DataInputStream(audio.getInputStream());
         }
     }
-    private Socket lane(InetSocketAddress address, SSLSocketFactory factory, String generation, String role) throws IOException {
-        Socket socket = route.channel(address, factory, "AUX1", generation + " " + role);
-        if (!Tailnet.reply(socket).equals("AUX1 OK")) throw new ProtocolException("Media channel denied");
+    private Socket audioLane(InetSocketAddress address, SSLSocketFactory factory, String generation,
+                             String role, boolean offer) throws IOException {
+        Socket socket = route.channel(address, factory, "AUX1", generation + " " + role + (offer ? " opus" : ""));
+        String reply = Tailnet.reply(socket);
+        if (reply.equals("AUX1 OK")) {
+            if (role.equals("mic")) encoder = null;
+            else decoder = null;
+        } else if (!offer || !reply.equals("AUX1 OK opus")) throw new ProtocolException("Media channel denied");
         checkStartup();
         return socket;
     }
     void awaitRevocation() throws IOException { control.getInputStream().read(); }
-    public void close() { route.close(); }
+    public void close() { stopCamera(); route.close(); }
 
     static boolean pinned(int selected, int actual, int count) {
         return count == 1 && selected > 0 && selected == actual;
@@ -109,34 +147,108 @@ final class MediaWire implements Closeable {
         lastCapture = capturedUs;
         if (nowUs - capturedUs > FRESH_US) return false;
         if (capturedUs <= mutedThrough) Arrays.fill(packet, 12, 12 + PCM, (byte)0);
-        send(capture, packet, PCM, capturedUs);
+        if (encoder == null) send(capture, packet, PCM, capturedUs);
+        else {
+            int size = encoder.convert(packet, 12, PCM, encoded, 12);
+            if (size < 1 || size > MAX_OPUS) throw new IOException("Invalid Opus packet");
+            if (microphoneTime() - capturedUs > FRESH_US) return false;
+            // A stateful encoder can retain speech from just before mute.
+            if (capturedUs <= mutedThrough) {
+                encoded[12] = (byte)0xf8;
+                encoded[13] = (byte)0xff;
+                encoded[14] = (byte)0xfe;
+                size = 3;
+            }
+            send(capture, encoded, size, capturedUs);
+        }
         // A write that outlasted the deadline cannot revive the route.
         micDeadline = microphoneTime() + AUDIO_STALL_US;
         return true;
     }
-    void startCamera() { cameraDeadline = clock.getAsLong() + 7000000; }
-    boolean cameraExpired(long nowUs) { return nowUs >= cameraDeadline || startupExpired(nowUs); }
-    private long cameraTime() throws IOException {
-        long nowUs = clock.getAsLong();
-        if (cameraExpired(nowUs)) throw new IOException("Camera stalled");
-        return nowUs;
-    }
-    boolean camera(byte[] packet, int size, long us, boolean key) throws IOException {
-        long nowUs = cameraTime();
-        if (us <= lastVideo || us > nowUs || size < 4 || size > MAX_VIDEO || packet[12] != 0 || packet[13] != 0 ||
-                !(packet[14] == 1 || (size >= 5 && packet[14] == 0 && packet[15] == 1)))
-            throw new IOException("Invalid H.264 access unit");
-        lastVideo = us;
-        // The host learns its offset from the first packet. It cannot tell
-        // that the encoder held that picture past the 250 ms viewing limit.
-        if (nowUs - us >= 250000) needsKey = true;
-        else if (key || !needsKey) {
-            send(video, packet, size, us);
-            cameraDeadline = cameraTime() + 1500000;
-            needsKey = false;
-            return true;
+    static final class CameraFormat {
+        private static final Pattern REPLY = Pattern.compile(
+                "AUX1 OK( hevc)? cam=([1-9][0-9]{0,3})x([1-9][0-9]{0,3})@([1-9][0-9]?)(?: codec=(h264|hevc))?");
+        final int width, height, fps;
+        final boolean hevc, negotiated;
+        private CameraFormat(int width, int height, int fps, boolean hevc, boolean negotiated) {
+            this.width = width;
+            this.height = height;
+            this.fps = fps;
+            this.hevc = hevc;
+            this.negotiated = negotiated;
         }
-        return false;
+        static CameraFormat parse(String reply, boolean offered) throws ProtocolException {
+            if (reply.equals("AUX1 OK")) return new CameraFormat(1280, 720, 15, false, false);
+            Matcher m = REPLY.matcher(reply);
+            if (!m.matches() || (m.group(1) != null && m.group(5) != null))
+                throw new ProtocolException("Invalid camera negotiation");
+            boolean hevc = m.group(1) != null || "hevc".equals(m.group(5));
+            int w = Integer.parseInt(m.group(2)), h = Integer.parseInt(m.group(3)), fps = Integer.parseInt(m.group(4));
+            if ((hevc && !offered) || w % 2 != 0 || h % 2 != 0 || Math.max(w, h) > 1920 ||
+                    w * h > 1920 * 1080 || fps > 60) throw new ProtocolException("Unsupported camera format");
+            return new CameraFormat(w, h, fps, hevc, true);
+        }
+        // The host downscales matching larger frames, but rejects >1080p input.
+        boolean better(int w, int h, int bestWidth) {
+            return w >= width && h >= height && (bestWidth == 0 || w < bestWidth)
+                    && (long)w * height == (long)h * width && (long)w * h <= 1920 * 1080;
+        }
+    }
+
+    private synchronized void setDemand(boolean active) {
+        if (stopped) return;
+        demand = active ? new Burst() : null;
+        notifyAll();
+    }
+    private void readDemand(String line) throws ProtocolException {
+        if (line.equals("DEMAND 0")) setDemand(false);
+        else if (line.equals("DEMAND 1")) setDemand(true);
+        else throw new ProtocolException("Invalid camera demand");
+    }
+    void readDemand() throws IOException { readDemand(Tailnet.reply(cameraSocket)); }
+    boolean standby() { return demand == null; }
+    synchronized Burst awaitCamera() throws InterruptedException {
+        while (!stopped && demand == null) wait();
+        return demand;
+    }
+    synchronized void stopCamera() {
+        stopped = true;
+        demand = null;
+        notifyAll();
+    }
+    boolean cameraExpired(long nowUs) {
+        Burst current = demand;
+        return startupExpired(nowUs) || nowUs >= cameraWriteDeadline || (current != null && nowUs >= current.deadline);
+    }
+    // A fast standby/resume must invalidate the old encoder and all its deltas.
+    final class Burst {
+        private volatile long deadline = clock.getAsLong() + 7000000;
+        private boolean needsKey = true;
+        boolean active() { return demand == this; }
+        boolean camera(byte[] packet, int size, long us, boolean key) throws IOException {
+            if (!active()) return false;
+            long nowUs = clock.getAsLong();
+            if (cameraExpired(nowUs)) throw new IOException("Camera stalled");
+            if (us <= lastVideo || us > nowUs || size < 4 || size > MAX_VIDEO || packet[12] != 0 || packet[13] != 0 ||
+                    !(packet[14] == 1 || (size >= 5 && packet[14] == 0 && packet[15] == 1)))
+                throw new IOException("Invalid camera access unit");
+            lastVideo = us;
+            // The host learns its offset from the first packet. Don't calibrate
+            // it against a stale picture or resume from a dependent delta.
+            if (nowUs - us >= 250000) needsKey = true;
+            else if ((key || !needsKey) && active()) {
+                cameraWriteDeadline = deadline;
+                try {
+                    send(video, packet, size, us);
+                    long sent = clock.getAsLong();
+                    if (cameraExpired(sent)) throw new IOException("Camera stalled");
+                    deadline = sent + 1500000;
+                    needsKey = false;
+                    return true;
+                } finally { cameraWriteDeadline = Long.MAX_VALUE; }
+            }
+            return false;
+        }
     }
     interface Speaker {
         void verify() throws IOException;
@@ -152,8 +264,14 @@ final class MediaWire implements Closeable {
     // late. Only a complete write counts as progress for the watchdog.
     boolean playSpeaker(byte[] pcm, Speaker output) throws IOException, InterruptedException {
         long us = incoming.readLong();
-        if (us <= received || incoming.readInt() != PCM) throw new IOException("Invalid speaker frame");
-        incoming.readFully(pcm, 0, PCM);
+        int size = incoming.readInt();
+        if (us <= received || (decoder == null ? size != PCM : size < 1 || size > MAX_OPUS))
+            throw new IOException("Invalid speaker frame");
+        if (decoder == null) incoming.readFully(pcm, 0, PCM);
+        else {
+            incoming.readFully(compressed, 0, size);
+            if (decoder.convert(compressed, 0, size, pcm, 0) != PCM) throw new IOException("Invalid Opus duration");
+        }
         received = us;
         int used = 0;
         while (used < PCM) {

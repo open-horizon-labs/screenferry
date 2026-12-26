@@ -4,10 +4,12 @@
 #include <stdio.h>
 #include <string.h>
 #include "Tailnet.h"
+#include "AppleMediaCore.h"
 
 // AUX1 is private to this connection. No CONTROL/DATA or display preflight.
 typedef enum { SFAuxMic = 1, SFAuxSpeaker, SFAuxCamera } SFAuxRole;
-enum { SFAuxPCMBytes = 1920, SFAuxMaxCamera = 2097152, SFAuxHeaderBytes = 12 };
+enum { SFAuxPCMBytes = SFFrames * 2, SFAuxMaxCamera = SFMaxVideo, SFAuxHeaderBytes = 12,
+       SFAuxReplyMax = 48, SFAuxDemandBytes = 9 };
 
 static inline bool SFAuxID(const char *s) {
     if (!s || !*s) return false;
@@ -92,7 +94,7 @@ static inline size_t SFTailnetAux(char *out, size_t cap, const char *workspace, 
     unsigned bit = 1u << (role-1);
     if (!(SFMediaTargetRoles(target, true) & bit)) return 0;
     int n = snprintf(out, cap, "TAILNET AUX1 %s %s %llu %s\n", workspace, target,
-                     (unsigned long long)generation, SFMediaRoles(bit));
+                     (unsigned long long)generation, role == SFAuxCamera ? "camera cam hevc" : SFMediaRoles(bit));
     return n > 0 && (size_t)n < cap ? (size_t)n : 0;
 }
 
@@ -103,12 +105,76 @@ static inline size_t SFAuxRequest(char *out, size_t cap, const char *key, const 
         !SFAuxID(device) || role < SFAuxMic || role > SFAuxCamera) return 0;
     int n = snprintf(out, cap, "AUX1 %s %s %s %s %llu %s\n", key, token, workspace, device,
                      (unsigned long long)generation,
-                     SFMediaRoles(1u << (role-1)));
+                     role == SFAuxCamera ? "camera cam hevc" : SFMediaRoles(1u << (role-1)));
     return n > 0 && (size_t)n < cap ? (size_t)n : 0;
 }
 
-static inline bool SFAuxPayload(SFAuxRole role, const uint8_t *p, size_t n) {
+static inline size_t SFAuxOfferOpus(char *line, size_t cap, size_t n) {
+    if (!n || n >= cap || cap - n <= 5) return 0;
+    memcpy(line + n - 1, " opus\n", 7);
+    return n + 5;
+}
+
+typedef struct {
+    SFCameraFormat camera;
+    bool negotiated, opus;
+} SFAuxFormat;
+
+static inline int SFAuxNumber(const uint8_t **p, const uint8_t *end) {
+    if (*p == end || **p < '1' || **p > '9') return 0;
+    int value = 0;
+    while (*p < end && **p >= '0' && **p <= '9') {
+        if (value >= 1000) return 0;
+        value = value * 10 + *(*p)++ - '0';
+    }
+    return value;
+}
+
+static inline bool SFAuxReply(SFAuxRole role, bool offeredOpus, const uint8_t *p, size_t n,
+                              SFAuxFormat *out) {
+    if (!p || n < 8 || n > SFAuxReplyMax || memcmp(p, "AUX1 OK", 7) || p[n-1] != '\n' ||
+        role < SFAuxMic || role > SFAuxCamera) return false;
+    *out = (SFAuxFormat){0};
+    if (n == 8) {
+        if (role == SFAuxCamera) out->camera = (SFCameraFormat){1280, 720, 15, false};
+        return true;
+    }
+    if (role != SFAuxCamera) {
+        out->opus = offeredOpus && n == 13 && !memcmp(p + 7, " opus\n", 6);
+        return out->opus;
+    }
+    // FleetMedia sends "hevc cam=..." or just "cam=..." for H.264.
+    const uint8_t *end = p + n - 1;
+    p += 7;
+    bool hevc = end - p >= 5 && !memcmp(p, " hevc", 5);
+    if (hevc) p += 5;
+    if (end - p < 5 || memcmp(p, " cam=", 5)) return false;
+    p += 5;
+    int width = SFAuxNumber(&p, end);
+    if (p == end || *p++ != 'x') return false;
+    int height = SFAuxNumber(&p, end);
+    if (p == end || *p++ != '@') return false;
+    int fps = SFAuxNumber(&p, end);
+    if (p != end) {
+        if (hevc || end - p != 11) return false;
+        if (!memcmp(p, " codec=hevc", 11)) hevc = true;
+        else if (memcmp(p, " codec=h264", 11)) return false;
+    }
+    SFCameraFormat f = {width, height, fps, hevc};
+    if (!sf_camera_valid(f)) return false;
+    out->camera = f;
+    out->negotiated = true;
+    return true;
+}
+
+static inline int SFAuxDemand(const uint8_t *p, size_t n) {
+    if (!p || n != SFAuxDemandBytes || memcmp(p, "DEMAND ", 7) || p[8] != '\n') return -1;
+    return p[7] == '0' ? 0 : p[7] == '1' ? 1 : -1;
+}
+
+static inline bool SFAuxPayload(SFAuxRole role, const uint8_t *p, size_t n, bool opus) {
     if (!p) return false;
+    if (opus) return (role == SFAuxMic || role == SFAuxSpeaker) && n && n <= SFMaxOpus;
     if (role == SFAuxCamera)
         return n >= 4 && n <= SFAuxMaxCamera && !p[0] && !p[1] &&
                (p[2] == 1 || (n >= 5 && !p[2] && p[3] == 1));
@@ -121,11 +187,14 @@ static inline void SFAuxHeader(uint8_t *out, uint64_t us, uint32_t size) {
     for (int i = 11; i >= 8; --i, size >>= 8) out[i] = (uint8_t)size;
 }
 
-static inline bool SFAuxSpeakerHeader(const uint8_t *p, size_t n, uint64_t *us) {
-    if (n != SFAuxHeaderBytes || memcmp(p + 8, "\0\0\x07\x80", 4)) return false;
+static inline uint32_t SFAuxSpeakerHeader(const uint8_t *p, size_t n, uint64_t *us, bool opus) {
+    if (!p || n != SFAuxHeaderBytes) return 0;
+    uint32_t size = 0;
+    for (int i = 8; i < 12; ++i) size = (size << 8) | p[i];
+    if (opus ? !size || size > SFMaxOpus : size != SFAuxPCMBytes) return 0;
     *us = 0;
     for (int i = 0; i < 8; ++i) *us = (*us << 8) | p[i];
-    return true;
+    return size;
 }
 
 #if defined(__OBJC__) && defined(__APPLE__)
@@ -137,16 +206,19 @@ static inline bool SFAuxSpeakerHeader(const uint8_t *p, size_t n, uint64_t *us) 
 // Main queue only. Every role owns a fresh verified TLS connection.
 // Speaker receive delivers the estimated local capture time in nanoseconds.
 @interface SFAuxChannel : NSObject
+@property(nonatomic, readonly) SFCameraFormat cameraFormat;
+@property(nonatomic, readonly) BOOL cameraDemanded;
 - (instancetype)initWithProfile:(NSDictionary *)profile generation:(uint64_t)generation role:(SFAuxRole)role
     ready:(void (^)(void))ready receive:(void (^)(uint64_t, NSData *))receive
-    closed:(void (^)(void))closed;
+    demand:(void (^)(BOOL))demand closed:(void (^)(void))closed;
+- (BOOL)resetMicCodec;
 // NO while busy: drop this frame, never enqueue a retry. Use immutable data.
 - (BOOL)send:(NSData *)payload timestampUS:(uint64_t)us;
 - (void)cancel;
 @end
 
 #ifdef SF_AUX_IMPLEMENTATION
-#import "AppleMediaCore.h"
+#import "AppleMedia.h"
 #include <time.h>
 
 static inline unsigned SFFleetMediaAllowed(NSDictionary *profile) {
@@ -164,13 +236,20 @@ static inline unsigned SFFleetMediaAllowed(NSDictionary *profile) {
     BOOL _requested, _ready, _busy, _hasTime;
     uint64_t _last;
     SFPlaybackClock _playback;
+    SFAppleOpus *_opus;
+    uint8_t _reply[SFAuxReplyMax];
+    BOOL _readingDemand;
+    void (^_demand)(BOOL);
     void (^_receive)(uint64_t, NSData *);
     void (^_opened)(void);
     void (^_closed)(void);
 }
 - (void)arm {
-    dispatch_source_set_timer(_deadline, dispatch_time(DISPATCH_TIME_NOW, (_hasTime ? 5 : 8) * NSEC_PER_SEC),
-                              DISPATCH_TIME_FOREVER, 0);
+    // A send completion may arrive after DEMAND 0. Never re-arm idle capture.
+    BOOL paused = _role == SFAuxCamera && _ready && !_cameraDemanded;
+    dispatch_time_t when = paused ? DISPATCH_TIME_FOREVER :
+        dispatch_time(DISPATCH_TIME_NOW, (_hasTime ? 5 : 8) * NSEC_PER_SEC);
+    dispatch_source_set_timer(_deadline, when, DISPATCH_TIME_FOREVER, 0);
 }
 - (void)cancel {
     if (!_connection) return;
@@ -179,6 +258,8 @@ static inline unsigned SFFleetMediaAllowed(NSDictionary *profile) {
     _connection = nil;
     dispatch_source_cancel(_deadline);
     _receive = nil;
+    _demand = nil;
+    _opus = nil;
     void (^closed)(void) = _closed;
     _closed = nil;
     closed();
@@ -216,14 +297,17 @@ static inline unsigned SFFleetMediaAllowed(NSDictionary *profile) {
     __weak SFAuxChannel *weak = self;
     [self readExactly:SFAuxHeaderBytes then:^(NSData *header) {
         uint64_t us;
-        if (!SFAuxSpeakerHeader(header.bytes, header.length, &us) || us > UINT64_MAX / 1000) {
-            [weak cancel]; return;
-        }
-        if (![weak advance:us]) return;
-        [weak readExactly:SFAuxPCMBytes then:^(NSData *pcm) {
+        SFAuxChannel *lane = weak;
+        if (!lane) return;
+        uint32_t size = SFAuxSpeakerHeader(header.bytes, header.length, &us, lane->_opus != nil);
+        if (!size || us > UINT64_MAX / 1000) { [lane cancel]; return; }
+        if (![lane advance:us]) return;
+        [lane readExactly:size then:^(NSData *packet) {
             SFAuxChannel *channel = weak;
             if (!channel) return;
             if (sf_speaker_arrival(&channel->_playback, us * 1000, clock_gettime_nsec_np(CLOCK_UPTIME_RAW))) {
+                NSData *pcm = channel->_opus ? [channel->_opus convert:packet] : packet;
+                if (!pcm) { [channel cancel]; return; }
                 [channel arm];
                 channel->_receive(channel->_playback.local, pcm);
             }
@@ -231,9 +315,17 @@ static inline unsigned SFFleetMediaAllowed(NSDictionary *profile) {
         }];
     }];
 }
+- (BOOL)resetMicCodec {
+    return !_opus || [_opus reset];
+}
 - (BOOL)send:(NSData *)payload timestampUS:(uint64_t)us {
     if (!_connection || !_ready || _busy || _role == SFAuxSpeaker ||
-        !SFAuxPayload(_role, payload.bytes, payload.length) || ![self advance:us]) return NO;
+        (_role == SFAuxCamera && !_cameraDemanded) ||
+        !SFAuxPayload(_role, payload.bytes, payload.length, false) || ![self advance:us]) return NO;
+    if (_opus) {
+        payload = [_opus convert:payload];
+        if (!SFAuxPayload(_role, payload.bytes, payload.length, true)) { [self cancel]; return NO; }
+    }
     _busy = YES;
     uint8_t header[SFAuxHeaderBytes];
     SFAuxHeader(header, us, (uint32_t)payload.length);
@@ -247,17 +339,92 @@ static inline unsigned SFFleetMediaAllowed(NSDictionary *profile) {
     }];
     return YES;
 }
+- (void)opened {
+    _ready = YES;
+    [self arm];
+    void (^opened)(void) = _opened;
+    _opened = nil;
+    opened();
+}
+- (void)readDemand {
+    __weak SFAuxChannel *weak = self;
+    [self readExactly:1 then:^(NSData *first) {
+        SFAuxChannel *lane = weak;
+        if (!lane) return;
+        if (*(const uint8_t *)first.bytes != 'D') { [lane cancel]; return; }
+        lane->_readingDemand = YES;
+        [lane readExactly:SFAuxDemandBytes-1 then:^(NSData *rest) {
+            SFAuxChannel *channel = weak;
+            if (!channel) return;
+            uint8_t line[SFAuxDemandBytes];
+            line[0] = *(const uint8_t *)first.bytes;
+            memcpy(line + 1, rest.bytes, rest.length);
+            int demand = SFAuxDemand(line, sizeof line);
+            if (demand < 0) { [channel cancel]; return; }
+            channel->_readingDemand = NO;
+            channel->_cameraDemanded = demand;
+            [channel readDemand];
+            if (!channel->_ready) [channel opened];
+            else {
+                [channel arm];
+                channel->_demand(demand);
+            }
+        }];
+    }];
+}
+- (void)readReply:(size_t)used {
+    // Do not consume the beginning of a coalesced DEMAND line or audio frame.
+    __weak SFAuxChannel *weak = self;
+    [self readExactly:used ? 1 : 8 then:^(NSData *part) {
+        SFAuxChannel *lane = weak;
+        if (!lane) return;
+        memcpy(lane->_reply + used, part.bytes, part.length);
+        size_t n = used + part.length;
+        if (lane->_reply[n-1] != '\n' && n < sizeof lane->_reply) {
+            [lane readReply:n];
+            return;
+        }
+        SFAuxFormat format;
+        if (!SFAuxReply(lane->_role, lane->_opus != nil, lane->_reply, n, &format)) {
+            [lane cancel]; return;
+        }
+        if (!format.opus) lane->_opus = nil;
+        lane->_cameraFormat = format.camera;
+        lane->_cameraDemanded = lane->_role == SFAuxCamera;
+        if (format.negotiated) {
+            [lane readDemand];
+            // Loopback writes its initial state alongside OK. PipeWire has
+            // no demand signal: use the same grace period as fleet_endpoint.
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 150 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+                SFAuxChannel *channel = weak;
+                if (channel && channel->_connection && !channel->_ready && !channel->_readingDemand)
+                    [channel opened];
+            });
+            return;
+        }
+        if (lane->_role == SFAuxSpeaker) {
+            lane->_playback.arrival = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            [lane readSpeaker];
+        } else [lane readExactly:1 then:^(NSData *unexpected) { [weak cancel]; }];
+        [lane opened];
+    }];
+}
 - (instancetype)initWithProfile:(NSDictionary *)profile generation:(uint64_t)generation role:(SFAuxRole)role
     ready:(void (^)(void))ready receive:(void (^)(uint64_t, NSData *))receive
-    closed:(void (^)(void))closed {
+    demand:(void (^)(BOOL))demand closed:(void (^)(void))closed {
     if (!(self = [super init])) return nil;
-    if (!SFFleetMediaAllowed(profile) || !ready || !closed || (role == SFAuxSpeaker && !receive)) return nil;
+    if (!SFFleetMediaAllowed(profile) || !ready || !closed || (role == SFAuxSpeaker && !receive) ||
+        (role == SFAuxCamera && !demand)) return nil;
     NSString *key=profile[@"key"], *token=profile[@"token"], *workspace=profile[@"workspace"];
     char line[384];
     size_t n = SFFleetTailnet(profile)
         ? SFTailnetAux(line, sizeof line, workspace.UTF8String, [profile[@"target"] UTF8String], generation, role)
         : SFAuxRequest(line, sizeof line, key.UTF8String, token.UTF8String, workspace.UTF8String,
                        key.UTF8String, generation, role);
+    if (n && role != SFAuxCamera) {
+        _opus = [[SFAppleOpus alloc] initForEncoding:role == SFAuxMic];
+        if (_opus) n = SFAuxOfferOpus(line, sizeof line, n);
+    }
     if (!n || strlen(workspace.UTF8String) != workspace.length ||
         (!SFFleetTailnet(profile) && (key.length!=16 || token.length!=64))) return nil;
     nw_connection_t connection = SFFleetConnection(profile);
@@ -265,6 +432,7 @@ static inline unsigned SFFleetMediaAllowed(NSDictionary *profile) {
     dispatch_data_t request = dispatch_data_create(line, n, dispatch_get_main_queue(), DISPATCH_DATA_DESTRUCTOR_DEFAULT);
     _role = role;
     _receive = [receive copy];
+    _demand = [demand copy];
     _opened = [ready copy];
     _closed = [closed copy];
     _connection = connection;
@@ -282,21 +450,7 @@ static inline unsigned SFFleetMediaAllowed(NSDictionary *profile) {
         if (state != nw_connection_state_ready || channel->_requested) return;
         if (!SFFleetPeer(channel->_connection, profile)) { [channel cancel]; return; }
         channel->_requested = YES;
-        [channel writeData:request then:^{
-            [weak readExactly:8 then:^(NSData *reply) {
-                SFAuxChannel *active = weak;
-                if (!active || memcmp(reply.bytes, "AUX1 OK\n", 8)) { [active cancel]; return; }
-                active->_ready = YES;
-                [active arm];
-                if (role == SFAuxSpeaker) {
-                    active->_playback.arrival = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-                    [active readSpeaker];
-                } else [active readExactly:1 then:^(NSData *unexpected) { [weak cancel]; }];
-                void (^opened)(void) = active->_opened;
-                active->_opened = nil;
-                opened();
-            }];
-        }];
+        [channel writeData:request then:^{ [weak readReply:0]; }];
     });
     nw_connection_start(connection);
     return self;

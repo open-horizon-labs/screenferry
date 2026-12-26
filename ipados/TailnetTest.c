@@ -2,7 +2,62 @@
 #include "AuxChannels.h"
 #include <assert.h>
 
+static void negotiation(void) {
+    SFAuxFormat fmt;
+    const uint8_t hevc[]="AUX1 OK hevc cam=1280x720@15\n";
+    for (size_t n=0;n<sizeof hevc-1;++n)
+        assert(!SFAuxReply(SFAuxCamera,false,hevc,n,&fmt));
+    assert(SFAuxReply(SFAuxCamera,false,hevc,sizeof hevc-1,&fmt));
+    assert(fmt.negotiated && fmt.camera.hevc && !fmt.opus && fmt.camera.width==1280 &&
+           fmt.camera.height==720 && fmt.camera.fps==15);
+    const char *valid[]={"AUX1 OK cam=640x480@30\n","AUX1 OK cam=640x480@30 codec=h264\n",
+                         "AUX1 OK cam=640x480@30 codec=hevc\n"};
+    for (size_t i=0;i<sizeof valid/sizeof *valid;++i) {
+        assert(SFAuxReply(SFAuxCamera,false,(const uint8_t *)valid[i],strlen(valid[i]),&fmt));
+        assert(fmt.negotiated && fmt.camera.width==640 && fmt.camera.height==480 &&
+               fmt.camera.fps==30 && fmt.camera.hevc==(i==2));
+    }
+    const char *bad[]={"AUX1 OK hevc\n","AUX1 OK opus\n","AUX1 OK blurred cam=640x480@30\n",
+        "AUX1 OK cam=640x480@30 codec=h265\n","AUX1 OK hevc cam=640x480@30 codec=h264\n",
+        "AUX1 OK cam=640x480@60 \n","AUX1 OK cam=640x480@061\n","AUX1 OK cam=640x480@61\n",
+        "AUX1 OK cam=640x480@0\n","AUX1 OK cam=640x481@30\n","AUX1 OK cam=640x480@15\nx\n",
+        "AUX1 OK cam=1920x1920@30\n","AUX1 OK cam=999999999999x720@15\n","AUX1 OK\r\n"};
+    for (size_t i=0;i<sizeof bad/sizeof *bad;++i)
+        assert(!SFAuxReply(SFAuxCamera,false,(const uint8_t *)bad[i],strlen(bad[i]),&fmt));
+    const uint8_t plain[]="AUX1 OK\n", opus[]="AUX1 OK opus\n";
+    assert(SFAuxReply(SFAuxCamera,false,plain,sizeof plain-1,&fmt));
+    assert(!fmt.negotiated && !fmt.camera.hevc && fmt.camera.width==1280 &&
+           fmt.camera.height==720 && fmt.camera.fps==15);
+    assert(SFAuxReply(SFAuxMic,true,plain,sizeof plain-1,&fmt) && !fmt.opus);
+    assert(SFAuxReply(SFAuxSpeaker,true,opus,sizeof opus-1,&fmt) && fmt.opus);
+    assert(!SFAuxReply(SFAuxMic,false,opus,sizeof opus-1,&fmt));
+    assert(!SFAuxReply(SFAuxSpeaker,true,hevc,sizeof hevc-1,&fmt));
+    const uint8_t off[]="DEMAND 0\n", on[]="DEMAND 1\n";
+    assert(SFAuxDemand(off,sizeof off-1)==0 && SFAuxDemand(on,sizeof on-1)==1);
+    for (size_t n=0;n<sizeof on-1;++n) assert(SFAuxDemand(on,n)==-1);
+    assert(SFAuxDemand(on,sizeof on)==-1);
+    assert(SFAuxDemand((const uint8_t *)"DEMAND 2\n",9)==-1);
+    assert(SFAuxDemand((const uint8_t *)"demand 1\n",9)==-1);
+
+    uint8_t header[SFAuxHeaderBytes], packet[SFMaxOpus]={0};
+    uint64_t us;
+    unsigned sizes[]={0,1,1920,4000,4001,UINT32_MAX};
+    for (size_t i=0;i<sizeof sizes/sizeof *sizes;i++) {
+        unsigned size=sizes[i];
+        bool validSize=size && size<=SFMaxOpus;
+        SFAuxHeader(header,123,size);
+        assert(SFAuxSpeakerHeader(header,sizeof header,&us,true)==(validSize ? size : 0));
+        assert(SFAuxSpeakerHeader(header,sizeof header,&us,false)==(size==1920 ? size : 0));
+        assert(SFAuxPayload(SFAuxMic,packet,size,true)==validSize);
+        assert(SFAuxPayload(SFAuxSpeaker,packet,size,false)==(size==1920));
+    }
+    const uint8_t nal[]={0,0,1,0x26,1,0x80};
+    assert(SFAuxPayload(SFAuxCamera,nal,sizeof nal,false));
+    assert(!SFAuxPayload(SFAuxCamera,nal,sizeof nal,true));
+}
+
 int main(void) {
+    negotiation();
     assert(SFTailnetHost("desk-1.tail0001.ts.net"));
     const char *bad[]={"desk", "100.64.1.1", "https://desk.a.ts.net", "desk.a.ts.net:47834",
         "desk.ts.net", "desk.a.ts.net.evil", "desk.a.ts.net.", "*.a.ts.net", "desk..ts.net",
@@ -66,8 +121,14 @@ int main(void) {
         assert(!SFTailnetMedia(buf,sizeof buf,"desk linux mic",target,1));
         for (int role=1;role<=3;role++) {
             n=snprintf(expected,sizeof expected,"TAILNET AUX1 desk %s 18446744073709551615 %s\n",
-                       target,sets[1<<(role-1)]);
+                       target,role==SFAuxCamera ? "camera cam hevc" : sets[1<<(role-1)]);
             assert(SFTailnetAux(buf,sizeof buf,"desk",target,UINT64_MAX,role)==(size_t)n && !strcmp(buf,expected));
+            if (role!=SFAuxCamera) {
+                assert(!SFAuxOfferOpus(buf,n+5,n));
+                assert(SFAuxOfferOpus(buf,sizeof buf,n)==(size_t)n+5);
+                strcpy(expected+n-1," opus\n");
+                assert(!strcmp(buf,expected));
+            }
             assert(!SFTailnetAux(buf,n,"desk",target,UINT64_MAX,role));
         }
         assert(!SFTailnetAux(buf,sizeof buf,"desk",target,0,SFAuxMic));

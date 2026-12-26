@@ -441,11 +441,15 @@ class FleetMedia:
             if delay <= 0:
                 await asyncio.to_thread(route.camera.expire_picture, *route.scope)
                 continue
+            # Never use asyncio.timeout() here: it cancels the MEDIA1 owner task
+            # briefly on expiry, which makes valid() observe owner.cancelling().
+            waiter = asyncio.create_task(route.done.wait())
             try:
-                async with asyncio.timeout(delay / 1e9):
-                    await route.done.wait()
-            except TimeoutError:
-                pass
+                await asyncio.wait((waiter,), timeout=delay / 1e9)
+            finally:
+                if not waiter.done():
+                    waiter.cancel()
+                    await asyncio.gather(waiter, return_exceptions=True)
 
     async def session(self, reader, writer, device_id, requested, valid):
         route = eof = None

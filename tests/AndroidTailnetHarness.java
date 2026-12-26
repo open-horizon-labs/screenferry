@@ -223,6 +223,14 @@ public final class AndroidTailnetHarness {
             controller(endpoint, context.getSocketFactory(), args[2].split(":"));
             return;
         }
+        if (args[2].startsWith("camera:")) {
+            camera(endpoint, context.getSocketFactory(), args[2].substring(7));
+            return;
+        }
+        if (args[2].startsWith("opus:")) {
+            opus(endpoint, context.getSocketFactory(), args[2].substring(5));
+            return;
+        }
         if (args[2].startsWith("roles:")) {
             String[] cases = args[2].split(":", 3);
             mediaRoles(endpoint, context.getSocketFactory(), cases[1].equals("windows"), cases[2]);
@@ -449,6 +457,109 @@ public final class AndroidTailnetHarness {
         }
     }
 
+    private static void camera(InetSocketAddress endpoint, SSLSocketFactory tls, String mode) throws Exception {
+        SpeakerProbe clock = new SpeakerProbe();
+        try (MediaWire wire = new MediaWire(new Tailnet("demo.lab.ts.net", "desk", true, false, false, NO_DNS),
+                                            false, false, true, clock::time)) {
+            wire.beginStartup();
+            try {
+                wire.open(endpoint, tls, mode.equals("hevc"));
+                if (mode.equals("invalid")) throw new AssertionError("Accepted invalid camera reply");
+            } catch (ProtocolException denied) {
+                if (mode.equals("invalid")) return;
+                throw denied;
+            }
+            MediaWire.CameraFormat format = wire.format;
+            assert format.negotiated && format.hevc == mode.equals("hevc");
+            assert format.width == 640 && format.height == 360 && format.fps == 24;
+            assert !format.better(320, 180, 0) && !format.better(640, 480, 0);
+            assert !format.better(3840, 2160, 0);
+            assert format.better(1920, 1080, 0) && format.better(1280, 720, 1920);
+            assert format.better(640, 360, 1280) && !format.better(1280, 720, 640);
+            if (mode.equals("always")) {
+                assert !wire.standby();
+                assert wire.cameraExpired(7000000);
+                return;
+            }
+            assert wire.standby();
+            assert wire.finishStartup();
+            clock.now = 30000000;
+            assert !wire.cameraExpired(clock.now);
+            byte[] key = format.hevc ? new byte[]{0,0,1,64,1,1, 0,0,1,66,1,1, 0,0,1,68,1,1, 0,0,1,38,1,-128}
+                                     : new byte[]{0,0,1,103,66, 0,0,1,104,-128, 0,0,1,101,-128};
+            byte[] packet = new byte[12 + key.length];
+            System.arraycopy(key, 0, packet, 12, key.length);
+            MediaWire.Burst previous = null;
+            for (int i = 0; i < 2; i++) {
+                wire.readDemand();
+                assert !wire.standby();
+                MediaWire.Burst current = wire.awaitCamera();
+                assert !wire.cameraExpired(clock.now + 6999999) && wire.cameraExpired(clock.now + 7000000);
+                // A real camera takes at least a frame to produce its first IDR.
+                // Avoid synchronizing picture expiry with the host demand poll.
+                Thread.sleep(1000 / format.fps);
+                if (previous != null) assert !previous.camera(packet, key.length, ++clock.now, true);
+                assert !current.camera(packet, key.length, ++clock.now, false);
+                assert current.camera(packet, key.length, ++clock.now, true);
+                wire.readDemand();
+                assert wire.standby();
+                assert !current.camera(packet, key.length, ++clock.now, true);
+                clock.now += 30000000;
+                assert !wire.cameraExpired(clock.now);
+                previous = current;
+            }
+        }
+    }
+
+    // The JVM has no Android codecs. Use actual libopus in both directions
+    // through the host binding, not PCM or an invented compressed packet.
+    private static int convert(boolean encode, byte[] input, int offset, int size, byte[] output, int start) throws IOException {
+        String op = encode ? "OpusEncoder().encode" : "OpusDecoder().decode";
+        Process process = new ProcessBuilder(System.getenv("TEST_PYTHON"), "-B", "-c",
+                "import fleet_opus, sys; sys.stdout.buffer.write(fleet_opus." + op + "(sys.stdin.buffer.read()))")
+                .redirectError(ProcessBuilder.Redirect.INHERIT).start();
+        try (OutputStream in = process.getOutputStream()) { in.write(input, offset, size); }
+        int used = 0;
+        try (InputStream out = process.getInputStream()) {
+            while (used < output.length - start) {
+                int n = out.read(output, start + used, output.length - start - used);
+                if (n < 0) break;
+                used += n;
+            }
+            assert out.read() == -1;
+        }
+        return used;
+    }
+    private static void opus(InetSocketAddress endpoint, SSLSocketFactory tls, String mode) throws Exception {
+        SpeakerProbe clock = new SpeakerProbe();
+        try (MediaWire wire = new MediaWire(new Tailnet("demo.lab.ts.net", "desk", false, false, false, NO_DNS),
+                                            true, true, false, clock::time)) {
+            wire.encoder = (in, off, n, out, pos) -> convert(true, in, off, n, out, pos);
+            wire.decoder = (in, off, n, out, pos) -> convert(false, in, off, n, out, pos);
+            wire.open(endpoint, tls, false);
+            boolean compressed = mode.equals("accepted");
+            assert (wire.encoder != null) == compressed && (wire.decoder != null) == compressed;
+            wire.startMicrophone();
+            clock.now = 20000;
+            byte[] packet = new byte[12 + MediaWire.PCM];
+            Arrays.fill(packet, (byte)0x5a);
+            assert wire.microphone(packet, clock.now);
+            wire.mute(true, clock.now);
+            clock.now = 40000;
+            assert wire.microphone(packet, clock.now);
+            assert wire.playSpeaker(new byte[MediaWire.PCM], new MediaWire.Speaker() {
+                public void verify() { assert !wire.speakerExpired(clock.now); }
+                public int write(byte[] pcm, int used) {
+                    // libopus dithers digital silence by a few S16 units.
+                    for (int i = 0; i < pcm.length; i += 2)
+                        assert Math.abs((pcm[i] & 255) | (pcm[i + 1] << 8)) <= (compressed ? 8 : 0);
+                    return pcm.length - used;
+                }
+            });
+            wire.awaitRevocation();
+        }
+    }
+
     private static void media(InetSocketAddress endpoint, SSLSocketFactory tls, String mode) throws Exception {
         assert MediaWire.pinned(22, 22, 1);
         assert !MediaWire.pinned(22, 22, 2); // selected headphones plus another speaker
@@ -478,7 +589,11 @@ public final class AndroidTailnetHarness {
             boolean lateGrant = mode.equals("mic:late-grant");
             if (lateGrant) probe.writeDelay = 60000000;
             try {
-                wire.open(endpoint, tls);
+                wire.open(endpoint, tls, false);
+                if (camera) {
+                    assert !wire.format.negotiated && !wire.format.hevc && !wire.standby();
+                    assert wire.format.width == 1280 && wire.format.height == 720 && wire.format.fps == 15;
+                }
                 if (lateGrant) throw new AssertionError("Accepted a stale media grant");
                 if (denied) throw new AssertionError("Partial grant");
             } catch (SocketTimeoutException ex) {
@@ -500,7 +615,7 @@ public final class AndroidTailnetHarness {
             assert !wire.startupExpired(60000000);
             if (mode.equals("mic,speaker,camera:wake")) {
                 wire.startMicrophone();
-                wire.startCamera();
+                MediaWire.Burst burst = wire.awaitCamera();
                 probe.now = 60000000;
                 probe.expectMicFailure(wire, new byte[12 + MediaWire.PCM], 10000, "Microphone stalled");
                 probe.expectStall(wire, new byte[MediaWire.PCM]);
@@ -508,7 +623,7 @@ public final class AndroidTailnetHarness {
                 byte[] frame = new byte[18];
                 frame[15] = 1;
                 frame[16] = 0x65;
-                try { wire.camera(frame, 6, 10000, true); throw new AssertionError("Sent a pre-sleep frame"); }
+                try { burst.camera(frame, 6, 10000, true); throw new AssertionError("Sent a pre-sleep frame"); }
                 catch (IOException expected) { assert "Camera stalled".equals(expected.getMessage()); }
                 return;
             }
@@ -528,34 +643,34 @@ public final class AndroidTailnetHarness {
                 packet[16] = 0x65;
                 packet[17] = (byte)0x80;
                 probe.now = 800000;
-                wire.startCamera();
-                assert !wire.camera(packet, 6, 300000, true); // Backlog before the first picture
+                MediaWire.Burst burst = wire.awaitCamera();
+                assert !burst.camera(packet, 6, 300000, true); // Backlog before the first picture
                 packet[16] = 0x41;
-                assert !wire.camera(packet, 6, 740000, false);
+                assert !burst.camera(packet, 6, 740000, false);
                 packet[16] = 0x65;
-                assert wire.camera(packet, 6, 780000, true);
-                try { wire.camera(packet, 6, 780000, true); throw new AssertionError("Replayed video"); }
+                assert burst.camera(packet, 6, 780000, true);
+                try { burst.camera(packet, 6, 780000, true); throw new AssertionError("Replayed video"); }
                 catch (IOException expected) {}
-                try { wire.camera(packet, 6, 800001, true); throw new AssertionError("Future video"); }
+                try { burst.camera(packet, 6, 800001, true); throw new AssertionError("Future video"); }
                 catch (IOException expected) {}
                 packet[15] = 2;
-                try { wire.camera(packet, 6, 790000, true); throw new AssertionError("Not Annex B"); }
+                try { burst.camera(packet, 6, 790000, true); throw new AssertionError("Not Annex B"); }
                 catch (IOException expected) {}
                 packet[15] = 1;
                 packet[16] = 0x41;
                 probe.now = 1100000;
-                assert !wire.camera(packet, 6, 850000, false); // Exactly at the age limit
-                assert !wire.camera(packet, 6, 1080000, false);
+                assert !burst.camera(packet, 6, 850000, false); // Exactly at the age limit
+                assert !burst.camera(packet, 6, 1080000, false);
                 assert wire.cameraExpired(2300000); // Drops don't extend the grant
                 packet[16] = 0x65;
-                assert wire.camera(packet, 6, 1090000, true);
+                assert burst.camera(packet, 6, 1090000, true);
                 packet[16] = 0x41;
                 probe.now = 1200000;
-                assert wire.camera(packet, 6, 1180000, false);
+                assert burst.camera(packet, 6, 1180000, false);
                 assert !wire.cameraExpired(2699999);
                 if (mode.equals("linux:camera")) {
                     probe.writeDelay = 1500000;
-                    try { wire.camera(packet, 6, 1200000, false); throw new AssertionError("Revived video"); }
+                    try { burst.camera(packet, 6, 1200000, false); throw new AssertionError("Revived video"); }
                     catch (IOException expected) { assert "Camera stalled".equals(expected.getMessage()); }
                     assert wire.cameraExpired(probe.now);
                 }

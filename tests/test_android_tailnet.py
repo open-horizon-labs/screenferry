@@ -1,6 +1,8 @@
 """Exercise the Android network path without an Android device or a live tailnet."""
+import asyncio
 import contextlib
 import json
+import os
 from pathlib import Path
 import select
 import shutil
@@ -8,11 +10,18 @@ import socket
 import ssl
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'host'))
+import aux_channels
+import fleet_opus
+from fleet_config import Config
+from fleet_service import Service
 
 
 @unittest.skipUnless(all(shutil.which(cmd) for cmd in ('java', 'javac', 'openssl')), 'JDK and openssl required')
@@ -29,7 +38,7 @@ class AndroidTailnetTests(unittest.TestCase):
                         ROOT / 'tests/AndroidTailnetHarness.java'], check=True)
 
     @contextlib.contextmanager
-    def client(self, mode, *, interactive=False):
+    def client(self, mode, *, interactive=False, asynchronous=False):
         name = '*.lab.ts.net' if mode.endswith('wildcard') else 'demo.lab.ts.net'
         cert, key = self.work / 'cert.pem', self.work / 'key.pem'
         subprocess.run(['openssl', 'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256',
@@ -50,9 +59,14 @@ class AndroidTailnetTests(unittest.TestCase):
 
             with subprocess.Popen(['java', '-ea', '-cp', self.work, 'dev.daylight.display.AndroidTailnetHarness',
                                    cert, str(server.getsockname()[1]), mode],
+                                  env=dict(os.environ, TEST_PYTHON=sys.executable, PYTHONPATH=str(ROOT / 'host')),
                                   stdin=subprocess.PIPE if interactive else None) as proc:
                 try:
-                    yield (accept, proc.stdin) if interactive else accept
+                    if asynchronous:
+                        server.setblocking(False)
+                        yield server, context, proc
+                    else:
+                        yield (accept, proc.stdin) if interactive else accept
                     self.assertEqual(proc.wait(timeout=6), 0)
                     if mode.startswith('apps:'):
                         self.assertFalse(select.select([server], [], [], 0)[0], 'Unexpected fallback or retry')
@@ -316,6 +330,108 @@ class AndroidTailnetTests(unittest.TestCase):
                 control.sendall(b'DENIED\n')
                 self.assertEqual(lines.read(1), b'')
 
+    def test_camera_real_service_demand_and_codec(self):
+        from tests.test_fleet_tailnet import loopback_camera
+
+        async def run(mode):
+            pin, output = loopback_camera(self)
+            changes = iter((False, True, False, True))
+            pin.update(width=640, height=360, fps=24, demand_check=lambda: next(changes, False))
+            config = Config(dict(address='100.80.0.7', workspace='desk', admission='tailnet',
+                                 windows=dict(host='unused', domain='guest'), camera=pin), self.work)
+            service = Service(config)
+            service._identity = ('host', 'demo.lab.ts.net')
+            frames = []
+            consume = service.media._aux.consume
+
+            async def record(binding, stamp, payload):
+                frames.append((binding, stamp))
+                await consume(binding, stamp, payload)
+
+            service.media._aux.consume = record
+            with (patch('fleet_tailnet.identify', return_value='a' * 16),
+                  self.client('camera:' + mode, asynchronous=True) as (sock, ctx, proc)):
+                try:
+                    async with await asyncio.start_server(service.incoming, sock=sock, ssl=ctx):
+                        self.assertEqual(await asyncio.to_thread(proc.wait, 6), 0)
+                finally:
+                    await service.close()
+            self.assertEqual([stamp for _, stamp in frames], [30000002, 60000006])
+            for binding, _ in frames:
+                self.assertTrue(binding.negotiate)
+                self.assertEqual(binding.offer_hevc, mode == 'hevc')
+            self.assertEqual(sum(args[0][0] == bytes(range(12)) for args in output.return_value.write.call_args_list), 2)
+
+        for mode in ('hevc', 'h264'):
+            with self.subTest(mode=mode):
+                asyncio.run(run(mode))
+
+    def test_camera_without_demand_and_invalid_negotiation(self):
+        for mode, reply in [('always', b'cam=640x360@24'), ('always', b'cam=640x360@24\nDEMAND 1'),
+                            ('invalid', b'hevc cam=640x360@24'), ('invalid', b'cam=641x360@24'),
+                            ('invalid', b'cam=1920x1920@24'), ('invalid', b'cam=640x360@61'),
+                            ('invalid', b'cam=640x360@24\nDEMAND 2')]:
+            with self.subTest(reply=reply), self.client('camera:' + mode) as accept, accept() as control:
+                self.assertEqual(control.makefile('rb').readline(), b'TAILNET MEDIA1 desk windows camera\n')
+                control.sendall(b'GRANTED 17\n')
+                with accept() as lane:
+                    self.assertEqual(lane.makefile('rb').readline(), b'TAILNET AUX1 desk windows 17 camera cam\n')
+                    lane.sendall(b'AUX1 OK ' + reply + b'\n')
+                    self.assertEqual(lane.recv(1), b'')
+
+    @unittest.skipUnless(fleet_opus.available(), 'libopus required')
+    def test_opus_real_aux_channels_and_pcm_fallback(self):
+        async def run(mode):
+            received, requests = [], []
+            sent = False
+            complete = asyncio.Event()
+
+            async def consume(binding, stamp, pcm):
+                received.append((stamp, pcm))
+                if len(received) == 2:
+                    complete.set()
+
+            async def produce(binding):
+                nonlocal sent
+                if sent:
+                    await asyncio.Future()
+                sent = True
+                return 20000, bytes(1920)
+
+            aux = aux_channels.AuxChannels(None, lambda _: time.monotonic() + 5, consume, produce, lambda _: None)
+
+            async def serve(reader, writer):
+                line = await reader.readline()
+                requests.append(line)
+                if line.startswith(b'TAILNET MEDIA1 '):
+                    writer.write(b'GRANTED 17\n')
+                    await complete.wait()
+                    writer.write(b'X')
+                    await reader.read()
+                    writer.close()
+                else:
+                    parts = line.decode('ascii').split()
+                    binding = aux_channels.Binding.from_lane(parts[2], 'phone', int(parts[4]), *parts[5:])
+                    await aux.serve_verified(reader, writer, binding)
+
+            with (patch('fleet_opus.available', return_value=mode == 'accepted'),
+                  self.client('opus:' + mode, asynchronous=True) as (sock, ctx, proc)):
+                async with await asyncio.start_server(serve, sock=sock, ssl=ctx):
+                    self.assertEqual(await asyncio.to_thread(proc.wait, 6), 0)
+            self.assertEqual(requests, [b'TAILNET MEDIA1 desk linux mic,speaker\n',
+                                        b'TAILNET AUX1 desk linux 17 mic opus\n',
+                                        b'TAILNET AUX1 desk linux 17 speaker opus\n'])
+            self.assertEqual([us for us, _ in received], [20000, 40000])
+            self.assertEqual(len(received[0][1]), 1920)
+            self.assertNotEqual(received[0][1], bytes(1920))
+            if mode == 'fallback':
+                self.assertEqual(received[0][1], b'Z' * 1920)
+                self.assertEqual(received[1][1], bytes(1920))
+
+        for mode in ('accepted', 'fallback'):
+            with self.subTest(mode=mode):
+                asyncio.run(run(mode))
+
     def test_media_standalone_each_selection_and_mute(self):
         audio = ('mic', 'speaker', 'mic,speaker')
         linux = audio + ('camera', 'mic,camera', 'speaker,camera', 'mic,speaker,camera')
@@ -332,7 +448,8 @@ class AndroidTailnetTests(unittest.TestCase):
                         continue
                     channel = stack.enter_context(accept())
                     stream = stack.enter_context(channel.makefile('rb'))
-                    self.assertEqual(stream.readline(), f'TAILNET AUX1 desk {target} 4294967297 {role}\n'.encode())
+                    lane = 'camera cam' if role == 'camera' else role
+                    self.assertEqual(stream.readline(), f'TAILNET AUX1 desk {target} 4294967297 {lane}\n'.encode())
                     channel.sendall(b'AUX1 OK\n')
                     lanes[role] = stream
                     if role == 'speaker':
@@ -373,7 +490,8 @@ class AndroidTailnetTests(unittest.TestCase):
                             continue
                         lane = stack.enter_context(accept())
                         stream = stack.enter_context(lane.makefile('rb'))
-                        self.assertEqual(stream.readline(), f'TAILNET AUX1 desk linux 3 {role}\n'.encode())
+                        option = ' cam' if role == 'camera' else ''
+                        self.assertEqual(stream.readline(), f'TAILNET AUX1 desk linux 3 {role}{option}\n'.encode())
                         if role == 'speaker':
                             lane.sendall(b'AUX1 OK\n' + struct.pack('!QI', 100000, 1920) + b'Z' * 1920)
                         else:
@@ -427,7 +545,7 @@ class AndroidTailnetTests(unittest.TestCase):
                 self.assertEqual(capture.readline(), b'TAILNET AUX1 desk linux 3 mic\n')
                 mic.sendall(b'AUX1 OK\n')
                 with accept() as camera, camera.makefile('rb') as stream:
-                    self.assertEqual(stream.readline(), b'TAILNET AUX1 desk linux 3 camera\n')
+                    self.assertEqual(stream.readline(), b'TAILNET AUX1 desk linux 3 camera cam\n')
                     camera.sendall(b'DENIED\n')
                     self.assertEqual(capture.read(1), b'')
                     self.assertEqual(lines.read(1), b'')

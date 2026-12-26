@@ -7,11 +7,13 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'host'))
 import aux_channels as aux
+from fleet_media import FleetMedia
 
 KEY = 'a' * 16
 TOKEN = 'b' * 64
@@ -48,17 +50,17 @@ int main(void) {
     fwrite(header, 1, sizeof header, stdout);
     uint64_t us;
     assert(fread(header, 1, 12, stdin) == 12);
-    assert(SFAuxSpeakerHeader(header, 12, &us) && us == 123456789);
-    assert(!SFAuxSpeakerHeader(header, 11, &us));
+    assert(SFAuxSpeakerHeader(header, 12, &us, false) == 1920 && us == 123456789);
+    assert(!SFAuxSpeakerHeader(header, 11, &us, false));
     header[8] = 1;
-    assert(!SFAuxSpeakerHeader(header, 12, &us));
+    assert(!SFAuxSpeakerHeader(header, 12, &us, false));
     uint8_t pcm[1920] = {0};
-    assert(SFAuxPayload(SFAuxMic, pcm, sizeof pcm));
-    assert(!SFAuxPayload(SFAuxMic, pcm, sizeof pcm - 1));
+    assert(SFAuxPayload(SFAuxMic, pcm, sizeof pcm, false));
+    assert(!SFAuxPayload(SFAuxMic, pcm, sizeof pcm - 1, false));
     uint8_t nal[] = {0, 0, 0, 1, 0x65};
-    assert(SFAuxPayload(SFAuxCamera, nal, 5));
-    assert(!SFAuxPayload(SFAuxCamera, nal, 4));
-    assert(!SFAuxPayload(SFAuxCamera, nal, SFAuxMaxCamera + 1));
+    assert(SFAuxPayload(SFAuxCamera, nal, 5, false));
+    assert(!SFAuxPayload(SFAuxCamera, nal, 4, false));
+    assert(!SFAuxPayload(SFAuxCamera, nal, SFAuxMaxCamera + 1, false));
 }
 '''
         with tempfile.TemporaryDirectory() as directory:
@@ -112,6 +114,89 @@ class Channels(unittest.IsolatedAsyncioTestCase):
         peer, _, task = await self.connect(line, tls)
         await asyncio.wait_for(task, 1)
         self.assertEqual(await peer.read(), b'')
+
+    async def test_apple_camera_negotiation_and_reverse_demand(self):
+        # Exercise the actual formatter and demand probe, not a hard-coded OK line.
+        media = FleetMedia(None, self.pairs.get)
+        demanded = False
+        media._camera = dict(width=1280, height=720, fps=15, demand_check=lambda: demanded)
+        route = SimpleNamespace(camera=Mock(), scope=('desk', 'phone', 7, 'camera'),
+                                matches=CAMERA.__eq__, camera_demanded=None, deadlines={}, clocks={})
+        media._owners['camera'] = route
+        self.host.camera_start = media._camera_start
+        self.host.camera_demand = media._camera_demand
+        self.grants[CAMERA] = time.monotonic() + 10
+        source = r'''
+#include "AuxChannels.h"
+#include <assert.h>
+int main(int argc, char **argv) {
+    char buf[384];
+    if (argc == 1) {
+        size_t n = SFAuxRequest(buf, sizeof buf, "aaaaaaaaaaaaaaaa",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "desk", "phone", 7, SFAuxCamera);
+        assert(n);
+        fwrite(buf, 1, n, stdout);
+        return 0;
+    }
+    SFAuxFormat f;
+    assert(fgets(buf, sizeof buf, stdin));
+    assert(SFAuxReply(SFAuxCamera, false, (uint8_t *)buf, strlen(buf), &f));
+    assert(f.negotiated && f.camera.hevc == !strcmp(argv[1], "hevc") &&
+           f.camera.width == 1280 && f.camera.height == 720 && f.camera.fps == 15);
+    for (int i = 0; i < 3; ++i) {
+        assert(fgets(buf, sizeof buf, stdin));
+        assert(SFAuxDemand((uint8_t *)buf, strlen(buf)) == (i == 1));
+    }
+}
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            exe = Path(directory) / 'camera'
+            subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-I', ROOT / 'ipados',
+                            '-x', 'c', '-', '-o', exe], input=source.encode(), check=True)
+            line = subprocess.check_output([exe])
+            self.assertEqual(line, request('camera cam hevc'))
+            for codec in ('hevc', 'h264'):
+                media._hevc = codec == 'hevc'
+                peer, client, task = await self.connect(line)
+                reply = await asyncio.wait_for(peer.readline(), 1)
+                route.camera.select.assert_called_with(*route.scope, codec=codec, skip_blur=False)
+                for demanded in (False, True, False):
+                    reply += await asyncio.wait_for(peer.readline(), 1)
+                    if demanded:
+                        nal = b'\0\0\0\1\x26\x01\x80' if media._hevc else b'\0\0\1\x65\x80'
+                        client.write(frame(100, nal))
+                        self.assertEqual(await asyncio.wait_for(self.received.get(), 1), (CAMERA, 100, nal))
+                subprocess.run([exe, codec], input=reply, check=True)
+                client.close()
+                await asyncio.wait_for(task, 1)
+
+    async def test_audio_opus_offer_pcm_fallback(self):
+        with patch.object(aux.fleet_opus, 'available', return_value=False):
+            peer, client, _ = await self.connect(request('mic opus'))
+            self.assertEqual(await asyncio.wait_for(peer.readline(), 1), b'AUX1 OK\n')
+            client.write(frame(1))
+            self.assertEqual(await asyncio.wait_for(self.received.get(), 1), (MIC, 1, PCM))
+            speaker, _, _ = await self.connect(request('speaker opus'))
+            self.assertEqual(await asyncio.wait_for(speaker.readline(), 1), b'AUX1 OK\n')
+            await self.output.put((2, PCM))
+            self.assertEqual(await asyncio.wait_for(speaker.readexactly(12 + len(PCM)), 1), frame(2))
+
+    @unittest.skipUnless(aux.fleet_opus.available(), 'requires system libopus')
+    async def test_audio_raw_opus_roundtrip(self):
+        speaker, _, _ = await self.connect(request('speaker opus'))
+        mic, client, _ = await self.connect(request('mic opus'))
+        for peer in (speaker, mic):
+            self.assertEqual(await asyncio.wait_for(peer.readline(), 1), b'AUX1 OK opus\n')
+        await self.output.put((321, PCM))
+        header = await asyncio.wait_for(speaker.readexactly(12), 1)
+        us, size = struct.unpack('!QI', header)
+        self.assertEqual(us, 321)
+        self.assertTrue(1 <= size <= 4000)
+        client.write(header + await asyncio.wait_for(speaker.readexactly(size), 1))
+        binding, timestamp, pcm = await asyncio.wait_for(self.received.get(), 1)
+        self.assertEqual((binding, timestamp, len(pcm)), (MIC, 321, 1920))
+        self.assertTrue(any(pcm))
 
     async def test_phone_first_duplex_display_churn_and_removal(self):
         _, mic, mt = await self.accepted('mic')

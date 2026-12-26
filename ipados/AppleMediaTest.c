@@ -113,6 +113,17 @@ static void speaker_delay(void) {
 }
 
 static void camera(void) {
+    SFCameraFormat target = {1280, 720, 15, true};
+    assert(sf_camera_valid(target));
+    assert(sf_camera_mode(target, 1280, 720));
+    assert(sf_camera_mode(target, 1920, 1080));
+    assert(!sf_camera_mode(target, 640, 360));   // no upscale
+    assert(!sf_camera_mode(target, 1920, 1440)); // no stretch
+    assert(!sf_camera_mode(target, 720, 1280));
+    assert(!sf_camera_valid((SFCameraFormat){1920, 1200, 30, false}));
+    assert(!sf_camera_valid((SFCameraFormat){640, 479, 30, false}));
+    assert(!sf_camera_valid((SFCameraFormat){640, 480, 0, false}));
+    assert(!sf_camera_valid((SFCameraFormat){640, 480, 61, false}));
     assert(sf_picture_fresh(100, 250000099));
     assert(!sf_picture_fresh(100, 250000100));
     assert(!sf_picture_fresh(100, 99));
@@ -147,6 +158,31 @@ static void framing(void) {
     assert(!sf_annex(avcc, sizeof avcc, 4, dst, 10, &n, &idr));
     assert(!sf_annex(avcc, 2, 1, dst, sizeof dst, &n, &idr));
     assert(!sf_annex((uint8_t[]){1,0xff}, 2, 1, dst, sizeof dst, &n, &idr));
+
+    prefix = seen = 0;
+    const uint8_t hevc[] = {0x40,1,0x81, 0x42,1,0x82, 0x44,1,0x83};
+    const uint8_t hvcc[] = {0,3,0x26,1,0x80};
+    const uint8_t restart[] = {0,0,0,1,0x40,1,0x81, 0,0,0,1,0x42,1,0x82,
+                               0,0,0,1,0x44,1,0x83, 0,0,0,1,0x26,1,0x80};
+    for (unsigned i = 0; i < sizeof hevc; i += 3)
+        assert(sf_video_parameter(true, dst, sizeof dst, &prefix, hevc+i, 3, &seen));
+    assert(seen == 7);
+    assert(sf_video_annex(true, hvcc, sizeof hvcc, 2, dst+prefix, sizeof dst-prefix, &n, &idr));
+    assert(idr && n + prefix == sizeof restart && !memcmp(dst, restart, sizeof restart));
+    assert(sf_video_annex(true, (uint8_t[]){3,2,1,0x80}, 4, 1, dst, sizeof dst, &n, &idr) && !idr);
+    assert(!sf_video_annex(true, (uint8_t[]){1,0x28}, 2, 1, dst, sizeof dst, &n, &idr));
+    assert(!sf_video_annex(true, (uint8_t[]){2,0x28,0}, 3, 1, dst, sizeof dst, &n, &idr));
+}
+
+static void opus(void) {
+    assert(sf_opus_quantum((uint8_t[]){0xf8,0xff,0xfe}, 3)); // 20 ms silence
+    assert(sf_opus_quantum((uint8_t[]){0x78}, 1));           // 20 ms hybrid
+    assert(sf_opus_quantum((uint8_t[]){0xf1}, 1));           // 2 x 10 ms
+    assert(sf_opus_quantum((uint8_t[]){0xe3,8}, 2));         // 8 x 2.5 ms
+    assert(!sf_opus_quantum((uint8_t[]){0xf0}, 1));          // 10 ms
+    assert(!sf_opus_quantum((uint8_t[]){0xf9}, 1));          // 40 ms
+    assert(!sf_opus_quantum((uint8_t[]){0xe3}, 1));          // missing count
+    assert(!sf_opus_quantum(NULL, 0));
 }
 
 int main(void) {
@@ -156,5 +192,6 @@ int main(void) {
     speaker_delay();
     camera();
     framing();
+    opus();
     puts("AppleMedia: grants, packet timing, bounded playback and camera recovery passed");
 }
