@@ -18,6 +18,8 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fleet_endpoint_trial as trial
 import test_fleet_tailnet as tailnet
+import aux_channels
+import fleet_opus
 import fleet_camera
 import fleet_endpoint as endpoint
 import fleet_media
@@ -57,6 +59,21 @@ class EndpointTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Replayed'):
             asyncio.run(endpoint._play(io.BytesIO(packet * 2), writer, endpoint._now_us()))
         self.assertEqual(os.read(reader, 4096), bytes(1920))
+
+    @unittest.skipUnless(fleet_opus.available(), 'requires system libopus')
+    def test_invalid_opus_speaker_packet_stops_before_playback(self):
+        with ExitStack() as stack:
+            reader, writer = os.pipe()
+            stack.callback(os.close, reader)
+            stack.callback(os.close, writer)
+            os.set_blocking(reader, False)
+            decoder = stack.enter_context(fleet_opus.OpusDecoder())
+            for size, packet in [(0, b''), (4001, b''), (1, b'\xff'), (3, b'\xf0\xff\xfe')]:
+                stream = io.BytesIO(struct.pack('!QI', 1, size) + packet)
+                with self.subTest(size=size), self.assertRaises(ValueError):
+                    asyncio.run(endpoint._play(stream, writer, endpoint._now_us(), decoder))
+            with self.assertRaises(BlockingIOError):
+                os.read(reader, 1)
 
     def test_bunched_speaker_paces_after_late_packet_and_rechecks_age_on_wake(self):
         reader, writer = os.pipe()
@@ -116,7 +133,7 @@ class EndpointTests(unittest.TestCase):
             self.assertEqual(os.read(reader, 4096), bytes([120]) * 1920)
             # An unbroken stream of outdated packets must still expire.
             arrivals = iter((100, 250, 500, 749, 750))
-            def read(_):
+            def read(_, opus):
                 ms = next(arrivals)
                 clock.clock_gettime_ns.return_value = ms * 1_000_000
                 return ms * 100, bytes(1920)
@@ -133,7 +150,7 @@ class EndpointTests(unittest.TestCase):
         os.set_blocking(reader, False)
         with patch.object(endpoint, 'time') as clock:
             clock.monotonic_ns.return_value = clock.clock_gettime_ns.return_value = 0
-            def wake(_):
+            def wake(_, opus):
                 clock.clock_gettime_ns.return_value = endpoint.LEASE_MS * 1_000_000
                 return 1, bytes(endpoint.PCM_BYTES)
             with patch.object(endpoint, '_speaker_packet', wake), self.assertRaisesRegex(TimeoutError, 'Speaker'):
@@ -293,7 +310,7 @@ class MicrophoneTests(unittest.IsolatedAsyncioTestCase):
         self.clock.monotonic_ns.return_value = 20_000_000
         graph = endpoint._Graph(asyncio.StreamReader())
         live = asyncio.Event()
-        task = asyncio.create_task(endpoint._run(graph, {'mic': self}, {'mic': mic}, 'desk', 1, live.set, None))
+        task = asyncio.create_task(endpoint._run(graph, {'mic': (self, None)}, {'mic': mic}, 'desk', 1, live.set, None))
         try:
             async with asyncio.timeout(1):
                 while mic.ready.is_set() and not live.is_set():
@@ -318,7 +335,7 @@ class MicrophoneTests(unittest.IsolatedAsyncioTestCase):
             mic = endpoint._Mic()
             reader = asyncio.StreamReader()
             live = asyncio.Event()
-            task = asyncio.create_task(endpoint._run(endpoint._Graph(reader), {'mic': self},
+            task = asyncio.create_task(endpoint._run(endpoint._Graph(reader), {'mic': (self, None)},
                                                      {'mic': mic}, 'desk', 1, live.set, None))
             await asyncio.sleep(0)
             if lost == 'mic':
@@ -436,6 +453,46 @@ class EndpointIntegration(unittest.IsolatedAsyncioTestCase):
         await self.released()
         self.assertEqual(await asyncio.to_thread(self.client.media_roles), {'mic', 'speaker'})
 
+    @unittest.skipUnless(fleet_opus.available(), 'requires system libopus')
+    async def test_opus_duplex_delivers_tones_at_reduced_wire_rate(self):
+        received = {'mic': [], 'speaker': []}
+        read_frame, speaker_packet = aux_channels.read_frame, endpoint._speaker_packet
+
+        async def mic(reader, role, *, opus=False):
+            stamp, packet = await read_frame(reader, role, opus=opus)
+            if opus:
+                received['mic'].append((stamp, len(packet) + 12))
+            return stamp, packet
+
+        def speaker(stream, opus):
+            stamp, packet = speaker_packet(stream, opus)
+            if opus:
+                received['speaker'].append((stamp, len(packet) + 12))
+            return stamp, packet
+
+        with (patch.object(aux_channels, 'read_frame', mic), patch.object(endpoint, '_speaker_packet', speaker),
+              FleetAudio('synthetic') as bridge):
+            await trial.ready(bridge)
+            session = await self.launch(mic=bridge.mic_node, speaker=bridge.speaker_node)
+            # Run longer than the lease on silent input. Marker delivery must
+            # still work on the original, continuously clocked lanes.
+            for _ in range(42):
+                await bridge.wait_for_graph()
+                bridge.tick()
+            await asyncio.to_thread(subprocess.run, ['pw-link', '-r', self.host, fleet_pipewire.link_option(),
+                                    self.host + '.mic:capture_MONO', self.host + '.speaker:playback_MONO'],
+                                    timeout=1, check=True)
+            count, span, _ = await asyncio.wait_for(trial.markers(bridge, 50), 2)
+            self.assertGreaterEqual(count, span * .8)
+        with self.assertRaises((ConnectionError, EOFError)):
+            await asyncio.wait_for(session, 2)
+        await self.released()
+        for role, frames in received.items():
+            with self.subTest(role=role):
+                self.assertGreaterEqual(len(frames), 80)
+                seconds = (frames[-1][0] - frames[0][0]) / 1e6
+                self.assertLess(sum(size for _, size in frames[1:]) / seconds, 96000 / 10)
+
     async def test_duplex_round_trip_then_replacement_never_receives_a_link(self):
         activations = []
 
@@ -455,12 +512,13 @@ class EndpointIntegration(unittest.IsolatedAsyncioTestCase):
                 expected[role] = item['identity']
             self.assertFalse(self.service.roles.snapshot())
             self.assertEqual(subprocess.check_output(['pw-link', '-r', self.remote, '-l'], timeout=1), b'')
-            session = await self.launch(expected=expected, ready=ready,
-                                        mic=bridge.mic_node, speaker=bridge.speaker_node)
+            with patch.object(fleet_opus, 'available', return_value=False):
+                session = await self.launch(expected=expected, ready=ready,
+                                            mic=bridge.mic_node, speaker=bridge.speaker_node)
             await asyncio.to_thread(subprocess.run, ['pw-link', '-r', self.host, fleet_pipewire.link_option(),
                                     self.host + '.mic:capture_MONO', self.host + '.speaker:playback_MONO'],
                                     timeout=1, check=True)
-            count, span, _ = await asyncio.wait_for(trial.markers(bridge, 15), 2)
+            count, span, _ = await asyncio.wait_for(trial.markers(bridge, 15, exact=True), 2)
             self.assertGreaterEqual(count, span * .8)
             self.assertEqual(activations, [['active', 'active']])
             self.assertNotIn('Joined', log.getvalue())
@@ -522,7 +580,7 @@ class EndpointIntegration(unittest.IsolatedAsyncioTestCase):
         def delayed(peer, pattern):
             nonlocal sleep_us
             result = reply(peer, pattern)
-            if pattern == b'AUX1 OK':
+            if result[0].startswith(b'AUX1 OK'):
                 sleep_us = 60_000_000
             return result
 

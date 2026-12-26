@@ -10,9 +10,12 @@ Remove that test link afterwards (pw-link -r "$r" -d with the same ports).
 import argparse
 import asyncio
 from contextlib import asynccontextmanager
+import math
+import operator
 import os
 from pathlib import Path
 import statistics
+import struct
 import subprocess
 import sys
 import tempfile
@@ -48,7 +51,32 @@ async def ready(bridge):
             await asyncio.sleep(.02)
 
 
-async def markers(bridge, packets):
+def _tones():
+    # Each 10 ms window contains an integer number of cycles. Match both
+    # phases since a lossy round trip shifts each marker by codec lookahead.
+    for frequency in range(400, 3600, 100):
+        step = math.tau * frequency / 48000
+        pcm = struct.pack('<960h', *(round(12000 * math.sin(step * i)) for i in range(960)))
+        yield (pcm, [math.sin(step * i) for i in range(0, 480, 4)],
+               [math.cos(step * i) for i in range(0, 480, 4)])
+
+
+def _detect(tones, sequence, data):
+    # After two 6.5 ms lookaheads the first half is the preceding marker.
+    samples = memoryview(data).cast('h')[:480:4]
+    energy = sum(map(operator.mul, samples, samples))
+    if energy < len(samples) * 500 ** 2:
+        return 0
+    power, symbol = max((sum(map(operator.mul, samples, sine)) ** 2 +
+                         sum(map(operator.mul, samples, cosine)) ** 2, i)
+                        for i, (_, sine, cosine) in enumerate(tones))
+    if power < .6 * energy * len(samples) / 2:
+        return 0
+    return sequence - (sequence - symbol) % len(tones)
+
+
+async def markers(bridge, packets, *, exact=False):
+    tones = None if exact else list(_tones())
     mic, speaker = [Grant(bridge.workspace_id, 'test-peer', 1, role) for role in ('mic', 'speaker')]
     if not (bridge.grant(mic) and bridge.grant(speaker)):
         raise RuntimeError('Fixture grant failed')
@@ -62,16 +90,17 @@ async def markers(bridge, packets):
             raise RuntimeError('Fixture grant expired')
         now = time.monotonic_ns() // 1_000_000
         sent[sequence] = now
-        payload = sequence.to_bytes(2, 'little') + bytes(FRAME_BYTES - 2)
+        payload = (sequence.to_bytes(2, 'little') + bytes(FRAME_BYTES - 2) if exact
+                   else tones[sequence % len(tones)][0])
         if not bridge.submit(Frame(mic, now, payload)):
             raise RuntimeError('Fixture input stalled')
         received = bridge.tick()
         if received is not None:
             data = received.payload
-            index = int.from_bytes(data[:2], 'little')
-            if index:
-                if index not in sent or index <= last or data[2:] != bytes(FRAME_BYTES - 2):
-                    raise ValueError('Corrupt, replayed or foreign marker')
+            index = int.from_bytes(data[:2], 'little') if exact else _detect(tones, sequence, data)
+            if exact and index and (index not in sent or index <= last or data[2:] != bytes(FRAME_BYTES - 2)):
+                raise ValueError('Corrupt, replayed or foreign marker')
+            if index > last:
                 first = first or index
                 last = index
                 samples.append(now - sent[index])

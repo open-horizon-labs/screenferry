@@ -18,6 +18,7 @@ import venv
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'host'))
 import aux_channels
+import fleet_opus
 from fleet_audio import FleetAudio, Frame, Grant, FRAME_BYTES, MAX_AGE_MS, SILENCE
 from fleet_media import FleetMedia, _Recording
 import fleet_pipewire
@@ -89,7 +90,7 @@ class MediaHarness(unittest.IsolatedAsyncioTestCase):
                 self.assertIs(current[role, None].session, wire.session)
         return wire
 
-    async def aux(self, wire, role, *, denied=False, verified=False):
+    async def aux(self, wire, role, *, denied=False, verified=False, opus=False):
         lane = Wire()
         device = wire.session.device_id
         if verified:
@@ -101,7 +102,8 @@ class MediaHarness(unittest.IsolatedAsyncioTestCase):
         lane.task = asyncio.create_task(serve)
         self.tasks.append(lane.task)
         reply = await asyncio.wait_for(lane.tx.readline(), 1)
-        self.assertEqual(reply, b'' if denied else b'AUX1 OK\n')
+        expected = b'AUX1 OK opus\n' if opus else b'AUX1 OK\n'
+        self.assertEqual(reply, b'' if denied else expected)
         return lane
 
 
@@ -281,6 +283,33 @@ class MediaTests(MediaHarness):
         self.assertEqual((await speaker.hear())[1], DOWN)
         self.assertNotIn(('mic', None), self.roles.snapshot())
 
+    async def test_enrolled_opus_offer_without_library_stays_byte_exact(self):
+        phone = await self.join(PHONE, 'mic', 'speaker')
+        with patch.object(fleet_opus, 'available', return_value=False):
+            mic = await self.aux(phone, 'mic opus')
+            speaker = await self.aux(phone, 'speaker opus')
+        await self.prime(speaker)
+        for n in range(1, 5):
+            mic.send(n * 20000, UP)
+            os.write(self.speaker, DOWN)
+            _, payload = await speaker.hear()
+            if payload != SILENCE:
+                break
+        self.assertEqual(payload, DOWN)
+        self.assertEqual(os.read(self.mic, 8192)[-FRAME_BYTES:], UP)
+
+    @unittest.skipUnless(fleet_opus.available(), 'requires system libopus')
+    async def test_bad_enrolled_opus_packets_revoke_before_consumption(self):
+        for size, data in [(0, b''), (4001, b''), (1, b'\xff'), (3, b'\xf0\xff\xfe')]:
+            with self.subTest(size=size):
+                phone = await self.join(PHONE, 'mic')
+                lane = await self.aux(phone, 'mic opus', opus=True)
+                # Invalid lengths must fail on the header alone.
+                lane.rx.feed_data(struct.pack('!QI', 1, size) + data)
+                await asyncio.wait_for(asyncio.gather(lane.task, phone.task), .5)
+                self.assertEqual(await lane.tx.read(), b'')
+                self.assertFalse(self.roles.snapshot())
+
     async def test_duplex_before_displays_same_device_churn_and_rejoin(self):
         phone = await self.join(PHONE, 'mic', 'speaker')
         mic = await self.aux(phone, 'mic')
@@ -452,6 +481,7 @@ class MediaTests(MediaHarness):
             decoder.return_value.decode.return_value = bytes(range(12))
             blur.return_value.process.side_effect = slow_filter
             camera = await self.join(CAM, 'camera')
+            await self.aux(camera, 'camera opus', denied=True)
             lane = await self.aux(camera, 'camera', verified=True)
             lane.send(1, KEYFRAME)
             try:

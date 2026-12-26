@@ -4,7 +4,7 @@ Dispatch the raw first line before splitting CONTROL/DATA. No display session,
 selection, or approval participates. All callbacks and revoke run on this loop.
 """
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hmac
 import math
 import re
@@ -12,12 +12,14 @@ import socket
 import struct
 import time
 
+import fleet_opus
+from fleet_opus import MAX_OPUS, PCM_BYTES
+
 
 _REQUEST = re.compile(
     rb'AUX1 ([0-9a-f]{16}) ([0-9a-f]{64}) ([A-Za-z0-9_.:-]{1,128}) '
-    rb'([A-Za-z0-9_.:-]{1,128}) (0|[1-9][0-9]{0,19}) (mic|speaker|camera)\n')
+    rb'([A-Za-z0-9_.:-]{1,128}) (0|[1-9][0-9]{0,19}) ((?:mic|speaker)(?: opus)?|camera)\n')
 _HEADER = struct.Struct('!QI')  # sender monotonic microseconds, payload bytes
-PCM_BYTES = 1920  # mono S16LE, 48 kHz, 20 ms
 MAX_CAMERA = 2 * 1024 * 1024
 IO_TIMEOUT = 3.0
 
@@ -28,16 +30,21 @@ class Binding:
     device_id: str
     generation: int
     role: str
+    offer_opus: bool = field(default=False, compare=False)  # not part of the grant
 
 
-def _check_size(role, size):
-    if not (4 <= size <= MAX_CAMERA if role == 'camera' else size == PCM_BYTES):
+def _check_size(role, size, *, opus=False):
+    if role == 'camera':
+        valid = not opus and 4 <= size <= MAX_CAMERA
+    else:
+        valid = 1 <= size <= MAX_OPUS if opus else size == PCM_BYTES
+    if not valid:
         raise ValueError('bad AUX1 payload length')
 
 
-async def read_frame(reader, role):
+async def read_frame(reader, role, *, opus=False):
     timestamp, size = _HEADER.unpack(await reader.readexactly(_HEADER.size))
-    _check_size(role, size)
+    _check_size(role, size, opus=opus)
     payload = await reader.readexactly(size)
     if role == 'camera' and not (payload.startswith(b'\0\0\1') or
                                  (size >= 5 and payload.startswith(b'\0\0\0\1'))):
@@ -100,8 +107,9 @@ class AuxChannels:
         if not match:
             writer.transport.abort()
             return
-        key, token, workspace, device, generation, role = (v.decode('ascii') for v in match.groups())
-        binding = Binding(workspace, device, int(generation), role)
+        key, token, workspace, device, generation, lane = (v.decode('ascii') for v in match.groups())
+        role, _, codec = lane.partition(' ')
+        binding = Binding(workspace, device, int(generation), role, offer_opus=codec == 'opus')
         await self._serve(reader, writer, binding, (key, token))
 
     async def serve_verified(self, reader, writer, binding):
@@ -115,6 +123,8 @@ class AuxChannels:
             slot = binding.workspace_id, binding.device_id, binding.role
             if binding.generation >= 1 << 64 or slot in self._active:
                 return
+            if binding.offer_opus and binding.role not in ('mic', 'speaker'):
+                return
 
             def remaining():
                 active = self._active.get(slot)
@@ -123,7 +133,10 @@ class AuxChannels:
                 return self._remaining(binding, credentials)
 
             remaining()
-            pump = asyncio.create_task(self._pump(binding, reader, writer, remaining))
+            codec = None
+            if binding.offer_opus and fleet_opus.available():
+                codec = fleet_opus.OpusEncoder() if binding.role == 'speaker' else fleet_opus.OpusDecoder()
+            pump = asyncio.create_task(self._pump(binding, reader, writer, remaining, codec))
             self._active[slot] = binding, pump, reader, writer
             try:
                 try:
@@ -132,6 +145,8 @@ class AuxChannels:
                     if asyncio.current_task().cancelling():
                         raise
             finally:
+                if codec is not None:
+                    codec.close()
                 del self._active[slot]
                 self.closed(binding)
         except (OSError, asyncio.IncompleteReadError, ValueError, TimeoutError):
@@ -140,7 +155,7 @@ class AuxChannels:
             # Never flush queued speaker data after revocation.
             writer.transport.abort()
 
-    async def _pump(self, binding, reader, writer, remaining):
+    async def _pump(self, binding, reader, writer, remaining, codec):
         if binding.role == 'speaker':
             # Don't let a stalled reader leave seconds of audio in the default
             # TCP and asyncio queues before drain applies backpressure.
@@ -151,14 +166,14 @@ class AuxChannels:
         demanded = None
         standby = None
         async with asyncio.timeout(min(IO_TIMEOUT, remaining())):
-            writer.write(b'AUX1 OK\n')
+            writer.write(b'AUX1 OK opus\n' if codec is not None else b'AUX1 OK\n')
             if binding.role == 'camera' and self.camera_demand is not None:
                 demanded = self.camera_demand(binding)
                 if demanded is not None:
                     standby = [not demanded]
                     writer.write(b'DEMAND 1\n' if demanded else b'DEMAND 0\n')
             await writer.drain()
-        tasks = {asyncio.create_task(self._media(binding, reader, writer, remaining, standby))}
+        tasks = {asyncio.create_task(self._media(binding, reader, writer, remaining, standby, codec))}
         if binding.role == 'speaker':
             # EOF or any upstream byte terminates this output-only stream,
             # even while no local speaker packet is available.
@@ -185,7 +200,7 @@ class AuxChannels:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
 
-    async def _media(self, binding, reader, writer, remaining, standby=None):
+    async def _media(self, binding, reader, writer, remaining, standby, codec):
         previous = -1
         while True:
             if binding.role == 'camera' and standby is not None:
@@ -223,9 +238,13 @@ class AuxChannels:
             async with asyncio.timeout(min(timeout, remaining())):
                 if binding.role == 'speaker':
                     timestamp, payload = await self.produce(binding)
-                    _check_size(binding.role, len(payload))
+                    if codec is not None:
+                        payload = codec.encode(payload)
+                    _check_size(binding.role, len(payload), opus=codec is not None)
                 else:
-                    timestamp, payload = await read_frame(reader, binding.role)
+                    timestamp, payload = await read_frame(reader, binding.role, opus=codec is not None)
+                    if codec is not None:
+                        payload = codec.decode(payload)
                 if type(timestamp) is not int or not previous < timestamp < 1 << 64:
                     raise ValueError('invalid timestamp')
                 previous = timestamp

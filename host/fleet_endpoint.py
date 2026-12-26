@@ -26,7 +26,8 @@ import tempfile
 import termios
 import time
 
-from aux_channels import _HEADER, MAX_CAMERA, PCM_BYTES
+import fleet_opus
+from aux_channels import _HEADER, _check_size, MAX_CAMERA, PCM_BYTES
 from fleet_audio import FRAME_MS, LEASE_MS, MAX_AGE_MS, pcm_options
 from fleet_camera import MAX_AGE_NS, _restart
 from fleet_client import Tailnet
@@ -467,19 +468,23 @@ class _Mic(asyncio.Protocol):
         await self.closed.wait()
         raise BrokenPipeError('Microphone disconnected')
 
-    def _write(self, peer, frame):
+    def _write(self, peer, frame, payload):
         # The executor itself can be busy. Don't send a superseded or expired
         # frame, and don't change its timestamp when the socket unblocks.
-        stamp, since, payload = frame
+        stamp, since, _ = frame
         if frame is self.latest and _now_us() - since <= MAX_AGE_MS * 1000:
-            peer.sendall(_HEADER.pack(stamp, PCM_BYTES) + payload)
+            peer.sendall(_HEADER.pack(stamp, len(payload)) + payload)
 
-    async def send(self, peer):
+    async def send(self, peer, encoder=None):
         while True:
             await self.ready.wait()
             self.ready.clear()
-            if self.latest is not None:
-                await asyncio.to_thread(self._write, peer, self.latest)
+            frame = self.latest
+            if frame is not None:
+                # Keep codec access on the loop: cancellation can't destroy
+                # native state while a socket worker is still using it.
+                payload = encoder.encode(frame[2]) if encoder is not None else frame[2]
+                await asyncio.to_thread(self._write, peer, frame, payload)
 
 
 async def _stream(stack, env, name, role, *, wireplumber=False):
@@ -673,26 +678,25 @@ async def _send_camera_on_demand(peer, graph, env, cam_target, cam_identity, ini
                 graph.release_stream(own_node, own_ports, pairs or ())
 
 
-async def _send(peer, source, role):
+async def _send(peer, source, role, encoder=None):
     if role == 'mic':
-        return await _race(source.watch(), source.send(peer))
+        return await _race(source.watch(), source.send(peer, encoder))
     return await _send_camera_frames(peer, source)
 
 
-def _speaker_packet(stream):
+def _speaker_packet(stream, opus=False):
     header = stream.read(_HEADER.size)
     if len(header) != _HEADER.size:
         raise BrokenPipeError('Speaker disconnected')
     stamp, size = _HEADER.unpack(header)
-    if size != PCM_BYTES:
-        raise ValueError('Bad speaker packet size')
+    _check_size('speaker', size, opus=opus)
     payload = stream.read(size)
     if len(payload) != size:
         raise BrokenPipeError('Truncated speaker packet')
     return stamp, payload
 
 
-async def _play(stream, fd, opened_us):
+async def _play(stream, fd, opened_us, decoder=None):
     previous = -1
     quantum = FRAME_MS * 1000
     # The source starts at AUX1 OK, not when local links finally activate.
@@ -705,10 +709,12 @@ async def _play(stream, fd, opened_us):
         if remaining <= 0:
             raise TimeoutError('Speaker stalled')
         async with asyncio.timeout(remaining / 1_000_000):
-            stamp, payload = await asyncio.to_thread(_speaker_packet, stream)
+            stamp, payload = await asyncio.to_thread(_speaker_packet, stream, decoder is not None)
         if stamp <= previous:
             raise ValueError('Replayed speaker timestamp')
         previous = stamp
+        if decoder is not None:
+            payload = decoder.decode(payload)
         last = clock.arrival_us
         captured = clock.capture_us(stamp, _now_us())
         # Pace bunched packets by at most one frame. During startup several
@@ -852,13 +858,13 @@ async def _run(graph, peers, streams, workspace, generation, ready, speaker_open
         else:
             ready()
         tasks = []
-        for role, peer in peers.items():
+        for role, (peer, codec) in peers.items():
             if role == 'speaker':
-                tasks.append(_play(peer, streams[role], speaker_opened))
+                tasks.append(_play(peer, streams[role], speaker_opened, codec))
             elif role == 'camera' and callable(streams[role]):
                 tasks.append(streams[role](peer))
             else:
-                tasks.append(_send(peer, streams[role], role))
+                tasks.append(_send(peer, streams[role], role, codec))
         await _race(*tasks)
 
     await _race(graph.watch(), forward())
@@ -922,8 +928,7 @@ async def join(client, remote, *, expected=None, ready=None, **selection):
             speaker_opened = None
             camera_demand = None
             for role in sorted(selection, key=lambda r: r == 'speaker'):
-                peer = stack.enter_context(client.channel('AUX1', generation, role))
-                client._reply(peer, b'AUX1 OK')
+                peer, opus = stack.enter_context(client.aux(generation, role))
                 if role == 'speaker':
                     speaker_opened = _now_us()
                 elif role == 'camera':
@@ -933,7 +938,12 @@ async def join(client, remote, *, expected=None, ready=None, **selection):
                 # latest slot. The receiver enforces capture age separately;
                 # don't tear down both directions on one delayed TCP ack.
                 peer.settimeout(.25 if role == 'camera' else LEASE_MS / 1000)
-                peers[role] = stack.enter_context(peer.makefile('rb')) if role == 'speaker' else peer
+                codec = None
+                if opus:
+                    codec = stack.enter_context(fleet_opus.OpusDecoder() if role == 'speaker'
+                                                else fleet_opus.OpusEncoder())
+                stream = stack.enter_context(peer.makefile('rb')) if role == 'speaker' else peer
+                peers[role] = stream, codec
                 stack.callback(_shutdown, peer)
             # A buffered GRANTED or AUX1 OK is not a new request after wake.
             slept = (_now_us() - boot) - (time.monotonic_ns() // 1000 - start)

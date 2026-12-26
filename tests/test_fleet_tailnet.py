@@ -25,6 +25,7 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'host'))
 import aux_channels
 import fleet_client
+import fleet_opus
 import fleet_pipewire
 import fleet_tailnet
 import receiver
@@ -298,6 +299,37 @@ class TailnetTests(unittest.IsolatedAsyncioTestCase):
             return err.getvalue()
         self.assertEqual(err.getvalue(), '')
         return json.loads(out.getvalue())
+
+    async def test_aux_opus_fallback_only_reconnects_after_handshake_failure(self):
+        client = Tailnet(NAME, 'desk', port=self.port)
+        raw = struct.pack('!QI', 42, 1920) + bytes(range(240)) * 8
+        offer = b'TAILNET AUX1 desk linux 17 speaker opus\n'
+        legacy = b'TAILNET AUX1 desk linux 17 speaker\n'
+        commands = []
+
+        async def old_server(line, reader, writer):
+            commands.append(line)
+            if line == offer and reject:
+                return  # EOF before the acknowledgement
+            writer.write(b'AUX1 OK\n' + raw)
+            await writer.drain()
+
+        def receive():
+            with client.aux('17', 'speaker') as (peer, opus):
+                self.assertFalse(opus)
+                with peer.makefile('rb') as stream:
+                    self.assertEqual(stream.read(len(raw)), raw)
+                raise BrokenPipeError('after handshake')
+
+        with (patch.object(self.service, '_tailnet', old_server),
+              patch('socket.gethostbyname', return_value=IP),
+              patch.dict(os.environ, SSL_CERT_FILE=self.settings['cert_file']),
+              patch.object(fleet_opus, 'available', return_value=True)):
+            for reject in (False, True):
+                commands.clear()
+                with self.subTest(reject=reject), self.assertRaisesRegex(BrokenPipeError, 'after handshake'):
+                    await asyncio.to_thread(receive)
+                self.assertEqual(commands, [offer, legacy] if reject else [offer])
 
     async def test_status_cli_handles_older_and_invalid_replies_without_reserving(self):
         commands = []
@@ -583,6 +615,8 @@ class TailnetTests(unittest.IsolatedAsyncioTestCase):
                      'TAILNET CONTROL desk windows display cmd', 'TAILNET CONTROL desk macos display',
                      'TAILNET ACCESS1 desk linux', 'TAILNET MEDIA1 desk linux mic,recording',
                      'TAILNET MEDIA1 desk windows mic', 'TAILNET AUX1 desk linux phone 2 mic',
+                     'TAILNET AUX1 desk linux 2 camera opus', 'TAILNET AUX1 desk linux 2 mic unknown',
+                     'TAILNET AUX1 desk linux 2 speaker opus opus',
                      'TAILNET AUX1 desk linux 2 usb', 'TAILNET POINTER1 desk linux keyboard self']:
             with self.subTest(line=line):
                 await self.denied(line)

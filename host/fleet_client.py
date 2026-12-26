@@ -1,6 +1,6 @@
 """Fleet clients: verified MagicDNS HTTPS or a separately pinned private profile."""
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import hashlib
 import hmac
 import ipaddress
@@ -13,6 +13,7 @@ import stat
 import time
 from typing import NamedTuple
 
+import fleet_opus
 import fleet_tailnet
 from fleet_config import DEVICE, NETWORKS, TARGETS
 from fleet_tailnet import NoReply, PreviewDenied
@@ -116,6 +117,24 @@ class Tailnet:
             if not reply:
                 raise PermissionError('Fleet channel denied or unavailable')
             return reply
+
+    @contextmanager
+    def aux(self, generation, role):
+        """Offer compression only on audio. Never retry an established lane."""
+        if role in ('mic', 'speaker') and fleet_opus.available():
+            with ExitStack() as attempt:
+                try:
+                    peer = attempt.enter_context(self.channel('AUX1', generation, role, 'opus'))
+                    reply = self._reply(peer, rb'AUX1 OK( opus)?')
+                except (EOFError, OSError):
+                    # Older servers close or deny requests with extra fields.
+                    pass
+                else:
+                    yield peer, bool(reply[1])
+                    return
+        with self.channel('AUX1', generation, role) as peer:
+            self._reply(peer, b'AUX1 OK')
+            yield peer, False
 
     def _discovery(self, mode, *args, limit=128, timeout=8):
         """One finite reply, including EOF. Stream and grant channels stay open."""
