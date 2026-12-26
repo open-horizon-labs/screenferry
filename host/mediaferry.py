@@ -1,13 +1,90 @@
 """Choose local devices for a Linux or Windows workspace without a viewer."""
 
 import argparse
+import os
+import socket
 import threading
 import time
 
 from fleet_client import Tailnet
 from fleet_media_control import MediaController
-from fleet_media_window import GLib, Gtk, MediaWindow, Pango, TITLE
+from fleet_media_window import GLib, Gtk, MediaWindow, Pango, TITLE, control_socket_path
 from fleet_tether import fleet_offers
+
+
+def send_instance_command(command):
+    path = control_socket_path()
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(0.5)
+            sock.connect(str(path))
+            sock.sendall((command + '\n').encode('ascii'))
+            return sock.recv(16).strip() == b'OK'
+    except OSError:
+        return False
+
+
+class _InstanceServer:
+    def __init__(self, on_show, on_stop):
+        self._on_show = on_show
+        self._on_stop = on_stop
+        self._path = control_socket_path()
+        self._sock = None
+        self._watch = None
+        try:
+            self._path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            self._path.unlink(missing_ok=True)
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sock.bind(str(self._path))
+            os.chmod(self._path, 0o600)
+            sock.listen(4)
+            sock.setblocking(False)
+            self._sock = sock
+            self._watch = GLib.io_add_watch(sock.fileno(), GLib.IO_IN, self._accept)
+        except OSError:
+            self.close()
+
+    def _accept(self, *_):
+        if not self._sock:
+            return False
+        while True:
+            try:
+                conn, _ = self._sock.accept()
+            except BlockingIOError:
+                break
+            except OSError:
+                return False
+            with conn:
+                conn.settimeout(0.2)
+                try:
+                    cmd = conn.recv(32).decode('ascii', errors='ignore').strip()
+                except OSError:
+                    continue
+                try:
+                    if cmd == 'SHOW':
+                        GLib.idle_add(self._on_show)
+                        conn.sendall(b'OK\n')
+                    elif cmd == 'STOP':
+                        GLib.idle_add(self._on_stop)
+                        conn.sendall(b'OK\n')
+                except OSError:
+                    pass
+        return True
+
+    def close(self):
+        if self._watch is not None:
+            GLib.source_remove(self._watch)
+            self._watch = None
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+            self._sock = None
+        try:
+            self._path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 class DestinationWindow(Gtk.Window):
@@ -195,7 +272,17 @@ def main(argv=None):
     parser.add_argument('--target', choices=('linux', 'windows'), default='linux')
     parser.add_argument('--scan', action='store_true',
                         help='Scan available devices immediately when HOST and WORKSPACE are given')
+    parser.add_argument('--show', action='store_true',
+                        help='Bring an already-running Mediaferry window forward')
+    parser.add_argument('--stop', action='store_true',
+                        help='Stop active Mediaferry sharing in the running instance')
     args = parser.parse_args(argv)
+    if args.show and args.stop:
+        parser.error('Choose either --show or --stop.')
+    if args.show:
+        return 0 if send_instance_command('SHOW') else 1
+    if args.stop:
+        return 0 if send_instance_command('STOP') else 1
     if (args.host is None) != (args.workspace is None):
         parser.error('Provide both HOST and WORKSPACE, or neither to choose a destination.')
     if args.scan and args.host is None:
@@ -204,6 +291,8 @@ def main(argv=None):
         client = Tailnet(args.host, args.workspace, args.target) if args.host is not None else None
     except ValueError as error:
         parser.error(str(error))
+    if send_instance_command('SHOW'):
+        return 0
     if not Gtk.init_check()[0]:
         parser.exit(1, 'Mediaferry needs a local graphical session.\n')
     GLib.set_application_name(TITLE)
@@ -211,7 +300,29 @@ def main(argv=None):
         window = MediaWindow(client, MediaController(client), available=lambda: True, allow_registration=True)
     else:
         window = DestinationWindow(args.target)
-    window.connect('destroy', Gtk.main_quit)
+
+    def show_running():
+        target = window.media_window if isinstance(window, DestinationWindow) and window.media_window else window
+        if isinstance(target, MediaWindow):
+            target.present_window()
+        else:
+            target.show_all()
+            target.present()
+        return False
+
+    def stop_running():
+        target = window.media_window if isinstance(window, DestinationWindow) and window.media_window else window
+        if isinstance(target, MediaWindow):
+            target.stop_sharing()
+        return False
+
+    server = _InstanceServer(show_running, stop_running)
+
+    def finished(*_):
+        server.close()
+        Gtk.main_quit()
+
+    window.connect('destroy', finished)
     window.show_all()
     if client and args.scan:
         GLib.idle_add(window.discover)

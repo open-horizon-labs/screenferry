@@ -1,6 +1,10 @@
 """Pick local PipeWire devices for one fleet workspace, independently of any display."""
 
 from collections import Counter
+import json
+import os
+from pathlib import Path
+import tempfile
 
 import gi
 
@@ -15,6 +19,153 @@ ROLES = {'mic': '_Microphone', 'speaker': 'S_peaker', 'camera': '_Camera'}
 TITLE = 'Mediaferry'
 
 
+def _runtime_dir():
+    return Path(os.environ.get('XDG_RUNTIME_DIR') or tempfile.gettempdir()) / 'daylight-display'
+
+
+def live_status_file():
+    return _runtime_dir() / 'mediaferry-live.json'
+
+
+def control_socket_path():
+    return _runtime_dir() / 'mediaferry.sock'
+
+
+def _write_json(path, payload):
+    try:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile('w', dir=path.parent, delete=False) as temp:
+            try:
+                os.chmod(temp.name, 0o600)
+                json.dump(payload, temp, indent=2)
+                temp.write('\n')
+                temp.flush()
+                os.replace(temp.name, path)
+            except OSError:
+                Path(temp.name).unlink(missing_ok=True)
+                raise
+    except OSError:
+        pass
+
+
+def _write_live_status(phase, *, client=None, roles=(), hidden=False):
+    payload = {'pid': os.getpid(), 'phase': phase, 'roles': list(roles), 'hidden': bool(hidden)}
+    if client is not None and phase in ('connecting', 'live'):
+        payload.update(host=client.host, workspace=client.workspace, target=client.target)
+    _write_json(live_status_file(), payload)
+
+
+class _MediaTray:
+    """StatusNotifier tray icon shown only while Mediaferry is connecting or live."""
+
+    def __init__(self, on_show, on_stop):
+        self._on_show = on_show
+        self._on_stop = on_stop
+        self._item = None
+        self._menu = None
+        self._Indicator = None
+        self._tried = False
+
+    def _ensure(self):
+        if self._item is not None or self._tried:
+            return self._item is not None
+        self._tried = True
+        if not os.environ.get('DBUS_SESSION_BUS_ADDRESS'):
+            return False
+        try:
+            gi.require_version('AyatanaAppIndicator3', '0.1')
+            from gi.repository import AyatanaAppIndicator3 as Indicator
+            self._Indicator = Indicator
+            item = Indicator.Indicator.new(
+                'mediaferry',
+                'audio-input-microphone-symbolic',
+                Indicator.IndicatorCategory.APPLICATION_STATUS,
+            )
+            item.set_title(TITLE)
+            item.set_status(Indicator.IndicatorStatus.PASSIVE)
+            self._item = item
+            return True
+        except (ImportError, ValueError, RuntimeError):
+            return False
+
+    def update(self, phase, *, client=None, roles=()):
+        if phase not in ('connecting', 'live'):
+            if self._item:
+                self._item.set_status(self._Indicator.IndicatorStatus.PASSIVE)
+            return
+        if not self._ensure():
+            return
+        Indicator = self._Indicator
+        Indicator = self._Indicator
+        if 'camera' in roles:
+            icon = 'camera-web-symbolic'
+        elif 'mic' in roles:
+            icon = 'audio-input-microphone-symbolic'
+        else:
+            icon = 'audio-speakers-symbolic'
+        self._item.set_icon_full(icon, TITLE)
+        labels = ', '.join(ROLES[r].replace('_', '') for r in roles if r in ROLES)
+        prefix = 'Live' if phase == 'live' else 'Connecting'
+        dest = f' · {client.workspace}' if client else ''
+        summary = f'{prefix}: {labels}{dest}' if labels else f'{prefix}{dest}'
+        menu = Gtk.Menu()
+        header = Gtk.MenuItem(label=summary)
+        header.set_sensitive(False)
+        menu.append(header)
+        menu.append(Gtk.SeparatorMenuItem())
+        show_item = Gtk.MenuItem(label='Show Mediaferry')
+        show_item.connect('activate', lambda *_: self._on_show())
+        menu.append(show_item)
+        stop_item = Gtk.MenuItem(label='Stop sharing')
+        stop_item.connect('activate', lambda *_: self._on_stop())
+        menu.append(stop_item)
+        menu.show_all()
+        self._item.set_menu(menu)
+        self._menu = menu
+        self._item.set_status(Indicator.IndicatorStatus.ACTIVE)
+
+    def close(self):
+        if self._item:
+            self._item.set_status(self._Indicator.IndicatorStatus.PASSIVE)
+
+
+def _prefs_file():
+    config = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config')
+    return config / 'screenferry/media-devices.json'
+
+
+def _prefs_key(client, remote):
+    return f'{client.target}:{client.host}:{client.workspace}:{remote}'
+
+
+def _load_prefs(client, remote):
+    try:
+        data = json.loads(_prefs_file().read_text())
+    except (FileNotFoundError, OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    entry = data.get(_prefs_key(client, remote))
+    if not isinstance(entry, dict):
+        return {}
+    return {role: name for role, name in entry.items()
+            if role in ROLES and isinstance(name, str) and name}
+
+
+def _save_prefs(client, remote, selected):
+    file = _prefs_file()
+    try:
+        existing = json.loads(file.read_text())
+        if not isinstance(existing, dict):
+            existing = {}
+    except (FileNotFoundError, OSError, ValueError):
+        existing = {}
+    existing[_prefs_key(client, remote)] = {
+        role: item['name'] for role, item in selected.items() if role in ROLES
+    }
+    _write_json(file, existing)
+
+
 class MediaWindow(Gtk.Window):
     def __init__(self, client, controller, *, available, on_end=None, allow_registration=False):
         # Keep the independent stop window above a floating, fixed-size launcher
@@ -27,6 +178,9 @@ class MediaWindow(Gtk.Window):
         windows = client.target == 'windows'
         self.phase = 'idle'
         self.devices = None
+        self._active_roles = ()
+        self._hidden = False
+        self._tray = _MediaTray(self.present_window, self.stop_sharing)
 
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12,
                       valign=Gtk.Align.CENTER, halign=Gtk.Align.CENTER)
@@ -80,12 +234,21 @@ class MediaWindow(Gtk.Window):
         self.status = Gtk.Label(xalign=0, wrap=True, max_width_chars=50)
         self.status.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
         box.add(self.status)
+        actions = Gtk.Box(spacing=8)
         self.action = Gtk.Button.new_with_mnemonic('_Start sharing')
         self.action.connect('clicked', self.toggle)
-        box.add(self.action)
+        actions.pack_start(self.action, True, True, 0)
+        self.hide_button = Gtk.Button.new_with_mnemonic('_Hide')
+        self.hide_button.set_tooltip_text('Keep sharing in the background. Reopen from the bar, tray, or Mediaferry.')
+        self.hide_button.set_no_show_all(True)
+        self.hide_button.set_visible(False)
+        self.hide_button.connect('clicked', self.hide_live)
+        actions.pack_start(self.hide_button, False, False, 0)
+        box.add(actions)
         self.scan.connect('clicked', self.discover)
         self.remote.connect('activate', self.discover)
         self.remote.connect('changed', self.reset)
+        self.connect('delete-event', self._on_delete)
         self.connect('destroy', self.shutdown)
         self.reset()
         self.scan.grab_focus()
@@ -98,10 +261,11 @@ class MediaWindow(Gtk.Window):
         else:
             self.scan.grab_focus()
 
-    def populate(self, devices):
-        # Rebuilding the menus emits changed signals. No selection is valid until all are Off.
+    def populate(self, devices, *, saved=None):
+        # Rebuilding the menus emits changed signals. No selection is valid until populated.
         self.devices = None
         self.action.set_sensitive(False)
+        saved = saved or {}
         for role, choice in self.choices.items():
             items = devices.get(role, ()) if devices is not None else ()
             choice.remove_all()
@@ -110,12 +274,16 @@ class MediaWindow(Gtk.Window):
             else:
                 choice.append_text('Off' if devices is None or items else 'Off — none found')
             labels = Counter(item['label'] for item in items)
-            for item in items:
+            active = 0
+            wanted = saved.get(role)
+            for index, item in enumerate(items, 1):
                 label = item['label']
                 if labels[label] > 1 or label == 'Off':
                     label = f"{label} — {item['name']}"
                 choice.append_text(label)
-            choice.set_active(0)
+                if wanted and item['name'] == wanted:
+                    active = index
+            choice.set_active(active)
             choice.set_tooltip_text(None)
             choice.set_sensitive(bool(items))
         self.devices = devices
@@ -176,7 +344,7 @@ class MediaWindow(Gtk.Window):
             if devices is None:
                 self.status.set_text('Could not scan PipeWire. Check the local graph and scan again.')
                 return
-            self.populate(devices)
+            self.populate(devices, saved=_load_prefs(self.client, remote))
             if not devices:
                 self.status.set_text(f'{self.media_name} is unavailable. Check the workspace and scan again.')
             elif any(devices.values()):
@@ -203,12 +371,44 @@ class MediaWindow(Gtk.Window):
         self.status.set_text('Sharing continues when you switch windows.'
                              if selected else 'Choose at least one device. All others stay off.')
 
+    def _sync_live(self):
+        live = self.phase in ('connecting', 'live')
+        self.hide_button.set_visible(live)
+        roles = self._active_roles if live else ()
+        _write_live_status(self.phase if live else 'idle', client=self.client if live else None,
+                           roles=roles, hidden=self._hidden if live else False)
+        self._tray.update(self.phase if live else 'idle', client=self.client if live else None, roles=roles)
+
+    def hide_live(self, *_):
+        if self.phase not in ('connecting', 'live'):
+            return
+        self._hidden = True
+        self.hide()
+        self._sync_live()
+
+    def present_window(self, *_):
+        self._hidden = False
+        self.show_all()
+        self._sync_live()
+        self.present()
+
+    def stop_sharing(self, *_):
+        if self.phase in ('connecting', 'live'):
+            self.toggle()
+
+    def _on_delete(self, *_):
+        if self.phase in ('connecting', 'live'):
+            self.hide_live()
+            return True
+        return False
+
     def toggle(self, *_):
         if not self.action.get_sensitive():
             return
         if self.phase in ('connecting', 'live'):
             self.phase = 'stopping'
             self.action.set_sensitive(False)
+            self.hide_button.set_visible(False)
             self.status.set_text('Stopping sharing…')
             self.controller.stop()
             return
@@ -216,7 +416,9 @@ class MediaWindow(Gtk.Window):
         if not self.available():
             return
         selected = self.selected()
+        remote = self.remote.get_text().strip()
         self.phase = 'connecting'
+        self._active_roles = tuple(selected)
         self.scan_controls(False)
         for choice in self.choices.values():
             choice.set_sensitive(False)
@@ -225,32 +427,49 @@ class MediaWindow(Gtk.Window):
         style = self.action.get_style_context()
         style.remove_class('suggested-action')
         style.add_class('destructive-action')
+        self._sync_live()
 
         def ready():
             if self.phase != 'connecting':
                 return
             self.phase = 'live'
+            _save_prefs(self.client, remote, selected)
             roles = ', '.join(ROLES[role].replace('_', '') for role in selected)
             self.set_title(f'Live: {roles} — {TITLE}')
             self.status.set_markup(f'<b>Live: {roles}</b>')
+            self._sync_live()
 
-        self.controller.start(self.remote.get_text().strip(), selected, ready, self.ended)
+        self.controller.start(remote, selected, ready, self.ended)
 
     def ended(self, reason=None):
+        was_stopping = self.phase == 'stopping'
+        was_hidden = self._hidden
         message = {'connecting': 'Could not connect', 'live': 'Connection lost',
                    'stopping': 'Sharing stopped'}[self.phase]
-        if reason and self.phase != 'stopping':
+        if reason and not was_stopping:
             message += f': {reason}'
         else:
             message += '. Scan again to choose devices.'
         self.phase = 'idle'
+        self._active_roles = ()
+        self._hidden = False
         self.set_title(TITLE)
         self.action.set_label('_Start sharing')
         self.action.get_style_context().remove_class('destructive-action')
+        self._sync_live()
         self.reset()
         self.status.set_text(message)
         if self.on_end:
             self.on_end()
+        if was_hidden:
+            if was_stopping:
+                self.destroy()
+            elif not self.in_destruction():
+                self.present_window()
 
     def shutdown(self, *_):
+        self._active_roles = ()
+        self._hidden = False
+        _write_live_status('idle')
+        self._tray.close()
         self.controller.close()

@@ -134,11 +134,22 @@ def exercise():
     off()
     assert window.status.get_text() == 'Sharing stopped. Scan again to choose devices.'
 
+    # Saved devices from the live share restore on the next scan without auto-starting.
+    window.scan.clicked()
+    controller.done(devices)
+    assert window.selected() == dict(mic=other, speaker=speaker)
+    assert window.action.get_sensitive() and 'Live' not in window.get_title()
+    assert not any(call[0] == 'start' for call in controller.calls[-1:])
+
     for outcome in ('cancel', 'failure', 'unknown', 'loss', 'destroy'):
         window.scan.clicked()
         controller.done(dict(mic=[], speaker=[], camera=[camera]))
-        off()
-        choices['camera'].set_active(1)
+        if outcome == 'destroy':
+            # Previous live loss saved camera=camera; failed/cancelled runs did not overwrite prefs.
+            assert window.selected() == dict(camera=camera)
+        else:
+            off()
+            choices['camera'].set_active(1)
         window.action.clicked()
         assert controller.calls[-1] == ('start', 'private', dict(camera=camera))
         if outcome == 'cancel':
@@ -268,6 +279,29 @@ def exercise():
         inventory.assert_called_once_with('pipewire-0')
         roles_query.reset_mock()
         inventory.reset_mock()
+
+        # Pre-saved Windows selections restore on --scan (missing/unavailable roles fall back to Off).
+        from fleet_media_window import _prefs_file, _save_prefs
+        saved_client = SimpleNamespace(host=client.host, workspace='saved-vdi', target='windows')
+        _save_prefs(saved_client, 'pipewire-0', dict(mic=other, speaker=speaker, camera=camera))
+        scanned.clear()
+        GLib.timeout_add(10, inspect_scanned)
+        mediaferry.main([client.host, 'saved-vdi', '--target', 'windows', '--scan'])
+        assert scanned == [(dict(mic=other, camera=camera), True, False, True)]
+        # Updating saved prefs with a role left Off persists Off.
+        _save_prefs(saved_client, 'pipewire-0', dict(mic=other))
+        scanned.clear()
+        GLib.timeout_add(10, inspect_scanned)
+        mediaferry.main([client.host, 'saved-vdi', '--target', 'windows', '--scan'])
+        assert scanned == [(dict(mic=other), True, False, True)]
+        # Corrupt prefs file is ignored cleanly.
+        _prefs_file().write_text('{bad json')
+        scanned.clear()
+        GLib.timeout_add(10, inspect_scanned)
+        mediaferry.main([client.host, 'saved-vdi', '--target', 'windows', '--scan'])
+        assert scanned == [({}, True, False, True)]
+        roles_query.reset_mock()
+        inventory.reset_mock()
         try:
             mediaferry.main(['--scan'])
         except SystemExit as exc:
@@ -366,6 +400,87 @@ def exercise():
             assert destination.media_window is None and destination.get_visible()
             assert not destination.action.get_sensitive()
             destination.destroy()
+
+    # DestinationWindow's live run saved mic for windows:office; clear prefs before ReceivePanel's clean scan checks.
+    from fleet_media_window import _prefs_file, live_status_file
+    _prefs_file().unlink(missing_ok=True)
+
+    # Hide-while-live: delete-event and Hide button keep sharing running, update
+    # mediaferry-live.json, and --show / duplicate launch / --stop control the instance.
+    live_ctrl = Controller()
+    live_steps = []
+
+    def drive_hidden():
+        pickers = [w for w in Gtk.Window.list_toplevels() if isinstance(w, MediaWindow)]
+        if not pickers:
+            return True
+        picker = pickers[-1]
+        if not live_steps:
+            assert not picker.hide_button.get_visible()
+            assert picker._on_delete() is False
+            picker.scan.clicked()
+            live_ctrl.done(dict(mic=[mic], speaker=[speaker], camera=[camera]))
+            picker.choices['mic'].set_active(1)
+            picker.choices['camera'].set_active(1)
+            picker.action.clicked()
+            assert picker.hide_button.get_visible()
+            live_ctrl.ready()
+            status = json.loads(live_status_file().read_text())
+            assert status['phase'] == 'live' and status['roles'] == ['mic', 'camera'] and status['hidden'] is False
+            assert picker._on_delete() is True
+            assert not picker.get_visible() and picker.phase == 'live' and 'stop' not in live_ctrl.calls
+            status = json.loads(live_status_file().read_text())
+            assert status['hidden'] is True
+            # Duplicate launch re-presents the hidden window from another thread without spawning a second window.
+            live_steps.append('showing')
+            def trigger_show():
+                assert mediaferry.main([client.host, 'hide-ws', '--target', 'windows']) == 0
+                live_steps.append('shown')
+            threading.Thread(target=trigger_show, daemon=True).start()
+            return True
+        if live_steps == ['showing', 'shown']:
+            if not picker.get_visible():
+                return True
+            assert picker.phase == 'live'
+            status = json.loads(live_status_file().read_text())
+            assert status['hidden'] is False
+            picker.hide_button.clicked()
+            assert not picker.get_visible() and picker.phase == 'live'
+            # Unexpected connection drop while hidden re-presents the window with the error.
+            live_ctrl.ended('Lost link.')
+            assert picker.get_visible() and 'Lost link.' in picker.status.get_text()
+            assert json.loads(live_status_file().read_text())['phase'] == 'idle'
+            # Start again, hide, and stop remotely via --stop: destroys hidden window cleanly.
+            picker.scan.clicked()
+            live_ctrl.done(dict(mic=[mic], speaker=[speaker], camera=[camera]))
+            assert picker.selected() == dict(mic=mic, camera=camera)
+            picker.action.clicked()
+            live_ctrl.ready()
+            picker.hide_button.clicked()
+            assert not picker.get_visible()
+            live_steps.append('stopping_sent')
+            def trigger_stop():
+                assert mediaferry.main(['--stop']) == 0
+                live_steps.append('stopping')
+            threading.Thread(target=trigger_stop, daemon=True).start()
+            return True
+        if live_steps == ['showing', 'shown', 'stopping_sent', 'stopping']:
+            if picker.phase != 'stopping':
+                return True
+            assert live_ctrl.calls[-1] == 'stop'
+            live_ctrl.ended()
+            assert json.loads(live_status_file().read_text())['phase'] == 'idle'
+            live_steps.append('done')
+            return False
+        return True
+
+    with patch.object(mediaferry, 'MediaController', return_value=live_ctrl):
+        GLib.timeout_add(15, drive_hidden)
+        assert mediaferry.main([client.host, 'hide-ws', '--target', 'windows']) == 0
+    assert live_steps == ['showing', 'shown', 'stopping_sent', 'stopping', 'done']
+    assert mediaferry.main(['--show']) == 1
+    assert mediaferry.main(['--stop']) == 1
+    _prefs_file().unlink(missing_ok=True)
 
     # Exercise the real Receive → controller scan, including rescans and a
     # target change. No network, PipeWire or display connection is needed.
