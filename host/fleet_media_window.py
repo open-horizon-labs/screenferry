@@ -49,10 +49,12 @@ def _write_json(path, payload):
         pass
 
 
-def _write_live_status(phase, *, client=None, roles=(), hidden=False):
+def _write_live_status(phase, *, client=None, roles=(), devices=None, hidden=False):
     payload = {'pid': os.getpid(), 'phase': phase, 'roles': list(roles), 'hidden': bool(hidden)}
     if client is not None and phase in ('connecting', 'live'):
         payload.update(host=client.host, workspace=client.workspace, target=client.target)
+    if phase in ('connecting', 'live') and devices:
+        payload['devices'] = {role: str(devices[role]) for role in roles if devices.get(role)}
     _write_json(live_status_file(), payload)
 
 
@@ -74,10 +76,14 @@ def read_live_status():
     roles = [r for r in data.get('roles', ()) if r in ROLES]
     if not roles:
         return None
+    raw_devices = data.get('devices')
+    devices = ({r: str(raw_devices[r]) for r in roles if raw_devices.get(r)}
+               if isinstance(raw_devices, dict) else {})
     return {
         'pid': pid,
         'phase': data['phase'],
         'roles': roles,
+        'devices': devices,
         'workspace': str(data.get('workspace') or ''),
         'host': str(data.get('host') or ''),
         'hidden': bool(data.get('hidden')),
@@ -212,6 +218,7 @@ class MediaWindow(Gtk.Window):
         self.phase = 'idle'
         self.devices = None
         self._active_roles = ()
+        self._active_devices = {}
         self._hidden = False
         self._external_server = external_server
         self._server = None
@@ -415,8 +422,9 @@ class MediaWindow(Gtk.Window):
                 self._server.close()
                 self._server = None
         roles = self._active_roles if live else ()
+        devices = self._active_devices if live else {}
         _write_live_status(self.phase if live else 'idle', client=self.client if live else None,
-                           roles=roles, hidden=self._hidden if live else False)
+                           roles=roles, devices=devices, hidden=self._hidden if live else False)
 
     def hide_live(self, *_):
         if self.phase not in ('connecting', 'live'):
@@ -458,6 +466,11 @@ class MediaWindow(Gtk.Window):
         remote = self.remote.get_text().strip()
         self.phase = 'connecting'
         self._active_roles = tuple(selected)
+        self._active_devices = {
+            role: (self.choices[role].get_active_text() or item.get('label', ''))
+            for role, item in selected.items()
+            if self.choices[role].get_active_text() or item.get('label')
+        }
         self.scan_controls(False)
         for choice in self.choices.values():
             choice.set_sensitive(False)
@@ -491,6 +504,7 @@ class MediaWindow(Gtk.Window):
             message += '. Scan again to choose devices.'
         self.phase = 'idle'
         self._active_roles = ()
+        self._active_devices = {}
         self._hidden = False
         self.set_title(TITLE)
         self.action.set_label('_Start sharing')
@@ -508,6 +522,7 @@ class MediaWindow(Gtk.Window):
 
     def shutdown(self, *_):
         self._active_roles = ()
+        self._active_devices = {}
         self._hidden = False
         if self._server is not None:
             self._server.close()

@@ -45,7 +45,7 @@ def exercise():
     if os.environ['XDG_RUNTIME_DIR'] != os.environ['HOME'] or os.environ['WLR_BACKENDS'] != 'headless':
         raise RuntimeError('Private headless compositor required')
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'host'))
-    from fleet_media_window import Gtk, MediaWindow
+    from fleet_media_window import Gtk, MediaWindow, read_live_status
     from gi.repository import Gdk
 
     class Controller:
@@ -427,6 +427,9 @@ def exercise():
             live_ctrl.ready()
             status = json.loads(live_status_file().read_text())
             assert status['phase'] == 'live' and status['roles'] == ['mic', 'camera'] and status['hidden'] is False
+            assert status['devices'] == {'mic': mic['label'], 'camera': camera['label']}
+            live_read = read_live_status()
+            assert live_read['devices'] == {'mic': mic['label'], 'camera': camera['label']}
             assert picker._on_delete() is True
             assert not picker.get_visible() and picker.phase == 'live' and 'stop' not in live_ctrl.calls
             status = json.loads(live_status_file().read_text())
