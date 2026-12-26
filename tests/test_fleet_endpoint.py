@@ -841,6 +841,204 @@ class EndpointIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertAlmostEqual(decoded[-2 * frame_size], 90, delta=2)
         self.assertAlmostEqual(decoded[-frame_size], 166, delta=2)
 
+    async def test_camera_on_demand_stays_in_standby_then_streams_and_releases(self):
+        received = []
+        demanded = [False]
+        blanked = []
+
+        class Receiver:
+            def __init__(self, workspace, *, authorize, width, height, **_):
+                self.authorize = authorize
+                self.visible_until_ns = None
+
+            def check_installation(self, _):
+                pass
+
+            def select(self, *scope):
+                self.scope = scope
+
+            def push(self, *args, **_):
+                if self.authorize(*self.scope):
+                    received.append(args[-1])
+                return True
+
+            def blank(self, *scope):
+                blanked.append(scope)
+
+            def disconnect(self, *scope):
+                pass
+
+        self.service.media._camera = dict(
+            path='/dev/video42', rdev=20736, width=640, height=360,
+            demand=True, demand_check=lambda: demanded[0])
+        source = await asyncio.to_thread(fleet_pipewire.VideoSource, 'synthetic', 320, 240)
+        self.addCleanup(source.close)
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+        with patch.object(fleet_media, 'FleetCamera', Receiver):
+            camera, = (await asyncio.to_thread(endpoint.inventory, self.remote))['camera']
+            attempt = endpoint.join(
+                self.client, self.remote, camera=source.name,
+                expected={'camera': camera['identity']},
+                ready=lambda: loop.call_soon_threadsafe(started.set))
+            session = asyncio.create_task(asyncio.to_thread(asyncio.run, attempt))
+            await asyncio.wait_for(started.wait(), 4)
+            # In DEMAND 0 standby: no gst-launch/ffmpeg stream node should be created!
+            await asyncio.sleep(0.4)
+            def capture_streams():
+                snap = json.loads(subprocess.check_output(
+                    ['pw-dump', '-N'], env=endpoint._environment(self.remote), timeout=2))
+                return [row for row in snap if row.get('type') == 'PipeWire:Interface:Node'
+                        and (row.get('info', {}).get('props', {}).get('media.class') == 'Stream/Input/Video')]
+
+            self.assertEqual(capture_streams(), [])
+            self.assertEqual(received, [])
+
+            # Flip to DEMAND 1: capture should start and send real H.264 frames.
+            demanded[0] = True
+            pixels = bytes([110]) * (320 * 240) + bytes([128]) * (320 * 120)
+            async with asyncio.timeout(5):
+                while len(received) < 2:
+                    if session.done():
+                        session.result()
+                    await asyncio.to_thread(source.write, pixels)
+                    await asyncio.sleep(0.034)
+            self.assertEqual(len(capture_streams()), 1)
+
+            # Flip back to DEMAND 0: capture should tear down and host should blank!
+            demanded[0] = False
+            async with asyncio.timeout(2):
+                while not blanked:
+                    await asyncio.sleep(0.05)
+            await asyncio.sleep(0.4)
+            self.assertEqual(capture_streams(), [])
+            # End cleanly by revoking on the server side.
+            self.service.media._stop(self.service.media._owners['camera'])
+            with self.assertRaises((BrokenPipeError, EOFError)):
+                await asyncio.wait_for(session, 3)
+            await self.released()
+
+
+class DesktopInventoryTests(unittest.TestCase):
+    def _snapshot(self, *, wireplumber=True):
+        rows = [
+            dict(id=0, type='PipeWire:Interface:Core', info=dict(cookie=12345)),
+            dict(id=40, type='PipeWire:Interface:Metadata',
+                 props={'metadata.name': 'default'},
+                 metadata=[
+                     dict(key='default.audio.sink', value={'name': 'speakers'}),
+                     dict(key='default.audio.source', value={'name': 'builtin_mic'}),
+                 ]),
+            dict(id=181, type='PipeWire:Interface:Device', info=dict(
+                props={'device.name': 'alsa_card'},
+                params={'EnumRoute': [
+                    dict(name='[Out] Headphones', direction='Output', available='no', devices=[1]),
+                    dict(name='[In] Headset', direction='Input', available='no', devices=[2]),
+                ]},
+            )),
+            # Shared MacBook Speakers (already linked to another app 500)
+            dict(id=197, type='PipeWire:Interface:Node', info=dict(
+                state='running',
+                props={'node.name': 'speakers', 'node.description': 'MacBook Speakers',
+                       'media.class': 'Audio/Sink', 'object.serial': 101},
+            )),
+            dict(id=198, type='PipeWire:Interface:Port', info=dict(
+                props={'node.id': 197, 'port.direction': 'in', 'audio.channel': 'FL', 'object.serial': 102})),
+            dict(id=199, type='PipeWire:Interface:Port', info=dict(
+                props={'node.id': 197, 'port.direction': 'in', 'audio.channel': 'FR', 'object.serial': 103})),
+            # Unplugged Headphones
+            dict(id=126, type='PipeWire:Interface:Node', info=dict(
+                state='idle',
+                props={'node.name': 'headphones', 'node.description': 'Headphones',
+                       'media.class': 'Audio/Sink', 'device.id': 181, 'card.profile.device': 1, 'object.serial': 104},
+            )),
+            dict(id=127, type='PipeWire:Interface:Port', info=dict(
+                props={'node.id': 126, 'port.direction': 'in', 'audio.channel': 'FL', 'object.serial': 105})),
+            dict(id=128, type='PipeWire:Interface:Port', info=dict(
+                props={'node.id': 126, 'port.direction': 'in', 'audio.channel': 'FR', 'object.serial': 106})),
+            # Shared 3-channel Apple Silicon built-in mic array
+            dict(id=210, type='PipeWire:Interface:Node', info=dict(
+                state='running',
+                props={'node.name': 'builtin_mic', 'node.description': 'Built-in Audio Multichannel',
+                       'media.class': 'Audio/Source', 'object.serial': 107},
+            )),
+            dict(id=211, type='PipeWire:Interface:Port', info=dict(
+                props={'node.id': 210, 'port.direction': 'out', 'audio.channel': 'AUX2', 'object.serial': 108})),
+            dict(id=212, type='PipeWire:Interface:Port', info=dict(
+                props={'node.id': 210, 'port.direction': 'out', 'audio.channel': 'AUX0', 'object.serial': 109})),
+            dict(id=213, type='PipeWire:Interface:Port', info=dict(
+                props={'node.id': 210, 'port.direction': 'out', 'audio.channel': 'AUX1', 'object.serial': 110})),
+            # Unplugged Headset Microphone
+            dict(id=207, type='PipeWire:Interface:Node', info=dict(
+                state='suspended',
+                props={'node.name': 'headset_mic', 'node.description': 'Headset Microphone',
+                       'media.class': 'Audio/Source', 'device.id': 181, 'card.profile.device': 2, 'object.serial': 111},
+            )),
+            dict(id=208, type='PipeWire:Interface:Port', info=dict(
+                props={'node.id': 207, 'port.direction': 'out', 'audio.channel': 'MONO', 'object.serial': 112})),
+            # Another desktop app already linked to MacBook Speakers and Built-in Mic
+            dict(id=500, type='PipeWire:Interface:Link', info=dict(
+                state='active', **{'output-node-id': 900, 'output-port-id': 901,
+                                   'input-node-id': 197, 'input-port-id': 198},
+                props={'object.serial': 120})),
+            dict(id=501, type='PipeWire:Interface:Link', info=dict(
+                state='active', **{'output-node-id': 210, 'output-port-id': 212,
+                                   'input-node-id': 902, 'input-port-id': 903},
+                props={'object.serial': 121})),
+        ]
+        if wireplumber:
+            rows.append(dict(id=33, type='PipeWire:Interface:Client',
+                             info=dict(props={'wireplumber.daemon': True})))
+        return rows
+
+    def test_wireplumber_desktop_allows_shared_audio_multichannel_mic_and_orders_defaults(self):
+        with patch('subprocess.check_output', return_value=json.dumps(self._snapshot(wireplumber=True)).encode()):
+            choices = endpoint.inventory('pipewire-0')
+        self.assertEqual([c['name'] for c in choices['speaker']], ['speakers', 'headphones'])
+        self.assertEqual([c['label'] for c in choices['speaker']], ['MacBook Speakers', 'Headphones (unplugged)'])
+        self.assertEqual([c['name'] for c in choices['mic']], ['builtin_mic', 'headset_mic'])
+        self.assertEqual([c['label'] for c in choices['mic']],
+                         ['Built-in Audio Multichannel', 'Headset Microphone (unplugged)'])
+
+        # AUX0 (port 212, serial 109) must be picked deterministically on the 3-channel mic array.
+        self.assertEqual(choices['mic'][0]['identity'], '12345:107:109')
+
+        # On a private non-WirePlumber graph, occupied nodes remain strictly refused.
+        priv = endpoint._Graph()
+        priv.apply(self._snapshot(wireplumber=False))
+        with self.assertRaises(PermissionError):
+            endpoint._Nodes(priv).resolve('speakers', 'speaker')
+
+        # Shared speaker tolerates existing app link 500, but our own pw-cat stream node stays exclusive!
+        desk = endpoint._Graph()
+        desk.apply(self._snapshot(wireplumber=True))
+        desk.select(197, [198, 199], shared=True)
+        desk.apply([
+            dict(id=600, type='PipeWire:Interface:Node', info=dict(
+                state='running', props={'node.name': 'fleet.x.speaker', 'media.class': 'Stream/Output/Audio',
+                                        'object.serial': 200})),
+            dict(id=601, type='PipeWire:Interface:Port', info=dict(
+                props={'node.id': 600, 'port.direction': 'out', 'audio.channel': 'MONO', 'object.serial': 201})),
+            dict(id=602, type='PipeWire:Interface:Link', info=dict(
+                state='active', **{'output-node-id': 600, 'output-port-id': 601,
+                                   'input-node-id': 197, 'input-port-id': 198},
+                props={'object.serial': 202})),
+            dict(id=603, type='PipeWire:Interface:Link', info=dict(
+                state='active', **{'output-node-id': 600, 'output-port-id': 601,
+                                   'input-node-id': 197, 'input-port-id': 199},
+                props={'object.serial': 203})),
+        ])
+        desk.select(600, [601])
+        desk.links.update({(601, 198), (601, 199)})
+        self.assertTrue(desk.linked(starting=True))
+        # Adding an unexpected link to OUR stream node 600 must still raise PermissionError!
+        desk.apply([dict(id=604, type='PipeWire:Interface:Link', info=dict(
+            state='active', **{'output-node-id': 600, 'output-port-id': 601,
+                               'input-node-id': 126, 'input-port-id': 127},
+            props={'object.serial': 204}))])
+        with self.assertRaises(PermissionError):
+            desk.linked()
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -163,6 +163,52 @@ def _matches_pin(info, rdev):
     return stat.S_ISCHR(info.st_mode) and info.st_rdev == rdev and os.major(rdev) == 81
 
 
+def loopback_demanded(path):
+    """Return True/False when a QEMU guest owns the loopback; None otherwise.
+
+    QEMU's V4L2 usb-video backend keeps the loopback open from VM boot, and
+    mmaps its buffers only between VIDIOC_STREAMON and VIDIOC_STREAMOFF.
+    """
+    if not isinstance(path, str) or not path:
+        return None
+    own = str(os.getpid())
+    qemu_found = False
+    try:
+        entries = os.listdir('/proc')
+    except OSError:
+        return None
+    for pid in entries:
+        if not pid.isdecimal() or pid == own:
+            continue
+        try:
+            with os.scandir(f'/proc/{pid}/fd') as descriptors:
+                opened = False
+                for entry in descriptors:
+                    try:
+                        if os.readlink(entry.path) == path:
+                            opened = True
+                            break
+                    except OSError:
+                        continue
+            if not opened:
+                continue
+            with open(f'/proc/{pid}/comm', encoding='utf-8', errors='replace') as fh:
+                comm = fh.read().strip()
+        except OSError:
+            continue
+        if comm.startswith('qemu-system-'):
+            qemu_found = True
+            try:
+                with open(f'/proc/{pid}/maps', encoding='utf-8', errors='replace') as fh:
+                    if any(line.rstrip().endswith(' ' + path) for line in fh):
+                        return True
+            except OSError:
+                return True
+        else:
+            return True
+    return False if qemu_found else None
+
+
 class _Loopback:
     def __init__(self, fd, rdev, width, height):
         self.fd = fd
@@ -338,6 +384,13 @@ class FleetCamera:
             if (self._active == scope and self.visible_until_ns is not None
                     and time.monotonic_ns() >= self.visible_until_ns):
                 self._blank()
+
+    def blank(self, *scope):
+        """Blank the active loopback immediately when no consumer is streaming."""
+        with self._lock:
+            with self._publication:
+                if self._active == scope:
+                    self._blank()
 
     def push(self, workspace_id, device_id, generation, role, timestamp_ns, payload, *,
              capture_ns=None):

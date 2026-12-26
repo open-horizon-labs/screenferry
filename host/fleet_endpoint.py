@@ -17,6 +17,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import select
 import signal
 import socket
 import subprocess
@@ -92,7 +93,8 @@ class _Nodes:
                 raise PermissionError('PipeWire stream is not pinned')
         if props.get('media.class') != kind:
             raise ValueError(f'{name} is not a {kind}')
-        if node in self.occupied:
+        shared = not stream and role != 'camera' and self.wireplumber
+        if node in self.occupied and not shared:
             raise PermissionError('Occupied or unexpected PipeWire route')
         ports = self.ports.get((node, 'out' if output else 'in'), ())
         if not ports and stream:
@@ -100,6 +102,12 @@ class _Nodes:
         if role != 'camera' and not stream and len(ports) == 2 and {ch for _, ch in ports} == {'FL', 'FR'}:
             if role == 'mic':  # Take one channel, never sum two inputs.
                 ports = [(key, ch) for key, ch in ports if ch == 'FL']
+        elif (role == 'mic' and not stream and len(ports) > 1
+              and all(isinstance(ch, str) and ch.startswith('AUX') for _, ch in ports)):
+            # Multichannel built-in microphone arrays (e.g. Apple Silicon J414):
+            # pick the lowest AUX channel deterministically, never sum inputs.
+            ports = [min(ports, key=lambda item: (
+                int(item[1][3:]) if item[1][3:].isdigit() else 999, item[1], item[0]))]
         elif len(ports) != 1:
             raise ValueError(f'Expected a dedicated mono/stereo or video node: {name}')
         return node, [key for key, _ in ports]
@@ -117,7 +125,12 @@ class _Graph:
         self.objects = {}
         self.pinned = {}
         self.nodes = set()
+        self.shared_nodes = set()
         self.links = set()
+        self.activating = set()
+        self.defaults = {}
+        self.unavailable = set()
+        self.changed = asyncio.Event()
 
     def serial(self, key):
         info = self.objects[key][1]
@@ -136,12 +149,25 @@ class _Graph:
         if self.pinned.setdefault(key, serial) != serial:
             raise BrokenPipeError('PipeWire object was replaced')
 
-    def select(self, node, ports):
-        self.nodes.add(node)
+    def select(self, node, ports, *, shared=False):
+        (self.shared_nodes if shared else self.nodes).add(node)
         self.pin(node)
         for key in ports:
             self.pin(key)
         return ports
+
+    def release_stream(self, node, ports, pairs):
+        """Remove a standby camera stream cleanly before terminating its child."""
+        self.nodes.discard(node)
+        self.pinned.pop(node, None)
+        for port in ports:
+            self.pinned.pop(port, None)
+        for pair in pairs:
+            self.links.discard(pair)
+            self.activating.discard(pair)
+        for key, (kind, info) in list(self.objects.items()):
+            if kind == 'Link' and (info['output-port-id'], info['input-port-id']) in pairs:
+                self.pinned.pop(key, None)
 
     def apply(self, rows):
         snapshot = False
@@ -158,6 +184,29 @@ class _Graph:
                     raise BrokenPipeError('Invalid or changed PipeWire daemon')
                 self.cookie = cookie
                 snapshot = True
+            elif row['type'] == 'PipeWire:Interface:Metadata':
+                if (row.get('props') or {}).get('metadata.name') == 'default':
+                    for entry in row.get('metadata') or ():
+                        mkey, value = entry.get('key'), entry.get('value')
+                        if mkey == 'default.audio.sink' and isinstance(value, dict) and isinstance(value.get('name'), str):
+                            self.defaults['speaker'] = value['name']
+                        elif mkey == 'default.audio.source' and isinstance(value, dict) and isinstance(value.get('name'), str):
+                            self.defaults['mic'] = value['name']
+            elif row['type'] == 'PipeWire:Interface:Device':
+                routes = (info.get('params') or {}).get('EnumRoute') or ()
+                by_dev = {}
+                for route in routes:
+                    direction = route.get('direction')
+                    if direction not in ('Output', 'Input'):
+                        continue
+                    role = 'speaker' if direction == 'Output' else 'mic'
+                    avail = route.get('available')
+                    for dev_idx in route.get('devices') or ():
+                        by_dev.setdefault((role, dev_idx), set()).add(avail)
+                self.unavailable = {item for item in self.unavailable if item[0] != key}
+                for (role, dev_idx), states in by_dev.items():
+                    if states == {'no'}:
+                        self.unavailable.add((key, role, dev_idx))
             elif row['type'] in ('PipeWire:Interface:Node', 'PipeWire:Interface:Port', 'PipeWire:Interface:Link',
                                  'PipeWire:Interface:Client'):
                 self.objects[key] = row['type'].rsplit(':', 1)[1], info
@@ -171,7 +220,9 @@ class _Graph:
             batch = await self.reader.readuntil(b'\n]\n')
         except asyncio.IncompleteReadError as error:
             raise BrokenPipeError('PipeWire monitor disconnected') from error
-        return self.apply(json.loads(batch))
+        result = self.apply(json.loads(batch))
+        self.changed.set()
+        return result
 
     async def initial(self):
         # Clients exiting during the first registry sync can emit tombstone
@@ -182,15 +233,23 @@ class _Graph:
     def linked(self, *, starting=False):
         active = set()
         for key, (kind, info) in self.objects.items():
-            if kind == 'Link' and (info['output-node-id'] in self.nodes or info['input-node-id'] in self.nodes):
-                pair = info['output-port-id'], info['input-port-id']
-                if pair not in self.links or pair in active or info.get('state') == 'error':
+            if kind != 'Link':
+                continue
+            pair = info['output-port-id'], info['input-port-id']
+            touches_exclusive = info['output-node-id'] in self.nodes or info['input-node-id'] in self.nodes
+            if pair in self.links:
+                if pair in active or info.get('state') == 'error':
                     raise PermissionError('Occupied or unexpected PipeWire route')
                 # A just-negotiated video link can pause and resume before the
                 # first frame. Only the very same pinned link may do that.
                 if info['state'] == 'active' or (not starting and key in self.pinned):
                     active.add(pair)
                     self.pin(key)
+            elif pair in self.activating:
+                if info.get('state') == 'error':
+                    raise PermissionError('Occupied or unexpected PipeWire route')
+            elif touches_exclusive:
+                raise PermissionError('Occupied or unexpected PipeWire route')
         return active == self.links
 
     async def watch(self):
@@ -228,7 +287,20 @@ def _inventory(remote):
             continue
         label = props.get('node.description')
         label = label.strip() if isinstance(label, str) else ''
-        choices[role].append(dict(name=name, label=label or name, identity=identity))
+        dev_id, cpd = props.get('device.id'), props.get('card.profile.device')
+        try:
+            unplugged = (int(dev_id), role, int(cpd)) in graph.unavailable
+        except (TypeError, ValueError):
+            unplugged = False
+        display = label or name
+        if unplugged:
+            display += ' (unplugged)'
+        choices[role].append(dict(name=name, label=display, identity=identity,
+                                  _order=(unplugged, name != graph.defaults.get(role), display.lower(), name)))
+    for role in ('mic', 'speaker'):
+        choices[role].sort(key=lambda item: item.pop('_order'))
+    for item in choices['camera']:
+        item.pop('_order', None)
     return graph, choices
 
 
@@ -453,7 +525,42 @@ async def _stream(stack, env, name, role, *, wireplumber=False):
     return mic
 
 
-def _write_camera(peer, stamp, unit):
+def _poll_demand(peer, wait=0.0):
+    """Read any pending host DEMAND 0/1 control line on the AUX1 camera lane.
+
+    Always call serialized with _write_camera on the same socket.
+    Returns True/False on DEMAND 1/0, or None when nothing is waiting.
+    """
+    state = None
+    first = wait
+    while True:
+        pending = getattr(peer, 'pending', None)
+        readable = (callable(pending) and pending() > 0)
+        if not readable:
+            readable = bool(select.select([peer], [], [], first)[0])
+        if not readable:
+            return state
+        first = 0.0
+        line = bytearray()
+        while len(line) < 32:
+            chunk = peer.recv(1)
+            if not chunk:
+                raise BrokenPipeError('Camera channel closed')
+            line.extend(chunk)
+            if chunk == b'\n':
+                break
+        if line == b'DEMAND 0\n':
+            state = False
+        elif line == b'DEMAND 1\n':
+            state = True
+        else:
+            raise ValueError('Invalid camera demand signal')
+
+
+def _write_camera(peer, stamp, unit, *, check_demand=False):
+    # Check for standby before writing so a DEMAND 0 immediately stops sends.
+    if check_demand and _poll_demand(peer, 0.0) is False:
+        return 'standby'
     # A queued executor job can outlive the frame, including an initial IDR
     # for which the remote receiver has no clock reference yet.
     if _now_us() - stamp >= MAX_AGE_NS // 1000:
@@ -462,14 +569,29 @@ def _write_camera(peer, stamp, unit):
     return True
 
 
-async def _send(peer, source, role):
-    if role == 'mic':
-        return await _race(source.watch(), source.send(peer))
+async def _send_camera_frames(peer, source, *, check_demand=False):
     # Translate FFmpeg's epoch once. Do not rebase a backlog on every read.
     epoch_us = time.time_ns() // 1000 - _now_us()
     waiting = False
     while True:
-        line = await source.readuntil(b'\n')
+        if check_demand:
+            read_task = asyncio.create_task(source.readuntil(b'\n'))
+            try:
+                while True:
+                    done, _ = await asyncio.wait({read_task}, timeout=0.25)
+                    if done:
+                        line = read_task.result()
+                        break
+                    if await asyncio.to_thread(_poll_demand, peer, 0.0) is False:
+                        read_task.cancel()
+                        await asyncio.gather(read_task, return_exceptions=True)
+                        return False
+            except BaseException:
+                read_task.cancel()
+                await asyncio.gather(read_task, return_exceptions=True)
+                raise
+        else:
+            line = await source.readuntil(b'\n')
         if not re.fullmatch(rb'[0-9]{1,19} [0-9]{1,7}\n', line):
             raise ValueError('Invalid camera packet header')
         pts, size = map(int, line.split())
@@ -489,7 +611,72 @@ async def _send(peer, source, role):
             continue
         if waiting and not _restart(unit):
             continue
-        waiting = not await asyncio.to_thread(_write_camera, peer, stamp, unit)
+        if check_demand:
+            result = await asyncio.to_thread(_write_camera, peer, stamp, unit, check_demand=True)
+            if result == 'standby':
+                return False
+            waiting = not result
+        else:
+            waiting = not await asyncio.to_thread(_write_camera, peer, stamp, unit)
+
+
+async def _send_camera_on_demand(peer, graph, env, cam_target, cam_identity, initial_demand):
+    """Run gst-launch + ffmpeg only while the remote host reports DEMAND 1."""
+    demanded = initial_demand
+    while True:
+        while demanded is False:
+            changed = await asyncio.to_thread(_poll_demand, peer, 0.25)
+            if changed is not None:
+                demanded = changed
+        cam_node, cam_ports = cam_target
+        if graph.identity(cam_node, cam_ports) != cam_identity:
+            raise PermissionError('Selected PipeWire device changed')
+        name = f'fleet.{secrets.token_hex(12)}.camera'
+        own_node = own_ports = pairs = None
+        with ExitStack() as burst:
+            source = await _stream(burst, env, name, 'camera', wireplumber=False)
+            deadline = asyncio.get_running_loop().time() + STARTUP
+            try:
+                async with asyncio.timeout_at(deadline):
+                    while not (stream := _Nodes(graph).resolve(name, 'camera', stream=True)):
+                        graph.changed.clear()
+                        await graph.changed.wait()
+                    own_node, own_ports = stream
+                    own, = graph.select(own_node, own_ports)
+                    pairs = [(target, own) for target in cam_ports]
+                    for pair in pairs:
+                        graph.activating.add(pair)
+                        subprocess.run(['pw-link', link_option(), str(pair[0]), str(pair[1])],
+                                       env=env, timeout=1, stdout=subprocess.DEVNULL, check=True)
+                    while True:
+                        ready_links = [
+                            key for key, (kind, info) in graph.objects.items()
+                            if kind == 'Link' and (info['output-port-id'], info['input-port-id']) in pairs
+                            and info.get('state') == 'active'
+                        ]
+                        if len(ready_links) == len(pairs):
+                            for key in ready_links:
+                                graph.pin(key)
+                            for pair in pairs:
+                                graph.activating.discard(pair)
+                                graph.links.add(pair)
+                            break
+                        graph.changed.clear()
+                        await graph.changed.wait()
+            except BaseException:
+                if own_node is not None:
+                    graph.release_stream(own_node, own_ports, pairs or ())
+                raise
+            try:
+                demanded = await _send_camera_frames(peer, source, check_demand=True)
+            finally:
+                graph.release_stream(own_node, own_ports, pairs or ())
+
+
+async def _send(peer, source, role):
+    if role == 'mic':
+        return await _race(source.watch(), source.send(peer))
+    return await _send_camera_frames(peer, source)
 
 
 def _speaker_packet(stream):
@@ -664,8 +851,15 @@ async def _run(graph, peers, streams, workspace, generation, ready, speaker_open
                   file=sys.stderr, flush=True)
         else:
             ready()
-        await _race(*(_play(peer, streams[role], speaker_opened) if role == 'speaker'
-                      else _send(peer, streams[role], role) for role, peer in peers.items()))
+        tasks = []
+        for role, peer in peers.items():
+            if role == 'speaker':
+                tasks.append(_play(peer, streams[role], speaker_opened))
+            elif role == 'camera' and callable(streams[role]):
+                tasks.append(streams[role](peer))
+            else:
+                tasks.append(_send(peer, streams[role], role))
+        await _race(*tasks)
 
     await _race(graph.watch(), forward())
 
@@ -685,11 +879,16 @@ async def join(client, remote, *, expected=None, ready=None, **selection):
         await asyncio.wait_for(graph.initial(), 2)
         nodes = _Nodes(graph)
         targets = {}
+        cam_pin = None
         for role, name in selection.items():
             node, ports = nodes.resolve(name, role)
-            if expected is not None and expected[role] != graph.identity(node, ports):
+            ident = graph.identity(node, ports)
+            if expected is not None and expected[role] != ident:
                 raise PermissionError('Selected PipeWire device changed')
-            targets[role] = graph.select(node, ports)
+            shared = role != 'camera' and nodes.wireplumber
+            targets[role] = graph.select(node, ports, shared=shared)
+            if role == 'camera':
+                cam_pin = (node, list(ports)), ident
         # Bound sleep during admission separately from normal TLS latency.
         # Sample monotonic outside the two boottime reads so a scheduling
         # delay cannot be mistaken for suspend.
@@ -701,9 +900,10 @@ async def join(client, remote, *, expected=None, ready=None, **selection):
             raise ValueError('Invalid media generation')
         control.settimeout(None)
         stack.callback(_shutdown, control)
-        names = {role: f'fleet.{secrets.token_hex(12)}.{role}' for role in selection}
+        audio_roles = [role for role in selection if role != 'camera']
+        names = {role: f'fleet.{secrets.token_hex(12)}.{role}' for role in audio_roles}
         streams = {r: await _stream(stack, env, names[r], r, wireplumber=nodes.wireplumber)
-                   for r in selection}
+                   for r in audio_roles}
         deadline = asyncio.get_running_loop().time() + STARTUP
         try:
             async with asyncio.timeout_at(deadline):
@@ -720,11 +920,14 @@ async def join(client, remote, *, expected=None, ready=None, **selection):
         async with asyncio.timeout_at(deadline):
             peers = {}
             speaker_opened = None
+            camera_demand = None
             for role in sorted(selection, key=lambda r: r == 'speaker'):
                 peer = stack.enter_context(client.channel('AUX1', generation, role))
                 client._reply(peer, b'AUX1 OK')
                 if role == 'speaker':
                     speaker_opened = _now_us()
+                elif role == 'camera':
+                    camera_demand = await asyncio.to_thread(_poll_demand, peer, 0.15)
                 peer.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 65536 if role == 'camera' else 4 * PCM_BYTES)
                 # During a brief outage the mic keeps draining into a single
                 # latest slot. The receiver enforces capture age separately;
@@ -736,6 +939,25 @@ async def join(client, remote, *, expected=None, ready=None, **selection):
             slept = (_now_us() - boot) - (time.monotonic_ns() // 1000 - start)
             if slept >= MAX_AGE_MS * 1000:
                 raise TimeoutError('Media setup interrupted by sleep; reconnect')
+        if 'camera' in selection:
+            if camera_demand is not None:
+                cam_target, cam_identity = cam_pin
+                streams['camera'] = lambda peer: _send_camera_on_demand(
+                    peer, graph, env, cam_target, cam_identity, camera_demand)
+            else:
+                cam_name = f'fleet.{secrets.token_hex(12)}.camera'
+                streams['camera'] = await _stream(stack, env, cam_name, 'camera', wireplumber=nodes.wireplumber)
+                try:
+                    async with asyncio.timeout_at(deadline):
+                        while not (stream := nodes.resolve(cam_name, 'camera', stream=True)):
+                            await graph.update()
+                            nodes = _Nodes(graph)
+                        own, = graph.select(*stream)
+                        for target in targets['camera']:
+                            graph.links.add((target, own))
+                except TimeoutError as error:
+                    raise TimeoutError('PipeWire camera stream did not start') from error
+        async with asyncio.timeout_at(deadline):
             for out, inp in graph.links:
                 subprocess.run(['pw-link', link_option(), str(out), str(inp)], env=env, timeout=1,
                                stdout=subprocess.DEVNULL, check=True)

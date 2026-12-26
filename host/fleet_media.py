@@ -15,7 +15,7 @@ import time
 
 from aux_channels import AuxChannels
 from fleet_audio import FRAME_MS, LEASE_MS, MAX_AGE_MS, SILENCE, FleetAudio, Frame, Grant
-from fleet_camera import FleetCamera
+from fleet_camera import FleetCamera, loopback_demanded
 import fleet_pipewire
 
 
@@ -59,6 +59,7 @@ class _Route:
         self.clocks = {role: _CaptureClock() for role in leases if role in ('mic', 'camera')}
         self.camera = None
         self.camera_binding = None
+        self.camera_demanded = None
         self.picture = asyncio.Event() if 'camera' in leases else None
         self.scope = session.workspace_id, session.device_id, session.generation, 'camera'
 
@@ -137,7 +138,31 @@ class FleetMedia:
         self._ticker = None
         self._closed = False
         self._aux = AuxChannels(pair, self._authorize, self._consume, self._produce,
-                                self._lost, startup_timeout=STARTUP)
+                                self._lost, startup_timeout=STARTUP,
+                                camera_demand=self._camera_demand)
+
+    def _camera_demand(self, binding):
+        if binding.role != 'camera' or not self._camera or self._camera.get('pipewire'):
+            return None
+        probe = self._camera.get('demand_check')
+        if not callable(probe) and self._camera.get('demand') is not True:
+            return None
+        route = self._owners.get('camera')
+        if not route or not route.matches(binding):
+            return None
+        demanded = probe() if callable(probe) else loopback_demanded(self._camera.get('path'))
+        if demanded is None:
+            return None
+        previous = route.camera_demanded
+        route.camera_demanded = bool(demanded)
+        if not demanded:
+            route.deadlines['camera'] = time.monotonic() + STARTUP
+            if previous is True and route.camera is not None:
+                route.camera.blank(*route.scope)
+        elif previous is False:
+            route.clocks['camera'] = _CaptureClock()
+            route.deadlines['camera'] = max(route.deadlines.get('camera', 0), time.monotonic() + STARTUP)
+        return route.camera_demanded
 
     async def serve(self, line, reader, writer):
         # Codec worker failure and a dead PipeWire child close just like EOF.
@@ -199,6 +224,8 @@ class FleetMedia:
         capture_us = route.clocks[binding.role].capture_us(us, time.monotonic_ns() // 1000)
         if binding.role == 'camera':
             route.camera_binding = binding
+            if route.camera_demanded is False:
+                return
             if await asyncio.to_thread(route.camera.push, *route.scope, us * 1000, payload,
                                        capture_ns=capture_us * 1000):
                 route.deadlines['camera'] = time.monotonic() + 1.5

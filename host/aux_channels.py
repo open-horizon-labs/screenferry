@@ -55,13 +55,15 @@ class AuxChannels:
     -> (timestamp_us, bytes) are cancellable coroutines, one frame at a time.
     closed(binding) synchronously mutes/flushes just that route, never reroutes.
     """
-    def __init__(self, pair, authorize, consume, produce, closed, *, startup_timeout=None):
+    def __init__(self, pair, authorize, consume, produce, closed, *, startup_timeout=None,
+                 camera_demand=None):
         self.startup_timeout = startup_timeout
         self.pair = pair
         self.authorize = authorize
         self.consume = consume
         self.produce = produce
         self.closed = closed
+        self.camera_demand = camera_demand
         self._active = {}
 
     def input_ended(self, binding):
@@ -146,10 +148,17 @@ class AuxChannels:
             if sock is not None:
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 8 * PCM_BYTES)
                 writer.transport.set_write_buffer_limits(high=2 * PCM_BYTES)
+        demanded = None
+        standby = None
         async with asyncio.timeout(min(IO_TIMEOUT, remaining())):
             writer.write(b'AUX1 OK\n')
+            if binding.role == 'camera' and self.camera_demand is not None:
+                demanded = self.camera_demand(binding)
+                if demanded is not None:
+                    standby = [not demanded]
+                    writer.write(b'DEMAND 1\n' if demanded else b'DEMAND 0\n')
             await writer.drain()
-        tasks = {asyncio.create_task(self._media(binding, reader, writer, remaining))}
+        tasks = {asyncio.create_task(self._media(binding, reader, writer, remaining, standby))}
         if binding.role == 'speaker':
             # EOF or any upstream byte terminates this output-only stream,
             # even while no local speaker packet is available.
@@ -162,14 +171,54 @@ class AuxChannels:
                     for task in done:
                         task.result()
                     return
+                if binding.role == 'camera' and self.camera_demand is not None:
+                    current = self.camera_demand(binding)
+                    if current is not None and current != demanded:
+                        demanded = current
+                        if standby is not None:
+                            standby[0] = not current
+                        async with asyncio.timeout(min(IO_TIMEOUT, remaining())):
+                            writer.write(b'DEMAND 1\n' if current else b'DEMAND 0\n')
+                            await writer.drain()
         finally:
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
 
-    async def _media(self, binding, reader, writer, remaining):
+    async def _media(self, binding, reader, writer, remaining, standby=None):
         previous = -1
         while True:
+            if binding.role == 'camera' and standby is not None:
+                read_task = asyncio.create_task(read_frame(reader, binding.role))
+                try:
+                    deadline = None if standby[0] else (
+                        time.monotonic() + (self.startup_timeout if previous < 0 and self.startup_timeout else IO_TIMEOUT))
+                    while True:
+                        rem = remaining()
+                        if standby[0]:
+                            deadline = None
+                            wait = min(0.25, rem)
+                        else:
+                            if deadline is None:
+                                deadline = time.monotonic() + (self.startup_timeout or IO_TIMEOUT)
+                            wait = min(deadline - time.monotonic(), rem)
+                            if wait <= 0:
+                                raise TimeoutError
+                        done, _ = await asyncio.wait({read_task}, timeout=wait)
+                        if done:
+                            timestamp, payload = read_task.result()
+                            break
+                except BaseException:
+                    read_task.cancel()
+                    await asyncio.gather(read_task, return_exceptions=True)
+                    raise
+                if type(timestamp) is not int or not previous < timestamp < 1 << 64:
+                    raise ValueError('invalid timestamp')
+                previous = timestamp
+                async with asyncio.timeout(min(IO_TIMEOUT, remaining())):
+                    await self.consume(binding, timestamp, payload)
+                await asyncio.sleep(0)
+                continue
             timeout = self.startup_timeout if previous < 0 and self.startup_timeout else IO_TIMEOUT
             async with asyncio.timeout(min(timeout, remaining())):
                 if binding.role == 'speaker':
