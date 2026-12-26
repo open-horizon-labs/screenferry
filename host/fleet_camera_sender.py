@@ -197,9 +197,9 @@ class Hardware:
 
 def bitrate(width, height, fps, codec='h264'):
     """Bounded bitrate target per resolution/fps/codec, friendly to off-LAN uplinks."""
-    base = 250_000 if codec == 'hevc' else 375_000
-    floor = 600_000 if codec == 'hevc' else 750_000
-    ceiling = 2_000_000 if codec == 'hevc' else 3_000_000
+    base = 375_000
+    floor = 700_000 if codec == 'hevc' else 750_000
+    ceiling = 2_500_000 if codec == 'hevc' else 3_000_000
     return max(floor, min(ceiling, base * width * height * fps // (640 * 360 * 15)))
 
 

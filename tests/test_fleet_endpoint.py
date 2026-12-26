@@ -1171,7 +1171,7 @@ class DesktopInventoryTests(unittest.TestCase):
         # Remote-friendly codec-aware bitrate bounds and backpressure adaptation.
         hevc_720 = sender.bitrate(1280, 720, 15, 'hevc')
         h264_720 = sender.bitrate(1280, 720, 15, 'h264')
-        self.assertEqual(hevc_720, 1_000_000)
+        self.assertEqual(hevc_720, 1_500_000)
         self.assertEqual(h264_720, 1_500_000)
         step1 = sender.adapt_bitrate(hevc_720, hevc_720, congested=True)
         step2 = sender.adapt_bitrate(step1, hevc_720, congested=True)
