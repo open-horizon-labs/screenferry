@@ -31,7 +31,7 @@ cat > "$bundle/Contents/Info.plist" <<'PLIST'
 <key>CFBundleName</key><string>Screenferry Host</string>
 <key>CFBundleExecutable</key><string>ScreenferryHost</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleVersion</key><string>1</string>
+<key>CFBundleVersion</key><string>2</string><key>CFBundleShortVersionString</key><string>0.7</string>
 <key>LSMinimumSystemVersion</key><string>15.0</string>
 <key>LSUIElement</key><true/>
 <key>NSScreenCaptureUsageDescription</key><string>Share the selected Mac display or window with a viewer, or capture a requested window snapshot.</string>

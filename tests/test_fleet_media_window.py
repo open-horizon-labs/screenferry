@@ -430,6 +430,12 @@ def exercise():
             assert status['devices'] == {'mic': mic['label'], 'camera': camera['label']}
             live_read = read_live_status()
             assert live_read['devices'] == {'mic': mic['label'], 'camera': camera['label']}
+            from tray import mediaferry_menu_lines
+            assert mediaferry_menu_lines(live_read) == [
+                'Mediaferry · Live · hide-ws',
+                f"  Camera: {camera['label']}",
+                f"  Microphone: {mic['label']}",
+            ]
             assert picker._on_delete() is True
             assert not picker.get_visible() and picker.phase == 'live' and 'stop' not in live_ctrl.calls
             status = json.loads(live_status_file().read_text())

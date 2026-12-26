@@ -66,7 +66,7 @@ cat > "$app/Info.plist" <<PLIST
 <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
 <key>NSLocalNetworkUsageDescription</key><string>$network_usage</string>
 <key>NSBonjourServices</key><array><string>_sfr-ipad._tcp</string></array>
-<key>CFBundleVersion</key><string>35</string><key>CFBundleShortVersionString</key><string>0.1</string>
+<key>CFBundleVersion</key><string>36</string><key>CFBundleShortVersionString</key><string>0.7</string>
 $keys
 </dict></plist>
 PLIST

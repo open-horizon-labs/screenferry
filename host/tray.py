@@ -19,6 +19,20 @@ from fleet_media_window import ROLES as MEDIA_ROLES, read_live_status as read_me
 import ipad_wifi
 
 
+def mediaferry_menu_lines(live_media):
+    prefix = "Live" if live_media["phase"] == "live" else "Connecting"
+    dest = f" · {live_media['workspace']}" if live_media.get("workspace") else ""
+    lines = [f"Mediaferry · {prefix}{dest}"]
+    devices = live_media.get("devices") or {}
+    for role in ("camera", "mic", "speaker"):
+        if role not in live_media["roles"]:
+            continue
+        label = MEDIA_ROLES[role].replace("_", "")
+        device = devices.get(role) or "Active"
+        lines.append(f"  {label}: {device}")
+    return lines
+
+
 class Request:
     def __init__(self, model, route, disconnect, scope):
         self.model = model
@@ -331,10 +345,8 @@ class Tray:
                 entry(offline, f"{ipad_wifi.label(key)} · {key[-6:]}", lambda k=key: self.revoke(k))
         if self.live_media:
             menu.append(Gtk.SeparatorMenuItem())
-            roles = ", ".join(MEDIA_ROLES[r].replace("_", "") for r in self.live_media["roles"])
-            prefix = "Live" if self.live_media["phase"] == "live" else "Connecting"
-            dest = f" · {self.live_media['workspace']}" if self.live_media["workspace"] else ""
-            entry(menu, f"Mediaferry · {prefix}: {roles}{dest}")
+            for line in mediaferry_menu_lines(self.live_media):
+                entry(menu, line)
             media_bin = str(Path(__file__).with_name("mediaferry.py"))
             entry(menu, "Show Mediaferry", lambda: sp.Popen(["/usr/bin/python3", media_bin, "--show"]))
             entry(menu, "Stop Mediaferry", lambda: sp.Popen(["/usr/bin/python3", media_bin, "--stop"]))
