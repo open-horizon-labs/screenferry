@@ -4,9 +4,12 @@
 #include <drm_fourcc.h>
 #include <stdexcept>
 #include <poll.h>
+#include <thread>
 #include <unistd.h>
 extern "C" {
+#include <libavutil/frame.h>
 #include <libavutil/intreadwrite.h>
+#include <libavutil/opt.h>
 #include <libavutil/time.h>
 #include <libswscale/swscale.h>
 }
@@ -75,21 +78,57 @@ void QemuEncoder::send_bytes(const uint8_t *data, size_t size) {
 void QemuEncoder::close() {
     if (codec) x264_encoder_close(codec);
     codec = nullptr;
-    if (picture.img.plane[0]) x264_picture_clean(&picture);
-    sws_freeContext(sws);
+    sws_freeContext(sws); // Joins the slice workers before releasing their buffers.
     sws = nullptr;
+    av_frame_free(&source);
+    av_frame_free(&nv12);
 }
 
 void QemuEncoder::open(const Image& image, int encoded_width, int encoded_height) {
     close();
-    // Scanout damage is already known. Convert directly into x264's picture,
-    // resampling odd sizes instead of dropping the last row or column.
-    sws = sws_getContext(image.width, image.height, source_format(image.fourcc),
-                         encoded_width, encoded_height, AV_PIX_FMT_NV12,
-                         SWS_BILINEAR, nullptr, nullptr, nullptr);
+    const auto format = source_format(image.fourcc);
+    // sws_scale_frame uses libswscale's persistent slice pool. It aligns NV12
+    // output strips to row pairs, while letting the bilinear chroma filter read
+    // across strip boundaries. Independent cropped inputs would create seams.
+    const bool parallel = image.width == encoded_width && image.height == encoded_height
+                          && image.height >= 256;
+    const unsigned threads = parallel ? std::clamp(std::thread::hardware_concurrency(), 1u, 6u) : 1;
+    sws = sws_alloc_context();
     const int *matrix = sws_getCoefficients(SWS_CS_ITU601);
-    if (!sws || sws_setColorspaceDetails(sws, matrix, 1, matrix, 1, 0, 1<<16, 1<<16) < 0)
+    if (!sws || av_opt_set_int(sws, "srcw", image.width, 0) < 0
+        || av_opt_set_int(sws, "srch", image.height, 0) < 0
+        || av_opt_set_int(sws, "src_format", format, 0) < 0
+        || av_opt_set_int(sws, "dstw", encoded_width, 0) < 0
+        || av_opt_set_int(sws, "dsth", encoded_height, 0) < 0
+        || av_opt_set_int(sws, "dst_format", AV_PIX_FMT_NV12, 0) < 0
+        || av_opt_set_int(sws, "sws_flags", SWS_BILINEAR, 0) < 0
+        || av_opt_set_int(sws, "threads", threads, 0) < 0
+        || sws_init_context(sws, nullptr, nullptr) < 0
+        || sws_setColorspaceDetails(sws, matrix, 1, matrix, 1, 0, 1<<16, 1<<16) < 0)
         throw std::runtime_error("Cannot convert QEMU scanout to full-range NV12");
+
+    if (threads > 1) {
+        source = av_frame_alloc();
+        if (!source) throw std::bad_alloc();
+        source->width = image.width;
+        source->height = image.height;
+        source->format = format;
+    }
+    nv12 = av_frame_alloc();
+    if (!nv12) throw std::bad_alloc();
+    nv12->width = encoded_width;
+    nv12->height = encoded_height;
+    nv12->format = AV_PIX_FMT_NV12;
+    if (av_frame_get_buffer(nv12, 32) < 0) throw std::bad_alloc();
+
+    // x264 borrows the scaler's output directly, including its aligned strides.
+    x264_picture_init(&picture);
+    picture.img.i_csp = X264_CSP_NV12;
+    picture.img.i_plane = 2;
+    for (int i = 0; i < 2; ++i) {
+        picture.img.plane[i] = nv12->data[i];
+        picture.img.i_stride[i] = nv12->linesize[i];
+    }
 
     x264_param_t params;
     if (x264_param_default_preset(&params, "ultrafast", "zerolatency") < 0)
@@ -111,17 +150,38 @@ void QemuEncoder::open(const Image& image, int encoded_width, int encoded_height
     applied_kbps = QemuRate::ceiling_kbps;
     limit_rate(params, applied_kbps);
     codec = x264_encoder_open(&params);
-    if (!codec || x264_picture_alloc(&picture, params.i_csp, (encoded_width + 31) & ~31, encoded_height) < 0)
+    if (!codec)
         throw std::runtime_error("Cannot open QEMU H.264 encoder");
     width = image.width;
     height = image.height;
     fourcc = image.fourcc;
 }
 
+void QemuEncoder::convert(const Image& image) {
+    if (source) {
+        // The caller keeps the snapshot alive until this synchronous call
+        // returns. Give FFmpeg a read-only reference so it needn't copy it.
+        source->data[0] = const_cast<uint8_t *>(image.pixels);
+        source->linesize[0] = image.stride;
+        source->buf[0] = av_buffer_create(source->data[0], size_t(image.stride) * image.height,
+                                         [](void *, uint8_t *) {}, nullptr, AV_BUFFER_FLAG_READONLY);
+        if (!source->buf[0]) throw std::bad_alloc();
+        const int result = sws_scale_frame(sws, nv12, source);
+        av_buffer_unref(&source->buf[0]);
+        if (result < 0) throw std::runtime_error("Incomplete QEMU scanout conversion");
+    } else {
+        // Small frames and odd dimensions (resampling) stay single-threaded.
+        const uint8_t *src[] = {image.pixels, nullptr, nullptr, nullptr};
+        int stride[] = {image.stride, 0, 0, 0};
+        if (sws_scale(sws, src, stride, 0, image.height, nv12->data, nv12->linesize) != nv12->height)
+            throw std::runtime_error("Incomplete QEMU scanout conversion");
+    }
+}
+
 void QemuEncoder::frame(const Image& image, const QemuRate& rate) {
     const int w = std::max(2, image.width & ~1), h = std::max(2, image.height & ~1);
-    const bool first = !codec;
-    if (image.width != width || image.height != height || image.fourcc != fourcc)
+    const bool first = !width;
+    if (!codec || image.width != width || image.height != height || image.fourcc != fourcc)
         open(image, w, h);
 
     const int kbps = rate.kbps();
@@ -134,10 +194,7 @@ void QemuEncoder::frame(const Image& image, const QemuRate& rate) {
         applied_kbps = kbps;
     }
 
-    const uint8_t *src[] = {image.pixels, nullptr, nullptr, nullptr};
-    int stride[] = {image.stride, 0, 0, 0};
-    if (sws_scale(sws, src, stride, 0, image.height, picture.img.plane, picture.img.i_stride) != h)
-        throw std::runtime_error("Incomplete QEMU scanout conversion");
+    convert(image);
     x264_picture_t output;
     x264_nal_t *nals;
     int count;

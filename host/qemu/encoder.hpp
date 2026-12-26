@@ -4,6 +4,7 @@
 #include <atomic>
 #include <x264.h>
 
+struct AVFrame;
 struct SwsContext;
 
 namespace sf {
@@ -40,12 +41,14 @@ class QemuEncoder {
     int width = 0, height = 0;
     uint32_t fourcc = 0;
     SwsContext *sws = nullptr;
+    AVFrame *source = nullptr, *nv12 = nullptr;
     x264_t *codec = nullptr;
     x264_picture_t picture{};
     int applied_kbps = 0;
 
     void close();
     void open(const Image& image, int encoded_width, int encoded_height);
+    void convert(const Image& image);
 
 public:
     QemuEncoder(int fd, const std::atomic<bool> &stopping) : output_fd(fd), stopping(stopping) {}

@@ -13,7 +13,7 @@ build() {
     mv "build/$target.new" "build/$target"
 }
 
-deps=(glib-2.0 libdrm libswscale libavutil x264)
+deps=(glib-2.0 libdrm 'libswscale >= 6' libavutil x264)
 if (($# == 0)); then
     deps+=(gio-unix-2.0 pixman-1)
     build screenferry-qemu host/qemu/{bridge,input,scanout}.cpp
