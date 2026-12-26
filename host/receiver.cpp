@@ -1,0 +1,674 @@
+// SSH broker or DCS6 fleet display on stdin, reverse channel on stdout.
+#include "receiver_input.hpp"
+#include "receiver_visibility.hpp"
+#include <atomic>
+#include <climits>
+#include <csignal>
+#include <ctime>
+#include <cstdio>
+#include <cstring>
+#include <cstdlib>
+#include <sys/socket.h>
+#include <fcntl.h>
+#include <memory>
+#include <mutex>
+#include <poll.h>
+#include <spawn.h>
+#include <string>
+#include <sys/wait.h>
+#include <thread>
+extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libavutil/intreadwrite.h>
+#include <libswscale/swscale.h>
+}
+
+namespace {
+
+void reply(const void *data, size_t size) {
+    ssize_t n;
+    do n = write(STDOUT_FILENO, data, size); while (n < 0 && errno == EINTR);
+    if (n != ssize_t(size)) throw std::runtime_error("Fleet display disconnected");
+}
+
+struct Feedback {
+    int64_t tag = AV_NOPTS_VALUE;
+    uint16_t decodeUS = 0;
+};
+
+class Stream {
+    const bool dynamic;
+    const std::optional<unsigned> fleet;
+    std::atomic<bool> rendered{false}, offered{false};
+    Feedback feedback;
+    std::atomic<bool> stopping{false};
+    std::mutex mutex;
+    const AVCodec *codec = avcodec_find_decoder(AV_CODEC_ID_H264);
+    AVCodecContext *decoder = avcodec_alloc_context3(codec);
+    AVPacket *packet = av_packet_alloc();
+    AVFrame *decoded = av_frame_alloc(), *latest = av_frame_alloc();
+    std::exception_ptr failure;
+    std::thread worker;
+
+    // A static desktop can legitimately stop sending frames indefinitely.
+    // Poll even in the middle of a packet so shutdown never waits for SSH.
+    bool read_exact(uint8_t *dst, size_t size, bool allow_eof = false) {
+        pollfd fd{STDIN_FILENO, POLLIN, 0};
+        while (size) {
+            if (stopping) return false;
+            int ready = poll(&fd, 1, 100);
+            if (!ready || (ready < 0 && errno == EINTR)) continue;
+            if (ready < 0) throw std::runtime_error("Cannot poll remote display");
+            ssize_t n = read(fd.fd, dst, size);
+            if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+            if (n < 0) throw std::runtime_error("Cannot read remote display");
+            if (!n && allow_eof) return false;
+            if (!n) throw std::runtime_error("Incomplete remote display stream");
+            allow_eof = false;
+            dst += n;
+            size -= n;
+        }
+        return true;
+    }
+
+    static bool fraction(const uint8_t *bytes) {
+        uint32_t bits = AV_RB32(bytes);
+        float value;
+        std::memcpy(&value, &bits, sizeof value);
+        return value > 0 && value <= 1;
+    }
+
+    static void wake() {
+        SDL_Event event{};
+        event.type = SDL_USEREVENT;
+        SDL_PushEvent(&event);
+    }
+
+    static bool vmSize(int w, int h) {
+        return w >= 2 && w <= 4096 && h >= 2 && h <= 2304 && !((w | h) & 1);
+    }
+
+    void decode() {
+        uint8_t header[12];
+        if (!read_exact(header, fleet ? 9 : sizeof header, true))
+            throw std::runtime_error("No remote display stream");
+        const auto dims = header + (fleet ? 4 : 0);
+        int w = AV_RB16(dims), h = AV_RB16(dims + 2);
+        bool valid = fleet ? (!std::memcmp(header, "DCS6", 4) && w >= 2 && h >= 2 &&
+                              (header[8] == 100 || header[8] == 75 || header[8] == 50))
+                           : (fraction(header + 4) && fraction(header + 8));
+        if (fleet && dynamic) valid = valid && vmSize(w, h) && header[8] == 100;
+        if (!valid || !w || !h || w > 8192 || h > 8192 || w * h > 16 * 1024 * 1024) {
+            if (fleet) reply("N", 1);
+            throw std::runtime_error("Invalid remote display header");
+        }
+        decoder->max_pixels = dynamic ? 16 * 1024 * 1024 : ((w + 63) & ~63) * ((h + 63) & ~63);
+        decoder->thread_type = FF_THREAD_SLICE; // No frame-thread delay on idle desktops.
+        decoder->thread_count = 4;
+        decoder->err_recognition = AV_EF_EXPLODE;
+        if (avcodec_open2(decoder, codec, nullptr) < 0)
+            throw std::runtime_error("Cannot open H.264 decoder");
+
+        if (fleet) reply("Y", 1);
+        bool received = false, reports = false;
+        while (!stopping) {
+            // Each >IQ record contains one Annex B access unit. Present as
+            // soon as decoded, without scheduling by the broker's timestamp.
+            bool eof = !read_exact(header, sizeof header, true);
+            if (stopping) return;
+            if (!eof) {
+                uint32_t size = AV_RB32(header);
+                if (fleet) {
+                    uint64_t pts = AV_RB64(header + 4);
+                    if (!size) {
+                        if (pts == 0) continue; // Idle heartbeat.
+                        if (pts == 1) throw std::runtime_error("Fleet display ended");
+                        if (!rendered) throw std::runtime_error("Premature fleet capability");
+                        // fleet_vm announces each new guest mode twice (native
+                        // and encoded dimensions) before the corresponding IDR.
+                        if (dynamic && pts >> 48 && (pts >> 32) == uint32_t(pts)) {
+                            w = AV_RB16(header + 8);
+                            h = AV_RB16(header + 10);
+                            if (!vmSize(w, h)) throw std::runtime_error("Invalid fleet VM display size");
+                            continue;
+                        }
+                        if ((pts & ~uint64_t(7)) == 0x5346490200ULL) {
+                            // This lease must authorize exactly the requested input.
+                            // Never downgrade to view-only or extend an older grant.
+                            if (!*fleet || (pts & 7) != *fleet || offered)
+                                throw std::runtime_error("Fleet input permissions changed. Reconnect to choose input.");
+                            offered = true;
+                            wake();
+                            continue;
+                        }
+                        if (pts == 0x5346460100ULL && !reports) {
+                            if (*fleet && !offered)
+                                throw std::runtime_error("Fleet input unavailable. Deselect input for view only.");
+                            sf::Input::send(12);
+                            reports = true;
+                            continue;
+                        }
+                        throw std::runtime_error("Unsupported fleet display mode");
+                    }
+                    if (reports && pts == 4 && size == 4) {
+                        uint8_t token[4];
+                        if (!read_exact(token, sizeof token)) return;
+                        sf::Input::send(12, AV_RB16(token), AV_RB16(token + 2));
+                        continue;
+                    }
+                    if (pts <= 10 || pts >> 48) throw std::runtime_error("Unsupported fleet packet");
+                }
+                if (!size || size > 8 * 1024 * 1024 || av_new_packet(packet, size) < 0)
+                    throw std::runtime_error("Invalid remote frame size");
+                if (!read_exact(packet->data, size)) return;
+            }
+            // Carry the actual frame tag through decode/reordering. Only a
+            // presented picture gets an ACK, not a superseded queued frame.
+            if (reports && !eof) packet->pts = AV_RB32(header + 8);
+            auto started = reports ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            int result = avcodec_send_packet(decoder, eof ? nullptr : packet);
+            av_packet_unref(packet);
+            if (result < 0) throw std::runtime_error("Invalid H.264 packet");
+            while ((result = avcodec_receive_frame(decoder, decoded)) == 0) {
+                if (decoded->width > 8192 || decoded->height > 8192 || decoded->decode_error_flags ||
+                    ((!dynamic || fleet || !received) && (decoded->width != w || decoded->height != h)))
+                    throw std::runtime_error("Invalid remote picture");
+                received = true;
+                // Decode every reference, but keep at most one pending picture
+                // and one wake event while the renderer catches up.
+                std::lock_guard lock(mutex);
+                bool empty = !latest->data[0];
+                av_frame_unref(latest);
+                av_frame_move_ref(latest, decoded);
+                if (reports) {
+                    auto elapsed = std::chrono::steady_clock::now() - started;
+                    auto us = std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count();
+                    feedback = {latest->pts, uint16_t(std::min<int64_t>(us, 65535))};
+                }
+                if (empty) wake();
+            }
+            if (result != AVERROR(EAGAIN) && result != AVERROR_EOF)
+                throw std::runtime_error("Cannot decode remote picture");
+            if (eof) throw std::runtime_error(received ? "Remote display disconnected" : "No remote frames");
+        }
+    }
+
+public:
+    explicit Stream(bool dynamic, std::optional<unsigned> roles = {}) : dynamic(dynamic), fleet(roles) {}
+
+    void presented() {
+        rendered = true;
+        reply("R", 1);
+    }
+
+    bool authorized() const { return !fleet || !*fleet || offered; }
+
+    void start() {
+        if (!codec || !decoder || !packet || !decoded || !latest)
+            throw std::runtime_error("H.264 decoder unavailable");
+        worker = std::thread([this] {
+            try {
+                decode();
+            } catch (const std::exception&) {
+                std::lock_guard lock(mutex);
+                failure = std::current_exception();
+                wake();
+            }
+        });
+    }
+
+    bool take(AVFrame *frame, Feedback& report, bool suspended) {
+        std::lock_guard lock(mutex);
+        // Retain a single newest frame for a hidden fleet lease. Revocation
+        // and decode failures must still reach the UI while it isn't drawing.
+        if (suspended && failure) std::rethrow_exception(failure);
+        if (!suspended && latest->data[0]) {
+            report = feedback;
+            av_frame_move_ref(frame, latest);
+            return true;
+        }
+        if (failure) std::rethrow_exception(failure);
+        return false;
+    }
+
+    ~Stream() {
+        stopping = true;
+        if (worker.joinable()) worker.join();
+        av_frame_free(&latest);
+        av_frame_free(&decoded);
+        av_packet_free(&packet);
+        avcodec_free_context(&decoder);
+    }
+};
+
+void check(bool ok) {
+    if (!ok) throw std::runtime_error(SDL_GetError());
+}
+
+class Picture {
+    SDL_Renderer *renderer;
+    SDL_Texture *texture = nullptr;
+    SwsContext *sws = nullptr;
+    AVFrame *frame = av_frame_alloc(), *converted = av_frame_alloc();
+    int width = 0, height = 0;
+
+public:
+    explicit Picture(SDL_Renderer *r) : renderer(r) {}
+    ~Picture() {
+        av_frame_free(&frame);
+        av_frame_free(&converted);
+        sws_freeContext(sws);
+        SDL_DestroyTexture(texture);
+    }
+
+    SDL_Rect bounds(SDL_Window *window) const {
+        int w, h;
+        SDL_GetWindowSize(window, &w, &h);
+        return texture ? sf::fit(w, h, width, height) : SDL_Rect{};
+    }
+
+    bool update(Stream& stream, Feedback& report, bool suspended) {
+        if (!frame || !converted) throw std::runtime_error("Cannot allocate video frame");
+        if (!stream.take(frame, report, suspended)) return false;
+        if (!texture || width != frame->width || height != frame->height) {
+            SDL_DestroyTexture(texture);
+            av_frame_unref(converted);
+            width = frame->width;
+            height = frame->height;
+            SDL_SetYUVConversionMode(frame->color_range == AVCOL_RANGE_JPEG ? SDL_YUV_CONVERSION_JPEG :
+                frame->colorspace == AVCOL_SPC_BT709 ? SDL_YUV_CONVERSION_BT709 : SDL_YUV_CONVERSION_BT601);
+            texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_IYUV, SDL_TEXTUREACCESS_STREAMING, width, height);
+            check(texture);
+        }
+        // Broker NV12 encoders decode to planar 4:2:0, directly uploadable.
+        AVFrame *src = frame;
+        if (frame->format != AV_PIX_FMT_YUV420P && frame->format != AV_PIX_FMT_YUVJ420P) {
+            sws = sws_getCachedContext(sws, width, height, AVPixelFormat(frame->format), width, height,
+                                       AV_PIX_FMT_YUV420P, SWS_BILINEAR, nullptr, nullptr, nullptr);
+            if (!converted->data[0]) {
+                converted->width = width;
+                converted->height = height;
+                converted->format = AV_PIX_FMT_YUV420P;
+                if (av_frame_get_buffer(converted, 0) < 0) throw std::runtime_error("Cannot allocate video buffer");
+            }
+            if (!sws || sws_scale(sws, frame->data, frame->linesize, 0, height,
+                                  converted->data, converted->linesize) != height)
+                throw std::runtime_error("Cannot convert remote picture");
+            src = converted;
+        }
+        check(SDL_UpdateYUVTexture(texture, nullptr, src->data[0], src->linesize[0], src->data[1],
+                                   src->linesize[1], src->data[2], src->linesize[2]) == 0);
+        av_frame_unref(frame);
+        return true;
+    }
+
+    void detach() {
+        // Wayland can expose the last committed buffer as soon as the user
+        // returns, before a replacement link has authenticated its selection.
+        SDL_DestroyTexture(texture);
+        texture = nullptr;
+        av_frame_unref(converted);
+        draw();
+    }
+
+    void draw() {
+        int w, h;
+        check(SDL_GetRendererOutputSize(renderer, &w, &h) == 0);
+        check(SDL_RenderClear(renderer) == 0);
+        if (texture) {
+            SDL_Rect dest = sf::fit(w, h, width, height);
+            check(SDL_RenderCopy(renderer, texture, nullptr, &dest) == 0);
+        }
+        SDL_RenderPresent(renderer);
+    }
+};
+
+// The launcher keeps the SSH authentication, not a live display. A resumed
+// attachment starts at a fresh header and IDR, never midway through a GOP.
+int inheritedSocket(const char *name, bool requiredIfSet = true) {
+    const char *value = std::getenv(name);
+    if (!value) return -1;  // Standalone pipes have no way to reattach.
+    char *end = nullptr;
+    long fd = std::strtol(value, &end, 10);
+    if (*end || fd < 3 || fd > INT_MAX || fcntl(int(fd), F_GETFD) < 0) {
+        if (!requiredIfSet) return -1;
+        throw std::runtime_error("Invalid viewer socket");
+    }
+    return int(fd);
+}
+
+void request(int fd, char operation) {
+    if (send(fd, &operation, 1, MSG_NOSIGNAL | MSG_DONTWAIT) != 1)
+        throw std::runtime_error("Viewer control disconnected");
+}
+
+void nonblockingInput() {
+    if (fcntl(STDOUT_FILENO, F_SETFL, fcntl(STDOUT_FILENO, F_GETFL) | O_NONBLOCK) < 0)
+        throw std::runtime_error("Cannot open remote input channel");
+}
+
+bool reattach(int fd) {
+    char kind = 0;
+    iovec data{&kind, 1};
+    alignas(cmsghdr) char rights[CMSG_SPACE(sizeof(int))]{};
+    msghdr message{};
+    message.msg_iov = &data;
+    message.msg_iovlen = 1;
+    message.msg_control = rights;
+    message.msg_controllen = sizeof rights;
+    ssize_t n = recvmsg(fd, &message, MSG_DONTWAIT | MSG_CMSG_CLOEXEC);
+    if (n < 0 && (errno == EAGAIN || errno == EINTR)) return false;
+    auto *header = CMSG_FIRSTHDR(&message);
+    if (n != 1 || kind != 'V' || message.msg_flags & (MSG_CTRUNC | MSG_TRUNC) ||
+        !header || header->cmsg_level != SOL_SOCKET || header->cmsg_type != SCM_RIGHTS ||
+        header->cmsg_len != CMSG_LEN(sizeof(int)))
+        throw std::runtime_error("Cannot resume the remote display");
+    int video;
+    std::memcpy(&video, CMSG_DATA(header), sizeof video);
+    bool ok = dup2(video, STDIN_FILENO) >= 0 && dup2(video, STDOUT_FILENO) >= 0;
+    close(video);
+    if (!ok) throw std::runtime_error("Cannot reopen the video channel");
+    nonblockingInput();
+    return true;
+}
+
+struct PasteStatus {
+    const char *code;
+    const char *message;
+};
+
+PasteStatus pasteStatus(sf::PasteState state) {
+    switch (state) {
+        case sf::PasteState::Checking: return {"checking", "Checking Windows paste…"};
+        case sf::PasteState::Ready: return {"ready", "Windows paste ready. Press Ctrl+Shift+V to paste."};
+        case sf::PasteState::Locked: return {"locked", "Dismiss the screen saver or unlock Windows. Ctrl+Shift+V to recheck paste."};
+        case sf::PasteState::Busy: return {"busy", "Windows clipboard busy. Ctrl+Shift+V to recheck."};
+        case sf::PasteState::Unavailable: return {"unavailable", "Paste unavailable. Check guest SSH and broker, then Ctrl+Shift+V to recheck."};
+        case sf::PasteState::Failed: return {"unavailable", "Could not copy to Windows. Ctrl+Shift+V to recheck paste."};
+        case sf::PasteState::Disconnected: return {"disconnected", "Paste channel closed. Reconnect to Windows."};
+        case sf::PasteState::Inactive: return {"paused", nullptr};
+    }
+    return {"unavailable", nullptr};
+}
+
+const char *pasteNotice(sf::PasteResult result, bool ctrlV) {
+    switch (result) {
+        case sf::PasteResult::Copied: return ctrlV ? "Copied to Windows. Choose a field and press Shift+Insert."
+                                                  : "Copied to Windows. Choose a field and press Ctrl+V.";
+        case sf::PasteResult::NoText: return "Copy some text on this laptop first.";
+        case sf::PasteResult::TooLarge: return "Copy less text. The paste limit is 1 MiB.";
+        default: return nullptr;
+    }
+}
+
+// Keep the title as a fallback for desktops without a notification daemon.
+// Do not let notify-send inherit the video, input or clipboard sockets.
+void notify(const char *message) {
+    posix_spawn_file_actions_t actions;
+    if (posix_spawn_file_actions_init(&actions)) return;
+    if (!posix_spawn_file_actions_addclosefrom_np(&actions, 0)) {
+        const char *args[]{"notify-send", "-a", "Screenferry", "Screenferry", message, nullptr};
+        posix_spawnp(nullptr, args[0], &actions, nullptr, const_cast<char **>(args), environ);
+    }
+    posix_spawn_file_actions_destroy(&actions);
+}
+
+void view(const char *title, bool dynamic, int control, std::optional<int> paste,
+          std::optional<unsigned> fleet, unsigned sshRoles, bool ctrlV) {
+    SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "linear");
+    std::unique_ptr<SDL_Window, decltype(&SDL_DestroyWindow)> window(
+        SDL_CreateWindow(title, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 1280, 720,
+                         SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI), SDL_DestroyWindow);
+    check(bool(window));
+    std::unique_ptr<SDL_Renderer, decltype(&SDL_DestroyRenderer)> renderer(
+        SDL_CreateRenderer(window.get(), -1, 0), SDL_DestroyRenderer);
+    check(bool(renderer));
+    Picture picture(renderer.get());
+    picture.draw();
+    if (paste && *paste >= 0) std::signal(SIGCHLD, SIG_IGN); // Reap notify-send automatically.
+    std::unique_ptr<sf::Visibility> visibility;
+    if (control >= 0 || fleet) visibility = std::make_unique<sf::Visibility>(window.get());
+    if (fleet) {
+        int w, h;
+        check(SDL_GetRendererOutputSize(renderer.get(), &w, &h) == 0);
+        w = std::clamp(w, 320, 8192);
+        h = std::clamp(h, 240, 8192);
+        uint8_t hello[]{6, uint8_t(w >> 8), uint8_t(w), uint8_t(h >> 8), uint8_t(h)};
+        reply(hello, sizeof hello);
+    }
+    auto stream = std::make_unique<Stream>(dynamic, fleet);
+    stream->start();
+    sf::Input input(paste.value_or(-1), [] { return sf::Clipboard::Text(SDL_GetClipboardText(), SDL_free); },
+                    fleet, sshRoles, ctrlV);
+    auto setStatus = [&](const char *message) {
+        SDL_SetWindowTitle(window.get(), message ? (std::string(title) + " — " + message).c_str() : title);
+    };
+    auto shown = sf::PasteState::Inactive, notified = shown;
+    Uint64 firstPaint = 0, sample = 0;
+    unsigned frames = 0;
+    std::clock_t cpu = 0;
+    Uint64 noticeUntil = 0;
+    bool ready = false, announced = false, reconnecting = false;
+    bool minimized = false, fleetHidden = false;
+    auto showPaste = [&](sf::PasteResult result = sf::PasteResult::Idle) {
+        auto state = input.pasteState();
+        if (state != shown) std::fprintf(stderr, "PASTE %s\n", pasteStatus(state).code);
+        if (const char *message = pasteNotice(result, ctrlV)) {
+            setStatus(message);
+            if (SDL_GetTicks64() >= noticeUntil) notify(message);
+            noticeUntil = SDL_GetTicks64() + 6000;
+        } else if (state != shown ||
+                   (noticeUntil && (result == sf::PasteResult::Sent || SDL_GetTicks64() >= noticeUntil))) {
+            const char *message = ctrlV && state == sf::PasteState::Ready
+                ? "Windows paste ready. Ctrl+V pastes from this computer. Shift+Insert stays in Windows."
+                : pasteStatus(state).message;
+            setStatus(message);
+            noticeUntil = 0;
+            // Keep repeated failures and routine resumes in the title only.
+            if (message && state != sf::PasteState::Checking && state != notified) {
+                notify(message);
+                notified = state;
+            }
+        }
+        shown = state;
+    };
+    auto attachPaste = [&](bool attached) {
+        if (!paste || *paste < 0) return;
+        input.videoAttached(attached);
+        showPaste();
+    };
+    Uint64 resumeStarted = 0;
+    SDL_Rect bounds{};
+    for (;;) {
+        SDL_Event e;
+        bool redraw = false;
+        if (SDL_WaitEventTimeout(&e, input.pasting() ? 16 : 100)) {
+            do {
+                if (e.type == SDL_QUIT) return;
+                if (e.type == SDL_WINDOWEVENT) {
+                    if (visibility) visibility->event(e.window);
+                    switch (e.window.event) {
+                        case SDL_WINDOWEVENT_CLOSE: return;
+                        case SDL_WINDOWEVENT_SIZE_CHANGED:
+                            input.interruptPaste();
+                            bounds = picture.bounds(window.get());
+                            redraw = true;
+                            break;
+                        case SDL_WINDOWEVENT_EXPOSED: redraw = true; break;
+                        case SDL_WINDOWEVENT_HIDDEN:
+                        case SDL_WINDOWEVENT_MINIMIZED:
+                            input.interruptPaste();
+                            minimized = true;
+                            if (fleet) input.focus(false);
+                            break;
+                        case SDL_WINDOWEVENT_SHOWN:
+                        case SDL_WINDOWEVENT_RESTORED:
+                            minimized = false;
+                            break;
+                        case SDL_WINDOWEVENT_FOCUS_GAINED:
+                            input.focus(ready && announced && !fleetHidden && !minimized);
+                            break;
+                        case SDL_WINDOWEVENT_FOCUS_LOST: input.focus(false); break;
+                    }
+                } else if (ready && SDL_GetKeyboardFocus() == window.get() && input.handle(e, bounds)) {
+                    bool fullscreen = SDL_GetWindowFlags(window.get()) & SDL_WINDOW_FULLSCREEN;
+                    check(SDL_SetWindowFullscreen(window.get(), fullscreen ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP) == 0);
+                }
+            } while (SDL_PollEvent(&e));
+        }
+        const bool hidden = visibility && visibility->hidden();
+        // A fleet lease is not a resumable SSH channel. Keep receiving
+        // references, pings and revocations, but don't present or ACK frames
+        // while offscreen. A new REQUEST could claim a different display.
+        const bool wasHidden = fleetHidden;
+        fleetHidden = fleet && (minimized || hidden);
+        if (fleetHidden && !wasHidden) {
+            input.focus(false);
+            attachPaste(false);
+        }
+        const bool restored = wasHidden && !fleetHidden;
+        if (announced && !ready && (stream || reconnecting) && SDL_GetTicks64() - resumeStarted >= 20000)
+            throw std::runtime_error("Remote display did not resume. Reconnect to try again.");
+        if (ready && hidden && !fleet) {
+            input.focus(false);
+            attachPaste(false);
+            ready = false;
+            request(control, 'P');
+            shutdown(STDIN_FILENO, SHUT_RDWR);
+            picture.detach();
+            stream.reset();
+        }
+        if (paste && *paste >= 0) {
+            // Report retries even when the probe gets a reply in the same poll.
+            if (input.pasteState() != shown) showPaste();
+            showPaste(input.pollPaste(ready && announced && !fleetHidden && SDL_GetKeyboardFocus() == window.get()));
+        }
+        if (!stream) {
+            if (!reconnecting) {
+                if (hidden) continue;
+                request(control, 'R');
+                setStatus("Resuming…");
+                resumeStarted = SDL_GetTicks64();
+                reconnecting = true;
+            }
+            if (!reattach(control)) continue;
+            reconnecting = false;
+            stream = std::make_unique<Stream>(dynamic);
+            stream->start();
+        }
+        Feedback report;
+        if (picture.update(*stream, report, fleetHidden && ready)) {
+            picture.draw();
+            if (!ready || dynamic) bounds = picture.bounds(window.get());
+            if (!ready) {
+                ready = true;
+                if (announced) setStatus(nullptr);
+                if (ctrlV && paste.value_or(-1) < 0)
+                    setStatus("Ctrl+V unavailable. Check the Clipferry mapping and reconnect.");
+                else if (paste && *paste < 0)
+                    setStatus(std::getenv("SCREENFERRY_PASTE_FD") ? "Invalid paste channel. Reconnect to Windows."
+                                                                 : "Linux paste off. Use Clipferry to send text once.");
+                if (fleet) {
+                    stream->presented();
+                    firstPaint = sample = SDL_GetTicks64();
+                    cpu = std::clock();
+                }
+                if (announced) { // First picture after SSH resume.
+                    attachPaste(true);
+                    input.focus(SDL_GetKeyboardFocus() == window.get());
+                }
+            }
+            if (report.tag != AV_NOPTS_VALUE)
+                sf::Input::send(13, report.tag >> 16, report.tag, report.decodeUS);
+            ++frames;
+        } else if ((redraw || restored) && ready && !fleetHidden) {
+            picture.draw();
+        }
+        if (restored && ready && announced) {
+            attachPaste(true);
+            input.focus(SDL_GetKeyboardFocus() == window.get());
+        }
+        if (ready && !announced && stream->authorized()) {
+            input.focus(!fleetHidden && SDL_GetKeyboardFocus() == window.get());
+            std::fputs("READY\n", stderr);
+            announced = true;
+            if (!fleetHidden) attachPaste(true);
+        }
+        if (ready && fleet) {
+            Uint64 now = SDL_GetTicks64();
+            if (!announced && now - firstPaint >= 5000)
+                throw std::runtime_error("Fleet input unavailable. Deselect input for view only.");
+            if (now - sample >= 1000) {
+                auto current = std::clock();
+                auto ms = (current - cpu) * 1000 / CLOCKS_PER_SEC;
+                sf::Input::send(6, std::min(frames, 65535u), std::min<Uint64>(now - sample, 65535),
+                                std::clamp<std::clock_t>(ms, 0, 65535));
+                frames = 0;
+                sample = now;
+                cpu = current;
+            }
+        }
+    }
+}
+
+} // namespace
+
+int main(int argc, char **argv) {
+    std::optional<unsigned> fleet;
+    unsigned sshRoles = 3;
+    const bool ctrlV = argc >= 5 && !std::strcmp(argv[argc - 1], "--clipferry-ctrl-v");
+    if (ctrlV) --argc;
+    const bool window = argc == 4 && !std::strcmp(argv[2], "--window");
+    const bool sshVM = (argc == 3 || argc == 4) && !std::strcmp(argv[2], "--dynamic");
+    const bool fleetVM = argc == 5 && !std::strcmp(argv[4], "--dynamic");
+    const bool fleetWindow = argc == 5 && !std::strcmp(argv[4], "--window");
+    const bool vm = sshVM || fleetVM;
+    const bool fleetMode = (argc == 4 || fleetWindow || fleetVM) && !std::strcmp(argv[2], "--fleet");
+    if ((window || (sshVM && argc == 4) || fleetMode) &&
+        std::strlen(argv[3]) == 1 && argv[3][0] >= '0' && argv[3][0] <= '3') {
+        if (fleetMode) fleet = argv[3][0] - '0';
+        else sshRoles = argv[3][0] - '0';
+    } else if (argc != 2 && !(argc == 3 && sshVM)) {
+        std::fputs("Usage: screenferry-view TITLE [--window MASK | --dynamic [MASK] | --fleet MASK [--dynamic | --window]]\n", stderr);
+        return 2;
+    }
+    std::signal(SIGPIPE, SIG_IGN);
+    av_log_set_level(AV_LOG_QUIET);
+    try {
+        nonblockingInput();
+        // Check the capability before SDL can reuse a stale descriptor for
+        // its own display connection. Never write clipboard data to control.
+        const int control = fleet ? -1 : inheritedSocket("SCREENFERRY_CONTROL_FD");
+        // Only a full VM display. Windows and macOS apps also resize but
+        // their --window mode never inherits the clipboard capability.
+        std::optional<int> paste;
+        if (vm && (fleet.value_or(sshRoles) & sf::input::keyboard) &&
+            (!fleet || std::getenv("SCREENFERRY_PASTE_FD"))) {
+            int fd = inheritedSocket("SCREENFERRY_PASTE_FD", false);
+            int type;
+            sockaddr_storage peer{};
+            socklen_t size = sizeof type, length = sizeof peer;
+            if (fd < 0 || fd == (fleet ? inheritedSocket("SCREENFERRY_CONTROL_FD", false) : control) ||
+                getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &size) || type != SOCK_STREAM ||
+                getpeername(fd, reinterpret_cast<sockaddr *>(&peer), &length) || peer.ss_family != AF_UNIX)
+                fd = -1;
+            paste = fd;
+        }
+        if (ctrlV && (!vm || !(fleet.value_or(sshRoles) & sf::input::keyboard)))
+            throw std::runtime_error("Ctrl+V sharing requires keyboard permission on a Windows display");
+        // SDL auto-inhibits org.freedesktop.ScreenSaver and Wayland idle
+        // during video init, which cancels Omarchy's idle cycle (and with it
+        // the lock that blanks the panel). Override any environment default
+        // before SDL_Init so no transient inhibitor is ever registered.
+        SDL_SetHintWithPriority(SDL_HINT_VIDEO_ALLOW_SCREENSAVER, "1", SDL_HINT_OVERRIDE);
+        check(SDL_Init(SDL_INIT_VIDEO) == 0);
+        SDL_EnableScreenSaver();
+        view(argv[1], window || vm || fleetWindow, control, paste, fleet, sshRoles, ctrlV);
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "%s\n", error.what());
+        SDL_Quit();
+        return 1;
+    }
+    SDL_Quit();
+    return 0;
+}
