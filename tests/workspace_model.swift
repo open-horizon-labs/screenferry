@@ -200,7 +200,7 @@ import Foundation
         precondition(model.disappeared(palette, owner: owner) == nil)
         precondition(model.disappeared(palette, owner: replacement) == WorkspaceCommand(op: "hide"))
         precondition(model.catalog == nil && model.windows == nil)
-        precondition(model.receive(state("\(one),\(one)", shortcut: 2)).isEmpty && model.contains(second))
+        precondition(model.receive(state("\(one),\(one)", shortcut: 2)) == [.invalidSnapshot] && model.contains(second))
 
         // An external Linux close must not put anything away. A native close
         // must put exactly once, even if the host has not yet acknowledged it.
@@ -228,6 +228,38 @@ import Foundation
         precondition(model.appeared(newPalette, owner: owner) == WorkspaceCommand(op: "palette"))
         precondition(model.disappeared(second, owner: owner) == nil && model.owns(restored, owner))
         precondition(model.disappeared(palette, owner: owner) == nil && model.owns(newPalette, owner))
+
+        // A delayed gesture, repaint or scroll cannot follow a numeric output
+        // into another mounted window, even when the same title comes back.
+        var fleet = WorkspaceModel()
+        let sample = state("\(one),\(two)", extra: lists + #", "epoch":8, "monitors":[]"#)
+        _ = fleet.receive(sample)
+        let fleetApp = fleet.scene(1)
+        _ = fleet.appeared(fleetApp, owner: owner)
+        precondition(fleet.ownsApp(1, owner: owner) && !fleet.ownsApp(2, owner: owner))
+        _ = fleet.appeared(fleetApp, owner: replacement)
+        precondition(!fleet.ownsApp(1, owner: owner) && fleet.ownsApp(1, owner: replacement))
+        precondition(!fleet.ownsApp(0, owner: replacement) && !fleet.ownsApp(2, owner: nil))
+        precondition(WorkspaceCommand(op: "bring", window: "opaque").allowedOnFleet(in: fleet))
+        precondition(!WorkspaceCommand(op: "bring", window: "Editor").allowedOnFleet(in: fleet))
+        precondition(WorkspaceCommand(op: "arrange", epoch: 8).allowedOnFleet(in: fleet))
+        precondition(!WorkspaceCommand(op: "arrange", epoch: 7).allowedOnFleet(in: fleet))
+        for op in ["focus", "resize", "put"] {
+            precondition(WorkspaceCommand(op: op, id: 1).allowedOnFleet(in: fleet))
+            precondition(!WorkspaceCommand(op: op, id: 0).allowedOnFleet(in: fleet))
+            precondition(!WorkspaceCommand(op: op, id: 3).allowedOnFleet(in: fleet))
+        }
+        for op in ["shortcuts", "autoOpen", "edgeResistance", "launch", "launcherIcons", "desktop"] {
+            precondition(!WorkspaceCommand(op: op, id: 1).allowedOnFleet(in: fleet))
+        }
+        let put = fleet.disappeared(fleetApp, owner: replacement)
+        precondition(put?.allowedOnFleet(in: fleet) == true && !fleet.ownsApp(1, owner: replacement))
+        _ = fleet.receive(state(two))
+        precondition(put?.allowedOnFleet(in: fleet) == false)
+        _ = fleet.disconnect()
+        _ = fleet.receive(sample)
+        _ = fleet.appeared(fleet.scene(1), owner: owner)
+        precondition(!fleet.ownsApp(1, owner: replacement) && fleet.ownsApp(1, owner: owner))
 
         var recovery = WorkspaceModel()
         let controls = recovery.scene(0)

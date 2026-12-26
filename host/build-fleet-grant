@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Needed for fleet_meeting.py --pipewire-camera: cc, pkg-config and libpipewire headers.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+mkdir -p build
+read -ra flags <<<"$(pkg-config --cflags --libs libpipewire-0.3)"
+cc -O2 -Wall host/fleet-grant.c -o build/fleet-grant "${flags[@]}"

@@ -1,0 +1,77 @@
+#!/usr/bin/env python3
+"""Launch the guest's signed Screenferry Host in its own GUI session over SSH."""
+
+import os
+from pathlib import Path
+import re
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+
+
+def relay(peer, mode):
+    # Status is local to the app/SSH adapter and never enters the wire format.
+    status = peer.recv(1)
+    if status != b'+':
+        if status == b'!':
+            raise SystemExit(peer.recv(4096, socket.MSG_WAITALL).decode('utf-8', 'replace'))
+        raise SystemExit('Screenferry Host ended before it could start the session.')
+    peer.settimeout(None)
+
+    def controls():
+        try:
+            while chunk := os.read(0, 4096):
+                peer.sendall(chunk)
+        except OSError:
+            pass
+        finally:
+            try:
+                # A JSON Lines client can close stdin before reading its last
+                # reply. A viewer instead needs EOF to stop the video producer.
+                peer.shutdown(socket.SHUT_WR if mode == '--accessibility' else socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    if mode not in ('--list', '--list-windows'):
+        threading.Thread(target=controls, daemon=True).start()
+    while data := peer.recv(131072):
+        sys.stdout.buffer.write(data)
+        sys.stdout.buffer.flush()
+
+
+def valid_request(args):
+    if len(args) == 3 and args[0] == '--window':
+        return bool(re.fullmatch('[0-9a-f]{32}', args[1]) and re.fullmatch('[0-3]', args[2]))
+    return len(args) == 1 and bool(re.fullmatch(r'--list|--list-windows|--accessibility|Mac-[0-9a-fA-F-]{36}', args[0]))
+
+
+def main():
+    if not valid_request(sys.argv[1:]):
+        raise SystemExit('Choose a Mac display, --list-windows, --window ID 0|1|2|3 or --accessibility.')
+    if os.stat('/dev/console').st_uid != os.getuid():
+        raise SystemExit('Connect as the user signed in to the Mac guest.')
+    app = Path(__file__).resolve().parent.parent.parent
+    # LaunchServices attributes privacy grants to the app, not sshd. No daemon,
+    # reusable socket, or recording permissions for the remote shell are needed.
+    with tempfile.TemporaryDirectory(prefix='screenferry-', dir='/tmp') as directory:
+        endpoint = os.path.join(directory, 'session')
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(endpoint)
+            listener.listen(1)
+            listener.settimeout(7)
+            subprocess.run(['/usr/bin/open', '-gn', str(app), '--args', '--session', endpoint, *sys.argv[1:]],
+                           check=True, timeout=5, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+            peer, _ = listener.accept()
+        os.unlink(endpoint)
+    with peer:
+        peer.settimeout(8)
+        relay(peer, sys.argv[1])
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (OSError, subprocess.SubprocessError) as error:
+        raise SystemExit(f'Screenferry Host: {error}') from None

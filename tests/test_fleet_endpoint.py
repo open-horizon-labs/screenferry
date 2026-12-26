@@ -1,0 +1,732 @@
+"""Two isolated PipeWire graphs and a loopback Tailnet fixture. No hardware."""
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, redirect_stderr
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import struct
+import subprocess
+import sys
+import threading
+import time
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import fleet_endpoint_trial as trial
+import test_fleet_tailnet as tailnet
+import fleet_camera
+import fleet_endpoint as endpoint
+import fleet_media
+import fleet_pipewire
+from fleet_audio import FleetAudio
+from fleet_client import Tailnet
+
+
+class EndpointTests(unittest.TestCase):
+    def test_reject_default_aliases_and_reusable_ids(self):
+        for alias in ('', 'auto', 'Default', '@DEFAULT_AUDIO_SOURCE@', '23', '0', '*'):
+            with self.subTest(alias=alias), self.assertRaises(ValueError):
+                endpoint._name(alias)
+        with self.assertRaises(ValueError):
+            asyncio.run(endpoint.join(None, 'pipewire-0'))
+
+    def test_speaker_malformed_truncated_or_replayed(self):
+        for record in (b'', struct.pack('!QI', 1, 1920) + bytes(4), struct.pack('!QI', 1, 65535)):
+            with self.assertRaises((ValueError, OSError)):
+                endpoint._speaker_packet(io.BytesIO(record))
+        reader, writer = os.pipe()
+        self.addCleanup(os.close, reader)
+        self.addCleanup(os.close, writer)
+        packet = struct.pack('!QI', 1, 1920) + bytes(1920)
+        with self.assertRaisesRegex(ValueError, 'Replayed'):
+            asyncio.run(endpoint._play(io.BytesIO(packet * 2), writer, endpoint._now_us()))
+        self.assertEqual(os.read(reader, 4096), bytes(1920))
+
+    def test_bunched_speaker_paces_after_late_packet_and_rechecks_age_on_wake(self):
+        reader, writer = os.pipe()
+        self.addCleanup(os.close, reader)
+        self.addCleanup(os.close, writer)
+        # The first three frames were already in TLS when the graph started.
+        frames = iter([(0, 0), (20, 0), (40, 0), (60, 28), (80, 40), (100, 60), (180, 140)])
+        observed = []
+        now = 0
+
+        async def receive(*_):
+            nonlocal now
+            item = next(frames, None)
+            if item is None:
+                raise BrokenPipeError
+            stamp, arrival = item
+            now = max(now, arrival)
+            return stamp * 1000, bytes([stamp]) * 1920
+
+        async def advance(delay):
+            nonlocal now
+            now += round(delay * 1000)
+            if now == 68:
+                now += 61  # scheduler stall while the fourth packet waits
+
+        write = os.write
+
+        def playout(fd, payload):
+            observed.append((now, payload[0]))
+            write(fd, payload)
+            self.assertEqual(os.read(reader, len(payload)), payload)
+
+        with patch.object(endpoint, 'time') as clock, patch.object(fleet_media, 'time', clock), \
+                patch.object(endpoint, 'asyncio') as driver, patch.object(endpoint, 'os') as io_driver:
+            clock.clock_gettime_ns.side_effect = lambda _: now * 1_000_000
+            driver.to_thread = receive
+            driver.sleep = advance
+            io_driver.write = playout
+            with self.assertRaises(BrokenPipeError):
+                asyncio.run(endpoint._play(None, writer, 0))
+        self.assertEqual(observed, [(0, 0), (0, 20), (0, 40), (28, 60), (48, 80), (140, 180)])
+
+    def test_speaker_does_not_replay_startup_backlog_or_let_stale_pcm_renew(self):
+        reader, writer = os.pipe()
+        self.addCleanup(os.close, reader)
+        self.addCleanup(os.close, writer)
+        os.set_blocking(reader, False)
+        os.set_blocking(writer, False)
+
+        def packet(ms):
+            return struct.pack('!QI', ms * 1000, 1920) + bytes([ms]) * 1920
+
+        with patch.object(endpoint, 'time') as clock, patch.object(fleet_media, 'time', clock):
+            clock.clock_gettime_ns.return_value = 140_000_000
+            with self.assertRaises(BrokenPipeError):
+                asyncio.run(endpoint._play(io.BytesIO(packet(0) + packet(20) + packet(120)), writer, 0))
+            self.assertEqual(os.read(reader, 4096), bytes([120]) * 1920)
+            # An unbroken stream of outdated packets must still expire.
+            arrivals = iter((100, 250, 500, 749, 750))
+            def read(_):
+                ms = next(arrivals)
+                clock.clock_gettime_ns.return_value = ms * 1_000_000
+                return ms * 100, bytes(1920)
+            clock.clock_gettime_ns.return_value = 0
+            with patch.object(endpoint, '_speaker_packet', read), self.assertRaises(TimeoutError):
+                asyncio.run(endpoint._play(None, writer, 0))
+            with self.assertRaises(BlockingIOError):
+                os.read(reader, 4096)
+
+    def test_sleep_during_speaker_read_expires_even_a_well_formed_first_packet(self):
+        reader, writer = os.pipe()
+        self.addCleanup(os.close, reader)
+        self.addCleanup(os.close, writer)
+        os.set_blocking(reader, False)
+        with patch.object(endpoint, 'time') as clock:
+            clock.monotonic_ns.return_value = clock.clock_gettime_ns.return_value = 0
+            def wake(_):
+                clock.clock_gettime_ns.return_value = endpoint.LEASE_MS * 1_000_000
+                return 1, bytes(endpoint.PCM_BYTES)
+            with patch.object(endpoint, '_speaker_packet', wake), self.assertRaisesRegex(TimeoutError, 'Speaker'):
+                asyncio.run(endpoint._play(None, writer, 0))
+            with self.assertRaises(BlockingIOError):
+                os.read(reader, 1)
+
+    def test_full_speaker_queue_does_not_accumulate_late_frames(self):
+        reader, writer = os.pipe()
+        self.addCleanup(os.close, reader)
+        self.addCleanup(os.close, writer)
+        os.set_blocking(writer, False)
+        packets = [struct.pack('!QI', i, 1920) + i.to_bytes(2, 'little') + bytes(1918) for i in range(1, 9)]
+        with self.assertRaises(BrokenPipeError):
+            asyncio.run(endpoint._play(io.BytesIO(b''.join(packets)), writer, endpoint._now_us()))
+        self.assertEqual(os.read(reader, 16384), packets[0][12:] + packets[1][12:])
+
+
+class MicrophoneTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.clock = self.enterContext(patch.object(endpoint, 'time'))
+        self.clock.monotonic_ns.return_value = 0
+        self.clock.clock_gettime_ns.side_effect = lambda _: self.clock.monotonic_ns()
+        self.clock.time_ns.side_effect = lambda: self.clock.clock_gettime_ns(time.CLOCK_BOOTTIME) + 1_000_000_000_000
+        self.loop = asyncio.get_running_loop()
+        self.sent = asyncio.Queue()
+        self.resume = threading.Event()
+        self.resume.set()
+
+    def sendall(self, packet):
+        self.loop.call_soon_threadsafe(self.sent.put_nowait, packet)
+        if not self.resume.wait(2):
+            raise TimeoutError('Test sender was not released')
+
+    def start(self, source, role='mic'):
+        task = asyncio.create_task(endpoint._send(self, source, role))
+
+        async def stop():
+            self.resume.set()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+        self.addAsyncCleanup(stop)
+        return task
+
+    def feed(self, mic, ms, data):
+        self.clock.monotonic_ns.return_value = ms * 1_000_000
+        mic.data_received(data)
+
+    async def packet(self, ms, data):
+        packet = await asyncio.wait_for(self.sent.get(), 2)
+        self.assertEqual(packet, struct.pack('!QI', ms * 1000, len(data)) + data)
+
+    async def assert_quiet(self, mic):
+        # Run the sender through its first dispatch. A single worker puts
+        # the barrier behind any submitted write, without a timing guess.
+        self.loop.set_default_executor(ThreadPoolExecutor(1))
+        task = asyncio.create_task(mic.send(self))
+        try:
+            await asyncio.sleep(0)
+            await asyncio.to_thread(self.resume.wait)
+            self.assertTrue(self.sent.empty())
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def test_send_stall_keeps_only_latest_whole_quantum_and_camera_runs(self):
+        mic = endpoint._Mic()
+        a, b, c, d, e, f = (bytes([i]) * 1920 for i in range(6))
+        self.feed(mic, 20, a)
+        self.feed(mic, 40, b)  # Still waiting for the other links.
+        self.resume.clear()
+        self.start(mic)
+        await self.packet(40, b)
+        self.feed(mic, 60, c[:1])
+        self.feed(mic, 80, c[1:] + d)
+        self.feed(mic, 100, e + f[:301])
+
+        camera = asyncio.StreamReader()
+        picture = endpoint._AUD + b'\xf0\x00\x00\x01\x65'
+        camera.feed_data(f'1000100000 {len(picture)}\n'.encode() + picture)
+        self.start(camera, 'camera')
+        await self.packet(100, picture)
+
+        self.clock.monotonic_ns.return_value = 110_000_000
+        self.resume.set()
+        await self.packet(100, e)
+        self.feed(mic, 120, f[301:])
+        await self.packet(120, f)
+
+    async def test_one_camera_picture_needs_no_successor_and_stalled_frames_require_restart(self):
+        camera = asyncio.StreamReader()
+        key = endpoint._AUD + b'\x10\0\0\1\x67\x42\0\0\1\x68\x80\0\0\1\x65\x80'
+        delta = endpoint._AUD + b'\x30\0\0\1\x41\x80'
+
+        def packet(ms, picture):
+            return f'{1_000_000_000 + ms * 1000} {len(picture)}\n'.encode() + picture
+
+        self.clock.monotonic_ns.return_value = 400_000_000
+        self.start(camera, 'camera')
+        camera.feed_data(packet(40, key) + packet(380, delta) + packet(390, key))
+        await self.packet(390, key)
+        self.resume.clear()
+        camera.feed_data(packet(399, delta))
+        await self.packet(399, delta)
+        camera.feed_data(packet(400, delta))
+        self.clock.monotonic_ns.return_value = 650_000_000
+        self.resume.set()
+        camera.feed_data(packet(620, delta) + packet(640, key))
+        await self.packet(640, key)
+
+    async def test_camera_queued_across_sleep_needs_a_fresh_restart(self):
+        camera = asyncio.StreamReader()
+        key = endpoint._AUD + b'\x10\0\0\1\x67\x42\0\0\1\x68\x80\0\0\1\x65\x80'
+        delta = endpoint._AUD + b'\x30\0\0\1\x41\x80'
+        for ms, unit in ((0, key), (59_980, delta), (60_000, key)):
+            camera.feed_data(f'{1_000_000_000 + ms * 1000} {len(unit)}\n'.encode() + unit)
+        camera.feed_eof()
+
+        async def wake(write, *args):
+            self.clock.clock_gettime_ns.side_effect = lambda _: 60_000_000_000
+            return write(*args)
+
+        with patch.object(asyncio, 'to_thread', wake), self.assertRaises(asyncio.IncompleteReadError):
+            await endpoint._send(self, camera, 'camera')
+        await self.packet(60_000, key)
+        self.assertTrue(self.sent.empty())
+
+    async def test_sleep_expires_queued_mic_and_drains_pre_sleep_pipe(self):
+        mic = endpoint._Mic()
+        stale = b'x' * endpoint.PCM_BYTES
+        self.feed(mic, 20, stale)
+        self.clock.clock_gettime_ns.side_effect = lambda _: self.clock.monotonic_ns() + 60_000_000_000
+        await self.assert_quiet(mic)
+        self.feed(mic, 21, stale)
+        self.feed(mic, 22, stale)
+        await self.assert_quiet(mic)
+        self.start(mic)
+        fresh = b'f' * endpoint.PCM_BYTES
+        self.feed(mic, 42, fresh)
+        await self.packet(60_042, fresh)
+
+    async def test_camera_rejects_bad_output_before_sending(self):
+        for data in (b'empty\n', b'0 2097153\n', b'1000000000 6\nbroken',
+                     b'1000200000 6\n' + endpoint._AUD + b'\x10'):
+            source = asyncio.StreamReader()
+            source.feed_data(data)
+            source.feed_eof()
+            with self.subTest(data=data), self.assertRaises(ValueError):
+                await endpoint._send(self, source, 'camera')
+            self.assertTrue(self.sent.empty())
+
+    async def test_active_link_is_not_live_until_a_fresh_whole_microphone_quantum(self):
+        mic = endpoint._Mic()
+        data = bytes(1920)
+        self.feed(mic, 10, data + b'x')
+        self.clock.monotonic_ns.return_value = 20_000_000
+        graph = endpoint._Graph(asyncio.StreamReader())
+        live = asyncio.Event()
+        task = asyncio.create_task(endpoint._run(graph, {'mic': self}, {'mic': mic}, 'desk', 1, live.set, None))
+        try:
+            async with asyncio.timeout(1):
+                while mic.ready.is_set() and not live.is_set():
+                    await asyncio.sleep(0)
+                self.assertFalse(live.is_set())
+                self.feed(mic, 30, data[1:])
+                await asyncio.sleep(0)
+                self.assertFalse(live.is_set())
+                self.feed(mic, 150, data)  # stall: discard this and the blocked write
+                self.feed(mic, 160, data)
+                await asyncio.sleep(0)
+                self.assertFalse(live.is_set())
+                self.feed(mic, 180, data)
+                await live.wait()
+            await self.packet(180, data)  # even silence proves the input clock is running
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def test_mic_or_link_lost_before_priming_never_reports_live(self):
+        for lost in ('mic', 'link'):
+            mic = endpoint._Mic()
+            reader = asyncio.StreamReader()
+            live = asyncio.Event()
+            task = asyncio.create_task(endpoint._run(endpoint._Graph(reader), {'mic': self},
+                                                     {'mic': mic}, 'desk', 1, live.set, None))
+            await asyncio.sleep(0)
+            if lost == 'mic':
+                mic.connection_lost(None)
+            else:
+                reader.feed_eof()
+            with self.assertRaises((BrokenPipeError, asyncio.IncompleteReadError)):
+                await asyncio.wait_for(task, 1)
+            self.assertFalse(live.is_set())
+            self.assertTrue(self.sent.empty())
+
+    async def test_scheduler_gap_discards_stale_pipe_and_preserves_alignment(self):
+        mic = endpoint._Mic()
+        stale = b'x' * 1920
+        fresh = bytes(range(240)) * 8
+        self.feed(mic, 10, stale + stale[:17])
+        # Link creation blocked the loop. A full pipe and a blocked pw-cat
+        # write can both predate the stall. The split is inside a sample.
+        self.feed(mic, 200, stale[17:] + stale[:101])
+        self.feed(mic, 201, stale[101:] + stale + fresh[:33])
+        await self.assert_quiet(mic)
+        self.start(mic)
+        self.feed(mic, 220, fresh[33:])
+        await self.packet(220, fresh)
+
+    async def test_expired_capture_not_sent_even_if_no_replacement(self):
+        mic = endpoint._Mic()
+        self.feed(mic, 20, b'x' * 1920)
+        self.clock.monotonic_ns.return_value = 200_000_000
+        await self.assert_quiet(mic)
+
+    async def test_partial_read_does_not_restart_expiry_at_completion(self):
+        mic = endpoint._Mic()
+        self.feed(mic, 10, b'x')
+        self.feed(mic, 50, b'x' * 1919)
+        self.clock.monotonic_ns.return_value = 80_000_000
+        await self.assert_quiet(mic)
+
+    async def test_pipe_disconnect_cancels_blocked_send_without_flushing_partial(self):
+        reader, writer = os.pipe()
+        transport, mic = await self.loop.connect_read_pipe(endpoint._Mic, os.fdopen(reader, 'rb'))
+        self.addCleanup(transport.close)
+        self.resume.clear()
+        task = self.start(mic)
+        with os.fdopen(writer, 'wb', buffering=0) as pipe:
+            pipe.write(b'a' * 1920)
+            await self.packet(0, b'a' * 1920)
+            pipe.write(b'b' * 1920 + b'c')
+        with self.assertRaisesRegex(BrokenPipeError, 'Microphone'):
+            await asyncio.wait_for(task, 1)
+        self.assertTrue(self.sent.empty())
+
+
+@unittest.skipUnless(all(shutil.which(t) for t in ('pipewire', 'pw-dump', 'pw-cat', 'pw-link', 'stdbuf', 'openssl')),
+                     'requires private PipeWire and TLS utilities')
+class EndpointIntegration(unittest.IsolatedAsyncioTestCase):
+    # Reuse the real service, ephemeral HTTPS certificate and LocalAPI fixture,
+    # not a second approximation of the TAILNET command parser.
+    localapi = tailnet.TailnetTests.localapi
+    asyncTearDown = tailnet.TailnetTests.asyncTearDown
+
+    async def asyncSetUp(self):
+        await tailnet.TailnetTests.asyncSetUp(self)
+        self.enterContext(patch('socket.gethostbyname', return_value=tailnet.IP))
+        self.enterContext(patch.dict(os.environ, SSL_CERT_FILE=self.settings['cert_file']))
+        self.client = Tailnet(tailnet.NAME, 'desk', port=self.port)
+        self.host = await self.enterAsyncContext(trial.graph('desk'))
+        self.remote = await self.enterAsyncContext(trial.graph('synthetic'))
+
+    async def launch(self, *, expected=None, ready=None, **roles):
+        attempt = endpoint.join(self.client, self.remote, expected=expected, ready=ready, **roles)
+        session = asyncio.create_task(asyncio.to_thread(asyncio.run, attempt))
+        async with asyncio.timeout(5):
+            while not session.done():
+                links = await asyncio.to_thread(subprocess.check_output,
+                                                ['pw-link', '-r', self.remote, '-l'], text=True, timeout=1)
+                if all(node + ':' in links for node in roles.values()):
+                    self.assertEqual(set(self.service.roles.snapshot()), {(role, None) for role in roles})
+                    return session
+                await asyncio.sleep(.01)
+        session.result()
+        self.fail('Endpoint exited before binding its roles')
+
+    async def released(self):
+        async with asyncio.timeout(2):
+            while self.service.roles.snapshot():
+                await asyncio.sleep(.01)
+
+    async def test_linux_preview_tracks_split_grants_and_never_reserves_a_role(self):
+        async def available(ip):
+            reader, _ = await tailnet.TailnetTests.send(self, 'TAILNET MEDIA1 desk linux', ip)
+            return await asyncio.wait_for(reader.read(), 1)
+
+        async def join(ip, role):
+            reader, control = await tailnet.TailnetTests.send(self, 'TAILNET MEDIA1 desk linux ' + role, ip)
+            self.assertRegex(await asyncio.wait_for(reader.readline(), 2), rb'^GRANTED [1-9][0-9]*\n$')
+            return control
+
+        self.assertEqual(await asyncio.to_thread(self.client.media_roles), {'mic', 'speaker'})
+        self.assertFalse(self.service.media.endpoint_pids())
+        phone = await join(tailnet.PHONE, 'mic')
+        self.assertEqual(await available(tailnet.PHONE), b'ROLES -\n')
+        self.assertEqual(await asyncio.to_thread(self.client.media_roles), {'speaker'})
+        stale, _ = await tailnet.TailnetTests.send(self, 'TAILNET MEDIA1 desk linux mic', tailnet.IP)
+        self.assertEqual(await asyncio.wait_for(stale.read(), 1), b'DENIED\n')
+        tablet = await join(tailnet.TABLET, 'speaker')
+        self.assertFalse(await asyncio.to_thread(self.client.media_roles))
+        phone.close()
+        async with asyncio.timeout(1):
+            while await available(tailnet.IP) == b'ROLES -\n':
+                await asyncio.sleep(.01)
+        self.assertEqual(await asyncio.to_thread(self.client.media_roles), {'mic'})
+        self.assertEqual(await available(tailnet.TABLET), b'ROLES -\n')
+        tablet.close()
+        await self.released()
+        self.assertEqual(await asyncio.to_thread(self.client.media_roles), {'mic', 'speaker'})
+
+    async def test_duplex_round_trip_then_replacement_never_receives_a_link(self):
+        activations = []
+
+        def ready():
+            rows = json.loads(subprocess.check_output(['pw-dump', '-N', '-r', self.remote], timeout=1))
+            activations.append([row['info']['state'] for row in rows if row['type'] == 'PipeWire:Interface:Link'])
+
+        log = io.StringIO()
+        with FleetAudio('synthetic') as bridge, redirect_stderr(log):
+            await trial.ready(bridge)
+            devices = await asyncio.to_thread(endpoint.inventory, self.remote)
+            self.assertEqual(devices['camera'], [])
+            expected = {}
+            for role, name in [('mic', bridge.mic_node), ('speaker', bridge.speaker_node)]:
+                item, = devices[role]
+                self.assertEqual(item, dict(name=name, label=name, identity=item['identity']))
+                expected[role] = item['identity']
+            self.assertFalse(self.service.roles.snapshot())
+            self.assertEqual(subprocess.check_output(['pw-link', '-r', self.remote, '-l'], timeout=1), b'')
+            session = await self.launch(expected=expected, ready=ready,
+                                        mic=bridge.mic_node, speaker=bridge.speaker_node)
+            await asyncio.to_thread(subprocess.run, ['pw-link', '-r', self.host, fleet_pipewire.link_option(),
+                                    self.host + '.mic:capture_MONO', self.host + '.speaker:playback_MONO'],
+                                    timeout=1, check=True)
+            count, span, _ = await asyncio.wait_for(trial.markers(bridge, 15), 2)
+            self.assertGreaterEqual(count, span * .8)
+            self.assertEqual(activations, [['active', 'active']])
+            self.assertNotIn('Joined', log.getvalue())
+            self.assertEqual(await asyncio.to_thread(endpoint.inventory, self.remote),
+                             dict(mic=[], speaker=[], camera=[]))
+        with FleetAudio('synthetic'):
+            with self.assertRaises((ConnectionError, EOFError)):
+                await asyncio.wait_for(session, 2)
+            await self.released()
+            self.assertEqual(await asyncio.to_thread(subprocess.check_output,
+                             ['pw-link', '-r', self.remote, '-l'], timeout=1), b'')
+
+    async def test_replaced_or_ambiguous_devices_never_request_permission(self):
+        with FleetAudio('synthetic') as first:
+            await trial.ready(first)
+            previous = await asyncio.to_thread(endpoint.inventory, self.remote)
+            stale = previous['mic'][0]['identity']
+        with FleetAudio('synthetic') as second:
+            await trial.ready(second)
+            current = await asyncio.to_thread(endpoint.inventory, self.remote)
+            mic, speaker = current['mic'][0], current['speaker'][0]
+            self.assertEqual(mic['name'], first.mic_node)
+            self.assertNotEqual(stale, mic['identity'])
+            for expected in ({}, {'mic': stale}, {'mic': speaker['identity']},
+                             {'mic': mic['identity'], 'speaker': speaker['identity']}):
+                with self.subTest(expected=expected), self.assertRaises((ValueError, PermissionError)):
+                    await endpoint.join(self.client, self.remote, mic=mic['name'], expected=expected)
+            with FleetAudio('synthetic') as duplicate:
+                await trial.ready(duplicate)
+                self.assertEqual(await asyncio.to_thread(endpoint.inventory, self.remote),
+                                 dict(mic=[], speaker=[], camera=[]))
+                with self.assertRaises(ValueError):
+                    await endpoint.join(self.client, self.remote, speaker=speaker['name'],
+                                        expected={'speaker': speaker['identity']})
+        self.assertFalse(any('whois' in path for path in self.requests))
+
+    async def test_restart_invalidates_devices_at_the_same_address(self):
+        async with trial.graph('restart') as remote:
+            with FleetAudio('restart') as bridge:
+                await trial.ready(bridge)
+                old, = (await asyncio.to_thread(endpoint.inventory, remote))['speaker']
+        async with trial.graph('restart') as remote:
+            with FleetAudio('restart') as bridge:
+                await trial.ready(bridge)
+                new, = (await asyncio.to_thread(endpoint.inventory, remote))['speaker']
+                self.assertEqual(new['name'], old['name'])
+                self.assertNotEqual(new['identity'], old['identity'])
+                with self.assertRaises(PermissionError):
+                    await endpoint.join(self.client, remote, speaker=new['name'],
+                                        expected={'speaker': old['identity']})
+        self.assertFalse(any('whois' in path for path in self.requests))
+
+    async def test_sleep_during_aux_reply_releases_grant_before_connecting_speaker(self):
+        ready = threading.Event()
+        reply = self.client._reply
+        now = endpoint._now_us
+        sleep_us = 0
+
+        def delayed(peer, pattern):
+            nonlocal sleep_us
+            result = reply(peer, pattern)
+            if pattern == b'AUX1 OK':
+                sleep_us = 60_000_000
+            return result
+
+        with FleetAudio('synthetic') as bridge:
+            await trial.ready(bridge)
+            options = await asyncio.to_thread(endpoint.inventory, self.remote)
+            with patch.object(self.client, '_reply', delayed), patch.object(endpoint, '_now_us', lambda: now() + sleep_us):
+                attempt = endpoint.join(self.client, self.remote, ready=ready.set,
+                                        speaker=options['speaker'][0]['name'])
+                with self.assertRaisesRegex(TimeoutError, 'interrupted by sleep'):
+                    await asyncio.to_thread(asyncio.run, asyncio.wait_for(attempt, 5))
+            self.assertFalse(ready.is_set())
+            await self.released()
+            self.assertEqual(await asyncio.to_thread(endpoint.inventory, self.remote), options)
+
+    async def test_cancel_at_ready_releases_duplex_and_all_links(self):
+        async def join_until_ready(devices):
+            task = asyncio.current_task()
+            await endpoint.join(self.client, self.remote, ready=task.cancel,
+                                expected={role: item['identity'] for role, item in devices.items()},
+                                **{role: item['name'] for role, item in devices.items()})
+
+        with FleetAudio('synthetic') as bridge:
+            await trial.ready(bridge)
+            options = await asyncio.to_thread(endpoint.inventory, self.remote)
+            devices = {role: options[role][0] for role in ('mic', 'speaker')}
+            session = asyncio.create_task(asyncio.to_thread(asyncio.run, join_until_ready(devices)))
+            async with asyncio.timeout(5):
+                while not session.done():
+                    bridge.tick()  # Feed synthetic silence so the mic can finish negotiation.
+                    await asyncio.sleep(.02)
+            with self.assertRaises(asyncio.CancelledError):
+                await session
+            await self.released()
+            self.assertEqual(await asyncio.to_thread(endpoint.inventory, self.remote), options)
+
+    async def test_guest_audio_requires_live_wiring_and_never_rejoins_a_replaced_link(self):
+        guest = 'cc382cb7-fa36-4824-a2e3-9e806ce00d21'
+        windows = self.settings['windows'] | {'audio_uuid': guest}
+        config = tailnet.Config(self.settings | {'windows': windows}, self.root)
+        service = tailnet.Service(config)
+        self.addAsyncCleanup(service.close)
+        server = await self.enterAsyncContext(await service.listen(0))
+        self.port = server.sockets[0].getsockname()[1]
+        client = Tailnet(tailnet.NAME, 'desk', 'windows', port=self.port)
+        name = self.host + '.windows.' + guest
+        ports = [name + ':output_MONO', self.host + '.speaker:playback_MONO']
+
+        async def wire(option, *pair):
+            await asyncio.to_thread(subprocess.run, ['pw-link', '-r', self.host, option, *pair],
+                                    check=True, timeout=2)
+
+        async def request(ip, suffix=''):
+            reader, _ = await tailnet.TailnetTests.send(self, 'TAILNET MEDIA1 desk windows' + suffix, ip)
+            return await asyncio.wait_for(reader.readline(), 2), reader
+
+        with ExitStack() as streams, FleetAudio('synthetic') as device:
+            await trial.ready(device)
+            await endpoint._stream(streams, endpoint._environment(self.host), name, 'mic')
+            playback = await endpoint._stream(streams, endpoint._environment(self.host), name, 'speaker')
+            mic = [self.host + '.mic:capture_MONO', name + ':input_MONO']
+            async with asyncio.timeout(2):
+                while True:
+                    outputs = await asyncio.to_thread(subprocess.check_output, ['pw-link', '-r', self.host, '-o'])
+                    inputs = await asyncio.to_thread(subprocess.check_output, ['pw-link', '-r', self.host, '-i'])
+                    if ports[0].encode() in outputs and mic[1].encode() in inputs:
+                        break
+                    await asyncio.sleep(.01)
+            self.assertFalse(await asyncio.to_thread(client.media_roles))
+            await wire(fleet_pipewire.link_option(), *ports)
+            # Clock both ends as in a running guest. A silent pw-cat with
+            # nothing on stdin can leave negotiation pending indefinitely.
+            os.write(playback, bytes(endpoint.PCM_BYTES))
+            async with asyncio.timeout(2):
+                while not await asyncio.to_thread(client.media_roles):
+                    await asyncio.sleep(.01)
+            self.assertEqual(await asyncio.to_thread(client.media_roles), {'speaker'})
+            with self.assertRaises(PermissionError):
+                await asyncio.to_thread(asyncio.run, endpoint.join(client, self.remote, mic=device.mic_node))
+            ready = threading.Event()
+            session = asyncio.create_task(asyncio.to_thread(asyncio.run, endpoint.join(
+                client, self.remote, speaker=device.speaker_node, ready=ready.set)))
+            try:
+                async with asyncio.timeout(3):
+                    while not ready.is_set():
+                        if session.done():
+                            session.result()
+                            self.fail('Guest selection closed before joining')
+                        device.tick()
+                        try:
+                            os.write(playback, bytes(endpoint.PCM_BYTES))
+                        except BlockingIOError:
+                            pass
+                        await asyncio.sleep(.02)
+                # A new guest mic is available to a second device but cannot
+                # start a second media session on the active speaker's node.
+                speaker = service.roles.selected('speaker', None)
+                await wire(fleet_pipewire.link_option(), *mic)
+                self.assertEqual((await request(tailnet.PHONE))[0], b'ROLES mic\n')
+                self.assertFalse(await asyncio.to_thread(client.media_roles))
+                self.assertEqual((await request(tailnet.IP, ' mic'))[0], b'DENIED\n')
+                reply, phone = await request(tailnet.PHONE, ' mic')
+                self.assertRegex(reply, rb'^GRANTED [1-9][0-9]*\n$')
+                self.assertEqual((await request(tailnet.TABLET))[0], b'ROLES -\n')
+                await wire('-d', *mic)
+                self.assertEqual(await asyncio.wait_for(phone.read(), 2), b'')
+                self.assertEqual((await request(tailnet.TABLET))[0], b'ROLES -\n')
+                self.assertIs(service.roles.selected('speaker', None), speaker)
+                self.assertFalse(session.done())
+                await wire('-d', *ports)
+                await wire(fleet_pipewire.link_option(), *ports)
+                with self.assertRaises((ConnectionError, EOFError)):
+                    await asyncio.wait_for(session, 2)
+                self.assertFalse(service.roles.snapshot())
+                self.assertEqual(await asyncio.to_thread(client.media_roles), {'speaker'})
+                # A second route to the same sink cannot inherit this role.
+                await wire(fleet_pipewire.link_option(), self.host + '.mic:capture_MONO', ports[1])
+                self.assertFalse(await asyncio.to_thread(client.media_roles))
+            finally:
+                if not session.done():
+                    await service.close()
+                    await asyncio.gather(session, return_exceptions=True)
+
+    async def test_individual_role_loss_and_control_revocation(self):
+        with FleetAudio('synthetic') as bridge:
+            await trial.ready(bridge)
+            session = await self.launch(speaker=bridge.speaker_node)
+            bridge._children[1].kill()
+            with self.assertRaises((BrokenPipeError, EOFError)):
+                await asyncio.wait_for(session, 2)
+            await self.released()
+            session = await self.launch(mic=bridge.mic_node)
+            del self.nodes[tailnet.IP]
+            with self.assertRaises((ConnectionError, EOFError)):
+                await asyncio.wait_for(session, 2)
+            await self.released()
+
+    async def test_occupied_wrong_or_missing_source_denied_before_grant(self):
+        with FleetAudio('synthetic') as bridge:
+            await trial.ready(bridge)
+            await asyncio.to_thread(subprocess.run, ['pw-link', '-r', self.remote, fleet_pipewire.link_option(),
+                                    bridge.mic_node + ':capture_MONO', bridge.speaker_node + ':playback_MONO'],
+                                    check=True, timeout=1)
+            for name in ('missing', bridge.speaker_node, bridge.mic_node):
+                with self.subTest(name=name), self.assertRaises((ValueError, PermissionError)):
+                    await asyncio.to_thread(asyncio.run, endpoint.join(self.client, self.remote, mic=name))
+            self.assertFalse(self.service.roles.snapshot())
+            self.assertFalse(any('whois' in path for path in self.requests))
+
+    @unittest.skipUnless(shutil.which('gst-launch-1.0') and shutil.which('ffmpeg'), 'requires video tools')
+    async def test_camera_only_annex_b_reaches_decoder(self):
+        # Substitute only the host's physical publication step: validate the
+        # same Annex B grammar, then decode received pictures with ffmpeg.
+        received, released = [], []
+        case = self
+
+        class Receiver:
+            visible_until_ns = None  # Collect compressed packets; no camera surface to expire.
+
+            def __init__(self, workspace, *, authorize, **kwargs):
+                self.authorize = authorize
+
+            def select(self, *scope):
+                case.assertTrue(self.authorize(*scope))
+                self.scope = scope
+
+            def push(self, *args, capture_ns):
+                case.assertEqual(args[:-2], self.scope)
+                case.assertTrue(self.authorize(*self.scope))
+                packet = args[-1]
+                if fleet_camera._restart(packet) or received:
+                    received.append(packet)
+                return True
+
+            def disconnect(self, *scope):
+                case.assertEqual(scope, self.scope)
+                released.append(scope[-1])
+
+        self.service.media._camera = dict(width=640, height=360, pipewire=True)
+        source = await asyncio.to_thread(fleet_pipewire.VideoSource, 'synthetic', 320, 240)
+        self.addCleanup(source.close)
+        with patch.object(fleet_media, 'FleetCamera', Receiver):
+            camera, = (await asyncio.to_thread(endpoint.inventory, self.remote))['camera']
+            self.assertEqual(camera['name'], source.name)
+            session = await self.launch(camera=source.name, expected={'camera': camera['identity']})
+            pixels = bytes([90]) * (320 * 240) + bytes([128]) * (320 * 120)
+            async with asyncio.timeout(3):
+                while len(received) < 3:
+                    if session.done():
+                        session.result()
+                    await asyncio.to_thread(source.write, pixels)
+                    await asyncio.sleep(.034)
+            # End with one distinct picture and no successor. A sender using
+            # the next access-unit delimiter would hold this across a pause.
+            await asyncio.sleep(.1)
+            before = len(received)
+            final = bytes([166]) * (320 * 240) + bytes([128]) * (320 * 120)
+            await asyncio.to_thread(source.write, final)
+            async with asyncio.timeout(.5):
+                while len(received) == before:
+                    if session.done():
+                        session.result()
+                    await asyncio.sleep(.01)
+            source.close()
+            with self.assertRaises((BrokenPipeError, EOFError)):
+                await asyncio.wait_for(session, 2)
+            await self.released()
+        self.assertEqual(released, ['camera'])
+        decoded = await asyncio.to_thread(subprocess.check_output, ['ffmpeg', '-loglevel', 'error', '-f', 'h264',
+                                          '-i', 'pipe:0', '-pix_fmt', 'yuv420p', '-f', 'rawvideo', 'pipe:1'],
+                                          input=b''.join(received), timeout=2)
+        self.assertEqual(len(decoded), 640 * 360 * 3 // 2 * len(received))
+        frame_size = 640 * 360 * 3 // 2
+        self.assertAlmostEqual(decoded[-2 * frame_size], 90, delta=2)
+        self.assertAlmostEqual(decoded[-frame_size], 166, delta=2)
+
+
+if __name__ == '__main__':
+    unittest.main()

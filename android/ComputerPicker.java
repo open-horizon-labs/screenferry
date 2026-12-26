@@ -1,6 +1,5 @@
 package dev.daylight.display;
 
-import android.net.LocalServerSocket;
 import android.net.LocalSocket;
 import android.net.nsd.NsdManager;
 import android.net.nsd.NsdServiceInfo;
@@ -24,7 +23,7 @@ final class ComputerPicker {
     final Map<String, Link> connected = new LinkedHashMap<>();
     final Map<String, NsdServiceInfo> nearby = new LinkedHashMap<>();
     volatile boolean closed;
-    volatile LocalServerSocket server;
+    final LocalListener server = new LocalListener("screenferry.discovery");
     boolean resolving;
     ComputerPicker(Viewer viewer, LinearLayout list) {
         this.viewer = viewer;
@@ -49,13 +48,18 @@ final class ComputerPicker {
     void start() {
         nsd.discoverServices("_screenferry._tcp", NsdManager.PROTOCOL_DNS_SD, browse);
         new Thread(() -> {
-            try (LocalServerSocket listener = new LocalServerSocket("screenferry.discovery")) {
-                server = listener;
+            try (LocalListener listener = server) {
                 while (!closed) {
                     LocalSocket socket = listener.accept();
-                    int uid = socket.getPeerCredentials().getUid();
-                    if (uid != 0 && uid != 2000) socket.close();
-                    else new Link(socket).start();
+                    boolean handedOff = false;
+                    try {
+                        if (!closed && LocalListener.permits(socket.getPeerCredentials().getUid())) {
+                            new Link(socket).start();
+                            handedOff = true;
+                        }
+                    } finally {
+                        if (!handedOff) socket.close();
+                    }
                 }
             } catch (IOException e) { if (!closed) android.util.Log.w("Screenferry","Discovery socket",e); }
         }, "computer-discovery").start();
@@ -70,6 +74,7 @@ final class ComputerPicker {
     }
     void render() {
         list.removeAllViews();
+        if (viewer.apps != null || viewer.fleet != null) return;
         for (Link link : connected.values()) {
             if (viewer.streaming && !link.active) continue;
             if (link.pending) {
@@ -83,13 +88,15 @@ final class ComputerPicker {
                 });
                 continue;
             }
-            button((link.active ? "Disconnect " : "") + link.name + " · " + link.route, () -> {
-                if (link.pending) return;
-                link.pending = true;
-                render();
-                viewer.showStatus(link.active ? "Requesting disconnect" : "Requesting a workspace", "Approve the request on " + link.name + ".");
-                synchronized (link) { link.request = link.active ? "STOP" : "START"; link.notifyAll(); }
-            });
+            String label = link.name + " · " + link.route;
+            if (link.apps && !link.active) {
+                button("Send apps · " + label, () -> link.request("APPS", "Requesting app access"));
+                button("Extend desktop · " + label, () -> link.request("START", "Requesting a workspace"));
+            } else if (link.active) {
+                button("Disconnect " + label, () -> link.request("STOP", "Requesting disconnect"));
+            } else {
+                button(label, () -> link.request("START", "Requesting a workspace"));
+            }
         }
         if (viewer.streaming) return;
         if (connected.isEmpty() && nearby.isEmpty()) {
@@ -137,8 +144,15 @@ final class ComputerPicker {
         final LocalSocket socket;
         String name, route, key;
         String request;
-        boolean active, pending, cancelled;
+        boolean active, apps, pending, cancelled;
         Link(LocalSocket socket) { this.socket = socket; }
+        void request(String command, String title) {
+            if (pending || connected.get(key) != this) return;
+            pending = true;
+            render();
+            viewer.showStatus(title, "Approve the request on " + name + ".");
+            synchronized (this) { request = command; notifyAll(); }
+        }
         public void run() {
             try (LocalSocket connection = socket) {
                 socket.setSoTimeout(8000);
@@ -149,7 +163,8 @@ final class ComputerPicker {
                 String[] fields = hello.split("\\t");
                 if (fields.length != 3 || !fields[0].equals("SF1")) return;
                 name = fields[1]; route = fields[2]; key = name + "\t" + route;
-                ui(() -> { connected.put(key, this); render(); });
+                // PING negotiates Send apps without changing the legacy SF1 greeting.
+                request = "PING";
                 while (!closed) {
                     String command;
                     synchronized (this) {
@@ -165,8 +180,15 @@ final class ComputerPicker {
                     if (reply == null) break;
                     if (start) ui(() -> { pending = false; render(); });
                     if (!start) {
-                        final boolean sharing = reply.equals("ACTIVE");
-                        ui(() -> { if (active != sharing) { active = sharing; render(); } });
+                        boolean sharing = reply.equals("ACTIVE");
+                        boolean supportsApps = reply.equals("OK APPS");
+                        ui(() -> {
+                            if (connected.put(key, this) != this || active != sharing || apps != supportsApps) {
+                                active = sharing;
+                                apps = supportsApps;
+                                render();
+                            }
+                        });
                     }
                     if (start && !reply.equals("STARTING") && !reply.equals("STOPPED")) {
                         String msg = reply.equals("ACTIVE") ? "This tablet already has a session." :
@@ -189,7 +211,7 @@ final class ComputerPicker {
     void close() {
         closed = true;
         try { nsd.stopServiceDiscovery(browse); } catch (IllegalArgumentException ignored) {}
-        try { if (server != null) server.close(); } catch (IOException ignored) {}
+        try { server.close(); } catch (IOException e) { android.util.Log.w("Screenferry", "Close discovery listener", e); }
         for (Link link : new ArrayList<>(connected.values()))
             try { link.socket.close(); } catch (IOException ignored) {}
     }

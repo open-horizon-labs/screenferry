@@ -64,7 +64,7 @@ class TabletControl:
         self.listener.listen(4)
         self.listener.setblocking(False)
 
-    # Called under the fan lock. Only the active iPad gets catalog replies;
+    # Called under the fan lock. Only the active tablet gets catalog replies;
     # neither a capture hold nor another subscriber can receive window titles.
     def attach(self, viewer):
         if self.owner:

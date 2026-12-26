@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+mkdir -p build
+packages=(aquamarine hyprutils libdrm pixman-1)
+pkg-config --print-errors --exists "${packages[@]}"
+read -ra flags <<<"$(pkg-config --cflags --libs "${packages[@]}")"
+so=$(mktemp build/fleet-headless.XXXXXX)
+trap 'rm -f "$so"' EXIT
+"${CXX:-c++}" -std=c++23 -O2 -fPIC -shared -Wall -Wextra -Wno-missing-field-initializers \
+    host/fleet_headless.cpp -o "$so" "${flags[@]}"
+chmod 755 "$so"
+mv "$so" build/fleet-headless.so

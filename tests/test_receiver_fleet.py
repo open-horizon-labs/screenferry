@@ -1,0 +1,969 @@
+"""Local-only Linux Receive tests. No login session, fleet nodes or personal input."""
+from concurrent.futures import ThreadPoolExecutor
+import ipaddress
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import ssl
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'host'))
+import clipferry_windows
+import fleet_tailnet
+import fleet_tether
+import receiver
+
+HOST = 'desk.example.ts.net'
+PYTHON = '/usr/bin/python3'
+
+
+def eventually(predicate, pump=lambda: None):
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        pump()
+        if value := predicate():
+            return value
+        time.sleep(.01)
+    raise AssertionError('Private receiver did not reach expected state')
+
+
+class FleetTests(unittest.TestCase):
+    def test_direct_window_query_rejects_extra_output_failed_guest_and_overflow(self):
+        entry = dict(id='a' * 32, app='Notes', title='Work')
+        reply = json.dumps([entry], separators=(',', ':')) + '\n'
+        for raw, code in [(reply, 0), (reply, 1), (reply + reply, 0), ('x' * 65537, 0)]:
+            with self.subTest(length=len(raw), code=code), patch.object(receiver, 'ssh', return_value=[
+                    sys.executable, '-c', f'import sys;sys.stdout.write({raw!r});sys.exit({code})']):
+                if raw == reply and not code:
+                    self.assertEqual(receiver.app_windows('mac', None, 'macos'), [entry])
+                else:
+                    with self.assertRaises((ValueError, RuntimeError)):
+                        receiver.app_windows('mac', None, 'macos')
+
+    def test_fleet_windows_need_the_complete_reply_before_the_deadline(self):
+        for target in ('windows', 'macos'):
+            for reply, error in [(b'[]\n', None), (b'[]\n[]\n', ValueError), (b'', RuntimeError),
+                                 (b'DENIED\n', PermissionError), (b'[]\n' + b'x' * 65534, ValueError)]:
+                client, server = socket.socketpair()
+                with self.subTest(target=target, reply=reply[:8]), client, server, \
+                        patch.object(fleet_tailnet, 'connect', return_value=client):
+                    server.sendall(reply)
+                    server.shutdown(socket.SHUT_WR)
+                    if error:
+                        with self.assertRaises(error):
+                            receiver.app_windows(HOST, 'desk', target)
+                    else:
+                        self.assertEqual(receiver.app_windows(HOST, 'desk', target), [])
+                    self.assertEqual(server.recv(128), f'TAILNET APPS1 desk {target}\n'.encode())
+        client, server = socket.socketpair()
+        with client, server, patch.object(fleet_tailnet, 'connect', return_value=client), \
+                patch.object(time, 'clock_gettime', side_effect=[1, 1, 2, 17]):
+            server.sendall(b'[]\n')
+            server.shutdown(socket.SHUT_WR)
+            with self.assertRaises(TimeoutError):
+                receiver.app_windows(HOST, 'desk', 'windows')
+
+    def test_invalid_app_selection_never_falls_back_to_desktop(self):
+        with patch.object(fleet_tailnet, 'connect') as tls, patch.object(receiver, '_ssh_view') as ssh, \
+                patch('sys.stderr'):
+            for args in (['--target', 'linux', '--list-windows'], ['--target', 'macos', '--window', 'wrong'],
+                         ['--target', 'windows', '--window', 'a' * 32, '--head', '0'],
+                         ['--target', 'macos', '--list-windows', '--fleet'],
+                         ['--target', 'windows', 'unintended-workspace', '--list-windows']):
+                with self.assertRaises(SystemExit):
+                    receiver.main(['host', *args])
+            tls.assert_not_called()
+            ssh.assert_not_called()
+
+    def test_offers_cannot_supply_a_port_ip_ssh_target_or_implicit_windows(self):
+        offers = [{'ttl': 5, 'server': dict(address=address, workspace='desk', targets=targets)} for address, targets in [
+            ('100.64.0.1:47834', ['linux']), ('other.example.ts.net:47834', ['windows']),
+            (HOST + ':443', ['linux']), ('user@host:47834', ['linux']),
+            ('desk.example.ts.net.evil:47834', ['linux']), (HOST + ':47834', ['linux', 'windows'])]]
+        with patch.object(fleet_tether, '_snapshot', return_value={'offers': offers}), \
+                patch.object(time, 'clock_gettime', return_value=10), patch.object(fleet_tailnet, 'connect') as connect:
+            self.assertEqual(fleet_tether.fleet_offers(), [(HOST, 'desk', 15)])
+            self.assertEqual(fleet_tether.fleet_offers('windows'), [(HOST, 'desk', 15), ('other.example.ts.net', 'desk', 15)])
+            connect.assert_not_called()
+
+    def test_offer_deadlines_count_slow_discovery_and_only_matching_publishers(self):
+        server = dict(address=HOST + ':47834', workspace='desk', targets=['linux'])
+        offers = [{'server': server, 'ttl': ttl} for ttl in (8, 4, True, '10', 31, 20.5)]
+        offers.extend([{'server': server}, {'server': dict(server, targets=['windows']), 'ttl': 25},
+                       {'server': dict(server, workspace='other'), 'ttl': 3}])
+        with patch.object(fleet_tether, '_snapshot', return_value={'offers': offers}), \
+                patch.object(time, 'clock_gettime', side_effect=[10, 13, 20, 28]):
+            self.assertEqual(fleet_tether.fleet_offers(), [(HOST, 'desk', 18)])
+            offers.reverse()
+            self.assertEqual(fleet_tether.fleet_offers(), [])
+
+    def test_cli_explicit_roles_never_change_ssh_or_vm(self):
+        with patch.object(receiver, 'connect_fleet') as connect, patch.object(receiver, 'connect') as ssh, \
+                patch('sys.stdout'):
+            for switches, expected in [([], (False, False)), (['--keyboard'], (True, False)),
+                                       (['--mouse'], (False, True)), (['--mouse', '--keyboard'], (True, True))]:
+                receiver.main(['--fleet', HOST, 'desk', *switches])
+                self.assertEqual(connect.call_args.args[:4], (HOST, 'desk', *expected))
+                self.assertEqual(connect.call_args.kwargs['target'], 'linux')
+                self.assertFalse(connect.call_args.kwargs['resume'])
+            receiver.main(['--fleet', '--resume', HOST, 'desk'])
+            self.assertEqual(connect.call_args.args[:4], (HOST, 'desk', False, False))
+            self.assertTrue(connect.call_args.kwargs['resume'])
+            receiver.main(['--fleet', '--target', 'windows', HOST, 'desk', '--mouse'])
+            self.assertEqual(connect.call_args.args[:4], (HOST, 'desk', False, True))
+            self.assertEqual(connect.call_args.kwargs['target'], 'windows')
+            for switches in [['--fleet', '--desktop'], ['--fleet', '--copy-clipboard'],
+                             ['--target', 'windows'], ['--fleet', '--target', 'macos'],
+                             ['--resume'], ['--desktop', '--resume'], ['--fleet', '--target', 'windows', '--resume'],
+                             ['--fleet', '--head', '0'], ['--keyboard'], ['--mouse', '--desktop']]:
+                with self.assertRaises(SystemExit) as exc, patch('sys.stderr'):
+                    receiver.main([HOST, 'desk', *switches])
+                self.assertEqual(exc.exception.code, 2)
+            ssh.assert_not_called()
+
+    def test_resume_is_linux_only_and_a_refusal_never_retries(self):
+        with patch.object(fleet_tailnet, 'connect') as connect, patch.object(receiver.os, 'access', return_value=True):
+            with self.assertRaises(ValueError):
+                receiver.connect_fleet(HOST, 'desk', False, False, threading.Event(), None,
+                                       target='windows', resume=True)
+            connect.assert_not_called()
+            for keyboard, mouse, suffix in [(False, False, b''), (True, False, b',keyboard'),
+                                             (False, True, b',mouse'), (True, True, b',keyboard,mouse')]:
+                client, server = socket.socketpair()
+                with client, server:
+                    connect.reset_mock()
+                    connect.return_value = client
+                    server.sendall(b'DENIED\n')
+                    with self.assertRaises(PermissionError):
+                        receiver.connect_fleet(HOST, 'desk', keyboard, mouse, threading.Event(), None, resume=True)
+                    connect.assert_called_once()
+                    self.assertEqual(server.recv(128), b'TAILNET CONTROL desk linux display,resume' + suffix + b'\n')
+
+    def test_windows_data_break_reattaches_once_on_the_same_control_grant(self):
+        with tempfile.TemporaryDirectory(), patch.object(receiver.os, 'access', return_value=True):
+            import contextlib
+            with contextlib.ExitStack() as sockets:
+                pairs = [tuple(sockets.enter_context(end) for end in socket.socketpair()) for _ in range(4)]
+                control, host = pairs[0]
+                host.sendall(b'PROBE ' + b'a' * 32 + b'\nREADY\nSTART ' + b'b' * 32 + b'\n'
+                             + receiver._DISPLAY_UNAVAILABLE + b'START ' + b'c' * 32 + b'\n')
+                pairs[1][1].sendall(b'PROOF ' + b'a' * 32 + b'\n')
+                pairs[2][1].sendall(b'OK\n')
+                pairs[3][1].sendall(b'OK\n')
+                visible = []
+
+                def viewer(control, data, command, cancel, ready, *args, **kwargs):
+                    visible.append(data)
+                    # The real rendering loop switches CONTROL to nonblocking.
+                    self.assertIsNone(control.gettimeout())
+                    control.setblocking(False)
+                    ready()
+                    if len(visible) == 1:
+                        raise receiver.FleetDisplayLost('first attachment ended')
+                    # A normal owner close does not cause a third attachment.
+
+                with patch.object(fleet_tailnet, 'connect', side_effect=[p[0] for p in pairs]), \
+                        patch.object(receiver, '_fleet_view', side_effect=viewer):
+                    receiver.connect_fleet(HOST, 'desk', True, True, threading.Event(), lambda: None,
+                                           target='windows', reconnect=True)
+                self.assertEqual(visible, [pairs[2][0], pairs[3][0]])
+                self.assertEqual(host.recv(512),
+                                 b'TAILNET CONTROL desk windows display,keyboard,mouse\nPROOF '
+                                 + b'a' * 32 + b'\nREQUEST\nREQUEST\n')
+                self.assertEqual(pairs[2][1].recv(128), b'TAILNET DATA desk windows ' + b'b' * 32 + b'\n')
+                self.assertEqual(pairs[3][1].recv(128), b'TAILNET DATA desk windows ' + b'c' * 32 + b'\n')
+
+    def test_clipboard_cannot_enable_keyboard_or_open_a_linux_route(self):
+        with patch.object(clipferry_windows, 'clipboard_guest') as guest:
+            for target, keyboard in [('linux', False), ('linux', True), ('windows', False)]:
+                with self.assertRaisesRegex(ValueError, 'requires the keyboard'):
+                    receiver.connect_fleet(HOST, 'desk', keyboard, True, threading.Event(), None,
+                                           target=target, clipboard=True)
+            for mouse in (False, True):
+                with self.assertRaisesRegex(ValueError, 'requires the keyboard'):
+                    receiver.connect('fleet', 'vm', True, threading.Event(), None,
+                                     keyboard=False, mouse=mouse, clipboard=True)
+            guest.assert_not_called()
+
+    def test_killed_window_viewer_requires_a_fresh_window_choice(self):
+        class Data(socket.socket):
+            def pending(self):
+                return 0
+
+        viewer = [sys.executable, '-c', "import os,signal; os.write(2,b'Renderer warning\\n'); "
+                  "os.kill(os.getpid(),signal.SIGKILL)", '--window']
+        left, right = socket.socketpair()
+        with right, Data(fileno=left.detach()) as data, self.assertRaises(RuntimeError) as result:
+            receiver._fleet_view(None, data, viewer, threading.Event(), self.fail)
+        self.assertIn('Find the window again', str(result.exception).splitlines()[0])
+        self.assertIn('Renderer warning', str(result.exception))
+
+    def test_buffered_video_after_sleep_cannot_revive_input(self):
+        class Data(socket.socket):
+            def pending(self):
+                return 0
+
+        # A disposable viewer responds only if it receives the buffered packet.
+        viewer = [sys.executable, '-c', "import os; os.write(2, b'READY\\n'); "
+                  "os.read(0, 1) and os.write(1, b'input')"]
+        clock = time.clock_gettime_ns
+        for seconds in (0, 10, 600):
+            left, right = socket.socketpair()
+            elapsed = 0
+
+            def ready():
+                nonlocal elapsed
+                elapsed = seconds * 1_000_000_000
+                right.sendall(b'x')
+
+            with self.subTest(seconds=seconds), right, Data(fileno=left.detach()) as data, \
+                    patch.object(time, 'clock_gettime_ns', lambda key: clock(key) + elapsed):
+                cancel = threading.Event()
+                if seconds:
+                    with self.assertRaisesRegex(RuntimeError, 'Lost contact.*Reconnect'):
+                        receiver._fleet_view(None, data, viewer, cancel, ready)
+                    right.setblocking(False)
+                    with self.assertRaises(BlockingIOError):
+                        right.recv(5)
+                else:
+                    receiver._fleet_view(None, data, viewer, cancel, ready)
+                    right.settimeout(1)
+                    self.assertEqual(right.recv(5), b'input')
+
+    def test_paste_events_do_not_replay_a_previous_attachment(self):
+        events = []
+        receiver._paste_events(b'PASTE ready\nPASTE che', b'cking\nPASTE loc', events.append)
+        receiver._paste_events(b'PASTE checking\nPASTE loc', b'ked\n', events.append)
+        self.assertEqual(events, ['checking', 'locked'])
+
+    @unittest.skipUnless(receiver.VIEWER.is_file(), 'Needs host/build-receiver')
+    def test_unsupported_displays_declined_before_video_or_input(self):
+        for magic, width, height, percent in [(b'DCS9', 320, 240, 100), (b'DCS6', 65535, 65535, 100),
+                                             (b'DCS6', 320, 240, 0)]:
+            with self.subTest(magic=magic, width=width, percent=percent):
+                result = subprocess.run([receiver.VIEWER, 'Test', '--fleet', '3'],
+                                        input=struct.pack('>4sHHB', magic, width, height, percent),
+                                        capture_output=True, env={'SDL_VIDEODRIVER': 'dummy'}, timeout=3)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout[0], 6)
+                self.assertEqual(result.stdout[5:], b'N')
+                self.assertNotIn(b'READY', result.stderr)
+
+    def private_desktop(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        env = dict(PATH='/usr/bin', HOME=str(root), LANG='C.UTF-8', XDG_RUNTIME_DIR=str(root),
+                   XDG_SESSION_TYPE='wayland', WLR_BACKENDS='headless', WLR_RENDERER='pixman',
+                   SDL_VIDEODRIVER='wayland', SDL_RENDER_DRIVER='software', GDK_BACKEND='wayland',
+                   GIO_USE_VFS='local', GSETTINGS_BACKEND='memory', NO_AT_BRIDGE='1',
+                   DBUS_SESSION_BUS_ADDRESS=f'unix:path={root}/none', DBUS_SYSTEM_BUS_ADDRESS=f'unix:path={root}/none')
+        sway = self.enterContext(subprocess.Popen(['sway', '-c', '/dev/null'], env=env, stderr=subprocess.DEVNULL))
+        self.addCleanup(sway.terminate)
+        env['WAYLAND_DISPLAY'] = eventually(lambda: next((p.name for p in root.glob('wayland-*') if p.is_socket()), None))
+        env['SWAYSOCK'] = eventually(lambda: next((str(p) for p in root.glob('sway-ipc*') if p.is_socket()), None))
+        return env
+
+    @unittest.skipUnless(os.getuid() and receiver.VIEWER.is_file() and all(shutil.which(c) for c in
+                         ('sway', 'openssl', 'ffmpeg', 'wtype')), 'Needs host/build-receiver, Sway, OpenSSL, ffmpeg and wtype')
+    def test_native_receive(self):
+        env = self.private_desktop()
+        if subprocess.call([PYTHON, '-c', "import gi; gi.require_version('Gtk','3.0')"], env=env):
+            self.skipTest('Needs GTK3 GI bindings')
+        subprocess.run([PYTHON, '-c', 'from test_receiver_fleet import exercise; exercise()'], env=env,
+                       cwd=Path(__file__).parent, timeout=20, check=True)
+
+    def visibility_desktop(self):
+        if not (os.getuid() and receiver.VIEWER.is_file() and all(shutil.which(c) for c in
+                ('sway', 'swaymsg', 'grim', 'ffmpeg', 'pkg-config')) and
+                not subprocess.call(['pkg-config', '--exists', 'wayland-client'])):
+            self.skipTest('Needs built viewer, private Wayland and video tools')
+        env = self.private_desktop()
+
+        def center():
+            ppm = subprocess.check_output(['grim', '-t', 'ppm', '-'], env=env, timeout=3)
+            header, pixels = ppm.split(b'\n255\n', 1)
+            w, h = map(int, header.split()[-2:])
+            offset = (w * (h // 2) + w // 2) * 3
+            return pixels[offset:offset + 3]
+
+        def frame(color, tag=12345):
+            data = subprocess.check_output(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'color=' + color + ':s=640x360',
+                                            '-frames:v', '1', '-c:v', 'libx264', '-tune', 'zerolatency', '-f', 'h264', '-'],
+                                           env=env, timeout=3)
+            return struct.pack('>IQ', len(data), tag) + data
+
+        def workspace(number):
+            subprocess.run(['swaymsg', 'workspace', str(number)], env=env, check=True, stdout=subprocess.DEVNULL)
+
+        return env, center, frame, workspace
+
+    def test_hidden_app_does_not_expose_previous_frame_while_resuming(self):
+        env, center, frame, workspace = self.visibility_desktop()
+        header = struct.pack('>HHff', 640, 360, 1., 1.)
+
+        def pair(kind=socket.SOCK_STREAM):
+            return tuple(self.enterContext(sock) for sock in socket.socketpair(socket.AF_UNIX, kind))
+
+        control, child = pair(socket.SOCK_SEQPACKET)
+        control.settimeout(5)
+        remote, view = pair()
+        env['SCREENFERRY_CONTROL_FD'] = str(child.fileno())
+        viewer = self.enterContext(subprocess.Popen([receiver.VIEWER, 'App', '--window', '0'], env=env,
+                                   pass_fds=[child.fileno()], stdin=view, stdout=view, stderr=subprocess.DEVNULL))
+        self.addCleanup(viewer.terminate)
+        child.close()
+        view.close()
+        remote.sendall(header + frame('red'))
+        eventually(lambda: center()[0] > 225)
+        workspace(2)
+        self.assertEqual(control.recv(1), b'P')
+        workspace(1)
+        self.assertEqual(control.recv(1), b'R')
+        self.assertEqual(center(), bytes(3))
+        resumed, view = pair()
+        socket.send_fds(control, [b'V'], [view.fileno()])
+        view.close()
+        self.assertEqual(center(), bytes(3))
+        resumed.sendall(header + frame('lime'))
+        eventually(lambda: center()[1] > 225)
+
+    def test_hidden_fleet_keeps_lease_and_only_reports_latest_visible_picture(self):
+        env, center, frame, workspace = self.visibility_desktop()
+        peer, video = (self.enterContext(sock) for sock in socket.socketpair())
+        viewer = self.enterContext(subprocess.Popen([receiver.VIEWER, 'VM', '--fleet', '0', '--dynamic'],
+                                   env=env, stdin=video, stdout=video, stderr=subprocess.DEVNULL))
+        self.addCleanup(viewer.terminate)
+        video.close()
+        peer.settimeout(4)
+        stream = self.enterContext(peer.makefile('rb'))
+
+        def record():
+            return struct.unpack('>BIH', stream.read(7))
+
+        self.assertEqual(stream.read(5)[0], 6)
+        peer.sendall(struct.pack('>4sHHB', b'DCS6', 640, 360, 100))
+        self.assertEqual(stream.read(1), b'Y')
+        peer.sendall(frame('red'))
+        self.assertEqual(stream.read(1), b'R')
+        peer.sendall(struct.pack('>IQ', 0, 0x5346460100))
+        self.assertEqual(record(), (12, 0, 0))
+        eventually(lambda: center()[0] > 225)
+        workspace(2)
+        # Three one-second reports span the compositor visibility grace.
+        for _ in range(3):
+            self.assertEqual(record()[0], 6)
+        peer.sendall(frame('blue', 20001) + frame('lime', 20002) + struct.pack('>IQI', 4, 4, 77))
+        for _ in range(4):
+            op, tag, value = record()
+            if op == 12:
+                self.assertEqual((tag, value), (77, 0))
+                break
+            self.assertEqual(op, 6)
+        else:
+            self.fail('Hidden lease stopped answering pings')
+        self.assertEqual(record()[0], 6, 'Hidden frame incorrectly acknowledged')
+        workspace(1)
+        eventually(lambda: center()[1] > 225)
+        self.assertEqual(record()[:2], (13, 20002))
+        workspace(2)
+        for _ in range(3):
+            self.assertEqual(record()[0], 6)
+        peer.sendall(frame('blue', 20003) + struct.pack('>IQ', 0, 1))
+        self.assertNotEqual(viewer.wait(timeout=3), 0, 'A hidden lease must honor revocation')
+
+
+def exercise():
+    # Run in a child so GTK cannot reuse an existing GDK connection.
+    if os.environ['XDG_RUNTIME_DIR'] != os.environ['HOME'] or os.environ['WLR_BACKENDS'] != 'headless':
+        raise RuntimeError('Private headless compositor required')
+    import gi
+    gi.require_version('Gtk', '3.0')
+    from gi.repository import GLib, Gtk
+    from receive_panel import ReceivePanel
+
+    def pump():
+        while Gtk.events_pending():
+            Gtk.main_iteration_do(False)
+
+    def picture(size):
+        return subprocess.check_output(['ffmpeg', '-loglevel', 'error', '-f', 'lavfi', '-i', 'color=blue:s=' + size,
+                                        '-frames:v', '1', '-c:v', 'libx264', '-tune', 'zerolatency', '-f', 'h264', '-'])
+
+    frame, wide = picture('320x240'), picture('640x360')
+    cert, key = Path.home() / 'test.crt', Path.home() / 'test.key'
+    subprocess.run(['openssl', 'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1',
+                    '-nodes', '-subj', '/CN=' + HOST, '-addext', 'subjectAltName=DNS:' + HOST, '-days', '1',
+                    '-keyout', key, '-out', cert], check=True, stderr=subprocess.DEVNULL)
+    os.environ['SSL_CERT_FILE'] = str(cert)
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(cert, key)
+
+    status_metric = threading.Event()
+
+    def serve(allowed, target, resume):
+        def accept():
+            peer, _ = listener.accept()
+            peer.settimeout(5)
+            return ctx.wrap_socket(peer, server_side=True)
+
+        def expect(peer, payload):
+            with peer.makefile('rb') as stream:
+                actual = stream.read(len(payload))
+                assert actual == payload, (actual, payload)
+
+        def packet(tag, data=b''):
+            return struct.pack('>IQ', len(data), tag) + data
+
+        with accept() as control:
+            display = b'display,resume' if resume else b'display'
+            inputs = b',keyboard,mouse' if allowed else b''
+            expect(control, b'TAILNET CONTROL desk ' + target.encode() + b' ' + display + inputs + b'\n')
+            control.sendall(b'PROBE ' + b'a' * 32 + b'\n')
+            with accept() as probe:
+                expect(probe, b'TAILNET DATA desk ' + target.encode() + b' ' + b'a' * 32 + b'\n')
+                proof = b'PROOF ' + b'b' * 32 + b'\n'
+                probe.sendall(proof)
+                expect(control, proof)
+                control.sendall(b'READY\n')
+            expect(control, b'REQUEST\n')
+            control.sendall(b'START ' + b'c' * 32 + b'\n')
+            with accept() as data:
+                expect(data, b'TAILNET DATA desk ' + target.encode() + b' ' + b'c' * 32 + b'\n')
+                data.sendall(b'OK\n')
+                with data.makefile('rb') as stream:
+                    version, w, h = struct.unpack('>BHH', stream.read(5))
+                    assert version == 6 and w >= 320 and h >= 240
+                    data.sendall(struct.pack('>4sHHB', b'DCS6', 320, 240, 100))
+                    assert stream.read(1) == b'Y'
+                    data.sendall(packet(0) + packet(12345, frame))
+                    assert stream.read(1) == b'R'
+                    offer = packet(0x5346490200 | allowed) if allowed else b''
+                    if allowed == 1:
+                        # The receiver closes on this offer. Sending another TLS
+                        # record past it can turn the expected EOF into a reset.
+                        data.sendall(offer)
+                        assert not stream.read(1), 'Input sent after a mismatched offer'
+                        return
+                    if target == 'windows':
+                        # VM sends only stats, never opts in to delivery reports.
+                        resize = struct.pack('>IHHHH', 0, 640, 360, 640, 360)
+                        data.sendall(offer + resize + packet(12346, wide))
+                    else:
+                        data.sendall(offer + packet(0x5346460100))
+                        data.sendall(packet(4, b'abcd') + packet(0x123456789a, frame))
+                    observed = set()
+                    expected = {6, 17, 18, 19} if allowed else {6}
+                    if target == 'linux':
+                        expected.update([12, 13])
+                    while not expected <= observed:
+                        msg = stream.read(7)
+                        assert len(msg) == 7, observed
+                        action, tag, value = struct.unpack('>BIH', msg)
+                        if target == 'windows':
+                            assert action not in (12, 13), 'Unsolicited feedback on VM console'
+                            if action == 6 and 6 not in observed:
+                                # The first report covers both pictures. Later
+                                # intervals on this static desktop have zero.
+                                assert tag >> 16 >= 2, 'Missing resized VM picture'
+                        if not allowed:
+                            assert action in expected, 'Unrequested input on a view-only display'
+                        if action == 12 and tag == 0:
+                            continue
+                        if action == 12:
+                            assert tag == 0x61626364 and value == 0
+                        if action == 13:
+                            assert tag == 0x3456789a
+                        if action in (17, 18):
+                            assert 19 in observed and tag == 0 and 4 <= value <= 231
+                        if action == 19 and not value:
+                            continue
+                        if action == 19:
+                            assert tag == 0 and value == 3
+                        observed.add(action)
+                    # Losing CONTROL must retire DATA even if video is still live.
+                    if not allowed:
+                        control.close()
+                        assert not stream.read(1)
+                        return
+                    status_metric.set()
+                    while stream.read(7):
+                        pass
+                    assert not control.recv(1)
+
+    window = Gtk.Window(title='Screenferry', default_width=480, resizable=False)
+    panel = ReceivePanel()
+    window.add(panel)
+    window.show_all()
+    panel.kind.set_active_id('windows')
+    panel.host.set_text('fleet')
+    panel.domain.set_text('vm')
+    assert panel.inputs.get_visible() and panel.input_direction.get_text() == 'Send to Windows'
+    assert panel.keyboard.get_active() and panel.mouse.get_active()
+    assert panel.clipboard.get_active() and panel.clip_ctrl_v.get_active()
+    assert panel.clip_check.is_sensitive()
+    panel.keyboard.set_active(False)
+    assert not panel.clipboard.get_active() and not panel.clip_check.is_sensitive()
+    panel.domain.set_text('another')
+    assert panel.mouse.get_active() and not panel.keyboard.get_active()
+    with patch('fleet_endpoint.blurcam_registration', return_value=(False, 'Available')) as probe, \
+            patch.object(fleet_tether, 'fleet_offers', return_value=[]) as find:
+        window.hide()
+        panel.kind.set_active_id('fleet-windows')
+        find.assert_not_called()
+        window.show()
+        eventually(lambda: panel.search.get_sensitive(), pump)
+        find.assert_called_once_with('windows')
+        assert panel.keyboard.get_active() and panel.mouse.get_active()
+        assert panel.clipboard.get_active() and panel.clip_ctrl_v.get_active()
+        panel.keyboard.set_active(False)
+        assert not panel.clipboard.get_active() and not panel.clip_ctrl_v.get_active()
+        assert panel.devices.get_mapped() and not panel.blurcam.get_visible()
+        assert not panel.blur_state.get_visible() and panel.blur_request is None
+        probe.assert_not_called()
+        panel.kind.set_active_id('fleet')
+        eventually(lambda: panel.blur_state.get_text() == 'Available' and panel.search.get_sensitive(), pump)
+        assert panel.keyboard.get_active() and panel.mouse.get_active() and not panel.clip_box.get_visible()
+        find.reset_mock()
+        panel.kind.set_active_id('fleet-windows')
+        panel.discover()
+        eventually(lambda: panel.search.get_sensitive(), pump)
+        find.assert_called_once_with('windows')
+        panel.kind.set_active_id('fleet')
+        eventually(lambda: panel.search.get_sensitive() and panel.blur_request is None, pump)
+        assert panel.blurcam.get_mapped()
+        probe.assert_called_with(register=False)
+    assert panel.fleet_settings.get_visible() and not panel.ssh.get_visible()
+    assert panel.resume.get_visible() and not panel.resume.get_active() and not panel.resume.get_sensitive()
+    assert not panel.action.get_sensitive()
+
+    with patch.object(fleet_tether, '_request', side_effect=[None, {'peer': 'here', 'offers': []}]):
+        panel.search.clicked()
+        eventually(lambda: panel.search.get_sensitive(), pump)
+        assert 'Tether unavailable' in panel.status.get_text()
+        panel.search.clicked()
+        eventually(lambda: panel.search.get_sensitive(), pump)
+        assert 'found' in panel.status.get_text() and 'unavailable' not in panel.status.get_text()
+        assert not panel.action.get_sensitive()
+
+    # Hold the completion on this private GTK thread, including across a
+    # Linux → Windows → Linux round trip. Old requests cannot repopulate it.
+    server = dict(address=HOST + ':47834', targets=['linux'])
+    offers = [{'server': dict(server, workspace=name), 'ttl': ttl} for name, ttl in [('a', 1), ('b', 4)]]
+    with patch.object(time, 'clock_gettime', return_value=10) as clock, \
+            patch.object(fleet_tether, '_snapshot', return_value={'offers': offers}), \
+            patch.object(receiver, 'connect_fleet') as connect:
+        # Hold only Tether replies, not the provider lookup on Linux re-entry.
+        with patch.object(panel, 'check_blurcam'), patch.object(GLib, 'idle_add') as deferred:
+            panel.search.clicked()
+            finish, rows = eventually(lambda: deferred.call_args).args
+            panel.kind.set_active_id('fleet-windows')
+            eventually(lambda: deferred.call_count == 2)
+            panel.kind.set_active_id('fleet')
+            eventually(lambda: deferred.call_count == 3)
+            finish(rows)
+            assert not panel.search.get_sensitive() and len(panel.offers.get_model()) == 1
+            clock.return_value = 11
+            finish, rows = deferred.call_args.args
+            finish(rows)
+        assert [row[0] for row in panel.offers.get_model()][1:] == [f'b on {HOST}']
+        clock.return_value = 14
+        panel.offers.set_active(1)
+        assert not panel.fleet_host.get_text() and not panel.action.get_sensitive()
+
+        panel.search.clicked()
+        eventually(lambda: panel.search.get_sensitive(), pump)
+        panel.offers.set_active(1)
+        panel.keyboard.set_active(True)
+        panel.resume.set_active(True)
+        panel.use.set_active_id('keyboard')
+        assert not panel.resume.get_visible() and not panel.resume.get_active()
+        assert not panel.inputs.get_visible() and not panel.keyboard.get_active()
+        clock.return_value = 15
+        panel.media.clicked()  # A click after wake can precede GLib's expiry timer.
+        assert panel.media_window is None and not panel.media.get_sensitive()
+        panel.action.clicked()
+        assert panel.input_window is None
+        panel.use.set_active_id('display')
+        assert panel.inputs.get_visible() and panel.keyboard.get_active() and panel.mouse.get_active()
+        assert not panel.cancel and not panel.action.get_sensitive()
+        assert panel.offers.get_model()[1][0] == f'b on {HOST}'
+        panel.offers.set_active(1)
+        assert panel.media.get_visible() and panel.media.get_sensitive()
+        panel.resume.set_active(True)
+        panel.kind.set_active_id('fleet-windows')
+        assert not panel.resume.get_visible() and not panel.resume.get_active()
+        assert panel.media.get_visible() and not panel.media.get_sensitive()
+        assert not panel.action.get_sensitive() and not panel.workspace.get_text()
+        panel.kind.set_active_id('fleet')
+        panel.search.clicked()
+        eventually(lambda: panel.search.get_sensitive(), pump)
+        panel.offers.set_active(1)
+        panel.workspace.set_text('manual')
+        assert panel._suggestion is None
+        panel.mouse.set_active(True)
+        clock.return_value = 19
+        eventually(lambda: len(panel.offers.get_model()) == 1, pump)
+        assert panel.fleet_host.get_text() == HOST and panel.workspace.get_text() == 'manual'
+        assert panel.action.get_sensitive() and panel.mouse.get_active()
+        connect.assert_not_called()
+        panel.workspace.set_text('')
+        panel.fleet_host.set_text('')
+
+    connect = fleet_tailnet.connect
+    with socket.create_server(('127.0.0.1', 0)) as listener, ThreadPoolExecutor(3) as executor, \
+            patch.multiple(fleet_tailnet, _INTERFACE=b'lo', _NETWORK=ipaddress.IPv4Network('127.0.0.0/8'),
+                           connect=lambda host, port: connect(host, listener.getsockname()[1])), \
+            patch('socket.gethostbyname', return_value='127.0.0.1'), \
+            patch.object(fleet_tether, '_snapshot', return_value={'offers': [{'ttl': 30, 'server': {
+                'workspace': 'desk', 'targets': ['linux', 'windows'], 'address': HOST + ':47834'}}]}):
+        listener.settimeout(5)
+        panel.search.clicked()
+        eventually(lambda: panel.search.get_sensitive(), pump)
+        assert panel.action.get_sensitive() and panel._suggestion == (HOST, 'desk') and not panel.cancel
+        assert panel.fleet_host.get_text() == HOST and panel.workspace.get_text() == 'desk'
+        panel.keyboard.set_active(True)
+        panel.resume.set_active(True)
+        panel.workspace.set_text('other')
+        assert panel.keyboard.get_active() and not panel.resume.get_active()
+        panel.workspace.set_text('desk')
+
+        def screens(suffix):
+            with listener.accept()[0] as conn, ctx.wrap_socket(conn, server_side=True) as peer:
+                with peer.makefile('rb') as stream:
+                    assert stream.readline(96) == b'TAILNET SCREENS1 desk linux' + suffix + b'\n'
+                peer.sendall(b'SCREEN ' + b'a' * 16 + b' ' + b'b' * 32 + b' -\nEND\n')
+
+        with patch.object(fleet_tailnet, 'display_names', return_value={'a' * 16: 'tablet'}):
+            for role, suffix in (('keyboard', b''), ('mouse', b' mouse')):
+                panel.use.set_active_id(role)
+                server = executor.submit(screens, suffix)
+                panel.action.clicked()
+                picker = panel.input_window
+                eventually(lambda: picker.action.get_sensitive(), pump)
+                server.result(timeout=5)
+                assert 'tablet' in picker.choice.get_active_text()
+                assert not panel.cancel and picker.sock is None and window.get_visible()
+                picker.destroy()
+                assert panel.input_window is None
+        panel.use.set_active_id('display')
+        panel.keyboard.set_active(True)
+        panel.mouse.set_active(True)
+        for mask, target, resume in ((1, 'linux', False), (3, 'linux', True), (3, 'windows', False),
+                                     (0, 'windows', False), (0, 'linux', True), (0, 'linux', False)):
+            if panel.fleet_target != target or not panel.action.get_sensitive():
+                panel.kind.set_active_id('fleet-windows' if target == 'windows' else 'fleet')
+                assert panel.keyboard.get_active() and panel.mouse.get_active()
+                eventually(lambda: panel.search.get_sensitive(), pump)
+                assert panel.offers.get_model()[1][0] == f'desk on {HOST}' and not panel.cancel
+                panel.offers.set_active(1)
+            assert not panel.resume.get_active() and panel.resume.get_visible() == (target == 'linux')
+            if resume:
+                assert panel.resume.get_sensitive()
+                panel.resume.set_active(True)
+            panel.mouse.set_active(bool(mask))
+            panel.keyboard.set_active(bool(mask))
+            if not mask:
+                panel.media.clicked()
+                media = panel.media_window
+                assert media.phase == 'idle' and not media.get_modal()
+                assert media.client.target == target
+            if target == 'windows':
+                assert panel.clip_box.get_visible() and panel.clipboard.get_active() == bool(mask)
+                assert panel.clip_ctrl_v.get_active() == bool(mask)
+                assert panel.clipboard.is_sensitive() == bool(mask)
+                if mask:
+                    panel.keyboard.set_active(False)
+                    assert not panel.clipboard.get_active() and not panel.clip_check.is_sensitive()
+                    assert not panel.clip_ctrl_v.get_active() and not panel.clip_ctrl_v.is_sensitive()
+                    panel.keyboard.set_active(True)
+                    panel.clipboard.set_active(True)
+                    panel.clip_ctrl_v.set_active(True)
+            else:
+                assert not panel.clip_box.get_visible()
+            status_metric.clear()
+            server = executor.submit(serve, mask, target, resume)
+            panel.action.clicked()
+            try:
+                if mask != 1:
+                    eventually(lambda: not window.get_visible(), pump)
+                    assert ('keyboard + mouse' if mask else 'view only') in panel.status.get_text()
+                    assert ('Windows VM' if target == 'windows' else 'Linux workspace') in panel.status.get_text()
+                    subprocess.run(['wtype', '-k', 'a', '-k', 'b', '-k', 'c'], check=True)
+                    if mask:
+                        eventually(lambda: status_metric.is_set() or server.done(), pump)
+                        if target == 'windows':
+                            assert 'No guest mapped' in panel.clip_status.get_text()
+                        if target == 'linux':
+                            window.present()
+                            panel.media.clicked()
+                            assert panel.media_window.get_visible()
+                            panel.media_window.destroy()
+                            assert not panel.cancel.is_set() and not server.done()
+                        if target == 'windows':
+                            with patch.object(time, 'clock_gettime', return_value=time.clock_gettime(time.CLOCK_BOOTTIME) + 31):
+                                eventually(lambda: len(panel.offers.get_model()) == 1, pump)
+                            assert not panel.cancel.is_set() and 'Connected' in panel.status.get_text()
+                            assert panel.action.get_sensitive() and not server.done()
+                        panel.action.clicked()
+                eventually(lambda: panel.cancel is None, pump)
+                assert panel.clipboard.get_active() == (target == 'windows' and bool(mask))
+                assert window.get_visible() and 'Disconnected' in panel.status.get_text()
+                if mask == 1:
+                    assert 'permissions changed' in panel.status.get_text(), panel.status.get_text()
+                if not mask:
+                    assert media.get_visible() and panel.media_window is media
+                    media.destroy()
+            finally:
+                server.result(timeout=6)
+
+        # An explicit clipboard route is independent of video readiness. A
+        # late check must not turn on clipboard sharing for another workspace.
+        panel.kind.set_active_id('fleet-windows')
+        panel.fleet_host.set_text(HOST)
+        panel.workspace.set_text('desk')
+        config = Path.home() / '.config/screenferry'
+        config.mkdir(parents=True, exist_ok=True)
+        (config / 'clipboard.toml').write_text(f'["{HOST}"]\ndesk = "windows-guest"\n')
+        with patch.object(clipferry_windows, 'clipboard_status', return_value=b'r') as probe:
+            panel.keyboard.set_active(True)
+            panel.clipboard.set_active(True)
+            panel.clip_check.clicked()
+            panel.workspace.set_text('other')
+            eventually(lambda: probe.called, pump)
+            pump()
+            assert 'Ready' not in panel.clip_status.get_text()
+            panel.workspace.set_text('desk')
+            assert panel.clipboard.get_active() and panel.clip_ctrl_v.get_active()
+            panel.clip_check.clicked()
+            eventually(lambda: 'Ctrl+V pastes from this computer' in panel.clip_status.get_text(), pump)
+            probe.return_value = b'l'
+            status_metric.clear()
+            server = executor.submit(serve, 3, 'windows', False)
+            panel.action.clicked()
+            try:
+                eventually(lambda: panel.viewing and 'screen saver or unlock' in panel.clip_status.get_text(), pump)
+                assert probe.call_count == 3
+                # Keep the private virtual keyboard present through the focus
+                # transition as the launcher yields to the authorized viewer.
+                subprocess.run(['wtype', '-s', '100', '-k', 'a', '-k', 'b', '-k', 'c'], check=True)
+                eventually(lambda: status_metric.is_set() or server.done(), pump)
+                assert status_metric.is_set(), 'Keyboard stopped when clipboard was locked'
+                panel.action.clicked()
+                eventually(lambda: panel.cancel is None, pump)
+                assert panel.clipboard.get_active() and panel.clip_ctrl_v.get_active()
+            finally:
+                server.result(timeout=6)
+
+        def app_stream(target, token, mask, painted):
+            with listener.accept()[0] as conn, ctx.wrap_socket(conn, server_side=True) as data:
+                data.settimeout(5)
+                with data.makefile('rb') as stream:
+                    assert stream.readline(128) == f'TAILNET APPS1 desk {target} {token} {mask}\n'.encode()
+                    assert stream.read(5)[0] == 6
+                    data.sendall(struct.pack('>4sHHB', b'DCS6', 320, 240, 100))
+                    assert stream.read(1) == b'Y'
+                    data.sendall(struct.pack('>IQIQ', 0, 0, len(frame), 12345) + frame)
+                    assert stream.read(1) == b'R'
+                    if mask:
+                        data.sendall(struct.pack('>IQ', 0, 0x5346490200 | mask))
+                    painted.set()
+                    while msg := stream.read(7):
+                        assert msg[0] in ((6, 19, 17, 18) if mask else (6,))
+
+        def list_apps(target, token):
+            with listener.accept()[0] as conn, ctx.wrap_socket(conn, server_side=True) as data:
+                with data.makefile('rb') as stream:
+                    assert stream.readline(128) == f'TAILNET APPS1 desk {target}\n'.encode()
+                if token is None:
+                    data.sendall(b'DENIED\n')
+                    return
+                item = dict(id=token, app='Editor', title='A title with spaces')
+                data.sendall((json.dumps([item], separators=(',', ':')) + '\n').encode())
+
+        sessions = []
+        for target, token, mask in [('windows', '1' * 32, 1), ('macos', '2' * 32, 0)]:
+            panel.kind.set_active_id(target + '-app')
+            panel.fleet_host.set_text(HOST)
+            panel.workspace.set_text('desk')
+            assert not panel.inputs.get_visible() and not panel.use_row.get_visible()
+            server = executor.submit(list_apps, target, token)
+            panel.action.clicked()
+            eventually(lambda: panel.app_row.get_visible(), pump)
+            server.result(timeout=5)
+            assert panel.app_list.get_active_id() is None
+            panel.app_list.set_active(1)
+            assert panel.app_list.get_active_id() == token
+            assert not panel.keyboard.get_active() and not panel.mouse.get_active()
+            panel.keyboard.set_active(bool(mask))
+            painted = threading.Event()
+            server = executor.submit(app_stream, target, token, mask, painted)
+            panel.action.clicked()
+            eventually(lambda: painted.is_set() or server.done(), pump)
+            assert painted.is_set() and not server.done(), panel.status.get_text()
+            assert not panel.keyboard.get_active() and window.get_visible()
+            sessions.append((list(panel.app_views.values())[-1], server))
+        panel.direct.set_active(True)
+        assert not panel.app_row.get_visible() and not panel.fleet_settings.get_visible()
+        assert len(panel.app_views) == 2 and panel.hide_controls.get_visible()
+        panel.hide_controls.clicked()
+        assert not window.get_visible() and all(not job.done() for _, job in sessions)
+        window.present()
+        for row, server in sessions:
+            row.get_children()[-1].clicked()
+            eventually(lambda: row not in panel.app_views.values(), pump)
+            server.result(timeout=5)
+            if row == sessions[0][0]:
+                assert not sessions[1][1].done()
+        assert not panel.app_views
+
+        # Starting the full desktop first must not lock us out of app windows.
+        panel.kind.set_active_id('fleet-windows')
+        panel.search.clicked()
+        eventually(lambda: panel.search.get_sensitive(), pump)
+        panel.offers.set_active(1)
+        panel.keyboard.set_active(True)
+        panel.mouse.set_active(True)
+        status_metric.clear()
+        desktop = executor.submit(serve, 3, 'windows', False)
+        panel.action.clicked()
+        eventually(lambda: panel.viewing, pump)
+        subprocess.run(['wtype', '-s', '100', '-k', 'a', '-k', 'b', '-k', 'c'], check=True)
+        eventually(lambda: status_metric.is_set(), pump)
+        window.present()
+        assert panel.add_app.get_visible() and not panel.settings.get_sensitive()
+        assert panel.media.is_sensitive() and panel.device_buttons['speaker'].is_sensitive()
+        assert not panel.blurcam.get_visible() and not panel.blur_state.get_visible()
+        panel.add_app.clicked()
+        picker = panel.app_picker.get_child()
+        with patch.object(time, 'clock_gettime', return_value=time.clock_gettime(time.CLOCK_BOOTTIME) + 31):
+            picker.action.clicked()
+            assert not picker.action.get_sensitive() and not picker.has_destination()
+        panel.app_picker.destroy()
+        panel.add_app.clicked()
+        picker = panel.app_picker.get_child()
+        denied = executor.submit(list_apps, 'windows', None)
+        picker.action.clicked()
+        eventually(lambda: 'may offer only a desktop' in picker.status.get_text(), pump)
+        denied.result(timeout=5)
+        assert not picker.app_row.get_visible() and not panel.app_views
+        with patch.object(receiver, 'app_windows', return_value=[]) as lookup, \
+                patch.object(clipferry_windows, 'clipboard_status') as probe:
+            picker.direct.set_active(True)
+            assert not picker.ssh.get_visible() and picker.guest_row.get_visible()
+            assert not picker.guest.get_text() and not picker.action.is_sensitive()
+            assert 'known Windows guest' in picker.status.get_text()
+            picker.guest_aliases.set_active(0)
+            assert picker.guest.get_text() == 'windows-guest' and picker.action.is_sensitive()
+            assert not picker.inputs.get_visible() and not picker.clip_box.get_visible()
+            lookup.assert_not_called()
+            picker.action.clicked()
+            eventually(lambda: 'No shareable windows' in picker.status.get_text(), pump)
+            lookup.assert_called_once_with('windows-guest', None, 'windows')
+            probe.assert_not_called()
+            picker.kind.set_active_id('macos-app')
+            assert picker.ssh.get_visible() and not picker.guest_row.get_visible()
+            assert not picker.host.get_text() and not picker.action.is_sensitive()
+            picker.host.set_text('mac-guest')
+            with patch.object(clipferry_windows, 'routes', side_effect=ValueError):
+                picker.kind.set_active_id('windows-app')
+            assert not picker.guest.get_text() and not picker.action.is_sensitive()
+            picker.guest.set_text('another-guest')
+            assert picker.action.is_sensitive()
+        panel.app_picker.destroy()
+        assert panel.viewing and not desktop.done()
+        sessions = []
+        for token in ('3' * 32, '4' * 32):
+            panel.add_app.clicked()
+            picker = panel.app_picker.get_child()
+            assert picker.kind.get_active_id() == 'windows-app'
+            assert picker._suggestion == (HOST, 'desk') and picker.destinations == panel.destinations
+            assert not picker.clip_box.get_visible()
+            listing = executor.submit(list_apps, 'windows', token)
+            picker.action.clicked()
+            eventually(lambda: picker.app_row.get_visible(), pump)
+            listing.result(timeout=5)
+            picker.app_list.set_active(1)
+            assert not picker.keyboard.get_active() and not picker.mouse.get_active()
+            painted = threading.Event()
+            app = executor.submit(app_stream, 'windows', token, 0, painted)
+            picker.action.clicked()
+            eventually(lambda: painted.is_set() or app.done(), pump)
+            assert painted.is_set() and not app.done() and not panel.app_picker
+            assert panel.viewing and panel.keyboard.get_active() and panel.mouse.get_active()
+            sessions.append((list(panel.app_views.values())[-1], app))
+        first, second = sessions
+        eventually(lambda: all(row.get_children()[0].get_text().startswith('View only ·')
+                               for row, _ in sessions), pump)
+        panel.hide_controls.clicked()
+        assert not window.get_visible() and not desktop.done() and not second[1].done()
+        window.present()
+        first[0].get_children()[-1].clicked()
+        eventually(lambda: first[1].done() and len(panel.app_views) == 1, pump)
+        first[1].result()
+        assert not second[1].done() and not desktop.done()
+        panel.action.clicked()
+        eventually(lambda: panel.cancel is None, pump)
+        desktop.result(timeout=5)
+        assert not panel.add_app.get_visible() and not second[1].done()
+        panel.hide_controls.clicked()
+        assert not window.get_visible()
+        second[0].get_children()[-1].clicked()
+        eventually(lambda: not panel.app_views, pump)
+        second[1].result(timeout=5)
+        assert window.get_visible() and not panel.hide_controls.get_visible()
+
+        # A selected live Tether suggestion renews before its TTL runs out
+        # without dropping input choices, and rechecks after a long session
+        # disconnects while keeping the disconnect message visible.
+        panel.kind.set_active_id('fleet-windows')
+        clock_now = [100.0]
+        renew_offers = [[{'ttl': 30, 'server': {
+            'workspace': 'desk', 'targets': ['windows'], 'address': HOST + ':47834'}}]]
+        with patch.object(time, 'clock_gettime', side_effect=lambda *_: clock_now[0]), \
+                patch.object(fleet_tether, '_snapshot', side_effect=lambda *a, **k: {'offers': [dict(o) for o in renew_offers[0]]}):
+            panel.search.clicked()
+            eventually(lambda: panel.search.get_sensitive(), pump)
+            panel.offers.set_active(1)
+            panel.keyboard.set_active(True)
+            panel.mouse.set_active(True)
+            assert panel._suggestion == (HOST, 'desk')
+            clock_now[0] = 124.0
+            eventually(lambda: any(end > 130.0 for _, _, end in panel.destinations), pump)
+            assert panel._suggestion == (HOST, 'desk')
+            assert panel.fleet_host.get_text() == HOST and panel.workspace.get_text() == 'desk'
+            assert panel.keyboard.get_active() and panel.mouse.get_active() and panel.action.get_sensitive()
+            # If the host stops advertising, renewal stops and the suggestion clears on expiry.
+            renew_offers[0] = []
+            clock_now[0] = 148.0
+            eventually(lambda: panel._renewed == 154.0 and panel._renew_request is None, pump)
+            clock_now[0] = 155.0
+            eventually(lambda: not panel.action.get_sensitive(), pump)
+            assert not panel.fleet_host.get_text() and not panel.workspace.get_text()
+            # After a failed/long connection, post-disconnect recheck restores a still-live
+            # suggestion without hiding the disconnect error or changing input.
+            renew_offers[0] = [{'ttl': 30, 'server': {
+                'workspace': 'desk', 'targets': ['windows'], 'address': HOST + ':47834'}}]
+            panel.search.clicked()
+            eventually(lambda: panel.search.get_sensitive(), pump)
+            panel.offers.set_active(1)
+            panel.keyboard.set_active(True)
+            with patch.object(receiver, 'connect_fleet', side_effect=lambda *a, **k: (
+                    clock_now.__setitem__(0, 200.0), (_ for _ in ()).throw(RuntimeError('Host dropped.')))) as cf:
+                panel.action.clicked()
+                eventually(lambda: panel.cancel is None, pump)
+            assert cf.call_args.kwargs['reconnect'] is True
+            eventually(lambda: panel.action.get_sensitive(), pump)
+            assert panel._suggestion == (HOST, 'desk')
+            assert panel.fleet_host.get_text() == HOST and panel.workspace.get_text() == 'desk'
+            assert 'Host dropped.' in panel.status.get_text()
+            assert panel.keyboard.get_active() and panel.mouse.get_active()
+            assert cf.call_args.kwargs['clipboard'] and cf.call_args.kwargs['ctrl_v']
+        window.destroy()

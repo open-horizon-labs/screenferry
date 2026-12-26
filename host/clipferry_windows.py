@@ -1,0 +1,91 @@
+"""One-way UTF-8 clipboard transfers to explicitly mapped Windows guests."""
+
+from dataclasses import dataclass
+import os
+from pathlib import Path
+import re
+import subprocess as sp
+import tomllib
+
+from remote_shell import ssh, validate_host
+
+PASTE_LIMIT = 1 << 20
+# LOCKED also covers an unlocked session on the saver or a secure prompt.
+DESKTOP_HINT = 'Return to the Windows desktop. Dismiss the screen saver or unlock if needed.'
+
+
+@dataclass(frozen=True)
+class Route:
+    host: str
+    domain: str
+    alias: str
+
+    def __post_init__(self):
+        validate_host(self.host)
+        if not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}', self.domain):
+            raise ValueError('Expected a VM domain name or fleet workspace ID.')
+        validate_host(self.alias)
+
+
+def _config():
+    path = Path(os.environ.get('XDG_CONFIG_HOME', Path.home() / '.config')) / 'screenferry/clipboard.toml'
+    try:
+        with path.open('rb') as source:
+            return tomllib.load(source)
+    except FileNotFoundError:
+        return {}
+
+
+def routes():
+    """Snapshot exact destinations for selection without probing them."""
+    for host, guests in _config().items():
+        if not isinstance(guests, dict):
+            continue
+        for domain, alias in guests.items():
+            try:
+                yield Route(host, domain, alias)
+            except ValueError:
+                continue
+
+
+def clipboard_guest(host, domain):
+    """The guest SSH principal is never inferred from the host or VM name."""
+    guests = _config().get(host, {})
+    if not isinstance(guests, dict):
+        raise ValueError('Expected a table of VM names and guest SSH aliases.')
+    if domain not in guests:
+        return None
+    return Route(host, domain, guests[domain])
+
+
+def _current(route):
+    # A long-lived viewer must neither keep a revoked destination nor follow a remap.
+    return isinstance(route, Route) and clipboard_guest(route.host, route.domain) == route
+
+
+def clipboard_status(route):
+    """Probe the same guest, SSH principal and interactive broker as the write."""
+    try:
+        if not _current(route):
+            return b'u'
+        result = sp.run(ssh(route.alias, 'screenferry-accessibility', '--clipboard-check'),
+                        stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.DEVNULL, timeout=10)
+    except (OSError, ValueError, sp.TimeoutExpired):
+        return b'u'
+    # A greeting, old broker, partial reply or SSH error is not a capability.
+    return {(0, b'READY\n'): b'r', (1, b'LOCKED\n'): b'l', (1, b'BUSY\n'): b'b'}.get(
+        (result.returncode, result.stdout.replace(b'\r\n', b'\n')), b'u')
+
+
+def copy_text(route, data):
+    if not isinstance(data, bytes) or not data or len(data) > PASTE_LIMIT or b'\0' in data:
+        return False
+    try:
+        data.decode('utf-8')
+        if not _current(route):
+            return False
+        result = sp.run(ssh(route.alias, 'screenferry-accessibility', '--clipboard'),
+                        input=data, stdout=sp.PIPE, stderr=sp.DEVNULL, timeout=10)
+    except (OSError, ValueError, sp.TimeoutExpired):
+        return False
+    return result.returncode == 0 and result.stdout in (b'OK\n', b'OK\r\n')

@@ -118,8 +118,9 @@ end''')
 
 def arrange(hypr, outputs: dict[int, str], centers: dict[int, tuple[int, int]]) -> dict[int, _Rect]:
     primary = outputs.get(0)
+    fleet = getattr(hypr, 'fleet', False) is True
     if (primary != hypr.primary or not isinstance(primary, str) or
-            not re.fullmatch(r'SCREENFERRY-IPAD-[0-9a-f]{8}', primary) or
+            not re.fullmatch(rf'SCREENFERRY-IPAD-[0-9a-f]{{{16 if fleet else 8}}}', primary) or
             any(type(i) is not int or not 0 <= i <= 65535 or
                 (i and name != f'SCREENFERRY-APP-{primary[-8:]}-{i}') for i, name in outputs.items())):
         raise RuntimeError('These displays do not belong to this spatial session.')
@@ -135,7 +136,7 @@ def arrange(hypr, outputs: dict[int, str], centers: dict[int, tuple[int, int]]) 
     if not moves:
         return current
 
-    cursor = _cursor(hypr, before, moves)
+    cursor = None if fleet else _cursor(hypr, before, moves)
     try:
         actual = _apply(hypr, before, moves)
     except RuntimeError:

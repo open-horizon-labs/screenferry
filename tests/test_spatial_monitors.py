@@ -61,6 +61,19 @@ class MonitorTest(unittest.TestCase):
         self.hypr._eval.assert_called_once()
         self.assertMoves(self.hypr._eval.call_args, SWAP, (1, 7))
 
+    def test_fleet_arrangement_only_moves_app_outputs_without_warping_the_pointer(self):
+        parent = 'SCREENFERRY-IPAD-112233440abc1234'
+        self.hypr.primary = parent
+        self.hypr.fleet = True
+        before, after = screens(focused=LEFT), screens(SWAP, LEFT)
+        before[0]['name'] = after[0]['name'] = parent
+        self.hypr._json.side_effect = [before, after]
+        self.assertEqual(monitors.arrange(self.hypr, OUTPUTS | {0: parent}, CENTERS), SWAP)
+        self.hypr._eval.assert_called_once()
+        self.assertMoves(self.hypr._eval.call_args, SWAP, (1, 7))
+        with self.assertRaises(RuntimeError):
+            monitors.arrange(self.hypr, {0: parent, 1: 'SCREENFERRY-APP-11223344-1', 7: FAR}, CENTERS)
+
     def test_unchanged_layout_does_not_touch_monitors_or_pointer(self):
         self.plan.return_value = CURRENT
         self.assertEqual(self.arrange(screens(focused=LEFT)), CURRENT)

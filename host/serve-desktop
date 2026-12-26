@@ -1,0 +1,176 @@
+#!/usr/bin/python3
+"""Mirror one existing Hyprland output over an authenticated SSH channel."""
+
+from functools import cache
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import select
+import signal
+import struct
+import subprocess
+import sys
+import time
+from types import SimpleNamespace
+
+ROOT = Path(__file__).resolve().parents[1]
+TOUCH = ROOT / "build/daylight-touch"
+DISPLAY = ("HYPRLAND_INSTANCE_SIGNATURE", "WAYLAND_DISPLAY")
+
+
+def query(*cmd):
+    return subprocess.check_output(cmd, stdin=subprocess.DEVNULL, timeout=2, text=True)
+
+
+def session():
+    os.environ.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+    os.environ.pop("WAYLAND_SOCKET", None)  # never inherit a different Wayland connection
+    if not all(os.environ.get(key) for key in DISPLAY):
+        # Ask only for these two values, not the manager's entire environment.
+        values = query("systemd-run", "--user", "--quiet", "--collect", "--wait", "--pipe",
+                       "/usr/bin/printenv", "-0", *DISPLAY).split("\0")
+        for key, value in zip(DISPLAY, values):
+            if not value or os.environ.get(key) not in (None, "", value):
+                raise RuntimeError("No matching Hyprland desktop in the user service manager")
+            os.environ[key] = value
+    signature, display = (os.environ[key] for key in DISPLAY)
+    instances = json.loads(query("hyprctl", "instances", "-j"))
+    if not any(i["instance"] == signature and i["wl_socket"] == display for i in instances):
+        raise RuntimeError("The selected Hyprland and Wayland sessions do not match")
+
+
+@cache
+def graphical_session():
+    # The current logind session is SSH, not the desktop. Pin the graphical
+    # session for this process so a subsequent login cannot inherit input.
+    display = query("loginctl", "show-user", str(os.getuid()), "-p", "Display", "--value").strip()
+    if not display:
+        raise RuntimeError("No graphical login for this SSH user")
+    return display
+
+
+def outputs():
+    state = query("loginctl", "show-session", graphical_session(), "-p", "LockedHint",
+                  "-p", "Type", "-p", "User", "-p", "Active").splitlines()
+    if not {"Active=yes", "LockedHint=no", "Type=wayland", f"User={os.getuid()}"}.issubset(state):
+        raise RuntimeError("Unlock the remote Hyprland desktop first")
+    return {m["name"]: m for m in json.loads(query("hyprctl", "monitors", "-j"))
+            if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", m["name"])
+            and m["name"] != "FALLBACK"
+            and not m["name"].startswith(("SCREENFERRY-", "DAYLIGHT-"))
+            and not m.get("disabled") and m.get("dpmsStatus", True)
+            and not m.get("locked") and not m.get("private")}
+
+
+def selected(name):
+    monitor = outputs().get(name)
+    if monitor is None:
+        raise RuntimeError(f"Output unavailable for mirroring: {name!r}")
+    return monitor
+
+
+def relay(src, name, header, touch, incoming, outgoing):
+    # Bound both queues. A slow SSH reader must not delay key releases or
+    # prevent us noticing a lock, unplug, or failed input helper.
+    video, events = memoryview(header), memoryview(b"")
+    keys = touch.stdin.fileno()
+    os.set_blocking(outgoing, False)
+    os.set_blocking(keys, False)
+    poll = select.poll()
+    capture = src.fileno()
+    poll.register(capture, 0)
+    poll.register(outgoing, select.POLLOUT)
+    poll.register(incoming, select.POLLIN)
+    poll.register(keys, 0)
+    check = time.monotonic() + 0.5
+    while True:
+        if touch.poll() is not None:
+            raise RuntimeError(f"Desktop input stopped (status {touch.returncode})")
+        now = time.monotonic()
+        if now >= check:
+            selected(name)
+            check = time.monotonic() + 0.5
+        for fd, flags in poll.poll(max(0, (check - time.monotonic()) * 1000)):
+            if fd == incoming:
+                events = memoryview(os.read(incoming, 4096))
+                if not events:
+                    return
+                poll.unregister(incoming)
+                poll.modify(keys, select.POLLOUT)
+            elif fd == keys:
+                if flags & (select.POLLERR | select.POLLHUP):
+                    raise RuntimeError("Desktop input stopped")
+                events = events[os.write(keys, events):]
+                if not events:
+                    poll.modify(keys, 0)
+                    poll.register(incoming, select.POLLIN)
+            elif fd == capture:
+                if flags & (select.POLLERR | select.POLLHUP):
+                    raise RuntimeError("Desktop capture stopped")
+                video = memoryview(src.recv(65536))
+                if not video:
+                    raise RuntimeError("Desktop capture stopped")
+                poll.modify(capture, 0)
+                poll.modify(outgoing, select.POLLOUT)
+            elif fd == outgoing:
+                if flags & (select.POLLERR | select.POLLHUP):
+                    return
+                video = video[os.write(outgoing, video):]
+                if not video:
+                    poll.modify(outgoing, 0)
+                    poll.modify(capture, select.POLLIN)
+
+
+def serve(name, outgoing):
+    monitor = selected(name)
+    size = monitor["width"], monitor["height"]
+    if monitor["transform"] % 2:
+        size = size[::-1]
+    sender = runpy.run_path(str(ROOT / "daylight-display"))
+    args = SimpleNamespace(mirror=name, interactive=False, encoder="hardware", scale="native",
+                           mbps=12, fps=60, resolution_percent=100)
+    with sender["subscribe"](args, name, size, False) as src:
+        src.settimeout(2)
+        header = sender["exact"](src, 12)
+        src.settimeout(None)
+        width, height, fx, fy = struct.unpack(">HHff", header)
+        if not (width and height and 0 < fx <= 1 and 0 < fy <= 1):
+            raise RuntimeError("Capture is not a flat desktop mirror")
+        selected(name)  # starting a broker can take several seconds
+        touch = subprocess.Popen([TOUCH, name, str(fx), str(fy), "receiver"],
+                                 stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
+        try:
+            relay(src, name, header, touch, sys.stdin.fileno(), outgoing)
+        finally:
+            # EOF lets the helper release held buttons and keys before exiting.
+            touch.stdin.close()
+            try:
+                touch.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                touch.kill()
+                touch.wait()
+
+
+def main():
+    if len(sys.argv) != 2:
+        sys.exit("Usage: screenferry-serve OUTPUT | --list")
+    session()
+    name = sys.argv[1]
+    if name == "--list":
+        print(json.dumps(list(outputs())))
+        return
+    # Keep even subprocess diagnostics and encoder fallback notices off the wire.
+    with os.fdopen(os.dup(1), "wb", buffering=0) as wire:
+        os.dup2(2, 1)
+        serve(name, wire.fileno())
+
+
+if __name__ == "__main__":
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, lambda *_: sys.exit(0))
+    try:
+        main()
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        sys.exit(f"screenferry-serve: {exc}")

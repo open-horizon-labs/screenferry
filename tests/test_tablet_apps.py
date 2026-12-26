@@ -204,7 +204,7 @@ class TabletAppsTests(unittest.TestCase):
         root = self.enterContext(tempfile.TemporaryDirectory())
         self.enterContext(patch.dict(os.environ, XDG_RUNTIME_DIR=root, HYPRLAND_INSTANCE_SIGNATURE='test'))
         argv = ['broker.py', output, '1280', '720', '1.6', '12', 'software',
-                '--extend', '--ipad-window', '--pick-apps']
+                '--extend', '--tablet-window', '--pick-apps']
         fan = Fanout(b'')
         fan.last_active = -float('inf')  # expire the broker after one pass
         with patch.object(sys, 'argv', argv), patch.object(broker, 'Fanout', return_value=fan), \

@@ -124,7 +124,7 @@ def pick_apps(parent, tablet):
     clear = Gtk.Button(label="Clear selection", sensitive=False)
     footer.add(clear)
     area.add(Gtk.Label(
-        label="This is a dedicated display, not a privacy filter. The tablet shows everything that appears there.",
+        label="The tablet shows everything on this display. With live app controls it can also list window titles, move windows and launch apps.",
         xalign=0, wrap=True, max_width_chars=55,
     ))
 

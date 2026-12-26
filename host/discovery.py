@@ -163,8 +163,8 @@ def start_command(unit, serial, encoder="hardware", mirror=None, fps=60, *, back
     if setting("scale", key) in SCALES:
         cmd += ["--scale", setting("scale", key)]
     if pick_apps:
-        if not serial.startswith("ipad:") or apps is not None or mirror is not None or backend == "aquamarine":
-            raise ValueError("Choosing apps on iPad needs its own tablet display.")
+        if apps is not None or mirror is not None or backend == "aquamarine":
+            raise ValueError("Choosing apps needs a dedicated tablet display.")
         cmd.append("--pick-apps")
     elif apps is not None:
         if not apps or mirror or backend == "aquamarine":
@@ -205,16 +205,19 @@ def advertise_to_tablet(serial, model, key, transport, stop, tray):
                                 state.get("serial") == serial
                                 and state.get("phase") != "connecting"
                             )
-                            conn.sendall(b"ACTIVE\n" if active else b"OK\n")
-                        elif action in (b"START\n", b"STOP\n"):
+                            # Old receivers only test for ACTIVE. Advertise the
+                            # new mode here so their SF1 greeting stays valid.
+                            conn.sendall(b"ACTIVE\n" if active else b"OK APPS\n")
+                        elif action in (b"START\n", b"APPS\n", b"STOP\n"):
                             disconnect = action == b"STOP\n"
+                            pick_apps = action == b"APPS\n"
                             unit = "daylight-tablet-" + key
                             current = session_status(key)
                             if disconnect and current.get("serial") != serial:
                                 conn.sendall(b"FAILED\n")
                             elif not disconnect and current:
                                 conn.sendall(b"ACTIVE\n")
-                            elif not tray.ask(model, transport, disconnect, conn):
+                            elif not tray.ask(model, transport, disconnect, conn, scope="apps" if pick_apps else None):
                                 conn.sendall(b"DECLINED\n")
                             elif disconnect:
                                 if session_status(key) != current:
@@ -230,7 +233,7 @@ def advertise_to_tablet(serial, model, key, transport, stop, tray):
                                 )
                             else:
                                 result = sp.run(
-                                    start_command(unit, serial), check=False
+                                    start_command(unit, serial, pick_apps=pick_apps), check=False
                                 )
                                 conn.sendall(
                                     b"STARTING\n"

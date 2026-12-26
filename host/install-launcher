@@ -1,29 +1,57 @@
 #!/usr/bin/env python3
 """Install the Omarchy application entry for this checkout."""
 
+import argparse
 from pathlib import Path
 import os
 import subprocess
 
-control = str(Path(__file__).resolve().with_name("control"))
-escaped = (
-    control.replace("\\", "\\\\")
-    .replace('"', '\\"')
-    .replace("$", "\\$")
-    .replace("`", "\\`")
-    .replace("%", "%%")
-)
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--launcher-only", action="store_true",
+                    help="Update the desktop entry without installing SSH or background services")
+args = parser.parse_args()
+
+host = Path(__file__).resolve().parent
 apps = (
     Path(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local/share")))
     / "applications"
 )
 apps.mkdir(parents=True, exist_ok=True)
-icon = Path(__file__).resolve().parents[1] / "assets/screenferry.svg"
-(apps / "daylight-display.desktop").write_text(
-    "[Desktop Entry]\nType=Application\nName=Screenferry\n"
-    "Comment=Mirror or extend your desktop to Android tablets over USB or Wi-Fi\n"
-    f'Exec="{escaped}"\nIcon={icon}\nCategories=Utility;\nTerminal=false\n'
-)
+icon = host.parent / "assets/screenferry.svg"
+
+
+def launcher(filename, name, program, comment, keywords):
+    escaped = (str(host / program).replace("\\", "\\\\").replace('"', '\\"')
+               .replace("$", "\\$").replace("`", "\\`").replace("%", "%%"))
+    (apps / f"{filename}.desktop").write_text(
+        f"[Desktop Entry]\nType=Application\nName={name}\n"
+        f"Comment={comment}\nKeywords={keywords};\n"
+        f'Exec=/usr/bin/python3 "{escaped}"\nIcon={icon}\nCategories=Utility;\nTerminal=false\n'
+    )
+
+
+launcher("daylight-display", "Screenferry", "control",
+         "Send to a tablet or receive a desktop or window", "Receive;Tether;Windows;VDI;Tablet")
+launcher("mediaferry", "Mediaferry", "mediaferry.py",
+         "Share a microphone, speaker or camera without a viewer", "Screenferry;Audio;Microphone;Camera")
+launcher("clipferry", "Clipferry", "clipferry.py",
+         "Send or receive one clipboard item without a viewer", "Screenferry;Clipboard;Paste;Text")
+
+if args.launcher_only:
+    raise SystemExit(0)
+
+# A fixed command relative to the SSH account's home, even for non-login shells.
+clip = Path.home() / ".local/bin/clipferry"
+clip.parent.mkdir(exist_ok=True, parents=True)
+if not clip.is_symlink() or clip.resolve() != host / "clipferry.py":
+    clip.symlink_to(host / "clipferry.py")
+serve = Path(__file__).resolve().with_name("serve-desktop")
+link = Path.home() / ".local/bin/screenferry-serve"
+link.parent.mkdir(exist_ok=True, parents=True)
+if link.is_symlink() and link.resolve() != serve:
+    link.unlink()
+if not link.is_symlink():
+    link.symlink_to(serve)
 
 # The computer must be discoverable while its picker is closed.
 units = (

@@ -1,0 +1,17 @@
+[Unit]
+Description=Screenferry auxiliary Windows pointer relay
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+EnvironmentFile=%h/.local/state/screenferry/vm-pointer/route.env
+LoadCredential=guest-selector:%h/.local/state/screenferry/vm-pointer/guest-selector
+ExecStart=/usr/bin/python3 %h/.local/share/screenferry/vm-pointer/host/vm_pointer_client.py ${SF_VM_HOST} ${SF_VM_GUEST} ${SF_VM_UUID} --pipe-id-file %d/guest-selector --host-user ${SF_VM_OWNER} --host-program ${SF_VM_PROGRAM}
+Restart=on-failure
+RestartSec=3s
+RestartSteps=5
+RestartMaxDelaySec=30s
+UMask=0077
+
+[Install]
+WantedBy=default.target

@@ -1,4 +1,6 @@
 import json
+import os
+import threading
 from pathlib import Path
 import queue
 import socket
@@ -10,7 +12,8 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'host'))
 import spatial_workspace as spatial
-from delivery import Viewer
+from broker import FleetSpatial
+from delivery import Fanout, Viewer
 from spatial import Atlas, WorkspaceService
 
 
@@ -53,6 +56,7 @@ class Compositor(spatial._Hyprland):
         if query == 'j/monitors':
             return [dict(id=number, name=name, x=number * 2240, y=0, scale=1, transform=0, refreshRate=60,
                          focused=name == self.focused_output,
+                         activeWorkspace=dict(address='100' if number > 100 else '41'),
                          width=self.modes.get(name, (2240, 1260))[0], height=self.modes.get(name, (2240, 1260))[1])
                     for name, number in self.outputs.items()]
         if query == 'j/clients':
@@ -98,6 +102,171 @@ class Compositor(spatial._Hyprland):
 
     def on(self, key):
         return self.windows()[key].output
+
+
+class FleetWorkspaceTests(unittest.TestCase):
+    device = '001122330abc1234'
+    desktop = 'SCREENFERRY-IPAD-' + device
+
+    def setUp(self):
+        self.guard, child = socket.socketpair()
+        self.enterContext(self.guard)
+        self.enterContext(child)
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.dict(os.environ, SCREENFERRY_FLEET='1', SCREENFERRY_FLEET_DEVICE=self.device,
+                                     SCREENFERRY_FLEET_PID=str(os.getpid()), SCREENFERRY_FLEET_GENERATION='27',
+                                     SCREENFERRY_FLEET_INPUT='trackpad', SCREENFERRY_FLEET_SPATIAL=str(child.fileno())))
+        self.lease = FleetSpatial(self.desktop)
+        self.wm = Compositor(self.desktop)
+        self.wm.outputs[self.desktop] = self.wm.outputs.pop(DESKTOP)
+        self.wm.focused_output = self.desktop
+        self.wm.outputs['HEADLESS-1'] = 7
+        self.wm.outputs['SCREENFERRY-ANDROID-0123456789abcdef'] = 8
+        for name in self.wm.outputs:
+            self.wm.add(name, name, title=name)
+        self.wm.add('modal', self.desktop, parent=self.desktop, modal=True)
+        self.wm.add('other', FOREIGN, parent=self.desktop, modal=True)
+        self.enterContext(patch.object(spatial, '_Hyprland', return_value=self.wm))
+        self.enterContext(patch.object(spatial, '_applications', side_effect=AssertionError('launcher exposed')))
+        self.enterContext(patch('only.layout_changed', side_effect=AssertionError('global profile changed')))
+        self.epoch = 0
+        self.locked = False
+        self.visible = None
+        self.enterContext(patch('spatial.compositor', side_effect=self.plugin))
+        self.hub = Fanout(b'header', directory=Path(root))
+        self.service = self.hub.workspace = WorkspaceService(self.desktop, 2240, 1260, self.hub.workspace_state,
+                                                             (2240, 1260), fleet=self.lease)
+        self.addCleanup(self.service.close)
+        self.client, server = socket.socketpair()
+        self.client.settimeout(1)
+        self.thread = threading.Thread(target=self.hub.serve, args=(server,), daemon=True)
+        self.thread.start()
+        self.addCleanup(self.thread.join, 2)
+        self.enterContext(self.client)
+        self.assertEqual(self.client.recv(6), b'header')
+
+    def plugin(self, command):
+        op, name, *values = command.split()
+        self.assertEqual(name, self.desktop)
+        if op == 'screenferry:fleet1':
+            self.assertEqual(values, ['27', str(self.epoch)])
+            return 'locked' if self.locked else 'ok'
+        if op == 'screenferry:layout1':
+            self.epoch = int(values[0])
+            self.wm.layout({int(values[i]): tuple(map(int, values[i+1:i+5])) for i in range(5, len(values), 5)})
+        elif op == 'screenferry:desktop1':
+            self.visible = int(values[0])
+        else:
+            self.fail(f'Unscoped compositor command: {op}')
+        return 'ok'
+
+    def next_state(self):
+        while True:
+            header = self.client.recv(12, socket.MSG_WAITALL)
+            size, pts = struct.unpack('>IQ', header)
+            body = self.client.recv(size, socket.MSG_WAITALL)
+            if pts == 4:
+                continue
+            self.assertEqual(pts, 5)
+            return json.loads(body)
+
+    def command(self, op, **fields):
+        body = json.dumps(dict(op=op, **fields)).encode()
+        self.client.sendall(struct.pack('>BHHH', 14, 0, 0, len(body)) + body)
+        return self.next_state()
+
+    def bring(self):
+        self.client.sendall(b'W' + self.device.encode())
+        state = self.next_state()
+        self.assertEqual(state['focusDesktop'], 0)
+        self.assertNotIn('edgeResistance', state)
+        self.assertFalse(state['autoOpen'])
+        self.assertTrue(state['supportsDesktopVisibility'])
+        self.command('desktopVisibility', visible=False)
+        self.assertEqual(self.visible, 0)
+        picker = self.command('palette')
+        self.assertEqual(picker['catalog'], [])
+        self.assertEqual([item['title'] for item in picker['windows']], [self.desktop])
+        brought = self.command('bring', window=picker['windows'][0]['id'])
+        self.assertEqual([app['id'] for app in brought['apps']], [1])
+        self.assertEqual(self.wm.on(self.desktop), output(1))
+        self.assertEqual(self.wm.on('modal'), output(1))
+        self.assertEqual(self.wm.on('other'), FOREIGN)
+        return brought
+
+    def test_parked_workspace_cannot_be_listed_or_brought_with_an_old_choice(self):
+        self.client.sendall(b'W' + self.device.encode())
+        self.next_state()
+        self.wm.add('tablet', self.desktop, workspace='23', title='Tablet only')
+        choices = self.command('palette')['windows']
+        self.assertEqual([w['title'] for w in choices], [self.desktop])
+        self.wm.clients[self.desktop]['workspace']['address'] = '23'
+        self.assertIn('error', self.command('bring', window=choices[0]['id']))
+        self.assertFalse(self.command('refresh')['windows'])
+        self.assertFalse(self.wm.sizes)
+
+    def test_wrong_device_cannot_receive_state_or_an_atlas(self):
+        self.client.sendall(b'W' + b'f' * 16)
+        self.assertEqual(self.client.recv(1), b'')
+
+    def test_picker_control_and_disconnect_return_only_the_selected_app(self):
+        state = self.bring()
+        self.assertNotIn('error', self.command('focus', id=1))
+        resized = self.command('resize', id=1, width=1280, height=720)
+        self.assertGreater(resized['epoch'], state['epoch'])
+        self.assertEqual(resized['apps'][0]['width'], 1280)
+        self.assertEqual(self.command('put', id=1)['apps'], [])
+        self.assertEqual(self.wm.on(self.desktop), self.desktop)
+        picker = self.command('refresh')
+        self.command('bring', window=picker['windows'][0]['id'])
+        self.assertEqual(self.wm.on(self.desktop), output(2))
+        self.guard.close()
+        self.service.thread.join(1)
+        self.assertFalse(self.service.thread.is_alive())
+        self.assertEqual(self.wm.on(self.desktop), self.desktop)
+        self.assertEqual(self.wm.on('modal'), self.desktop)
+        self.assertEqual(self.wm.on('other'), FOREIGN)
+        self.assertNotIn(output(2), self.wm.outputs)
+
+    def test_reject_desktop_access_launch_and_hotkeys_then_restore_on_lock(self):
+        self.bring()
+        for op, fields in [('shortcuts', {}), ('launch', dict(app='term.desktop')), ('focus', dict(id=0)),
+                           ('resize', dict(id=0, width=1440, height=900)), ('autoOpen', dict(enabled=True)),
+                           ('edgeResistance', dict(enabled=True)), ('bring', dict(window='0x1234')),
+                           ('launcherIcons', dict(app='term.desktop')), ('focus', dict(id=88))]:
+            with self.subTest(op=op):
+                self.assertIn('error', self.command(op, **fields))
+        self.locked = True
+        self.service.thread.join(1)
+        self.assertFalse(self.service.thread.is_alive())
+        self.assertEqual(self.wm.on(self.desktop), self.desktop)
+
+    def test_trackpad_requires_selected_role_exact_app_and_current_epoch(self):
+        epoch = self.bring()['epoch']
+        sink, channel = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        self.enterContext(sink)
+        self.enterContext(channel)
+        sink.settimeout(1)
+        point = struct.pack('>BHHh', 1, 123, 456, 0)
+        def send(i, e):
+            self.client.sendall(struct.pack('>BHHH', 15, i, e, 7) + point)
+        with patch('ipad_input.open_channel', return_value=channel) as bind, \
+                patch('subprocess.Popen', side_effect=AssertionError('global pointer created')):
+            self.lease.trackpad = False
+            send(1, epoch)
+            self.command('refresh')
+            self.lease.trackpad = True
+            send(0, epoch)
+            send(2, epoch)
+            send(1, epoch - 1)
+            self.command('refresh')
+            bind.assert_not_called()
+            send(1, epoch)
+            self.assertEqual(sink.recv(7), struct.pack('>BHHH', 19, 0, 0, 4))
+            self.assertEqual(sink.recv(7), point)
+            bind.assert_called_once_with(os.environ, output(1), self.device, 27, ['trackpad'], spatial_epoch=epoch)
+            self.command('putAll')
+            self.assertEqual(sink.recv(7), b'')
 
 
 class SessionHomeTests(unittest.TestCase):

@@ -52,7 +52,10 @@ private struct MainWindow: SwiftUI.Scene {
                 }
                 .onAppear { desktop.workspace.desktopAppeared() }
                 .onDisappear { desktop.workspace.desktopDisappeared() }
+                .handlesExternalEvents(preferring: ["*"], allowing: ["*"])
+                .onOpenURL { desktop.viewer.openSpatialWorkspace($0) }
         } defaultValue: { .main }
+        .handlesExternalEvents(matching: ["*"])
         .windowStyle(.plain)
         .defaultSize(width: 1280 + 2 * SFDesktopInset(), height: 720 + 2 * SFDesktopInset())
     }
@@ -64,6 +67,7 @@ private struct SecondaryWindows: SwiftUI.Scene {
     var body: some SwiftUI.Scene {
         WindowGroup("Spatial Workspace", id: "palette", for: WorkspaceScene.self) { key in
             WorkspaceWindow(workspace: desktop.workspace, key: key.wrappedValue)
+                .id(key.wrappedValue)
                 .frame(minWidth: 560, maxWidth: 960, minHeight: 500)
         }
         .defaultSize(width: 680, height: 760)
@@ -92,6 +96,7 @@ private struct SecondaryWindows: SwiftUI.Scene {
         let margins = 2 * SFDesktopInset()
         return WindowGroup("Linux Window", id: group, for: WorkspaceScene.self) { key in
             WorkspaceWindow(workspace: desktop.workspace, key: key.wrappedValue)
+                .id(key.wrappedValue)
                 .frame(minWidth: 428 + margins, maxWidth: 2730 + margins,
                        minHeight: 240 + margins, maxHeight: 1536 + margins)
         }
@@ -172,7 +177,15 @@ private final class Desktop: CurveRenderer, SpatialDisplay {
     lazy var workspace = Workspace(viewer: viewer)
     private var momentum = ScrollMomentum()
 
-    func startMomentum(_ app: Int, at target: CGPoint, velocity: CGFloat, remainder: CGFloat) {
+    private var momentumOwner: UUID?
+
+    func ownsApp(_ app: Int, owner: UUID?) -> Bool {
+        workspace.model.ownsApp(app, owner: owner)
+    }
+
+    func startMomentum(_ app: Int, owner: UUID?, at target: CGPoint, velocity: CGFloat, remainder: CGFloat) {
+        guard app == 0 || ownsApp(app, owner: owner) else { return }
+        momentumOwner = owner
         momentum.start(app: app, target: target, velocity: velocity, remainder: remainder, now: CACurrentMediaTime())
     }
 
@@ -180,7 +193,9 @@ private final class Desktop: CurveRenderer, SpatialDisplay {
 
     func advanceMomentum(_ time: Double) {
         let steps = momentum.advance(time)
-        if steps != 0 && !viewer.pinchAction(3, app: momentum.app, at: momentum.target, steps: Int32(steps)) {
+        guard steps != 0 else { return }
+        if (momentum.app != 0 && !ownsApp(momentum.app, owner: momentumOwner)) ||
+            !viewer.pinchAction(3, app: momentum.app, at: momentum.target, steps: Int32(steps)) {
             cancelMomentum()
         }
     }
@@ -195,7 +210,8 @@ private final class Desktop: CurveRenderer, SpatialDisplay {
         if apps != appsAvailable { appsAvailable = apps }
     }
     func sessionReady(_ ready: Bool, quality: Int, shape: Int, syncing: Bool) {
-        let state = SessionState(ready: ready, quality: quality, shape: shape, syncing: syncing)
+        let state = SessionState(ready: ready, quality: quality, shape: shape, syncing: syncing,
+                                 fleet: viewer.fleetSpatial, appInput: viewer.appInputEnabled)
         if workspace.session != state { workspace.session = state }
     }
 
@@ -240,6 +256,7 @@ class CurveRenderer: NSObject, ObservableObject, CurvedTarget {
     private var geometry: CurveGeometry?
     private var collision: Task<Void, Never>?
     private var hand: SpatialEventCollection.Event.ID?
+    private var interruptedHand: SpatialEventCollection.Event.ID?
     private var pinch: CurvePinch?
     private var texture: LowLevelTexture?
     private var material: UnlitMaterial?
@@ -260,10 +277,20 @@ class CurveRenderer: NSObject, ObservableObject, CurvedTarget {
         hand = nil
         pinch = nil
     }
+    private func interruptPinch() {
+        // An active sample after a map change is not a new pinch-down.
+        if let hand { interruptedHand = hand }
+        cancelPinch()
+    }
 
-    func handle(_ value: EntityTargetValue<SpatialEventCollection>, viewer: Viewer, app: Int) {
-        guard let geometry, screen.isEnabled else { cancelPinch(); return }
+    func handle(_ value: EntityTargetValue<SpatialEventCollection>, viewer: Viewer, app: Int, owner: UUID?) {
+        guard let geometry, screen.isEnabled,
+              app == 0 || viewer.spatial?.ownsApp(app, owner: owner) == true else { interruptPinch(); return }
         for event in value.gestureValue where event.kind == .indirectPinch || event.kind == .directPinch || event.kind == .touch {
+            if event.id == interruptedHand {
+                if event.phase != .active { interruptedHand = nil }
+                continue
+            }
             if hand == nil, event.phase == .active {
                 let hit = value.convert(event.location3D, from: .local, to: screen)
                 hand = event.id
@@ -281,7 +308,7 @@ class CurveRenderer: NSObject, ObservableObject, CurvedTarget {
                     _ = viewer.pinchAction(3, app: app, at: gesture.target, steps: Int32(clamping: steps))
                 }
                 if event.phase == .ended {
-                    viewer.spatial?.startMomentum(app, at: gesture.target, velocity: gesture.velocity,
+                    viewer.spatial?.startMomentum(app, owner: owner, at: gesture.target, velocity: gesture.velocity,
                                                   remainder: gesture.remainder)
                 }
             } else if event.phase == .ended {
@@ -292,7 +319,7 @@ class CurveRenderer: NSObject, ObservableObject, CurvedTarget {
     }
 
     func invalidatePicture() {
-        cancelPinch()
+        interruptPinch()
         screen.isEnabled = false
     }
     func curveRenderFailed() { fail("Couldn’t render the curved display. Back to Flat.") }
@@ -365,7 +392,7 @@ class CurveRenderer: NSObject, ObservableObject, CurvedTarget {
                 // triangles as the picture, and discard stale resize results.
                 collision?.cancel()
                 screen.components.remove(CollisionComponent.self)
-                pinch = nil
+                interruptPinch()
                 collision = Task { [weak self] in
                     do {
                         let shape = try await ShapeResource.generateStaticMesh(from: mesh)
@@ -388,8 +415,9 @@ private struct Surface: UIViewRepresentable {
     let viewer: Viewer
     let app: Int
     let renderer: CurveRenderer
+    let owner: UUID?
     func makeUIView(context: Context) -> UIView {
-        viewer.curveInput(app, curve: renderer)
+        viewer.curveInput(app, owner: owner, curve: renderer)
     }
     func updateUIView(_ view: UIView, context: Context) {}
 }
@@ -408,6 +436,7 @@ struct CurvedSurface: View {
     let app: Int
     let bend: Int
     var mode: CGSize? = nil
+    var owner: UUID? = nil
     @AppStorage("sharePointer") private var sharePointer = false
 
     var body: some View {
@@ -436,9 +465,9 @@ struct CurvedSurface: View {
             if app == 0 { viewer.updateCurveCursor() }
         }
         .simultaneousGesture(SpatialEventGesture().targetedToEntity(renderer.screen)
-            .onChanged { renderer.handle($0, viewer: viewer, app: app) }
+            .onChanged { renderer.handle($0, viewer: viewer, app: app, owner: owner) }
             .onEnded {
-                renderer.handle($0, viewer: viewer, app: app)
+                renderer.handle($0, viewer: viewer, app: app, owner: owner)
                 renderer.cancelPinch()
             })
         .onDisappear {
@@ -448,7 +477,7 @@ struct CurvedSurface: View {
         .overlay {
             // Keep the desktop cursor above the picture, without a transparent
             // UIKit hit plane in front of hand input when sharing is off.
-            Surface(viewer: viewer, app: app, renderer: renderer)
+            Surface(viewer: viewer, app: app, renderer: renderer, owner: owner)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .allowsHitTesting(sharePointer)
         }
@@ -592,7 +621,10 @@ struct DesktopSettings: View {
                         ForEach(shapes.indices, id: \.self) { Text(shapes[$0]).tag($0) }
                     }
                     .pickerStyle(.menu)
-                    if let size = workspace.model.desktopSize {
+                    .disabled(workspace.session.fleet)
+                    if workspace.session.fleet {
+                        Text("Desktop is view only. Resize individual app windows to reflow their contents.")
+                    } else if let size = workspace.model.desktopSize {
                         Toggle("Fit Desktop to window", isOn: $fit)
                         Text("Linux: \(size[0]) × \(size[1]). " + (fit
                              ? "Resizing reflows the Linux desktop." : "Resizing only changes magnification."))
@@ -654,7 +686,7 @@ private struct DesktopSizing: View {
         GeometryReader { proxy in
             let request = Request(size: proxy.size, choice: workspace.desktopCurve, fit: fit,
                                   visible: phase != .background && (!workspace.model.connected || workspace.desktopVisible),
-                                  supported: workspace.model.desktopSize != nil,
+                                  supported: !workspace.session.fleet && workspace.model.desktopSize != nil,
                                   session: workspace.model.session)
             Color.clear.task(id: request) {
                 guard request.visible else { return }

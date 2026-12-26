@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p build
-packages=(hyprland aquamarine wayland-server egl glesv2)
+packages=(hyprland aquamarine wayland-server egl glesv2 xkbcommon)
 pkg-config --print-errors --exists "${packages[@]}"
 read -ra flags <<<"$(pkg-config --cflags --libs "${packages[@]}")"
 # Never truncate a library the running compositor may still have mapped.

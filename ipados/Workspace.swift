@@ -5,6 +5,8 @@ struct SessionState: Equatable {
     var quality = 100
     var shape = 0
     var syncing = false
+    var fleet = false
+    var appInput = true
 }
 
 // A throughput sample shouldn't refilter the launcher or redraw every scene.
@@ -44,7 +46,13 @@ final class Workspace: ObservableObject {
 
     init(viewer: Viewer) { self.viewer = viewer }
 
-    func receive(_ data: Data) { apply(model.receive(data)) }
+    func receive(_ data: Data) {
+        let needsVisibility = viewer.fleetSpatial && model.desktopVisibility == nil
+        apply(model.receive(data))
+        // Fleet desktops have no global shortcuts handshake. Tell Linux about
+        // the initially hidden desktop as soon as visibility is supported.
+        if needsVisibility { send(model.desktopVisibility) }
+    }
     func disconnect() {
         notice = nil
         apply(model.disconnect())
@@ -92,6 +100,8 @@ final class Workspace: ObservableObject {
         let host = self.host
         for change in changes {
             switch change {
+            case .invalidSnapshot:
+                if viewer.fleetSpatial { viewer.rejectWorkspace() }
             case .open(let key):
                 guard let host else { continue }
                 let group = routes.open(key)
@@ -105,6 +115,7 @@ final class Workspace: ObservableObject {
             case .dismiss(let key):
                 if let group = routes.dismiss(key) { host?.dismiss(id: group, value: key) }
             case .enableShortcuts:
+                guard !viewer.fleetSpatial else { continue }
                 send(WorkspaceCommand(op: "shortcuts"))
                 send(model.desktopVisibility)
                 send(model.edgePreference(UserDefaults.standard.bool(forKey: "edgeResistance")))
@@ -143,13 +154,15 @@ final class Workspace: ObservableObject {
     }
 
     private func send(_ command: WorkspaceCommand?) {
-        guard let command, let data = try? JSONEncoder().encode(command) else { return }
+        guard let command, !viewer.fleetSpatial || command.allowedOnFleet(in: model),
+              let data = try? JSONEncoder().encode(command) else { return }
         if command.op == "focus", let id = command.id { focusRelay.sentFocus(id) }
         viewer.workspaceCommand(data)
     }
 
     fileprivate func appeared(_ key: WorkspaceScene, owner: UUID) {
         send(model.appeared(key, owner: owner))
+        if key.id != 0 && model.owns(key, owner) { viewer.appMounted() }
         // The key notification can precede both the anchor and scene ownership.
         if key.id != 0, children[owner]?.anchor?.window?.isKeyWindow == true {
             becameKey((key, owner))
@@ -177,7 +190,9 @@ final class Workspace: ObservableObject {
             apply([model.requestDesktop()])
         } else {
             send(command)
-            if command.op == "focus", let id = command.id { apply([.open(model.scene(id))]) }
+            if command.op == "focus", let id = command.id, model.contains(model.scene(id)) {
+                apply([.open(model.scene(id))])
+            }
         }
     }
 }
@@ -279,21 +294,23 @@ struct WorkspaceWindow: View {
 private struct AppSurface: UIViewRepresentable {
     let viewer: Viewer
     let id: Int
+    let owner: UUID
     var curve: CurveRenderer? = nil
-    func makeUIView(context: Context) -> UIView { viewer.appSurface(id, curve: curve) }
+    func makeUIView(context: Context) -> UIView { viewer.appSurface(id, owner: owner, curve: curve) }
     func updateUIView(_ view: UIView, context: Context) {}
 }
 
 private struct CurvedApp: View {
     let viewer: Viewer
     let id: Int
+    let owner: UUID
     let bend: Int
     let failed: (String) -> Void
     @StateObject private var renderer = CurveRenderer()
 
     var body: some View {
-        CurvedSurface(renderer: renderer, viewer: viewer, app: id, bend: bend)
-            .background { AppSurface(viewer: viewer, id: id, curve: renderer).allowsHitTesting(false) }
+        CurvedSurface(renderer: renderer, viewer: viewer, app: id, bend: bend, owner: owner)
+            .background { AppSurface(viewer: viewer, id: id, owner: owner, curve: renderer).allowsHitTesting(false) }
             .onAppear { renderer.onFailure = failed }
             .onDisappear { renderer.onFailure = nil }
     }
@@ -317,9 +334,9 @@ private struct AppWindow: View {
             let viewport = WorkspaceViewport(size: size, bend: choice.angle(width: size.width, previous: bend))
             Group {
                 if bend == 0 {
-                    AppSurface(viewer: workspace.viewer, id: key.id)
+                    AppSurface(viewer: workspace.viewer, id: key.id, owner: owner)
                 } else {
-                    CurvedApp(viewer: workspace.viewer, id: key.id, bend: bend) { reason in
+                    CurvedApp(viewer: workspace.viewer, id: key.id, owner: owner, bend: bend) { reason in
                         choice = .flat
                         bend = 0
                         failure = reason
@@ -385,17 +402,19 @@ struct ClipboardMenu: View {
     @ObservedObject var workspace: Workspace
 
     var body: some View {
-        Menu {
-            Button("Send to Linux", systemImage: "arrow.up.doc") { workspace.viewer.copyToLinux() }
-            Button("Receive from Linux", systemImage: "arrow.down.doc") { workspace.viewer.copyFromLinux() }
-            if workspace.session.syncing {
-                Button("Stop Syncing", systemImage: "pause") { workspace.viewer.syncClipboard(false) }
+        if !workspace.session.fleet {
+            Menu {
+                Button("Send to Linux", systemImage: "arrow.up.doc") { workspace.viewer.copyToLinux() }
+                Button("Receive from Linux", systemImage: "arrow.down.doc") { workspace.viewer.copyFromLinux() }
+                if workspace.session.syncing {
+                    Button("Stop Syncing", systemImage: "pause") { workspace.viewer.syncClipboard(false) }
+                }
+            } label: {
+                Label(workspace.session.syncing ? "Clipboard · Syncing" : "Clipboard",
+                      systemImage: workspace.session.syncing ? "arrow.triangle.2.circlepath" : "doc.on.clipboard")
             }
-        } label: {
-            Label(workspace.session.syncing ? "Clipboard · Syncing" : "Clipboard",
-                  systemImage: workspace.session.syncing ? "arrow.triangle.2.circlepath" : "doc.on.clipboard")
+            .disabled(!workspace.session.ready)
         }
-        .disabled(!workspace.session.ready)
     }
 }
 
@@ -433,14 +452,20 @@ struct SessionPreferences: View {
             Toggle("Pinch and drag to scroll", isOn: $scroll)
             Toggle("Share pointer", isOn: $share)
         } header: { Text("Input") } footer: {
-            Text("Use a Bluetooth mouse or trackpad connected to Vision Pro across Linux windows and Desktop.")
+            Text(workspace.session.fleet
+                 ? (workspace.session.appInput ? "Input goes only to individual Linux windows. Desktop is view only."
+                    : "Reconnect with input to use pinch or trackpad gestures.")
+                 : "Use a Bluetooth mouse or trackpad connected to Vision Pro across Linux windows and Desktop.")
         }
+        .disabled(!workspace.session.appInput)
         .onChange(of: [click, scroll, share, stats]) { workspace.viewer.applyPreferences() }
 
-        Section {
-            Toggle("Sync clipboard", isOn: Binding(get: { workspace.session.syncing }, set: workspace.viewer.syncClipboard))
-        } header: { Text("Clipboard") } footer: {
-            Text("Share newly copied text both ways for this connection, including passwords.")
+        if !workspace.session.fleet {
+            Section {
+                Toggle("Sync clipboard", isOn: Binding(get: { workspace.session.syncing }, set: workspace.viewer.syncClipboard))
+            } header: { Text("Clipboard") } footer: {
+                Text("Share newly copied text both ways for this connection, including passwords.")
+            }
         }
 
         Section {
@@ -450,6 +475,7 @@ struct SessionPreferences: View {
                 Text("50%").tag(50)
             }
             .pickerStyle(.menu)
+            .disabled(workspace.session.fleet)
             .confirmationDialog("Change stream resolution?", isPresented: Binding(
                 get: { requestedQuality != nil }, set: { if !$0 { requestedQuality = nil } }
             ), titleVisibility: .visible, presenting: requestedQuality) { percent in
@@ -481,29 +507,31 @@ private struct WorkspaceSettings: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section {
-                    if let automatic = workspace.model.autoOpen {
-                        Toggle("Open new Linux windows in space", isOn: Binding(get: { automatic }, set: {
-                            send(WorkspaceCommand(op: "autoOpen", enabled: $0))
-                        }))
-                    } else {
-                        Text("Update the Linux host to change automatic opening independently.")
-                    }
-                } header: { Text("Window placement") } footer: {
-                    if workspace.model.autoOpen != nil {
-                        Text(workspace.model.active
-                             ? "Only affects future windows. You can still use Bring Here and New Window."
-                             : "Starts when you bring or launch a window. You can still open windows manually.")
-                    }
-                }
-                if let enabled = workspace.model.edgeResistance {
+                if !workspace.session.fleet {
                     Section {
-                        Toggle("Edge resistance", isOn: Binding(get: { enabled }, set: { value in
-                            edges = value
-                            if let command = workspace.model.edgePreference(value) { send(command) }
-                        }))
-                    } header: { Text("Linux pointer") } footer: {
-                        Text("Catch the pointer at window edges. Push through or swipe quickly to cross.")
+                        if let automatic = workspace.model.autoOpen {
+                            Toggle("Open new Linux windows in space", isOn: Binding(get: { automatic }, set: {
+                                send(WorkspaceCommand(op: "autoOpen", enabled: $0))
+                            }))
+                        } else {
+                            Text("Update the Linux host to change automatic opening independently.")
+                        }
+                    } header: { Text("Window placement") } footer: {
+                        if workspace.model.autoOpen != nil {
+                            Text(workspace.model.active
+                                 ? "Only affects future windows. You can still use Bring Here and New Window."
+                                 : "Starts when you bring or launch a window. You can still open windows manually.")
+                        }
+                    }
+                    if let enabled = workspace.model.edgeResistance {
+                        Section {
+                            Toggle("Edge resistance", isOn: Binding(get: { enabled }, set: { value in
+                                edges = value
+                                if let command = workspace.model.edgePreference(value) { send(command) }
+                            }))
+                        } header: { Text("Linux pointer") } footer: {
+                            Text("Catch the pointer at window edges. Push through or swipe quickly to cross.")
+                        }
                     }
                 }
                 SessionPreferences(workspace: workspace)
@@ -565,8 +593,9 @@ private struct Palette: View {
     var body: some View {
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let results = model.results(matching: term, launching: launching)
-        let showGrid = launching || !term.isEmpty
-        let iconRequest = model.launcherIconRequest(for: showGrid ? results.launchers : [])
+        let fleet = workspace.session.fleet
+        let showGrid = !fleet && (launching || !term.isEmpty)
+        let iconRequest = fleet ? nil : model.launcherIconRequest(for: showGrid ? results.launchers : [])
         VStack(spacing: 12) {
             HStack {
                 Text("Spatial Workspace").font(.title2).fontWeight(.semibold).accessibilityAddTraits(.isHeader)
@@ -594,14 +623,16 @@ private struct Palette: View {
                 }
                 .help("Workspace Settings")
             }
-            Picker("Browse", selection: $launching) {
-                Text("Windows").tag(false)
-                Text("New Window").tag(true)
+            if !fleet {
+                Picker("Browse", selection: $launching) {
+                    Text("Windows").tag(false)
+                    Text("New Window").tag(true)
+                }
+                .pickerStyle(.segmented)
+                .accessibilityLabel("Browse")
             }
-            .pickerStyle(.segmented)
-            .accessibilityLabel("Browse")
             HStack {
-                TextField(launching ? "Search apps" : "Search windows and apps", text: $query)
+                TextField(fleet ? "Search windows" : launching ? "Search apps" : "Search windows and apps", text: $query)
                     .textFieldStyle(.roundedBorder)
                     .focused($searching)
                     .autocorrectionDisabled()
@@ -624,7 +655,7 @@ private struct Palette: View {
                     Label("Arrangement: \(error)", systemImage: "rectangle.3.group")
                 }
                 if results.full {
-                    Text("8 of 8 windows in space. Put one away to bring or launch another.")
+                    Text("8 of 8 windows in space. Put one away to bring another.")
                 }
                 if !results.apps.isEmpty {
                     Section {
@@ -650,7 +681,7 @@ private struct Palette: View {
                                 Button("Put All Away") { putAll = true }
                                     .confirmationDialog("Return all \(model.apps.count) windows to Linux?",
                                                         isPresented: $putAll, titleVisibility: .visible) {
-                                        Button("Put All Away") { send(model.putAll()) }
+                                        Button("Put All Away") { send(fleet ? WorkspaceCommand(op: "putAll") : model.putAll()) }
                                     } message: { Text("Your Linux apps keep running.") }
                             }
                         }
@@ -677,12 +708,14 @@ private struct Palette: View {
                         if !launching { Text("New Window") }
                     }
                 }
-                if model.windows == nil || model.catalog == nil {
-                    if model.error == nil { ProgressView("Loading Linux windows and apps…") }
+                if model.windows == nil || (!fleet && model.catalog == nil) {
+                    if model.error == nil { ProgressView(fleet ? "Loading Linux windows…" : "Loading Linux windows and apps…") }
                 } else if results.apps.isEmpty && results.windows.isEmpty && (!showGrid || results.launchers.isEmpty) {
                     if !term.isEmpty {
                         Text(launching ? "No matching apps." : "No matches. Try another name or window title.")
                             .foregroundStyle(.secondary)
+                    } else if fleet {
+                        Text("No Linux windows available. Open an app on this workspace, then refresh.")
                     } else if launching {
                         Text("No apps available. Refresh to check again.").foregroundStyle(.secondary)
                     } else {

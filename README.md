@@ -1,6 +1,6 @@
 # <img src="assets/screenferry.svg" width="56" align="center" alt=""> Screenferry
 
-Use a tablet as a second monitor or place Linux windows around you in Apple Vision Pro. Screenferry is for **Hyprland users running Linux on Apple silicon Macs**. Connect over USB or local Wi-Fi. Audio stays on the Mac.
+Use a tablet as a second monitor, place Hyprland windows around you in Apple Vision Pro, or control a remote desktop from a Linux laptop. Tablet and Vision Pro sharing targets **Hyprland on Apple silicon Macs** over USB or local Wi-Fi.
 
 [Tablet as a monitor](#tablet-as-a-monitor) · [Spatial Workspace on Vision Pro](#spatial-workspace-on-vision-pro) · [Setup](#setup)
 
@@ -82,13 +82,15 @@ host/install-launcher
 host/doctor.py
 ```
 
+If your launcher still opens the old send-only app, run `host/build-receiver` and `host/install-launcher --launcher-only` from the current checkout. This updates the viewer and launcher without changing the SSH helper or discovery service.
+
 Keep the checkout in place. The launcher and discovery service run from it.
 
 | Receiver | First connection |
 |---|---|
-| Android 11+ | Run `android/build` with the Android SDK. Enable USB debugging and authorize the computer. The Linux launcher installs the APK if missing. For Wi-Fi, use **Find Wi-Fi tablet…** and Android’s **Wireless debugging** pairing code. |
-| iPadOS 17+ | On macOS, run `ipados/build`, sign and install the app. Pair over USB using `libimobiledevice` and `usbmuxd` on Linux. |
-| visionOS 2+ | On macOS, run `PLATFORM=visionos ipados/build`, sign and install the app. USB pairing requires a **Developer Strap** and a Vision Pro–compatible `usbmuxd` newer than 1.1.1. |
+| Android tablet | Run `android/build` with the Android SDK. Enable USB debugging and authorize the computer. The Linux launcher installs the APK if missing. For Wi-Fi, use **Find Wi-Fi tablet…** and Android’s **Wireless debugging** pairing code. |
+| iPad | On macOS, run `ipados/build`, sign and install the app. Pair over USB using `libimobiledevice` and `usbmuxd` on Linux. |
+| Vision Pro | On macOS, run `PLATFORM=visionos ipados/build`, sign and install the app. USB pairing requires a **Developer Strap** and a build of `usbmuxd` that supports Vision Pro. |
 
 On iPad or Vision Pro, open Screenferry and allow **Local Network** while connected over USB. Select the device in the Linux tray and approve the connection. Once paired, you can unplug and keep working over Wi-Fi.
 

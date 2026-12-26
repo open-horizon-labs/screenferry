@@ -1,0 +1,449 @@
+"""Media-only control and AUX1 for one private workspace, on one asyncio loop.
+
+The caller authenticates control and checks the exact requested role set.
+Only AUX1 owns its writer. Control EOF, an unexpected control byte or loss of
+any requested lane ends that selection, never a display or another device.
+"""
+import asyncio
+from contextlib import suppress
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import time
+
+from aux_channels import AuxChannels
+from fleet_audio import FRAME_MS, LEASE_MS, MAX_AGE_MS, SILENCE, FleetAudio, Frame, Grant
+from fleet_camera import FleetCamera
+import fleet_pipewire
+
+
+STARTUP = 8.0
+AUDIO = frozenset(('mic', 'speaker'))
+MEDIA = AUDIO | {'camera'}
+_FAILURES = (OSError, ValueError, RuntimeError, EOFError, subprocess.SubprocessError, ImportError)
+
+
+class _CaptureClock:
+    """Map one lane's sender clock to host time using its least delayed arrival."""
+
+    def __init__(self, *, first_by_us=None):
+        self.first_by_us = first_by_us
+        self.offset_us = None
+        self.arrival_us = None
+
+    def capture_us(self, us, now_us):
+        offset = now_us - us
+        if self.offset_us is not None:
+            # Allow 1000 ppm of clock drift on long calls, not network stalls.
+            offset = min(offset, self.offset_us + (now_us - self.arrival_us) // 1000)
+        elif self.first_by_us is not None:
+            offset = min(offset, self.first_by_us - us)
+        self.arrival_us = now_us
+        self.offset_us = offset
+        return us + offset
+
+
+class _Route:
+    def __init__(self, session, leases, valid):
+        self.session = session
+        self.leases = leases
+        self.valid = valid
+        self.ready = asyncio.Event()
+        self.done = asyncio.Event()
+        self.finished = asyncio.Event()
+        self.deadlines = {}
+        self.grants = {}
+        self.waiter = None
+        self.clocks = {role: _CaptureClock() for role in leases if role in ('mic', 'camera')}
+        self.camera = None
+        self.camera_binding = None
+        self.picture = asyncio.Event() if 'camera' in leases else None
+        self.scope = session.workspace_id, session.device_id, session.generation, 'camera'
+
+    def matches(self, binding):
+        return (binding.workspace_id == self.session.workspace_id and
+                binding.device_id == self.session.device_id and
+                binding.generation == self.session.generation and binding.role in self.deadlines)
+
+
+class _Recording:
+    """Optional, separately consented tap. The adapter verifies exact live links.
+
+    All methods must be nonblocking. open(mic_session, speaker_session,
+    mic_node, speaker_node) returns None until explicitly consented; retire
+    cancels pending approval. sink.write(role, monotonic_ns, pcm) returns
+    False on withdrawal. sink.close ends active consent. A new endpoint
+    (including a reconnect of the same device) requires new authorization.
+    """
+    def __init__(self, adapter):
+        self.adapter = adapter
+        self.pair = None
+        self.sink = None
+        self.retry = 0
+
+    def _close(self):
+        if self.sink is not None:
+            sink, self.sink = self.sink, None
+            with suppress(*_FAILURES):
+                sink.close()
+
+    def retire(self):
+        self._close()
+        if self.pair:
+            with suppress(*_FAILURES):
+                self.adapter.retire(*self.pair)
+            self.pair = None
+            self.retry = 0
+
+    def offer(self, owners, audio, now, mic, speaker):
+        if now < self.retry:
+            return
+        try:
+            if self.sink is None:
+                # A pending preview isn't a failure. Check approval on the
+                # next duplex tick so we don't clip the first spoken words.
+                # Losing either session retires this pair before reuse.
+                if self.pair is None:
+                    self.pair = owners['mic'].session, owners['speaker'].session
+                self.sink = self.adapter.open(self.pair[0], self.pair[1], audio.mic_node, audio.speaker_node)
+                if self.sink is not None:
+                    self.pair = None  # approval is now owned by the active sink
+                    # Drain any pre-consent mic slot and partial speaker quantum.
+                    self.retry = time.monotonic_ns() // 1_000_000 + MAX_AGE_MS + 1
+                return
+            ns = now * 1_000_000
+            if (self.sink.write('mic', ns, mic) is False or
+                    self.sink.write('speaker', ns, speaker) is False):
+                self._close()
+                self.retry = now + 1000
+        except _FAILURES:
+            self._close()
+            self.retry = now + 1000
+
+
+class FleetMedia:
+    def __init__(self, roles, pair, *, camera=None, recording=None):
+        self.roles = roles
+        # Keep native decoder startup off the live audio loop during discovery.
+        self._camera = camera if camera and FleetCamera.decoder_available() else None
+        self._recording = _Recording(recording) if recording is not None else None
+        self._routes = {}
+        self._owners = {}
+        self._audio = None
+        self._standby = None
+        self._startup_deadline = None
+        self._ticker = None
+        self._closed = False
+        self._aux = AuxChannels(pair, self._authorize, self._consume, self._produce,
+                                self._lost, startup_timeout=STARTUP)
+
+    async def serve(self, line, reader, writer):
+        # Codec worker failure and a dead PipeWire child close just like EOF.
+        with suppress(EOFError, subprocess.SubprocessError, RuntimeError):
+            await self._aux.serve(line, reader, writer)
+
+    async def serve_verified(self, reader, writer, binding):
+        """The listener derives the binding from verified tailnet membership."""
+        with suppress(EOFError, subprocess.SubprocessError, RuntimeError):
+            await self._aux.serve_verified(reader, writer, binding)
+
+    def _live(self, route):
+        return (not route.done.is_set() and route.valid() and
+                (not route.deadlines or time.monotonic() < min(route.deadlines.values())) and
+                all(self.roles.permits(route.session, role, lease)
+                    for role, lease in route.leases.items()))
+
+    def _authorize(self, binding):
+        route = self._owners.get(binding.role)
+        if route and route.matches(binding) and self._live(route):
+            return route.deadlines[binding.role]
+        return None
+
+    def _lost(self, binding):
+        route = self._owners.get(binding.role)
+        if route and route.matches(binding):
+            self._stop(route)
+
+    def _stop(self, route):
+        if route.done.is_set():
+            return
+        route.done.set()
+        route.ready.set()
+        if route.picture is not None:
+            route.picture.set()
+        self.roles.disconnect(route.session)
+        self._aux.revoke(route.session.device_id, workspace_id=route.session.workspace_id)
+        if self._recording and route.grants:
+            self._recording.retire()
+        if self._audio:
+            for grant in route.grants.values():
+                with suppress(OSError, RuntimeError):
+                    self._audio.revoke(grant)
+
+    def _audio_grant(self, route, role):
+        grant = route.grants.get(role)
+        if grant is None:
+            s = route.session
+            grant = Grant(s.workspace_id, s.device_id, s.generation, role)
+            if not self._audio.grant(grant):
+                raise PermissionError('audio route unavailable')
+            route.grants[role] = grant
+        elif not self._audio.refresh(grant):
+            raise PermissionError('audio lease expired')
+        return grant
+
+    async def _consume(self, binding, us, payload):
+        route = self._owners[binding.role]
+        capture_us = route.clocks[binding.role].capture_us(us, time.monotonic_ns() // 1000)
+        if binding.role == 'camera':
+            route.camera_binding = binding
+            if await asyncio.to_thread(route.camera.push, *route.scope, us * 1000, payload,
+                                       capture_ns=capture_us * 1000):
+                route.deadlines['camera'] = time.monotonic() + 1.5
+                route.picture.set()
+            return
+        grant = self._audio_grant(route, 'mic')
+        if self._audio.submit(Frame(grant, capture_us // 1000, payload)):
+            route.deadlines['mic'] = time.monotonic() + LEASE_MS / 1000
+
+    async def _produce(self, binding):
+        route = self._owners['speaker']
+        self._audio_grant(route, 'speaker')
+        route.deadlines['speaker'] = time.monotonic() + LEASE_MS / 1000
+        route.waiter = asyncio.get_running_loop().create_future()
+        return await route.waiter
+
+    def _observe(self, now, mic, speaker):
+        self._recording.offer(self._owners, self._audio, now, mic, speaker)
+
+    def _tick(self):
+        route = self._owners.get('speaker')
+        waiter = route.waiter if route and not route.done.is_set() else None
+        sending = waiter is not None and not waiter.done()
+        frame = self._audio.tick(observe=self._observe if sending and self._recording else None)
+        if self._audio.last_sink_ms is not None:
+            if time.monotonic_ns() // 1_000_000 - self._audio.last_sink_ms >= LEASE_MS:
+                raise BrokenPipeError('private PipeWire graph stalled')
+            if self._startup_deadline is not None:
+                self._startup_deadline = None
+                for owner in self._routes.values():
+                    owner.ready.set()
+        elif time.monotonic() >= self._startup_deadline:
+            raise TimeoutError('private PipeWire graph did not start')
+        if sending:
+            if frame and frame.grant != route.grants['speaker']:
+                raise PermissionError('stale speaker frame')
+            waiter.set_result((time.monotonic_ns() // 1000, frame.payload if frame else SILENCE))
+
+    async def _pump(self):
+        # Keep the isolated pair alive and muted even while unselected. Removing
+        # the nodes on phone loss would invite a call app to switch to defaults.
+        while self._routes or self._audio:
+            if not self._audio:
+                await asyncio.sleep(FRAME_MS / 1000)
+                self._expire_routes()
+                continue
+            try:
+                # A free-running timer can straddle a PipeWire edge, reading
+                # zero packets then two. Follow the actual graph clock instead.
+                await self._audio.wait_for_graph()
+                if self._audio.awaiting_mic():
+                    # Let a simultaneous network arrival reach the mic slot.
+                    # No extra queue, no delay for an already present frame.
+                    await asyncio.sleep(.005)
+                self._expire_routes()
+                self._tick()
+            except (OSError, RuntimeError):
+                audio, self._audio = self._audio, None
+                audio.close()
+                for route in self._routes.values():
+                    if AUDIO.intersection(route.leases):
+                        self._stop(route)
+
+    def _expire_routes(self):
+        for route in self._routes.values():
+            if not self._live(route):
+                self._stop(route)
+
+    def start_audio(self, workspace):
+        # A dedicated guest needs silent virtual ports before it boots. This
+        # starts no hardware, grants no role and creates no PipeWire links.
+        if self._audio is None:
+            bridge, self._standby = self._standby or FleetAudio(workspace), None
+            self._audio = bridge.__enter__()
+            self._startup_deadline = time.monotonic() + STARTUP
+        self._start_pump()
+
+    def _start_pump(self):
+        if self._ticker is None or self._ticker.done():
+            self._ticker = asyncio.create_task(self._pump())
+
+    def endpoint_pids(self):
+        return self._audio.endpoint_pids() if self._audio else {}
+
+    def _camera_output(self, workspace, route=None):
+        # Construction validates the configured destination. Only select()
+        # opens it, starts the processor and publishes a source.
+        settings = self._camera
+        if not isinstance(settings, dict) or not {'width', 'height'} <= settings.keys():
+            raise ValueError('missing camera pin')
+        pipewire = settings.get('pipewire', False)
+        acquire = None
+        if pipewire is True:
+            if 'path' in settings or 'rdev' in settings:
+                raise ValueError('select one camera output')
+        else:
+            path = settings.get('path')
+            if not isinstance(path, str) or not re.fullmatch(r'/dev/video[0-9]+', path):
+                raise ValueError('invalid camera pin')
+
+            def acquire():
+                return os.open(path, os.O_WRONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+
+        def authorized(*scope):
+            return (route is not None and scope == route.scope and self._live(route) and
+                    (route.camera_binding is None or not self._aux.input_ended(route.camera_binding)))
+
+        return FleetCamera(workspace, authorize=authorized, acquire_fd=acquire,
+                           rdev=settings.get('rdev'), pipewire=pipewire,
+                           width=settings['width'], height=settings['height'],
+                           blurcam=settings.get('blurcam'))
+
+    def linux_roles(self, workspace, device):
+        """Configured, free directions only. Never open a device or reserve a role."""
+        if self._closed or device in self._routes:
+            return []
+        graph = fleet_pipewire.listening(workspace)
+        roles = []
+        if graph and (self._audio or all(shutil.which(tool, path=os.defpath) for tool in ('stdbuf', 'pw-cat'))):
+            # Prepare the selected DSP only once, without starting PipeWire.
+            if not self._audio and not self._standby:
+                self._standby = FleetAudio(workspace)
+            roles.extend(role for role in ('mic', 'speaker') if self.available(device, role))
+        if (self._camera and (graph or not self._camera.get('pipewire'))
+                and self.available(device, 'camera')):
+            try:
+                self._camera_output(workspace).check_installation(self._camera.get('path'))
+            except (ValueError, OSError, ImportError):
+                pass
+            else:
+                roles.append('camera')
+        return roles
+
+    async def _prepare(self, route):
+        if 'camera' in route.leases:
+            route.camera = self._camera_output(route.session.workspace_id, route)
+            await asyncio.to_thread(route.camera.select, *route.scope)
+        needs_audio = not AUDIO.isdisjoint(route.leases)
+        if needs_audio:
+            self.start_audio(route.session.workspace_id)
+            if 'mic' in route.leases and not self._audio.mic_available:
+                raise PermissionError('microphone processing unavailable')
+        else:
+            self._start_pump()
+        if needs_audio and self._startup_deadline is not None:
+            # Unlinked sinks on the private dummy driver produce silence. No
+            # bytes means pw-cat or the graph is not ready: never grant early.
+            await route.ready.wait()
+        if not self._live(route):
+            raise PermissionError('media authorization lost')
+
+    def available(self, device_id, role):
+        # Each device gets one media session, even if a second request would
+        # use disjoint roles. Keep directions busy until teardown completes.
+        audio = self._audio or self._standby
+        return (not self._closed and device_id not in self._routes and
+                (role != 'mic' or audio is None or audio.mic_available) and
+                role not in self._owners and self.roles.selected(role, None) is None)
+
+    def _select(self, device_id, requested, valid):
+        if (not requested or not requested <= MEDIA or not valid() or
+                not all(self.available(device_id, role) for role in requested)):
+            raise PermissionError('media route unavailable')
+        session = self.roles.connect(device_id, secrets.token_hex(16), allowed_roles=requested,
+                                     channel='media')
+        try:
+            leases = self.roles.select(session, *requested)
+        except (PermissionError, ValueError):
+            self.roles.disconnect(session)
+            raise
+        route = _Route(session, leases, valid)
+        self._routes[device_id] = route
+        for role in requested:
+            self._owners[role] = route
+        return route
+
+    async def _watch_camera(self, route):
+        # A quiet lane sends no late packet to black out the previous frame.
+        # Keep this separate from the audio clock and the longer camera lease.
+        while not route.done.is_set():
+            until = route.camera.visible_until_ns
+            if until is None:
+                route.picture.clear()
+                await route.picture.wait()
+                continue
+            delay = until - time.monotonic_ns()
+            if delay <= 0:
+                await asyncio.to_thread(route.camera.expire_picture, *route.scope)
+                continue
+            try:
+                async with asyncio.timeout(delay / 1e9):
+                    await route.done.wait()
+            except TimeoutError:
+                pass
+
+    async def session(self, reader, writer, device_id, requested, valid):
+        route = eof = None
+        try:
+            try:
+                route = self._select(device_id, requested, valid)
+                eof = asyncio.create_task(reader.read(1))
+                eof.add_done_callback(lambda _: self._stop(route))
+                async with asyncio.timeout(STARTUP):
+                    await self._prepare(route)
+            except _FAILURES:
+                if route:
+                    self._stop(route)
+                writer.write(b'DENIED\n')
+                async with asyncio.timeout(STARTUP):
+                    await writer.drain()
+                return
+            route.deadlines = dict.fromkeys(requested, time.monotonic() + STARTUP)
+            writer.write(f'GRANTED {route.session.generation}\n'.encode('ascii'))
+            async with asyncio.timeout(STARTUP):
+                await writer.drain()
+            if route.camera:
+                await self._watch_camera(route)
+            else:
+                await route.done.wait()
+        finally:
+            if route:
+                self._stop(route)
+                try:
+                    eof.cancel()
+                    await asyncio.gather(eof, return_exceptions=True)
+                    if route.camera:
+                        await asyncio.to_thread(route.camera.disconnect, *route.scope)
+                finally:
+                    for role in route.leases:
+                        del self._owners[role]
+                    del self._routes[device_id]
+                    route.finished.set()
+
+    async def close(self):
+        self._closed = True
+        routes = tuple(self._routes.values())
+        for route in routes:
+            self._stop(route)
+        await asyncio.gather(*(route.finished.wait() for route in routes))
+        if self._ticker:
+            self._ticker.cancel()
+            await asyncio.gather(self._ticker, return_exceptions=True)
+        if self._audio:
+            self._audio.close()
+            self._audio = None
+        if self._standby:
+            self._standby.close()
+            self._standby = None

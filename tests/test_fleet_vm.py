@@ -1,0 +1,405 @@
+import asyncio
+import io
+from pathlib import Path
+import struct
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'host'))
+import fleet_vm as vm
+import receiver
+
+
+KEY = '1234567890abcdef'
+SERIAL = 'ipad:wifi:' + KEY
+HELLO = struct.pack('>BHH', 6, 2048, 1536)
+HEADER = struct.pack('>HHff', 320, 240, 1, 1)
+record = struct.Struct('>BHHH').pack
+report = struct.Struct('>BIH').pack
+
+# SPS/PPS from synthetic black x264 ultrafast/zerolatency frames; only the
+# leading IDR marker is needed here. These tests exercise framing, not decode.
+SMALL = bytes.fromhex('00000001 6742c00dda0507ec0440000003004000000ca3c50aa8 00000001 68ce0fc8 00000165')
+WIDE = bytes.fromhex('00000001 6742c01eda0280bfe5c044000003000400000300ca3c58ba80 00000001 68ce0fc8 00000165')
+
+
+def packet(frame, pts=1234):
+    return struct.pack('>IQ', len(frame), pts) + frame
+
+
+class DisplayModeTests(unittest.TestCase):
+    def test_videotoolbox_reference_priority(self):
+        # SPS/PPS from a 640x480 Mac guest frame, followed by an IDR marker.
+        parameters = bytes.fromhex('00000001 2742001eab40501ec8 00000001 28ce3c80 00000001')
+        self.assertEqual(vm._mode(parameters + b'\x25'), (640, 480))
+        for invalid in (b'\x05', b'\xa5', b'\x21'):
+            with self.subTest(nal=invalid), self.assertRaises(ValueError):
+                vm._mode(parameters + invalid)
+
+
+class VMInputTests(unittest.TestCase):
+    def setUp(self):
+        self.data = io.BytesIO()
+        self.seat = vm._Input(self.data, 7)
+
+    def test_logical_pointer_and_keyboard_must_each_be_granted_and_selected(self):
+        press = record(17, 0, 0, 4)
+        click = record(1, 65535, 111, 0)
+        for event in (click, press, record(19, 0, 0, 1), click, record(17, 30, 0, 0),
+                      record(17, 0, 0, 102), record(17, 0, 0, 231), record(19, 0, 0, 4),
+                      press, click, record(19, 0, 0, 0), click):
+            self.seat.ipad(event)
+        self.assertEqual(self.data.getvalue(), record(17, 126, 0, 0) + record(18, 126, 0, 0)
+                         + click + record(2, 65535, 111, 0))
+        for allowed, chosen in ((0, 1), (1, 2), (2, 4), (4, 2), (7, 6), (7, 8)):
+            with self.subTest(allowed=allowed, chosen=chosen), self.assertRaises(PermissionError):
+                vm._Input(self.data, allowed).ipad(record(19, 0, 0, chosen))
+
+    def test_focus_and_detach_release_only_each_sources_keys(self):
+        first, second = ('keyboard', 1), ('keyboard', 2)
+        shift = record(17, 0, 0, 225)
+        a, b = record(17, 0, 0, 4), record(17, 0, 0, 5)
+        self.seat.ipad(record(19, 0, 0, 1))
+        self.seat.ipad(shift)
+        self.seat.ipad(a)
+        self.seat.external(first, shift)
+        self.seat.external(first, b)
+        self.seat.external(second, shift)
+        self.seat.external(second, shift)
+        self.seat.external(second, record(18, 0, 0, 5))
+        self.seat.ipad(record(19, 0, 0, 0))
+        down = record(17, 42, 0, 0) + record(17, 30, 0, 0) + record(17, 48, 0, 0)
+        self.assertEqual(self.data.getvalue(), down + record(18, 30, 0, 0))
+        self.seat.external(first, None)
+        self.seat.external(first, None)
+        self.seat.external(2, None)
+        released = record(18, 30, 0, 0) + record(18, 48, 0, 0)
+        self.assertEqual(self.data.getvalue(), down + released)
+        self.seat.external(second, record(18, 0, 0, 225))
+        self.seat.external(second, None)
+        self.assertEqual(self.data.getvalue(), down + released + record(18, 42, 0, 0))
+
+    def test_backslash_aliases_held_by_position_until_last_guest_owner(self):
+        source = ('keyboard', 3)
+        self.seat.ipad(record(19, 0, 0, 1))
+        self.seat.ipad(record(17, 0, 0, 49))
+        self.seat.external(source, record(17, 0, 0, 50))
+        self.seat.external(source, record(17, 0, 0, 49))
+        self.seat.external(source, record(18, 0, 0, 50))
+        self.seat.ipad(record(18, 0, 0, 49))
+        self.assertEqual(self.data.getvalue(), record(17, 43, 0, 0))
+        self.seat.external(source, None)
+        self.assertEqual(self.data.getvalue(), record(17, 43, 0, 0) + record(18, 43, 0, 0))
+
+    def test_external_roles_reject_foreign_actions_and_untrusted_keys(self):
+        for source in (None, True, 7, ('mouse', 7), ('keyboard',), ('keyboard', True),
+                       ('keyboard', 0), ('keyboard', -1), ('keyboard', 1, 2)):
+            with self.subTest(source=source), self.assertRaises(ValueError):
+                self.seat.external(source, record(17, 0, 0, 4))
+        for invalid in (b'', record(1, 0, 0, 0), record(4, 0, 0, 0), record(5, 0, 0, 0),
+                        record(17, 30, 0, 0), record(18, 0, 1, 4), record(17, 0, 0, 102),
+                        record(17, 0, 0, 104), record(17, 0, 0, 232), record(19, 0, 0, 1),
+                        report(24, 1_000_000, 0), record(255, 0, 0, 0)):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                self.seat.external(('keyboard', 7), invalid)
+        self.assertEqual(self.data.getvalue(), b'')
+
+    def test_shared_buttons_survive_disconnect_until_last_owner_leaves(self):
+        left, right = record(1, 50, 70, 0), record(8, 50, 70, 0)
+        self.seat.ipad(record(19, 0, 0, 2))
+        self.seat.ipad(left)
+        self.seat.pointer(left, 2)
+        self.seat.pointer(right, 2)
+        self.seat.pointer(right, 3)
+        self.seat.pointer(None, 2)
+        self.seat.pointer(record(9, 0, 0, 0), 42)
+        self.assertEqual(self.data.getvalue(), left + right)
+        self.seat.ipad(record(4, 0, 0, 0))
+        self.seat.pointer(record(0, 10, 20, 0), 3)
+        self.seat.pointer(None, 3)
+        self.assertEqual(self.data.getvalue(), left + right + record(2, 50, 70, 0)
+                         + record(0, 10, 20, 0) + record(9, 10, 20, 0))
+        for action in (5, 17, 18, 19, 20):
+            with self.assertRaises(ValueError):
+                self.seat.pointer(record(action, 30, 0, 0), 3)
+
+
+class VMStreamTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.valid = True
+        self.output = HEADER + packet(SMALL)
+        self.echo_step = 0
+        self.extra = asyncio.Queue()
+        self.connected = asyncio.get_running_loop().create_future()
+        self.process = None
+        runtime = Path(self.enterContext(tempfile.TemporaryDirectory(dir=ROOT)))
+        self.enterContext(patch.object(vm.broker, 'runtime', return_value=runtime))
+        path = runtime / f'wifi-{KEY}.sock'
+        server = await asyncio.start_unix_server(lambda r, w: self.connected.set_result((r, w)), path)
+        await self.enterAsyncContext(server)
+        spawn = asyncio.create_subprocess_exec
+
+        async def substitute(*command, **kwargs):
+            # Only a local synthetic child, never SSH or a real guest. Echo the
+            # input as a synthetic P picture to observe exact downstream bytes.
+            self.command = command
+            prefix = packet(b'\0\0\1\x41' + bytes(7))[:-7]
+            code = f'''import sys
+out = sys.stdout.buffer
+out.write({self.output!r})
+out.flush()
+pts = 1234
+while True:
+    data = sys.stdin.buffer.read(7)
+    if not data:
+        break
+    out.write({prefix[:4]!r} + pts.to_bytes(8, 'big') + {prefix[12:]!r} + data)
+    pts += {self.echo_step}
+    out.flush()
+'''
+            self.process = await spawn(sys.executable, '-I', '-c', code, **kwargs)
+            return self.process
+
+        self.enterContext(patch.object(asyncio, 'create_subprocess_exec', substitute))
+
+    async def start(self, roles=(), *, head=0, target='windows', presented=None):
+        remote = receiver.vm_command('guest-user@fleet', 'win-1', head)
+        self.task = asyncio.create_task(vm.serve_vm(SERIAL, remote, lambda: self.valid,
+                                                   target=target, input_roles=roles, extra_input=self.extra.get,
+                                                   presented=presented))
+        self.addAsyncCleanup(self.cleanup)
+        self.reader, self.writer = await asyncio.wait_for(self.connected, 2)
+        self.writer.write(HELLO)
+        await self.expect(b'DCS6' + struct.pack('>HHB', 320, 240, 100))
+        self.writer.write(b'Y')
+
+    async def cleanup(self):
+        self.task.cancel()
+        await asyncio.gather(self.task, return_exceptions=True)
+        if hasattr(self, 'writer'):
+            self.writer.close()
+            await self.writer.wait_closed()
+        if self.process and self.process.returncode is None:
+            self.process.kill()
+            await self.process.wait()
+            self.fail('VM child survived teardown')
+
+    async def expect(self, data):
+        self.assertEqual(await asyncio.wait_for(self.reader.readexactly(len(data)), 2), data)
+
+    async def echo(self, data, pts=1234):
+        await self.expect(packet(b'\0\0\1\x41' + data, pts))
+
+    async def test_guest_resize_and_scoped_input_over_the_same_ssh_link(self):
+        self.output += packet(WIDE) + packet(WIDE)
+        await self.start(('trackpad', 'keyboard'), head=1)
+        self.assertEqual(self.command[-2:], ('guest-user@fleet', '.local/bin/screenferry-serve-vm win-1 1'))
+        await self.expect(packet(SMALL))
+        self.writer.write(b'R' + record(5, 0, 0, 3) + record(5, 1440, 1080, 2) + record(6, 60, 1000, 15))
+        await self.expect(packet(b'', 0x5346490205))
+        await self.expect(packet(b'', 0x5346460100))
+        await self.expect(struct.pack('>IHHHH', 0, 640, 360, 640, 360) + packet(WIDE) * 2)
+        # Ignored key events (before opt-in and autorepeat) must not end the display.
+        key = record(17, 0, 0, 4)
+        self.writer.write(key + record(19, 0, 0, 5) + key * 2 + record(10, 50, 900, 65535))
+        await self.echo(record(17, 30, 0, 0))
+        await self.echo(record(10, 50, 900, 65535))
+        self.extra.put_nowait((8, record(8, 400, 300, 0)))
+        await self.echo(record(8, 400, 300, 0))
+        self.writer.write(record(19, 0, 0, 0))
+        await self.echo(record(18, 30, 0, 0))
+        self.extra.put_nowait((8, None))
+        self.extra.put_nowait((9, record(0, 100, 200, 0)))
+        await self.echo(record(9, 400, 300, 0))
+        await self.echo(record(0, 100, 200, 0))
+        self.writer.write(record(5, 0, 0, 0))
+        await asyncio.wait_for(self.task, 2)
+        self.assertIsNotNone(self.process.returncode)
+
+    async def test_presented_display_accepts_independent_keyboard_without_tablet_opt_in(self):
+        presentations = []
+        await self.start(presented=lambda: presentations.append(True))
+        await self.expect(packet(SMALL))
+        self.assertEqual(presentations, [])
+        self.writer.write(b'R')
+        await self.expect(packet(b'', 0x5346460100))
+        self.assertEqual(presentations, [True])
+        key = record(17, 0, 0, 103)
+        self.writer.write(key)  # No keyboard grant on the display.
+        for source in (('keyboard', 8), ('keyboard', 9)):
+            self.extra.put_nowait((source, key))
+        await self.echo(record(17, 117, 0, 0))
+        self.extra.put_nowait((('keyboard', 8), None))
+        click = record(1, 30, 40, 0)
+        self.extra.put_nowait((9, click))
+        self.extra.put_nowait((('keyboard', 9), None))
+        self.extra.put_nowait((9, None))
+        await self.echo(click)
+        await self.echo(record(18, 117, 0, 0))
+        await self.echo(record(2, 30, 40, 0))
+        self.writer.write(record(5, 0, 0, 0))
+        await asyncio.wait_for(self.task, 2)
+        self.assertEqual(presentations, [True])
+
+    async def test_revoked_display_cannot_become_an_input_destination(self):
+        presentations = []
+        await self.start(presented=lambda: presentations.append(True))
+        await self.expect(packet(SMALL))
+        self.valid = False
+        self.writer.write(b'R')
+        with self.assertRaises(PermissionError):
+            await asyncio.wait_for(self.task, 2)
+        self.assertEqual(presentations, [])
+
+    async def test_feedback_never_reaches_guest_and_echo_keeps_static_display_alive(self):
+        await self.start(('keyboard',))
+        await self.expect(packet(SMALL))
+        self.writer.write(b'R' + report(12, 0, 0))
+        await self.expect(packet(b'', 0x5346490201) + packet(b'', 0x5346460100))
+        for _ in range(2):
+            await self.expect(struct.pack('>IQ', 4, 4))
+            token, = struct.unpack('>I', await self.reader.readexactly(4))
+            self.writer.write(report(12, token, 0) + report(13, 1234, 300))
+        self.writer.write(record(19, 0, 0, 1) + record(17, 0, 0, 4))
+        await self.echo(record(17, 30, 0, 0))
+        self.writer.write(report(24, 10_000_000, 0))
+        with self.assertRaisesRegex(ValueError, 'Unsupported iPad input'):
+            await asyncio.wait_for(self.task, 2)
+
+    async def test_vm_pacing_credits_only_presented_frames_not_pings_input_or_replays(self):
+        self.echo_step = 1
+        await self.start(('keyboard',))
+        await self.expect(packet(SMALL))
+        self.writer.write(b'R' + report(12, 0, 0))
+        await self.expect(packet(b'', 0x5346490201) + packet(b'', 0x5346460100))
+        await self.expect(struct.pack('>IQ', 4, 4))
+        token, = struct.unpack('>I', await self.reader.readexactly(4))
+        self.writer.write(report(12, token, 0) + record(19, 0, 0, 1) + record(17, 0, 0, 4))
+        await self.echo(record(17, 30, 0, 0))
+        self.writer.write(record(18, 0, 0, 4) + record(17, 0, 0, 5))
+        await self.echo(record(18, 30, 0, 0), 1235)
+        await self.echo(record(17, 48, 0, 0), 1236)
+        # The second ACK covers the first, not the still-pending third frame.
+        self.writer.write(report(13, 999, 100) + report(13, 1235, 100))
+        await self.echo(report(25, 3, 0), 1237)
+        self.writer.write(report(13, 1235, 100) + report(13, 1234, 100) + report(13, 1236, 100))
+        await self.echo(report(25, 4, 0), 1238)
+        self.writer.write(report(25, 999, 0))
+        with self.assertRaisesRegex(ValueError, 'Unsupported iPad input'):
+            await asyncio.wait_for(self.task, 2)
+
+    async def test_mac_display_never_negotiates_qemu_rate_control(self):
+        self.output += packet(WIDE)
+        await self.start(target='macos')
+        await self.expect(packet(SMALL))
+        self.writer.write(b'R')
+        await self.expect(struct.pack('>IHHHH', 0, 640, 360, 640, 360) + packet(WIDE))
+        self.writer.write(record(5, 0, 0, 0))
+        await asyncio.wait_for(self.task, 2)
+
+    async def test_partial_header_is_not_an_idle_desktop(self):
+        self.enterContext(patch.object(vm, '_FRAME_TIMEOUT', .15))
+        self.output += packet(WIDE)[:7]
+        await self.start(('keyboard',))
+        await self.expect(packet(SMALL))
+        self.writer.write(b'R' + record(6, 60, 1000, 15))
+        await self.expect(packet(b'', 0x5346490201) + packet(b'', 0x5346460100))
+        with self.assertRaisesRegex(TimeoutError, 'partway through a video frame'):
+            await asyncio.wait_for(self.task, 2)
+        self.assertIsNotNone(self.process.returncode)
+        self.assertEqual(await self.reader.read(), b'')
+
+    async def test_fragmented_header_can_complete_with_its_frame(self):
+        source = asyncio.StreamReader()
+        sink = io.BytesIO()
+        data = packet(SMALL)
+        source.feed_data(data[:1])
+        asyncio.get_running_loop().call_soon(source.feed_data, data[1:])
+        await asyncio.wait_for(vm._frame(source, sink, lambda: True, (320, 240), first=True), 1)
+        self.assertEqual(sink.getvalue(), data)
+
+    async def test_silent_receiver_is_distinct_from_an_unchanged_picture(self):
+        self.enterContext(patch.object(vm, '_STALL', .2))
+        await self.start()
+        await self.expect(packet(SMALL))
+        self.writer.write(b'R')
+        await self.expect(packet(b'', 0x5346460100))
+        with self.assertRaisesRegex(TimeoutError, 'control and feedback'):
+            await asyncio.wait_for(self.task, 2)
+        self.assertIsNotNone(self.process.returncode)
+        self.assertEqual(await self.reader.read(), b'')
+
+    async def test_unanswered_video_probe_reaps_child_despite_upstream_stats(self):
+        self.enterContext(patch.object(vm, '_STALL', .35))
+        await self.start()
+        await self.expect(packet(SMALL))
+        self.writer.write(b'R' + report(12, 0, 0))
+        await self.expect(packet(b'', 0x5346460100) + struct.pack('>IQ', 4, 4))
+        token, = struct.unpack('>I', await self.reader.readexactly(4))
+        for _ in range(4):
+            await asyncio.sleep(.1)
+            self.writer.write(record(6, 60, 1000, 15) + report(12, token ^ 1, 0))
+        with self.assertRaisesRegex(TimeoutError, 'display probes'):
+            await asyncio.wait_for(self.task, 2)
+        self.assertIsNotNone(self.process.returncode)
+
+    async def test_revoked_during_static_picture_closes_both_links(self):
+        await self.start(('mouse',))
+        await self.expect(packet(SMALL))
+        self.writer.write(b'R')
+        await self.expect(packet(b'', 0x5346490202))
+        await self.expect(packet(b'', 0x5346460100))
+        self.valid = False
+        with self.assertRaises(PermissionError):
+            await asyncio.wait_for(self.task, 2)
+        self.assertIsNotNone(self.process.returncode)
+        self.assertEqual(await self.reader.read(), b'')
+
+    async def test_cancel_while_waiting_for_presentation_reaps_ssh(self):
+        await self.start()
+        await self.expect(packet(SMALL))
+        self.task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await self.task
+        self.assertIsNotNone(self.process.returncode)
+
+    async def test_malformed_stream_never_reaches_the_tablet_decoder(self):
+        self.output = HEADER + packet(WIDE)
+        await self.start()
+        with self.assertRaisesRegex(ValueError, 'first keyframe'):
+            await asyncio.wait_for(self.task, 2)
+        self.assertEqual(await self.reader.read(), b'')
+
+    async def test_oversized_guest_change_is_not_forwarded(self):
+        oversized = bytes.fromhex('00000001 6742c02ada00404478897011000003000100000300328f1832a0 00000001 68ce0fc8 00000165')
+        self.output += packet(oversized)
+        await self.start()
+        await self.expect(packet(SMALL))
+        self.writer.write(b'R')
+        await self.expect(packet(b'', 0x5346460100))
+        with self.assertRaisesRegex(ValueError, 'Unsupported VM display size'):
+            await asyncio.wait_for(self.task, 2)
+        self.assertEqual(await self.reader.read(), b'')
+
+    async def test_reserved_app_packet_cannot_be_injected_as_video(self):
+        self.output += packet(b'{}', 6)
+        await self.start()
+        await self.expect(packet(SMALL))
+        self.writer.write(b'R')
+        await self.expect(packet(b'', 0x5346460100))
+        with self.assertRaisesRegex(ValueError, 'Invalid VM video record'):
+            await asyncio.wait_for(self.task, 2)
+        self.assertEqual(await self.reader.read(), b'')
+
+    async def test_reject_spoofed_or_revoked_routes_before_opening_either_link(self):
+        remote = receiver.vm_command('fleet', 'vm')
+        for serial in ('ipad:usb', SERIAL + ':other'):
+            with self.assertRaises(ValueError):
+                await vm.serve_vm(serial, remote, lambda: True, target='windows')
+        with self.assertRaises(PermissionError):
+            await vm.serve_vm(SERIAL, remote, lambda: False, target='windows')
+        self.assertFalse(self.connected.done())
+        self.assertIsNone(self.process)

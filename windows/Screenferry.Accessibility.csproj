@@ -1,0 +1,34 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <UseWPF>true</UseWPF>
+    <OutputType>Exe</OutputType>
+    <DisableWinExeOutputInference>true</DisableWinExeOutputInference>
+    <AssemblyName>screenferry-accessibility</AssemblyName>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Remove="tests/**/*.cs;VmPointer.cs" />
+  </ItemGroup>
+  <Target Name="PublishBrokerHost" BeforeTargets="ComputeFilesToPublish"
+          DependsOnTargets="_GetAppHostPaths">
+    <!-- Keep the SSH relay a console executable. Only the broker needs a GUI subsystem. -->
+    <PropertyGroup>
+      <BrokerHost>$(AssemblyName)-broker.exe</BrokerHost>
+    </PropertyGroup>
+    <CreateAppHost AppHostSourcePath="$(AppHostSourcePath)"
+                   AppHostDestinationPath="$(IntermediateOutputPath)$(BrokerHost)"
+                   AppBinaryName="$(AssemblyName)$(TargetExt)"
+                   IntermediateAssembly="@(IntermediateAssembly->'%(FullPath)')"
+                   DotNetSearchLocations="$(AppHostDotNetSearch)"
+                   AppRelativeDotNet="$(AppHostRelativeDotNet)"
+                   WindowsGraphicalUserInterface="true" />
+    <ItemGroup>
+      <ResolvedFileToPublish Include="$(IntermediateOutputPath)$(BrokerHost)"
+                             RelativePath="$(BrokerHost)" CopyToPublishDirectory="PreserveNewest" />
+    </ItemGroup>
+  </Target>
+</Project>

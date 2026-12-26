@@ -7,7 +7,7 @@ if [[ ! -d $src/.git ]]; then
     git clone --depth 1 --branch v0.6.0 https://github.com/ammen99/wf-recorder "$src"
 fi
 [[ $(git -C "$src" rev-parse HEAD) == ca103be2473db0983baf74e17b291385c3c79d79 ]]
-for patch_file in "$PWD"/host/{capture-whole-output,capture-disconnect,capture-latency,capture-idle}.patch; do
+for patch_file in "$PWD"/host/{capture-whole-output,capture-disconnect,capture-latency,capture-idle,capture-vaapi}.patch; do
     if ! git -C "$src" apply --reverse --check "$patch_file" 2>/dev/null; then
         git -C "$src" apply "$patch_file"
     fi
@@ -18,10 +18,26 @@ proto=host/wlr-virtual-pointer-unstable-v1.xml
 wayland-scanner client-header "$proto" build/virtual-pointer.h
 wayland-scanner private-code "$proto" build/virtual-pointer.c
 read -ra wayland_flags <<<"$(pkg-config --cflags wayland-client)"
-read -ra wayland_libs <<<"$(pkg-config --libs wayland-client)"
-cc -O2 -Wall -Ibuild "${wayland_flags[@]}" host/touch.c build/virtual-pointer.c -o build/daylight-touch "${wayland_libs[@]}"
+input=(host/touch.c build/virtual-pointer.c)
+input_deps=(wayland-client)
+if pkg-config --exists xkbcommon; then
+    proto=host/virtual-keyboard-unstable-v1.xml
+    wayland-scanner client-header "$proto" build/virtual-keyboard.h
+    wayland-scanner private-code "$proto" build/virtual-keyboard.c
+    input+=(-DSCREENFERRY_RECEIVER build/virtual-keyboard.c)
+    input_deps+=(xkbcommon)
+else
+    echo "Remote keyboard control disabled: install libxkbcommon and rebuild." >&2
+fi
+read -ra input_flags <<<"$(pkg-config --cflags --libs "${input_deps[@]}")"
+cc -O2 -Wall -Ibuild "${input[@]}" -o build/daylight-touch "${input_flags[@]}"
+if pkg-config --exists sdl2 libavcodec libavutil libswscale; then
+    host/build-receiver
+else
+    echo "To receive Linux desktops, install the viewer dependencies and run host/build-receiver." >&2
+fi
 
-# The Apple encoder path consumes Wayland buffers directly, without the AVI muxer.
+# Native AVE and VAAPI recorders consume compositor buffers without the AVI muxer.
 deps=(wayland-client libdrm gbm egl glesv2 libswscale libavcodec libavutil libxxhash)
 protocols=$(pkg-config --variable=pkgdatadir wayland-protocols)
 xml=(host/wlr-screencopy-unstable-v1.xml
@@ -30,7 +46,7 @@ xml=(host/wlr-screencopy-unstable-v1.xml
      "$protocols"/staging/ext-image-capture-source/ext-image-capture-source-v1.xml
      "$protocols"/staging/ext-image-copy-capture/ext-image-copy-capture-v1.xml)
 if ! pkg-config --exists "${deps[@]}" || [[ ! -f ${xml[4]} ]]; then
-    echo "Apple direct capture disabled: install recent wayland-protocols and ${deps[*]}." >&2
+    echo "Native capture disabled: install recent wayland-protocols and ${deps[*]}." >&2
     rm -f build/screenferry-capture
     exit 0
 fi

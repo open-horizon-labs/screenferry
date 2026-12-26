@@ -4,7 +4,10 @@ cd "$(dirname "$0")"
 : "${ANDROID_JAR:?set ANDROID_JAR to a platform android.jar}" "${BUILD_TOOLS:?set BUILD_TOOLS to an Android build-tools directory}"
 out=../build
 mkdir -p "$out/classes"
-javac --release 8 -classpath "$ANDROID_JAR" -d "$out/classes" Viewer.java TouchInput.java ComputerPicker.java
+javac --release 8 -classpath "$ANDROID_JAR" -d "$out/classes" Viewer.java TouchInput.java ComputerPicker.java AppPicker.java \
+    Tailnet.java FrameFeedback.java FleetInput.java ControlPanel.java InputWire.java PointPad.java LocalListener.java \
+    GuestWindows.java GuestWindowPanel.java \
+    MediaPanel.java MediaSession.java MediaWire.java MediaCamera.java
 jar cf "$out/classes.jar" -C "$out/classes" .
 java -cp "$BUILD_TOOLS/lib/d8.jar" com.android.tools.r8.D8 --lib "$ANDROID_JAR" --min-api 30 --output "$out" "$out/classes.jar"
 aapt=${AAPT2:-$BUILD_TOOLS/aapt2}

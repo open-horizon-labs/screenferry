@@ -1,4 +1,4 @@
-#include "pipeline.hpp"
+#include "engine.hpp"
 #include "aquamarine.hpp"
 
 #include <arpa/inet.h>
@@ -130,7 +130,7 @@ struct Buffer {
     }
 };
 
-class Engine {
+class Engine final : public sf::Encoder {
     std::string path;
     int fd = -1;
     bool streaming = false;
@@ -269,7 +269,7 @@ class Engine {
     }
 
 public:
-    ~Engine() {
+    ~Engine() override {
         av_packet_free(&tagged);
         av_bsf_free(&metadata);
         if (streaming) {
@@ -280,7 +280,7 @@ public:
             close(fd);
     }
 
-    void bitrate(int bps) {
+    void bitrate(int bps) override {
         control(V4L2_CID_MPEG_VIDEO_BITRATE, bps, "bitrate");
     }
 
@@ -318,11 +318,11 @@ public:
         return st.st_rdev;
     }
 
-    sf::Target target(unsigned slot) const {
+    sf::Target target(unsigned slot) const override {
         return {input[slot].data, int(stride), input[slot].dma_fd};
     }
 
-    void submit(unsigned slot, uint64_t pts, bool idr) {
+    void submit(unsigned slot, uint64_t pts, bool idr) override {
         if (idr)
             control(V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME, 1, "force IDR");
         Buffer b(raw, slot);
@@ -341,7 +341,7 @@ public:
         }
     }
 
-    size_t receive(unsigned slot, uint64_t pts, bool& keyframe, iovec *parts) {
+    size_t receive(unsigned slot, uint64_t pts, bool& keyframe, iovec *parts) override {
         Buffer packet(coded), picture(raw);
         dequeue(packet, pts + timeout_us);
         dequeue(picture, pts + timeout_us);
@@ -355,7 +355,7 @@ public:
         return tag_headers(output[packet_index].data + plane.data_offset, plane.bytesused - plane.data_offset, parts);
     }
 
-    void release() { queue_output(packet_index); }
+    void release() override { queue_output(packet_index); }
 };
 
 int number(const char *first, const char *end) {
@@ -385,10 +385,11 @@ struct Metrics {
 class Recorder final : public sf::Consumer {
     const int width, height, fps, maximum;
     int target, bps;
-    const bool gpu, separate, sparse, spatial;
+    const bool gpu, separate, sparse, spatial, vaapi;
+    unsigned since_idr = 0;
     const unsigned count, all;
     char **const paths;
-    Engine engines[2];
+    std::unique_ptr<sf::Encoder> engines[2];
     std::unique_ptr<sf::Converter> converter;
     std::vector<sf::Target> targets;
     sf::Image last{};
@@ -413,13 +414,22 @@ class Recorder final : public sf::Consumer {
     int tile_rate(unsigned i) const { return i ? bps / 2 : bps - (count == 2 ? bps / 2 : 0); }
 
     void start() {
-        dev_t first = engines[0].configure(paths[0], width / count, height, fps, tile_rate(0), gpu);
-        if (count == 2 && engines[1].configure(paths[1], width / count, height, fps, tile_rate(1), gpu) == first)
-            throw std::runtime_error("two distinct AVEs required");
+        dev_t first = 0;
+        for (unsigned i = 0; i < count; ++i) {
+            if (vaapi) {
+                engines[i] = sf::vaapi_encoder(paths[i], width / count, height, fps, tile_rate(i));
+            } else {
+                auto ave = std::make_unique<Engine>();
+                auto node = ave->configure(paths[i], width / count, height, fps, tile_rate(i), gpu);
+                if (i && node == first) throw std::runtime_error("two distinct AVEs required");
+                first = node;
+                engines[i] = std::move(ave);
+            }
+        }
         worker = std::thread(&Recorder::drain, this);
     }
 
-    // Exactly one picture per active AVE is outstanding. Poll it as soon as
+    // Exactly one picture per active tile is outstanding. Poll it as soon as
     // submitted, independently of the compositor, and emit the pair atomically.
     void drain() {
         try {
@@ -438,7 +448,7 @@ class Recorder final : public sf::Consumer {
                     if (!(job.mask & (1u << i)))
                         continue;
                     bool keyframe;
-                    size_t size = engines[i].receive((job.slots >> i) & 1, job.pts, keyframe, parts + 1 + 2*i);
+                    size_t size = engines[i]->receive((job.slots >> i) & 1, job.pts, keyframe, parts + 1 + 2*i);
                     lengths[i] = htonl(size);
                     bytes += size;
                     if (!keyframe) {
@@ -450,7 +460,8 @@ class Recorder final : public sf::Consumer {
                 sink.write(parts, 2 * count + 1);
                 for (unsigned i = 0; i < count; ++i)
                     if (job.mask & (1u << i))
-                        engines[i].release();
+                        engines[i]->release();
+                if (vaapi) alarm(0);
                 lock.lock();
                 metrics.video += bytes;
                 metrics.encode += elapsed;
@@ -474,33 +485,40 @@ class Recorder final : public sf::Consumer {
     }
 
     void submit(unsigned mask, bool idr, bool refine = false) {
-        if (idr || !sparse)
-            mask = all;
         std::unique_lock lock(mutex);
         wait_idle(lock);
-        // A still correction can spend the requested rate on a single frame.
-        // Apply the latest adaptive target again *before* any motion or IDR.
-        int rate = refine && !idr ? maximum : target;
+        // AVE can raise the rate temporarily for a still correction. A
+        // VAAPI rate change instead reopens both codecs on a common IDR.
+        int rate = refine && !idr && !vaapi ? maximum : target;
+        if (vaapi) {
+            // libavcodec can block inside a driver instead of returning
+            // EAGAIN. Kill only this recorder if a submission never drains.
+            alarm(3);
+            if (++since_idr >= 30 || rate != bps) idr = true;
+            if (idr) since_idr = 0;
+        }
+        if (idr || !sparse)
+            mask = all;
         if (rate != bps) {
             bps = rate;
             for (unsigned i = 0; i < count; ++i)
-                engines[i].bitrate(tile_rate(i));
+                engines[i]->bitrate(tile_rate(i));
         }
         const auto pts = now_us();
         for (unsigned i = 0; i < count; ++i)
             if (mask & (1u << i))
-                engines[i].submit((cached >> i) & 1, pts, idr);
+                engines[i]->submit((cached >> i) & 1, pts, idr);
         pending = {mask, cached, pts, last.epoch};
         if (mask != all)
             ++metrics.skipped_tiles;
         changed.notify_one();
     }
 
-    // 'cached' has a separate slot bit per AVE. Only the opposite slots are
+    // 'cached' has a separate slot bit per tile. Only the opposite slots are
     // writable during encode. Keep skipped tiles intact for a later full IDR.
     sf::Changes convert(unsigned force, bool sharpen) {
         for (unsigned i = 0; i < count; ++i)
-            targets[i] = engines[i].target(1 - ((cached >> i) & 1));
+            targets[i] = engines[i]->target(1 - ((cached >> i) & 1));
         uint64_t start = now_us();
         auto changes = converter->convert(last, targets, force, sharpen);
         metrics.conversion += now_us() - start;
@@ -537,7 +555,7 @@ public:
     Recorder(int w, int h, int rate, int bitrate, int flags, unsigned n, char **devices) :
         width(w), height(h), fps(rate), maximum(bitrate), target(bitrate), bps(bitrate),
         gpu(flags & 1), separate(flags & 2), sparse(flags & 4),
-        spatial(flags & 16),
+        spatial(flags & 16), vaapi(flags & 32),
         count(n), all((1u << n) - 1), paths(devices), converter(gpu ? sf::gpu_converter() : sf::cpu_converter()),
         targets(n) {}
 
@@ -552,12 +570,24 @@ public:
         }
     }
 
+    void probe() {
+        unsigned rate = sf::probe_atlas(paths[0], width, height, *this);
+        // Prove the feedback path too, with no new compositor frame.
+        target = maximum * 3 / 4;
+        submit(all, false);
+        std::unique_lock lock(mutex);
+        wait_idle(lock);
+        if (metrics.encoded != 13)
+            throw std::runtime_error("missing VAAPI probe pictures");
+        std::fprintf(stderr, "VAAPI probe fps=%u\n", rate);
+    }
+
     void frame(const sf::Image& image) override {
         if (image.width != width || image.height != height)
             throw std::runtime_error("capture size changed");
         bool first = !last.width;
         if (first)
-            start(); // Do not open the AVEs for failed cursor or source negotiation.
+            start(); // Do not open encoders for failed cursor or source negotiation.
         // Even identical pixels must carry the new crop map, including both
         // halves of a sparse pair. Never let an old tile cross a layout change.
         bool layout = image.epoch != last.epoch;
@@ -637,12 +667,25 @@ int main(int argc, char **argv) {
             throw std::invalid_argument("usage: screenferry-capture output width height fps bitrate flags path1 [path2]");
         auto arg = [argv](int i) { return number(argv[i], argv[i] + std::strlen(argv[i])); };
         int width = arg(2), height = arg(3), fps = arg(4), bps = arg(5), flags = arg(6), count = argc - 7;
-        bool display = flags == 9 || flags == 13 || flags == 29; // GPU, composited cursor, optional sparse pairs/atlas
-        if (!width || width % (count * 2) || !height || height % 2 || !fps || bps < count || (flags > 7 && !display))
+        const bool atlas = flags == 61; // native GPU atlas (29) + VAAPI (32)
+        const bool flat = flags == 32;  // single SHM screencopy with composited cursor
+        const bool probe = atlas && !std::strcmp(argv[1], "--probe-vaapi");
+        bool display = flags == 9 || flags == 13 || flags == 29 || atlas;
+        if (flat && (count != 1 || width > 4096 || height > 2304 || fps > 60))
+            throw std::invalid_argument("invalid flat VAAPI geometry");
+        if (atlas && (width < 16 || width % 16 || height > 2304 || fps > 60 ||
+                      (count == 1 ? width > 4096 : width != 5120 || height != 1440 || std::strcmp(argv[7], argv[8]))))
+            throw std::invalid_argument("invalid VAAPI atlas or tile geometry");
+        if (!width || width % (count * 2) || !height || height % 2 || !fps || bps < count ||
+            (flags > 7 && !display && !flat))
             throw std::invalid_argument("invalid NV12 layout, frame rate, bitrate or flags");
         nonblocking(STDIN_FILENO);
         nonblocking(STDOUT_FILENO);
         Recorder recorder(width, height, fps, bps, flags, count, argv + 7);
+        if (probe) {
+            recorder.probe();
+            return 0;
+        }
         if (display)
             sf::aq::receive(arg(1), width, height, recorder);
         else

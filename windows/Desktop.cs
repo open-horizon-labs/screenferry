@@ -1,0 +1,116 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+
+namespace Screenferry;
+
+internal static class Desktop
+{
+    private static readonly int SessionId = Process.GetCurrentProcess().SessionId;
+
+    public static void RequireInteractive()
+    {
+        using var identity = WindowsIdentity.GetCurrent();
+        if (!Environment.UserInteractive || SessionId == 0 || identity.IsSystem || Elevated(identity.AccessToken)
+            || !Named(GetProcessWindowStation(), "WinSta0") || !Unlocked())
+            throw new UnauthorizedAccessException();
+    }
+
+    public static bool Unlocked()
+    {
+        const int wtsConnectState = 8, wtsActive = 0;
+        if (!WTSQuerySessionInformation(0, SessionId, wtsConnectState, out var state, out var size))
+            return false;
+        try
+        {
+            if (size < sizeof(int) || Marshal.ReadInt32(state) != wtsActive)
+                return false;
+        }
+        finally { WTSFreeMemory(state); }
+
+        // A connected session can still be locked, showing a secure prompt, or on another desktop.
+        const int desktopReadObjects = 1;
+        var input = OpenInputDesktop(0, false, desktopReadObjects);
+        if (input == 0)
+            return false;
+        try { return Named(input, "Default") && Named(GetThreadDesktop(GetCurrentThreadId()), "Default"); }
+        finally { CloseDesktop(input); }
+    }
+
+    private static bool Named(IntPtr handle, string expected)
+    {
+        const int userObjectName = 2;
+        var buffer = new StringBuilder(128);
+        return handle != 0 && GetUserObjectInformation(handle, userObjectName, buffer, buffer.Capacity * 2, out _)
+            && string.Equals(buffer.ToString(), expected, StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static List<IntPtr> Windows()
+    {
+        var result = new List<IntPtr>();
+        if (!EnumWindows((hwnd, _) => { result.Add(hwnd); return true; }, 0))
+            throw new InvalidOperationException();
+        return result;
+    }
+
+    // Check the real HWND, not an app-supplied UIA ProcessId or window title. A process
+    // must belong to this desktop user and must not have an elevated access token.
+    public static (int Pid, uint ThreadId, long Started, string App)? Owner(IntPtr hwnd, SecurityIdentifier user)
+    {
+        const int root = 2, cloaked = 14, query = 8, queryLimitedInformation = 0x1000;
+        var threadId = GetWindowThreadProcessId(hwnd, out var pid);
+        if (threadId == 0 || pid == Environment.ProcessId || GetAncestor(hwnd, root) != hwnd
+            || !IsWindowVisible(hwnd) || IsHungAppWindow(hwnd)
+            || DwmGetWindowAttribute(hwnd, cloaked, out var hidden, sizeof(int)) != 0 || hidden != 0)
+            return null;
+        using var handle = OpenProcess(queryLimitedInformation, false, pid);
+        if (handle.IsInvalid || !OpenProcessToken(handle, query, out var token))
+            return null;
+        using (token)
+        using (var identity = new WindowsIdentity(token.DangerousGetHandle()))
+        {
+            if (identity.User is not { } owner || !user.Equals(owner) || Elevated(token))
+                return null;
+        }
+        // Process looks up the PID again. Bind its metadata to the process whose
+        // token we checked, and reject a change of window owner during the lookup.
+        if (!GetProcessTimes(handle, out long started, out _, out _, out _)) return null;
+        using var process = Process.GetProcessById(pid);
+        if (process.SessionId != SessionId || process.StartTime.ToFileTimeUtc() != started)
+            return null;
+        string app = process.ProcessName;
+        if (GetWindowThreadProcessId(hwnd, out var currentPid) != threadId || currentPid != pid)
+            return null;
+        return (pid, threadId, started, app);
+    }
+
+    private static bool Elevated(SafeAccessTokenHandle token)
+    {
+        const int tokenElevation = 20;
+        return !GetTokenInformation(token, tokenElevation, out var elevated, sizeof(int), out _) || elevated != 0;
+    }
+
+    private delegate bool EnumWindowProc(IntPtr hwnd, IntPtr param);
+    [DllImport("user32.dll")] private static extern bool EnumWindows(EnumWindowProc callback, IntPtr param);
+    [DllImport("user32.dll")] private static extern IntPtr GetProcessWindowStation();
+    [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
+    [DllImport("user32.dll")] private static extern IntPtr GetThreadDesktop(uint thread);
+    [DllImport("user32.dll")] private static extern IntPtr OpenInputDesktop(int flags, bool inherit, int access);
+    [DllImport("user32.dll")] private static extern bool CloseDesktop(IntPtr desktop);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern bool GetUserObjectInformation(IntPtr handle, int index, StringBuilder value, int size, out int needed);
+    [DllImport("wtsapi32.dll", CharSet = CharSet.Unicode)] private static extern bool WTSQuerySessionInformation(IntPtr server, int session, int infoClass, out IntPtr value, out int size);
+    [DllImport("wtsapi32.dll")] private static extern void WTSFreeMemory(IntPtr memory);
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out int pid);
+    [DllImport("user32.dll")] internal static extern IntPtr GetAncestor(IntPtr hwnd, int flags);
+    [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll")] private static extern bool IsHungAppWindow(IntPtr hwnd);
+    [DllImport("dwmapi.dll")] private static extern int DwmGetWindowAttribute(IntPtr hwnd, int attribute, out int value, int size);
+    [DllImport("kernel32.dll")] private static extern SafeProcessHandle OpenProcess(int access, bool inheritHandle, int pid);
+    [DllImport("kernel32.dll")] private static extern bool GetProcessTimes(SafeProcessHandle process, out long created, out long exited, out long kernel, out long user);
+    [DllImport("advapi32.dll")] private static extern bool OpenProcessToken(SafeProcessHandle process, int access, out SafeAccessTokenHandle token);
+    [DllImport("advapi32.dll")] private static extern bool GetTokenInformation(SafeAccessTokenHandle token, int infoClass, out int value, int size, out int needed);
+}

@@ -3,13 +3,16 @@
 import argparse
 import contextlib
 import fcntl
+import io
 import json
 import os
 from pathlib import Path
 import queue
 import re
+import select
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -21,6 +24,8 @@ from delivery import Fanout
 ROOT = Path(__file__).resolve().parents[1]
 NALS = re.compile(b"\x00\x00(?:\x00)?\x01")
 TILED_SIZE = (5120, 1440)
+FLAT_VAAPI = 32  # SHM screencopy, composited cursor, one VAAPI encoder
+SPATIAL_VAAPI = 29 | 32  # GPU + sparse Aquamarine atlas with epochs, encoded via VAAPI
 MAX_PACKET = 8 * 1024 * 1024
 
 
@@ -150,10 +155,39 @@ def path_for(name, legacy=False, aquamarine=False):
     )
 
 
+class FleetSpatial:
+    """One inherited, revocable lease; not a named or rejoinable display."""
+
+    def __init__(self, output):
+        device = os.environ["SCREENFERRY_FLEET_DEVICE"]
+        roles = os.environ["SCREENFERRY_FLEET_INPUT"]
+        self.fd = int(os.environ["SCREENFERRY_FLEET_SPATIAL"])
+        self.pid = int(os.environ["SCREENFERRY_FLEET_PID"])
+        self.generation = int(os.environ["SCREENFERRY_FLEET_GENERATION"])
+        if (os.environ.get("SCREENFERRY_FLEET") != "1" or not re.fullmatch(r"[0-9a-f]{16}", device)
+                or output != "SCREENFERRY-IPAD-" + device or roles not in ("", "trackpad")
+                or self.fd < 3 or self.pid <= 1 or not 0 < self.generation < 2**64):
+            raise RuntimeError("Invalid spatial display lease")
+        self.device = device
+        self.trackpad = bool(roles)
+        self.lock = threading.Lock()
+        self.poll = select.poll()
+        self.poll.register(self.fd, select.POLLIN | select.POLLRDHUP)
+        if not self.current():
+            raise RuntimeError("Spatial display lease ended")
+
+    def current(self):
+        # The feedback and workspace threads can reach a dispatch boundary
+        # together. Python poll objects do not support concurrent poll calls.
+        with self.lock:
+            return not self.poll.poll(0)
+
+
 @contextlib.contextmanager
 def display_link(args, stream_size):
     """Request one new monitor. Its lifetime is bound to the broker socket."""
-    if not re.fullmatch(r"SCREENFERRY-IPAD-[0-9a-f]{8}", args.output):
+    fleet = getattr(args, "fleet", None)
+    if not fleet and not re.fullmatch(r"SCREENFERRY-IPAD-[0-9a-f]{8}", args.output):
         raise RuntimeError("Aquamarine needs a new Screenferry iPad or Vision Pro display.")
     ipc = Path(os.environ["XDG_RUNTIME_DIR"]) / "hypr" / os.environ["HYPRLAND_INSTANCE_SIGNATURE"] / ".socket.sock"
     width, height = stream_size
@@ -165,6 +199,10 @@ def display_link(args, stream_size):
         control.settimeout(5)
         control.connect(str(ipc))
         compositor = control.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+        if fleet:
+            if struct.unpack("3i", compositor)[:2] != (fleet.pid, os.getuid()) or not fleet.current():
+                raise RuntimeError("Spatial compositor or lease changed")
+            request += f" {fleet.generation} {4 if fleet.trackpad else 0}"
         control.sendall(request.encode())
         reply = control.recv(1024).decode(errors="replace").strip()
         if reply != "ok":
@@ -204,16 +242,49 @@ def encoders():
     return [node for _, _, node in sorted(found)]
 
 
+def _render_nodes():
+    # A headless seat may have only a render node, without any primary card.
+    for path in sorted(Path("/dev/dri").glob("renderD[0-9]*")):
+        try:
+            info = path.lstat()
+        except OSError:
+            continue
+        minor = os.minor(info.st_rdev)
+        if (stat.S_ISCHR(info.st_mode) and os.major(info.st_rdev) == 226 and
+                minor >= 128 and path.name == f"renderD{minor}" and os.access(path, os.R_OK | os.W_OK)):
+            yield str(path)
+
+
+def _hardware_encoder(width, height, fps, mbps):
+    """Require an actual joinable H.264 picture, not just a listed codec or GPU."""
+    deadline = time.monotonic() + 3
+    for device in (*_render_nodes(), None):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        codec = "h264_vaapi" if device else "h264_v4l2m2m"
+        cmd = ["ffmpeg", "-loglevel", "quiet", "-nostdin"]
+        if device:
+            cmd += ["-vaapi_device", device]
+        cmd += ["-f", "lavfi", "-i", f"color=s={width}x{height}:r={fps}", "-frames:v", "1",
+                "-c:v", codec, "-bf", "0", "-g", "30", "-b:v", str(mbps * 1000000)]
+        if device:
+            cmd += ["-vf", "format=nv12,hwupload", "-async_depth", "1"]
+        else:
+            cmd += ["-pix_fmt", "nv12", "-num_output_buffers", "2"]
+        try:
+            result = subprocess.run(cmd + ["-f", "h264", "pipe:1"], stdout=subprocess.PIPE,
+                                    stdin=subprocess.DEVNULL, timeout=min(1.5, remaining))
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if result.returncode == 0 and access_unit(result.stdout, {})[1]:
+            return codec, device
+    return None
+
+
 def hardware_usable():
-    """Whether a hardware H.264 encoder can be opened on this computer."""
-    try:
-        return not subprocess.run(
-            ["ffmpeg", "-loglevel", "quiet", "-f", "lavfi", "-i", "color=s=640x480", "-pix_fmt", "nv12",
-             "-frames:v", "1", "-c:v", "h264_v4l2m2m", "-f", "null", "-"],
-            stdin=subprocess.DEVNULL, timeout=10,
-        ).returncode
-    except (OSError, subprocess.SubprocessError):
-        return True  # cannot tell, so let the capture try
+    """Small diagnostic probe; the broker checks the actual target before streaming."""
+    return _hardware_encoder(640, 480, 60, 10) is not None
 
 
 def encoder_speed(width, height):
@@ -322,7 +393,28 @@ def capture_filters(source, target, fps, apple_ave, extend, budget=AVE_FALLBACK)
     return ",".join(filters) or "null"
 
 
-def ipad_mode(size, percent, apple_ave):
+def _recorder_command(args, source, target, apple_ave, budget, codec, device):
+    filters = capture_filters(source, target, args.fps, apple_ave, args.extend, budget)
+    cmd = [
+        str(ROOT / "build/capture/wf-recorder"), "-y", "--no-dmabuf", "-o", args.output,
+        "-B", str(args.fps), "-c", codec, "-b", "0", "-p", "g=30", "-p", f"b={args.mbps * 1000000}",
+        "-m", "avi", "-f", "pipe:1",
+    ]
+    if device:
+        # Keep screencopy, pacing and scaling in system memory. The encoder
+        # consumes VAAPI surfaces, not raw NV12. Give rate control a real
+        # frame interval rather than the recorder's microsecond time base.
+        filters += f",settb=1/{args.fps},format=nv12,hwupload"
+        cmd += ["-d", device, "-x", "vaapi", "-p", "async_depth=1"]
+    elif codec == "h264_v4l2m2m":
+        cmd += ["-x", "nv12", "-p", "num_output_buffers=2"]
+    else:
+        cmd += ["-x", "nv12", "-p", "preset=ultrafast", "-p", "tune=zerolatency",
+                "-p", "x264-params=repeat-headers=1:keyint=30:scenecut=0"]
+    return cmd + ["-F", filters]
+
+
+def tablet_mode(size, percent, apple_ave):
     # Keep portrait orientation. Bound the native window before applying the
     # user's stream percentage, just as for the initial receiver greeting.
     width, height = even_size(*size)
@@ -337,7 +429,7 @@ def ipad_mode(size, percent, apple_ave):
 def set_mode(args, m):
     w, h = args.width, args.height
     x, y = m["x"], m["y"]
-    if getattr(args, "ipad_window", False) and not is_app_output(args.output):
+    if getattr(args, "tablet_window", False) and not is_app_output(args.output):
         from spatial_monitors import _rect
         from spatial_topology import adjacent
 
@@ -371,9 +463,37 @@ def restore_mode(args):
     return True
 
 
+def _wait_flat_release(output, lease):
+    # On a flat → spatial switch the last DCS6 subscriber has gone, but
+    # its broker keeps the output for three seconds to allow a reconnect.
+    # Only observe its removal. Never subscribe to or remove that output.
+    ipc = Path(os.environ["XDG_RUNTIME_DIR"]) / "hypr" / os.environ["HYPRLAND_INSTANCE_SIGNATURE"]
+    with socket.socket(socket.AF_UNIX) as events:
+        events.settimeout(1)
+        events.connect(str(ipc / ".socket2.sock"))
+        deadline = time.monotonic() + 5
+        monitor = find(output)
+        while monitor and lease.current():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return find(output)
+            ready, _, _ = select.select([events, lease.fd], [], [], remaining)
+            if events in ready:
+                data = events.recv(16384)
+                if not data:
+                    raise ConnectionError("Compositor event stream closed")
+                if b'monitorremoved' in data:
+                    monitor = find(output)
+        if not lease.current():
+            raise RuntimeError("Spatial display lease ended")
+        return monitor
+
+
 def configure(args, cleanup, stream_size=None):
     m = find(args.output)
     if args.extend:
+        if m and getattr(args, "fleet", None) and path_for(args.output).is_socket():
+            m = _wait_flat_release(args.output, args.fleet)
         if m:
             raise RuntimeError(
                 f"Output already exists outside this capture: {args.output}"
@@ -391,7 +511,7 @@ def configure(args, cleanup, stream_size=None):
         if m:
             mode = m["width"], m["height"], round(m["scale"], 4), round(m["refreshRate"])
             if mode != (w, h, round(args.scale, 4), args.fps) or (
-                getattr(args, "ipad_window", False) and not is_app_output(args.output)
+                getattr(args, "tablet_window", False) and not is_app_output(args.output)
             ):
                 m = set_mode(args, m)
     if not m:
@@ -414,10 +534,69 @@ def _stream_header(sw, sh, w, h, *, interactive, spatial):
     return struct.pack(">HHff", w, h, -fx if interactive else fx, -fy if spatial else fy)
 
 
-def native_command(args, width, height, devices, flags):
-    source = str(args.display.fileno()) if flags & 8 else args.output
+def native_command(args, width, height, devices, flags, *, probe=False):
+    source = "--probe-vaapi" if probe else str(args.display.fileno()) if flags & 8 else args.output
     return [str(ROOT / "build/screenferry-capture"), source, str(width), str(height),
             str(args.fps), str(args.mbps * 1000000), str(flags), *devices]
+
+
+def vaapi_candidate():
+    return os.access(ROOT / "build/screenferry-capture", os.X_OK) and any(_render_nodes())
+
+
+def _probe_atlas(args, size, devices, timeout):
+    """Prove the real DMA-BUF path, paired layout IDRs and rate change before creating any output."""
+    cmd = native_command(args, *size, devices, SPATIAL_VAAPI, probe=True)
+    result = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
+    speed = re.search(rb"^VAAPI probe fps=(\d+)$", result.stderr, re.MULTILINE)
+    if result.returncode or not speed:
+        raise RuntimeError(result.stderr[-512:].decode(errors="replace").strip() or "native probe failed")
+    pipe = io.BytesIO(result.stdout)
+    frames = read_pairs(pipe, len(devices) == 2, spatial=True)
+    headers = [{} for _ in devices]
+    for i in range(13):
+        left, right, epoch = next(frames)
+        if epoch != (1 if i < 6 else 2) or not left or bool(right) != (len(devices) == 2):
+            raise RuntimeError("incomplete or mistagged test atlas")
+        keys = [access_unit(packet, params)[1] for packet, params in zip((left, right), headers)]
+        if (i in (0, 6, 12) and not all(keys)) or any(keys) != all(keys):
+            raise RuntimeError("missing or unaligned H.264 IDR")
+    if pipe.read(1):
+        raise RuntimeError("delayed test pictures")
+    return int(speed[1])
+
+
+def _spatial_vaapi(args):
+    # The plugin requires 16-pixel atlas widths. Only the 5K wire mode
+    # carries two tiles; never offer it on the strength of a single encode.
+    size = (args.width, args.height)
+    scaled = even_size(*(n * args.resolution_percent / 100 for n in size))
+    sizes = [ave_size(*scaled)]
+    if size == TILED_SIZE and args.resolution_percent == 100:
+        sizes.insert(0, size)
+    nodes = list(_render_nodes())
+    deadline = time.monotonic() + 4
+    for size in sizes:
+        for node in nodes:
+            if args.fleet and not args.fleet.current():
+                raise RuntimeError("Spatial display lease ended")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            devices = [node] * (2 if size == TILED_SIZE else 1)
+            try:
+                speed = _probe_atlas(args, size, devices, min(remaining, 2.5))
+            except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                print(f"VAAPI atlas probe at {size} on {node}: {exc}", flush=True)
+                continue
+            rate = next((hz for hz in (60, 45, 30, 15) if hz <= min(args.fps, speed * HEADROOM)), None)
+            # Keep a verified 5K pair at a sustainable refresh, but prefer a
+            # smaller atlas to forcing normal interactive sessions down to 15 Hz.
+            if not rate or (size == TILED_SIZE and rate < min(30, args.fps)):
+                continue
+            print(f"VAAPI spatial atlas {size} at {rate} fps on {node}, {len(devices)} tile(s)", flush=True)
+            return size, rate, devices
+    raise RuntimeError("No native VAAPI encoder passed the spatial DMA-BUF and H.264 probe")
 
 
 def capture_stats(proc, fan, errors):
@@ -456,44 +635,55 @@ def main():
     p.add_argument("--fps", type=int, choices=(15, 30, 60), default=60)
     p.add_argument("--resolution-percent", type=int, choices=(50, 75, 100), default=100)
     p.add_argument("--extend", action="store_true")
-    p.add_argument("--ipad-window", action="store_true")
+    p.add_argument("--tablet-window", action="store_true")
     p.add_argument("--legacy", action="store_true")
     p.add_argument("--tiles", nargs=2, metavar=("LEFT", "RIGHT"))
     p.add_argument("--ave", help="Persistent path to a single Apple encoder")
     p.add_argument("--interactive", action="store_true")
     p.add_argument("--aquamarine", action="store_true")
     p.add_argument("--spatial", action="store_true")
+    p.add_argument("--fleet-viewer", type=int)
     p.add_argument("--send-app", dest="apps", action="append")
     p.add_argument("--pick-apps", action="store_true")
     a = p.parse_args()
     if a.apps and not all(a.apps):
         p.error("Send apps requires a nonempty selection")
-    if a.pick_apps and (a.apps or not a.ipad_window or a.ave):
-        p.error("Choosing apps on the iPad requires an unselected v6 iPad extension")
+    if a.pick_apps and (a.apps or not a.tablet_window or a.ave):
+        p.error("Choosing apps requires an unselected DCS6 tablet extension")
     send_apps = a.pick_apps or bool(a.apps)
     if send_apps != is_app_output(a.output) or (send_apps and (not a.extend or a.aquamarine)):
         p.error("Send apps requires a dedicated tablet output")
     apple_ave = a.encoder == "hardware" and bool(encoders())
-    if a.ipad_window and (not a.extend or not a.output.startswith("SCREENFERRY-IPAD-") or
-                          a.legacy or a.tiles or a.interactive or a.aquamarine):
-        p.error("Window sizing requires a dedicated iPad output")
+    if a.tablet_window and (not a.extend or not a.output.startswith(("SCREENFERRY-", "DAYLIGHT-")) or
+                            a.legacy or a.tiles or a.interactive or a.aquamarine):
+        p.error("Window sizing requires a dedicated tablet output")
     percent, requested_fps = a.resolution_percent, a.fps
     stream_size = None
+    a.fleet = None
+    if a.fleet_viewer is not None:
+        a.fleet = FleetSpatial(a.output)
+        if not a.spatial or a.fleet_viewer < 3 or aquamarine_version() != 2:
+            p.error("Fleet Spatial Workspace requires the matching Aquamarine plugin")
     if a.spatial and not a.aquamarine:
         p.error("Spatial Workspace requires a trusted Aquamarine extension")
-    if a.aquamarine and not (a.extend and a.interactive and not a.legacy and apple_ave and
-                             (a.tiles or a.ave) and re.fullmatch(r"SCREENFERRY-IPAD-[0-9a-f]{8}", a.output)):
-        p.error("Aquamarine requires a new v8 Apple display and a free native hardware encoder")
+    vaapi = a.spatial and a.encoder == "hardware" and not (apple_ave or a.tiles or a.ave)
+    if a.aquamarine and not (a.extend and a.interactive and not a.legacy and
+                             (vaapi or (apple_ave and (a.tiles or a.ave))) and
+                             (a.fleet or re.fullmatch(r"SCREENFERRY-IPAD-[0-9a-f]{8}", a.output))):
+        p.error("Aquamarine requires a trusted display and a native hardware encoder")
+    vaapi_devices = []
     if a.tiles:
         if not (apple_ave and a.extend and (a.width, a.height) == TILED_SIZE and
                 a.resolution_percent == 100 and not a.legacy and a.tiles[0] != a.tiles[1]):
             p.error("Tiling requires a native 5120×1440 extension and two Apple encoders")
         stream_size = TILED_SIZE
-    elif a.extend and not a.legacy and a.output.startswith("SCREENFERRY-IPAD-"):
+    elif a.extend and not a.legacy and (a.tablet_window or a.output.startswith("SCREENFERRY-IPAD-")):
         # Configure the desktop at the requested streaming resolution to avoid an extra scale.
-        if a.ipad_window:
+        if vaapi:
+            (a.width, a.height), a.fps, vaapi_devices = _spatial_vaapi(a)
+        elif a.tablet_window:
             a.scale = 8 / round(8 / a.scale)
-            a.width, a.height = ipad_mode((a.width, a.height), percent, apple_ave)
+            a.width, a.height = tablet_mode((a.width, a.height), percent, apple_ave)
         else:
             a.width, a.height = even_size(a.width * percent / 100, a.height * percent / 100)
             if apple_ave:
@@ -505,11 +695,11 @@ def main():
         if apple_ave and a.spatial and a.resolution_percent == 100:
             stream_size = spatial_frame(a.width, a.height, a.fps, budget)
         geometry = runtime() / (a.output.removeprefix("SCREENFERRY-IPAD-") + ".desktop")
-        if not a.ipad_window and geometry.exists():
+        if not a.fleet and not a.tablet_window and geometry.exists():
             a.width, a.height, a.scale = json.loads(geometry.read_text())
         a.resolution_percent = 100
     with contextlib.ExitStack() as clean:
-        if a.spatial:
+        if a.spatial and not a.fleet:
             from spatial_workspace import SessionHomes
             homes = SessionHomes(a.output)
             clean.callback(homes.restore)
@@ -524,7 +714,7 @@ def main():
                 apps.start(pick_apps=a.pick_apps)
             except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
                 sys.exit(f"Send apps: {exc}")
-        if a.spatial:
+        if a.spatial and not a.fleet:
             # LIFO: release app outputs, collect windows still on the
             # extension, disconnect it, then restore their physical homes.
             clean.callback(homes.collect)
@@ -536,62 +726,57 @@ def main():
             )
         if apple_ave:
             w, h = ave_size(w, h)
-        cmd = [
-            str(ROOT / "build/capture/wf-recorder"),
-            "-y",
-            "--no-dmabuf",
-            "-o",
-            a.output,
-            "-B",
-            str(a.fps),
-            "-c",
-            "h264_v4l2m2m" if a.encoder == "hardware" else "libx264",
-            "-x",
-            "nv12",
-            "-b",
-            "0",
-            "-p",
-            "g=30",
-            "-p",
-            f"b={a.mbps * 1000000}",
-            "-m",
-            "avi",
-            "-f",
-            "pipe:1",
-        ]
-        if a.encoder == "hardware":
-            # Bound pending raw frames in the V4L2 encoder (default 16).
-            cmd += ["-p", "num_output_buffers=2"]
-        if a.encoder == "software":
-            cmd += [
-                "-p",
-                "preset=ultrafast",
-                "-p",
-                "tune=zerolatency",
-                "-p",
-                "x264-params=repeat-headers=1:keyint=30:scenecut=0",
-            ]
-        devices = a.tiles or ([a.ave] if a.ave and apple_ave and (a.aquamarine or (sw, sh) == (w, h)) else [])
-        native = bool(devices)
+        source = sw, sh
+        codec, device = "libx264", None
+        if vaapi:
+            codec = "h264_vaapi"
+        elif apple_ave:
+            codec = "h264_v4l2m2m"
+        elif a.encoder == "hardware":
+            choice = _hardware_encoder(w, h, a.fps, a.mbps)
+            if choice:
+                codec, device = choice
+            else:
+                print("No usable hardware encoder. Encoding in software.", flush=True)
+        devices = vaapi_devices or a.tiles or (
+            [a.ave] if a.ave and apple_ave and (a.aquamarine or (sw, sh) == (w, h)) else [])
         # GPU capture, separate cursor and partial pairs. v7 needs two complete
         # halves and the cursor in the picture, even on the new recorder.
-        flags = 29 if a.spatial else 13 if a.aquamarine else 7 if a.interactive else 1
+        flags = SPATIAL_VAAPI if vaapi else 29 if a.spatial else 13 if a.aquamarine else 7 if a.interactive else 1
+        # Flat fleet brokers run under systemd without the sender's environment.
+        # Only the dedicated 16-digit outputs qualify. SHM has no scaler.
+        if (device and a.extend and not (a.legacy or a.interactive) and source == (w, h)
+                and re.fullmatch(r"SCREENFERRY-(?:IPAD|ANDROID)-[0-9a-f]{16}", a.output)
+                and os.access(ROOT / "build/screenferry-capture", os.X_OK)):
+            devices, flags = [device], FLAT_VAAPI
+        native = bool(devices)
         if not a.tiles and not a.aquamarine:
             if not apple_ave:
                 budget = AVE_FALLBACK
-            elif not a.ipad_window:
+            elif not a.tablet_window:
                 budget = ave_budget(w, h)
-            cmd += ["-F", capture_filters((sw, sh), (w, h), a.fps, apple_ave, a.extend, budget)]
-        sockpath = path_for(a.output, a.legacy, a.aquamarine)
-        listener = clean.enter_context(socket.socket(socket.AF_UNIX))
-        sockpath.unlink(missing_ok=True)
-        listener.bind(str(sockpath))
-        clean.callback(sockpath.unlink, missing_ok=True)
-        listener.listen()
-        listener.settimeout(0.1 if a.ipad_window else 0.2 if send_apps else 0.4)
+        if a.fleet:
+            viewer = clean.enter_context(socket.socket(fileno=a.fleet_viewer))
+            a.fleet.poll.register(viewer, select.POLLRDHUP)
+            if not a.fleet.current():
+                return
+        else:
+            sockpath = path_for(a.output, a.legacy, a.aquamarine)
+            # Report fallback to subscribers without changing the stream header.
+            software = sockpath.with_suffix(".software")
+            software.unlink(missing_ok=True)
+            clean.callback(software.unlink, missing_ok=True)
+            if codec == "libx264":
+                software.touch()
+            listener = clean.enter_context(socket.socket(socket.AF_UNIX))
+            sockpath.unlink(missing_ok=True)
+            listener.bind(str(sockpath))
+            clean.callback(sockpath.unlink, missing_ok=True)
+            listener.listen()
+            listener.settimeout(0.1 if a.tablet_window else 0.2 if send_apps else 0.4)
         header = _stream_header(sw, sh, w, h, interactive=native and a.interactive, spatial=a.spatial)
         fan = Fanout(header, a.fps, a.mbps * 1000000, runtime())
-        if send_apps and a.ipad_window:
+        if send_apps and a.tablet_window:
             from tablet_control import TabletControl
             fan.tablet = TabletControl(apps, fan, clean)
         failures = queue.SimpleQueue()
@@ -621,7 +806,7 @@ def main():
                 stats.join()
                 proc.stdin.close()
             proc = None
-            if native:
+            if native and apple_ave:
                 # On some kernels AVE0 returns EAGAIN if reopened while both
                 # engines are still autosuspending. Keep their leases until idle.
                 deadline = time.monotonic() + 3
@@ -634,38 +819,52 @@ def main():
         def capture(proc):
             try:
                 cursor = fan.position if a.interactive else None
-                for packet, sync in video_frames(proc.stdout, a.tiles, native, cursor, a.spatial):
-                    fan.recorder = proc
+                for packet, sync in video_frames(proc.stdout, len(devices) == 2, native, cursor, a.spatial):
+                    if first_frame_deadline is None or sync:
+                        fan.recorder = proc
                     fan.publish(packet, sync)
             except Exception as e:
                 failures.put(e)
 
         reader = None
+        first_frame_deadline = None
 
         def start_capture():
-            nonlocal stats, reader
+            nonlocal stats, reader, first_frame_deadline, native
+            first_frame_deadline = None
             errors.clear()
             stats = None
             if native:
                 scale = (find(a.output) or {}).get("scale", a.scale)
-                process = subprocess.Popen(native_command(a, w, h, devices, flags), stdout=subprocess.PIPE,
-                                           stdin=subprocess.PIPE, stderr=subprocess.PIPE,
-                                           pass_fds=(a.display.fileno(),) if a.aquamarine else (),
-                                           env=dict(os.environ, SCREENFERRY_CURSOR_SCALE=str(scale)))
-                stats = threading.Thread(target=capture_stats, args=(process, fan, errors), daemon=True)
-                stats.start()
-            else:
+                try:
+                    process = subprocess.Popen(native_command(a, w, h, devices, flags), stdout=subprocess.PIPE,
+                                               stdin=subprocess.PIPE, stderr=subprocess.PIPE,
+                                               pass_fds=(a.display.fileno(),) if a.aquamarine else (),
+                                               env=dict(os.environ, SCREENFERRY_CURSOR_SCALE=str(scale)))
+                except OSError as exc:
+                    if flags != FLAT_VAAPI:
+                        raise
+                    print(f"Native VAAPI unavailable ({exc}). Using wf-recorder.", flush=True)
+                    native = False
+                else:
+                    stats = threading.Thread(target=capture_stats, args=(process, fan, errors), daemon=True)
+                    stats.start()
+            if not native:
+                cmd = _recorder_command(a, source, (w, h), apple_ave, budget, codec, device)
+                print(f"Capturing {w}x{h} with {codec} {device or ''}", flush=True)
                 process = subprocess.Popen(cmd, stdout=subprocess.PIPE)
+            if not (apple_ave or a.aquamarine) and codec != "libx264":
+                first_frame_deadline = time.monotonic() + 3
             reader = threading.Thread(target=capture, args=(process,), daemon=True)
             reader.start()
             return process
 
         def resize_window(size):
-            nonlocal w, h
-            target = ipad_mode(size, percent, apple_ave)
+            nonlocal w, h, source
+            target = tablet_mode(size, percent, apple_ave)
             if target == (w, h):
                 return
-            # Only restart the fixed-size AVI encoder. Keep the output, input,
+            # Only restart the fixed-size encoder. Keep the output, input,
             # app homes, encoder lease and receiving socket throughout.
             previous = w, h, a.fps
             finish()
@@ -676,12 +875,11 @@ def main():
             try:
                 set_mode(a, find(a.output))
             except (RuntimeError, subprocess.CalledProcessError) as exc:
-                print(f"Cannot resize iPad: {exc}; restoring {w}x{h}", flush=True)
+                print(f"Cannot resize tablet: {exc}; restoring {w}x{h}", flush=True)
                 a.width, a.height, a.fps = previous
                 restore_mode(a)
             w, h = a.width, a.height
-            cmd[cmd.index("-B") + 1] = str(a.fps)
-            cmd[cmd.index("-F") + 1] = capture_filters((w, h), (w, h), a.fps, apple_ave, True, budget)
+            source = w, h
             fan.reset()
             with fan.lock:
                 fan.header = _stream_header(w, h, w, h, interactive=False, spatial=False)
@@ -696,8 +894,13 @@ def main():
         clean.callback(finish)
         if a.spatial:
             from spatial import WorkspaceService
-            fan.workspace = WorkspaceService(a.output, w, h, fan.workspace_state, (sw, sh))
+            fan.workspace = WorkspaceService(a.output, w, h, fan.workspace_state, (sw, sh), fleet=a.fleet)
             clean.callback(fan.workspace.close)
+            if a.fleet:
+                # The inherited socketpair is the only subscription; a
+                # reconnect always creates a new atlas and a new generation.
+                sender = threading.Thread(target=fan.serve, args=(viewer,), daemon=True)
+                sender.start()
         last_restart = -float("inf")
         while True:
             if send_apps:
@@ -706,15 +909,23 @@ def main():
                     fan.tablet.poll()
                     if fan.paused:
                         finish()
-            if a.ipad_window and (size := fan.take_window()):
+            if a.tablet_window and (size := fan.take_window()):
                 resize_window(size)
+            if a.fleet:
+                sender.join(.05)
+                if not sender.is_alive() or not a.fleet.current():
+                    return
             if a.spatial and not fan.workspace.thread.is_alive():
                 raise RuntimeError("Spatial Workspace stopped")
             if "mode" in errors:
                 errors.discard("mode")
                 restore_mode(a)
-            if not failures.empty():
-                error = failures.get()
+            # An opened driver can still fail silently in the recorder. Only
+            # a decodable IDR completes startup, including after a live resize.
+            stalled = (proc is not None and first_frame_deadline is not None and
+                       fan.recorder is None and time.monotonic() >= first_frame_deadline)
+            if stalled or not failures.empty():
+                error = RuntimeError("No hardware keyframe") if stalled else failures.get()
                 finish()
                 if a.aquamarine:
                     raise RuntimeError("Aquamarine display stopped. Check the plugin and GPU or select screencopy.") from error
@@ -729,6 +940,12 @@ def main():
                     else:
                         raise error
                     print(f"Retrying capture: {flags if native else 'wf-recorder'}", flush=True)
+                elif not apple_ave and codec != "libx264":
+                    # Stay in software for this broker's lifetime. Preserve the
+                    # listener, viewer state and resize protocol across the switch.
+                    print(f"{codec} failed ({error}). Encoding in software.", flush=True)
+                    codec, device = "libx264", None
+                    software.touch()
                 else:
                     raise error
                 fan.reset()
@@ -736,6 +953,8 @@ def main():
             # a fresh encoder so no buffered pictures precede the selection.
             if proc is None and not fan.paused:
                 proc = start_capture()
+            if a.fleet:
+                continue
             with fan.lock:
                 if not fan.viewers and time.monotonic() - fan.last_active > (
                     3 if fan.started else 12

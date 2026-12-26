@@ -1,0 +1,56 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")"
+case ${1:-} in
+  '') out=../build/macos ;;
+  --install) out="$HOME/Applications" ;;
+  *) echo 'usage: macos/build [--install]' >&2; exit 2 ;;
+esac
+mkdir -p "$out"
+out=$(cd "$out" && pwd)
+app="$out/Screenferry Host.app"
+if [[ ${1:-} == --install ]]; then
+  link="$HOME/.local/bin/screenferry-serve"
+  if [[ ( -e $link || -L $link ) && $(readlink "$link" || :) != "$app/Contents/Resources/serve" ]]; then
+    echo "Refusing to replace $link" >&2; exit 1
+  fi
+fi
+stage=$(mktemp -d "$out/.screenferry.XXXXXXXX")
+trap 'rm -rf "$stage"' EXIT
+bundle="$stage/Screenferry Host.app"
+mkdir -p "$bundle/Contents/"{Resources,MacOS}
+flags=(-mmacosx-version-min=15.0 -fobjc-arc -fblocks -Wall -Wextra -Werror -O2
+       -framework AppKit -framework ApplicationServices -framework CoreGraphics
+       -framework ScreenCaptureKit -framework VideoToolbox -framework CoreMedia -framework CoreVideo)
+xcrun clang "${flags[@]}" main.m MacDisplay.m MacInput.m MacAccessibility.m MacWindow.m -o "$bundle/Contents/MacOS/ScreenferryHost"
+install -m 755 serve "$bundle/Contents/Resources/serve"
+cat > "$bundle/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>com.muness.screenferry.host</string>
+<key>CFBundleName</key><string>Screenferry Host</string>
+<key>CFBundleExecutable</key><string>ScreenferryHost</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleVersion</key><string>1</string>
+<key>LSMinimumSystemVersion</key><string>15.0</string>
+<key>LSUIElement</key><true/>
+<key>NSScreenCaptureUsageDescription</key><string>Share the selected Mac display or window with a viewer, or capture a requested window snapshot.</string>
+</dict></plist>
+PLIST
+codesign --force --sign "${SIGN_IDENTITY:--}" "$bundle"
+codesign --verify --strict "$bundle"
+if [[ -e $app ]]; then
+  [[ $(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist") == com.muness.screenferry.host ]] || exit 1
+  mv "$app" "$stage/previous.app"
+fi
+if ! mv "$bundle" "$app"; then
+  if [[ -d $stage/previous.app ]]; then mv "$stage/previous.app" "$app"; fi
+  exit 1
+fi
+if [[ ${1:-} == --install ]]; then
+  mkdir -p "$HOME/.local/bin"
+  ln -sfn "$app/Contents/Resources/serve" "$link"
+  echo 'Allow Screenferry Host in System Settings > Privacy & Security > Accessibility.'
+  echo 'For display or window viewing and snapshots, also allow Screen & System Audio Recording.'
+fi
+printf '%s\n' "$app"

@@ -18,7 +18,9 @@ enum { kTileWidth=2560, kTileHeight=1440 };
 typedef struct { uint32_t pts; uint16_t decodeUS, epoch; } FrameReport;
 #else
 #import "TabletPicker.h"
+#import "Tailnet.h"
 static const char kMagic[]="DCS6";
+typedef struct { uint32_t pts; uint16_t decodeUS; BOOL enabled; } FrameReport;
 #endif
 enum { kMaxAccessUnit=8*1024*1024 };
 static BOOL readAll(int fd, void *dst, size_t length) {
@@ -61,9 +63,13 @@ static unsigned prefix(const uint8_t *p, NSUInteger n) {
 @interface Stream : NSObject
 @property(nonatomic,readonly) int fd;
 @property(nonatomic,strong) CIImage *pending; // One complete picture. Never shared between connections.
-#if TARGET_OS_VISION
 @property(nonatomic) FrameReport report; // Protected by the same lock as pending.
+#if TARGET_OS_VISION
 @property(nonatomic,strong) RemoteCursor *cursor;
+@property(nonatomic) BOOL fleet, trackpad;
+#else
+@property(nonatomic) BOOL fleet, guest;
+@property(nonatomic) unsigned permittedInput, offeredInput, initialInput;
 #endif
 @property(atomic,copy) NSString *failure;
 @property(nonatomic) BOOL ended; // one side said goodbye, so this is not a lost link
@@ -82,14 +88,19 @@ static unsigned prefix(const uint8_t *p, NSUInteger n) {
 
 #if TARGET_OS_VISION
 #include "Cursor.inc"
+#endif
 
 // All upstream records after startup share the main queue, including multipart
 // clipboard sends. A full socket may lose a sample, never stall input or split a record.
 static void feedback(int fd, uint8_t action, uint32_t tag, uint16_t us) {
     uint8_t msg[]={action,tag>>24,tag>>16,tag>>8,tag,us>>8,us};
+#if TARGET_OS_VISION
     sendAll(fd,msg,sizeof msg);
-}
+#else
+    ssize_t n=send(fd,msg,sizeof msg,MSG_DONTWAIT);
+    if (n>0 && n!=sizeof msg) shutdown(fd,SHUT_RDWR);
 #endif
+}
 
 // Each elementary stream has independent parameter sets and reference pictures.
 @interface H264Decoder : NSObject
@@ -211,24 +222,80 @@ static CIImage *decodePair(NSData *packet, uint64_t pts, H264Decoder *left, H264
 @interface InputSurface : UIView <UIGestureRecognizerDelegate>
 #if TARGET_OS_VISION
 @property(nonatomic) NSInteger appID;
+@property(nonatomic,copy) NSUUID *owner;
+- (void)cancelInteraction;
 @property(nonatomic,weak) id<CurvedTarget> curve;
 - (CGPoint)contentPoint:(CGPoint)p;
 @property(nonatomic,strong) UIImageView *cursor;
+#else
+@property(nonatomic,copy) NSArray<UIGestureRecognizer *> *touchGestures;
+@property(nonatomic,readonly) unsigned selectedInput;
+@property(nonatomic,readonly) BOOL inputArmed;
+- (void)selectInput:(unsigned)roles;
+- (void)releaseInput;
+#endif
 - (void)setupPointer:(void (^)(uint8_t,CGPoint,int))input;
 - (void)setSharing:(BOOL)enabled;
-#endif
 @end
 @implementation InputSurface {
-#if TARGET_OS_VISION
+#if !TARGET_OS_VISION
+    NSMutableIndexSet *_held;
+#endif
     void (^_input)(uint8_t,CGPoint,int);
     UIHoverGestureRecognizer *_hover;
     UIPanGestureRecognizer *_wheel;
     BOOL _inside, _secondary;
     __weak UITouch *_button;
     CGPoint _point, _remainder;
-#endif
 }
-#if TARGET_OS_VISION
+#if !TARGET_OS_VISION
+- (BOOL)canBecomeFirstResponder { return _selectedInput!=0; }
+- (void)releaseInput {
+    if (_inputArmed) _input(19,CGPointZero,0);
+    _inputArmed=NO;
+    [_held removeAllIndexes];
+    _button=nil; _inside=NO;
+}
+- (BOOL)resignFirstResponder {
+    [self releaseInput];
+    return [super resignFirstResponder];
+}
+- (void)regainFocus:(NSNotification *)note {
+    if (!_selectedInput || _inputArmed || !self.window.isKeyWindow ||
+        self.window.windowScene.activationState!=UISceneActivationStateForegroundActive) return;
+    if (self.isFirstResponder || [self becomeFirstResponder]) {
+        _input(19,CGPointZero,_selectedInput);
+        _inputArmed=YES;
+    }
+}
+- (BOOL)keys:(NSSet<UIPress *> *)presses down:(BOOL)down {
+    if (!_inputArmed || !(_selectedInput&SFKeyboard) || !self.isFirstResponder || !self.window.isKeyWindow ||
+        self.window.windowScene.activationState!=UISceneActivationStateForegroundActive) return NO;
+    BOOL handled=NO;
+    // UIKit batches are unordered. Press modifiers first, release them last.
+    for (int pass=0; pass<2; pass++) for (UIPress *press in presses) {
+        NSUInteger usage=press.key.keyCode;
+        BOOL modifier=usage>=224;
+        if (usage<4 || usage>231 || modifier!=(pass==0 ? down : !down)) continue;
+        handled=YES;
+        if ([_held containsIndex:usage]==down) continue;
+        if (down) [_held addIndex:usage]; else [_held removeIndex:usage];
+        _input(down ? 17 : 18,CGPointZero,(int)usage);
+    }
+    return handled;
+}
+- (void)pressesBegan:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
+    if (![self keys:presses down:YES]) [super pressesBegan:presses withEvent:event];
+}
+- (void)pressesEnded:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
+    if (![self keys:presses down:NO]) [super pressesEnded:presses withEvent:event];
+}
+- (void)pressesCancelled:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
+    [self releaseInput];
+    [super pressesCancelled:presses withEvent:event];
+    [self regainFocus:nil];
+}
+#endif
 - (void)setupPointer:(void (^)(uint8_t,CGPoint,int))input {
     _input=[input copy];
     _hover=[[UIHoverGestureRecognizer alloc] initWithTarget:self action:@selector(hover:)];
@@ -242,6 +309,11 @@ static CIImage *decodePair(NSData *packet, uint64_t pts, H264Decoder *left, H264
     NSNotificationCenter *center=NSNotificationCenter.defaultCenter;
     [center addObserver:self selector:@selector(lostFocus:) name:UIWindowDidResignKeyNotification object:nil];
     [center addObserver:self selector:@selector(lostFocus:) name:UISceneWillDeactivateNotification object:nil];
+#if !TARGET_OS_VISION
+    _held=[NSMutableIndexSet indexSet];
+    [center addObserver:self selector:@selector(regainFocus:) name:UIWindowDidBecomeKeyNotification object:nil];
+    [center addObserver:self selector:@selector(regainFocus:) name:UISceneDidActivateNotification object:nil];
+#endif
 }
 // Scrolling under a stationary cursor must not cancel the hover that owns focus.
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gesture shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other {
@@ -253,18 +325,53 @@ static CIImage *decodePair(NSData *packet, uint64_t pts, H264Decoder *left, H264
 }
 - (void)didMoveToWindow {
     [super didMoveToWindow];
+#if TARGET_OS_VISION
     if (!self.window) [self exitPointer];
+#else
+    if (!self.window) [self releaseInput];
+#endif
 }
 - (void)lostFocus:(NSNotification *)note {
-    if (!_hover.enabled || (note.object!=self.window && note.object!=self.window.windowScene)) return;
-    [self exitPointer];
-    _input(7,_point,3);
+    if (note.object!=self.window && note.object!=self.window.windowScene) return;
+#if TARGET_OS_VISION
+    if (_hover.enabled) { [self exitPointer]; _input(7,_point,3); }
+#else
+    [self releaseInput];
+#endif
 }
 - (void)setSharing:(BOOL)enabled {
+#if TARGET_OS_VISION
     if (enabled==_hover.enabled) return;
     if (!enabled) [self exitPointer];
     _input(7,_point,enabled ? 4 : 5);
     _hover.enabled=_wheel.enabled=enabled;
+#else
+    if (!enabled) [self selectInput:0];
+#endif
+}
+#if !TARGET_OS_VISION
+- (void)selectInput:(unsigned)roles {
+    if (roles==_selectedInput) return;
+    [self releaseInput];
+    _selectedInput=roles;
+    BOOL pointer=(roles&(SFMouse|SFTrackpad))!=0;
+    for (UIGestureRecognizer *g in self.touchGestures)
+        g.allowedTouchTypes=pointer ? @[@(UITouchTypeDirect),@(UITouchTypeIndirect),@(UITouchTypePencil)] :
+            @[@(UITouchTypeDirect),@(UITouchTypeIndirect),@(UITouchTypeIndirectPointer),@(UITouchTypePencil)];
+    _hover.enabled=_wheel.enabled=pointer;
+    if (roles) [self regainFocus:nil]; else [self resignFirstResponder];
+}
+#endif
+#if TARGET_OS_VISION
+// Cancel recognizers while the old map is still installed. A delayed touch-up
+// must not turn into a click, drag or inertial scroll on the new atlas.
+- (void)cancelInteraction {
+    [self exitPointer];
+    for (UIGestureRecognizer *gesture in self.gestureRecognizers) {
+        if (!gesture.enabled) continue;
+        gesture.enabled=NO;
+        gesture.enabled=YES;
+    }
 }
 - (CGPoint)contentPoint:(CGPoint)p {
     if (!self.curve) return p;
@@ -276,8 +383,14 @@ static CIImage *decodePair(NSData *packet, uint64_t pts, H264Decoder *left, H264
     if (![super pointInside:p withEvent:event]) return NO;
     return !self.curve || CGRectContainsPoint(self.bounds,[self contentPoint:p]);
 }
+#endif
 - (BOOL)track:(CGPoint)p {
+#if TARGET_OS_VISION
     if (!(_button && self.curve) && ![self pointInside:p withEvent:nil]) { [self exitPointer]; return NO; }
+#else
+    if (!_inputArmed || !self.window.isKeyWindow || self.window.windowScene.activationState!=UISceneActivationStateForegroundActive ||
+        ![self pointInside:p withEvent:nil]) { [self exitPointer]; return NO; }
+#endif
     _point=p;
     if (!_inside) { _inside=YES; _input(7,p,1); }
     return YES;
@@ -330,7 +443,6 @@ static CIImage *decodePair(NSData *packet, uint64_t pts, H264Decoder *left, H264
     if (x) { _input(10,_point,x); _remainder.x-=x*24; }
     if (y) { _input(3,_point,y); _remainder.y-=y*24; }
 }
-#endif
 @end
 
 // A pinch scroll belongs to the surface and point where it began. UIKit's
@@ -354,6 +466,7 @@ static CIImage *decodePair(NSData *packet, uint64_t pts, H264Decoder *left, H264
 #if TARGET_OS_VISION
 @interface AppPanel : UIView
 @property(nonatomic) NSInteger appID;
+@property(nonatomic,copy) NSUUID *owner;
 @property(nonatomic,strong) Canvas *canvas;
 @property(nonatomic,strong) id<CurvedTarget> curve;
 @property(nonatomic) CGSize source;
@@ -378,6 +491,10 @@ static CIImage *decodePair(NSData *packet, uint64_t pts, H264Decoder *left, H264
 @end
 @interface Viewer (Workspace)
 - (void)receiveWorkspace:(NSData *)data;
+- (void)resetWorkspaceInput;
+- (BOOL)acceptsSurface:(InputSurface *)surface;
+- (void)spatialChoices;
+- (void)reviewSpatialLink;
 - (BOOL)hasCurvedApp;
 - (void)appEvent:(uint8_t)type point:(CGPoint)p steps:(int)steps surface:(InputSurface *)surface;
 - (BOOL)sendApp:(NSInteger)identifier type:(uint8_t)type uv:(CGPoint)uv steps:(int)steps;
@@ -388,6 +505,9 @@ static CIImage *decodePair(NSData *packet, uint64_t pts, H264Decoder *left, H264
 #include "WiFi.inc"
 
 #if TARGET_OS_VISION
+static void SFSetDisplayAwake(BOOL awake) {
+    UIApplication.sharedApplication.idleTimerDisabled=awake;
+}
 // Ornaments live outside the video viewport.
 #define kCorner SFDesktopInset()
 static const struct { const char *name; int width, height; } kShapes[]={
@@ -408,7 +528,10 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
 #endif
 
 #if !TARGET_OS_VISION
-@interface Viewer : UIViewController <UIGestureRecognizerDelegate>
+#include "FleetProfiles.inc"
+
+@interface Viewer : UIViewController <UIGestureRecognizerDelegate,UIAdaptivePresentationControllerDelegate>
+- (void)showWorkspace:(NSDictionary *)destination;
 - (void)listen;
 - (void)stop;
 @end
@@ -425,10 +548,16 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
 @implementation Viewer {
     Canvas *_canvas;
     UILabel *_status;
+    WiFi *_fleet;
 #if !TARGET_OS_VISION
     UILabel *_stats;
     UIButton *_resolution;
     UIButton *_appsButton;
+    NSDictionary *_mediaProfile;
+    UINavigationController *_mediaNav;
+    __weak UINavigationController *_workspaceSheet;
+    UIButton *_mediaButton;
+    unsigned _resumeInput;
     UIScrollView *_computers;
     __weak SFTabletPicker *_appPicker;
     BOOL _canPickApps, _appsEmpty, _appRequest;
@@ -454,6 +583,7 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
     int _shape, _previousShape;
     BOOL _sharePointer;
     UIImageView *_cursorView;
+    NSDictionary *_pendingSpatialLink;
     BOOL _curved;
     NSHashTable<InputSurface *> *_curveInputs;
     __weak InputSurface *_desktopInput;
@@ -520,7 +650,16 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
     [self.view addSubview:_appsButton];
 #endif
     _wifi=[WiFi new];__weak Viewer *viewer=self;
-    _wifi.changed=^{[viewer refreshPicker];};_wifi.acceptStream=^BOOL(int fd){Viewer *v=viewer;if(!v)return NO;Stream *s=[[Stream alloc] initWithFD:fd];s.link=@"Wi-Fi";[v receive:s];return YES;};
+    _wifi.changed=^{
+        Viewer *v=viewer;
+        if (!v || v->_fleet) return;
+        [viewer refreshPicker];
+    };
+    _wifi.acceptStream=^BOOL(int fd){
+        Viewer *v=viewer;
+        if (!v || v->_fleet || v.presentedViewController) return NO;
+        Stream *s=[[Stream alloc] initWithFD:fd]; s.link=@"Wi-Fi"; [v receive:s]; return YES;
+    };
 #if TARGET_OS_VISION
     [NSUserDefaults.standardUserDefaults registerDefaults:@{@"showStats":@YES}];
 #else
@@ -532,6 +671,13 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
     _showStats=[NSUserDefaults.standardUserDefaults boolForKey:@"showStats"];
 #if !TARGET_OS_VISION
     [self.view addSubview:_stats];
+    _mediaButton=[UIButton buttonWithConfiguration:UIButtonConfiguration.filledButtonConfiguration primaryAction:nil];
+    [_mediaButton setTitle:@"Media" forState:UIControlStateNormal];
+    _mediaButton.accessibilityIdentifier=@"media.show";
+    _mediaButton.accessibilityHint=@"Show media controls to mute or leave.";
+    [_mediaButton addTarget:self action:@selector(showMedia) forControlEvents:UIControlEventTouchUpInside];
+    _mediaButton.hidden=YES;
+    [self.view addSubview:_mediaButton];
 #endif
     _canvas.multipleTouchEnabled=YES;
     UITapGestureRecognizer *tap=[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(tap:)];
@@ -565,6 +711,10 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
     [_canvas addGestureRecognizer:toggle];
     [toggle requireGestureRecognizerToFail:scroll];
     [tap requireGestureRecognizerToFail:toggle];
+    _canvas.touchGestures=@[tap,drag,scroll,toggle];
+    [_canvas setupPointer:^(uint8_t action,CGPoint point,int steps){
+        if (action!=7) [viewer event:action point:point steps:steps];
+    }];
 #endif
 #if TARGET_OS_VISION
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(listen) name:UIApplicationDidBecomeActiveNotification object:nil];
@@ -598,7 +748,10 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
         [names addObject:[NSString stringWithFormat:@"%s · %d × %d",kShapes[i].name,kShapes[i].width,kShapes[i].height]];
     return names;
 }
+- (BOOL)fleetSpatial { return _stream.fleet; }
+- (BOOL)appInputEnabled { return !_stream.fleet || _stream.trackpad; }
 - (void)requestShape:(NSInteger)i {
+    if (_stream.fleet) return;
     if (!_presented || _pendingPercent || i<0 || i>=kShapeCount || i==_shape) return;
     uint8_t request[]={5,0,0,0,0,0,1};
     if (!sendAll(_stream.fd,request,sizeof request)) { [self resolutionNotice:@"Couldn’t request the new shape"]; return; }
@@ -607,6 +760,7 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
     [self beginSwitch:100 status:[NSString stringWithFormat:@"Switching to %s…",kShapes[i].name]];
 }
 - (void)requestQuality:(NSInteger)percent {
+    if (_stream.fleet) return;
     if (!_presented || _pendingPercent || percent==_resolutionPercent || (percent!=100 && percent!=75 && percent!=50)) return;
     uint8_t request[]={5,0,0,0,0,0,(uint8_t)percent};
     if (sendAll(_stream.fd,request,sizeof request))
@@ -650,8 +804,9 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
     CGSize size=surface.bounds.size, canvas=_canvas.bounds.size;
     return CGPointMake(p.x*canvas.width/MAX(1,size.width), p.y*canvas.height/MAX(1,size.height));
 }
-- (UIView *)curveInput:(NSInteger)identifier curve:(id<CurvedTarget>)curve {
+- (UIView *)curveInput:(NSInteger)identifier owner:(NSUUID *)owner curve:(id<CurvedTarget>)curve {
     InputSurface *input=[InputSurface new];
+    input.owner=owner;
     input.curve=curve;
     input.appID=identifier;
     input.clipsToBounds=YES;
@@ -684,6 +839,7 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
     return YES;
 }
 - (BOOL)pinchAction:(uint8_t)type app:(NSInteger)identifier at:(CGPoint)uv steps:(int)steps {
+    if (_stream.fleet && (!identifier || !_stream.trackpad)) return NO;
     if (!_stream || !_presented || _pendingPercent || (type==1 ? !_pointer : !_scrolls)) return NO;
     if (!identifier && (CGRectIsEmpty(_canvas.bounds) || (_workspaceData && !self.spatial.desktopRequested))) return NO;
     if (type==1 && _sharePointer) [self event:7 point:CGPointZero steps:2];
@@ -754,6 +910,8 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
 - (void)beginSwitch:(int)percent status:(NSString *)status {
 #if TARGET_OS_VISION
     [self.spatial cancelMomentum];
+#else
+    [_canvas releaseInput];
 #endif
     _pendingPercent=percent;
     _canvas.alpha=0.2;
@@ -801,15 +959,148 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
     });
 }
 #if !TARGET_OS_VISION
+- (void)selectDisplay:(NSDictionary *)profile {
+    if (_stream || _fleet || !_wifi.browser) return;
+    WiFi *route=[WiFi new];
+    route.fleet=profile;
+    _fleet=route;
+    __weak Viewer *viewer=self;
+    __weak WiFi *source=route;
+    // One explicit selection, not a preference to re-arm after a disconnect.
+    __block unsigned initialInput=SFFleetTailnet(profile) ? fleetInput(profile) : 0;
+    route.changed=^{
+        Viewer *v=viewer;
+        if (v && v->_fleet==source) [v refreshPicker];
+    };
+    route.acceptStream=^BOOL(int fd){
+        Viewer *v=viewer;
+        WiFi *wifi=source;
+        if (!v || !wifi || v->_fleet!=wifi || v->_stream || !wifi.requestTimer) return NO;
+        Stream *s=[[Stream alloc] initWithFD:fd];
+        s.fleet=YES;
+        s.guest=![wifi.fleet[@"target"] isEqual:@"linux"];
+        s.link=fleetTargetName(wifi.fleet);
+        s.permittedInput=fleetInput(wifi.fleet);
+        s.initialInput=initialInput;
+        initialInput=0;
+        [wifi clearSelection];
+        [v receive:s];
+        return YES;
+    };
+    [route retryFleet];
+}
+- (void)pauseInput {
+    _resumeInput=_canvas.selectedInput;
+    [_canvas selectInput:0];
+    _pressed=NO;
+}
+- (void)resumeInput {
+    if (_resumeInput && _stream.fleet && _presented) [_canvas selectInput:_resumeInput & _stream.offeredInput];
+    _resumeInput=0;
+}
+- (void)finishWorkspace:(NSDictionary *)profile {
+    _workspaceSheet=nil;
+    if (self.view.window.windowScene.activationState!=UISceneActivationStateForegroundActive) return;
+    [self listen];
+    if (profile) [self selectDisplay:profile];
+}
+- (void)presentationControllerDidDismiss:(UIPresentationController *)controller {
+    if (controller.presentedViewController==_workspaceSheet) [self finishWorkspace:nil];
+    else [self resumeInput];
+}
+- (void)showWorkspace:(NSDictionary *)destination {
+    // Never interrupt a display, a pending request, media, or a manual sheet.
+    if (_stream || _fleet || _pendingPercent || _wifi.requestTimer || _mediaNav ||
+        self.presentedViewController!=_workspaceSheet || _workspaceSheet.isBeingDismissed) return;
+    SFTailnetDestination *form=[[SFTailnetDestination alloc] initWithStyle:UITableViewStyleInsetGrouped];
+    form.prefill=destination;
+    __weak Viewer *viewer=self;
+    form.choose=^(NSDictionary *profile) {
+        [viewer dismissViewControllerAnimated:YES completion:^{ [viewer finishWorkspace:profile]; }];
+    };
+    if (_workspaceSheet) {
+        // A second handoff starts with fresh controls, including no input.
+        [_workspaceSheet setViewControllers:@[form] animated:NO];
+        return;
+    }
+    UINavigationController *nav=[[UINavigationController alloc] initWithRootViewController:form];
+    nav.modalPresentationStyle=UIModalPresentationFormSheet;
+    nav.presentationController.delegate=self;
+    _workspaceSheet=nav;
+    [self presentViewController:nav animated:YES completion:nil];
+}
+- (void)chooseProfile:(BOOL)media {
+    if (self.presentedViewController) return;
+    [self pauseInput];
+    SFFleetProfiles *profiles=[[SFFleetProfiles alloc] initWithStyle:UITableViewStyleInsetGrouped];
+    profiles.media=media;
+    NSMutableArray *inUse=[NSMutableArray new];
+    if (_mediaProfile) [inUse addObject:_mediaProfile];
+    if (_fleet) [inUse addObject:_fleet.fleet];
+    profiles.inUse=inUse;
+    __weak Viewer *viewer=self;
+    profiles.choose=^(NSDictionary *profile){
+        Viewer *v=viewer;
+        if (!v) return;
+        if (!profile) { [v resumeInput]; return; }
+        if (media) [v openMedia:profile]; else [v selectDisplay:profile];
+    };
+    UINavigationController *nav=[[UINavigationController alloc] initWithRootViewController:profiles];
+    // A compact-width sheet can become full screen and make UIKit send
+    // viewWillDisappear to the media child. Choosing a display must not leave it.
+    nav.modalPresentationStyle=_mediaNav ? UIModalPresentationOverFullScreen : UIModalPresentationFormSheet;
+    nav.presentationController.delegate=self;
+    [self presentViewController:nav animated:YES completion:nil];
+}
+- (void)openMedia:(NSDictionary *)profile {
+    if (_mediaNav) return;
+    _mediaProfile=profile;
+    UIViewController *controls=SFFleetMediaController(profile);
+    controls.navigationItem.leftBarButtonItem=[[UIBarButtonItem alloc] initWithTitle:@"Hide" style:UIBarButtonItemStylePlain target:self action:@selector(hideMedia)];
+    controls.navigationItem.rightBarButtonItem=[[UIBarButtonItem alloc] initWithTitle:@"Leave & close" style:UIBarButtonItemStyleDone target:self action:@selector(closeMedia)];
+    _mediaNav=[[UINavigationController alloc] initWithRootViewController:controls];
+    [self addChildViewController:_mediaNav];
+    _mediaNav.view.frame=self.view.bounds;
+    _mediaNav.view.autoresizingMask=UIViewAutoresizingFlexibleWidth|UIViewAutoresizingFlexibleHeight;
+    _mediaNav.view.accessibilityViewIsModal=YES;
+    [self.view addSubview:_mediaNav.view];
+    [_mediaNav didMoveToParentViewController:self];
+    UIAccessibilityPostNotification(UIAccessibilityScreenChangedNotification,nil);
+}
+- (void)showMedia {
+    if (!_mediaNav) { [self chooseProfile:YES]; return; }
+    [self pauseInput];
+    _mediaNav.view.hidden=NO;
+    _mediaButton.hidden=YES;
+    UIAccessibilityPostNotification(UIAccessibilityScreenChangedNotification,nil);
+}
+- (void)hideMedia {
+    _mediaNav.view.hidden=YES;
+    _mediaButton.hidden=NO;
+    [self.view setNeedsLayout];
+    [self resumeInput];
+    UIAccessibilityPostNotification(UIAccessibilityScreenChangedNotification,_mediaButton);
+}
+- (void)closeMedia {
+    if (!_mediaNav) return;
+    [(SFPhoneAudio *)_mediaNav.topViewController leave];
+    [_mediaNav willMoveToParentViewController:nil];
+    [_mediaNav.view removeFromSuperview];
+    [_mediaNav removeFromParentViewController];
+    _mediaNav=nil; _mediaProfile=nil;
+    _mediaButton.hidden=YES;
+    [self resumeInput];
+    UIAccessibilityPostNotification(UIAccessibilityScreenChangedNotification,nil);
+}
 - (void)choice:(NSString *)title symbol:(NSString *)symbol identifier:(NSString *)identifier action:(void (^)(WiFi *))action {
     UIButtonConfiguration *style=UIButtonConfiguration.tintedButtonConfiguration;
     style.title=title; style.image=[UIImage systemImageNamed:symbol]; style.imagePadding=12;
     style.buttonSize=UIButtonConfigurationSizeLarge;
     style.titleLineBreakMode=NSLineBreakByWordWrapping;
-    __weak WiFi *wifi=_wifi;
+    __weak WiFi *wifi=_fleet ?: _wifi;
     UIButton *button=[UIButton buttonWithConfiguration:style primaryAction:[UIAction actionWithHandler:^(UIAction *a){
         WiFi *connection=wifi;
-        if (connection && !connection.requestTimer) action(connection);
+        if (connection && (connection.fleet || !connection.requestTimer)) action(connection);
     }]];
     button.accessibilityIdentifier=identifier;
     button.contentHorizontalAlignment=UIControlContentHorizontalAlignmentLeading;
@@ -819,7 +1110,7 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
 - (void)computerChoices {
     NSString *host=_wifi.selectedHost;
     UILabel *heading=[UILabel new];
-    heading.text=host ?: (_wifi.services.count ? @"Choose a computer" : @"Looking for computers on Wi-Fi…");
+    heading.text=_fleet ? fleetTitle(_fleet.fleet) : host ?: @"Choose a computer";
     heading.textAlignment=NSTextAlignmentCenter;
     heading.font=[UIFont preferredFontForTextStyle:UIFontTextStyleTitle2];
     heading.textColor=UIColor.whiteColor;
@@ -829,8 +1120,9 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
     [_picker addArrangedSubview:heading];
     [_picker setCustomSpacing:20 afterView:heading];
     NSString *message=_wifi.message;
-    if (!message && !host && !_wifi.services.count) message=@"You can also connect by USB.";
+    if (!message && !host && !_wifi.services.count) message=@"Looking for computers on Wi-Fi… You can also connect by USB.";
     if (!message && _wifi.displays) message=@"Choose a display to mirror";
+    if (_fleet) message=[NSString stringWithFormat:@"%@\n%@",_fleet.fleet[@"workspace"],_fleet.message];
     if (message) {
         UILabel *notice=[UILabel new];
         notice.text=message; notice.numberOfLines=0; notice.textAlignment=NSTextAlignmentCenter;
@@ -839,10 +1131,33 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
         notice.textColor=UIColor.lightGrayColor;
         [_picker addArrangedSubview:notice];
     }
-    if (_wifi.requestTimer) {
+    __weak Viewer *viewer=self;
+    if (_fleet) {
+        NSString *name=_fleet.fleet[@"host"];
+        if (!_fleet.controls[name]) {
+            [self choice:@"Retry" symbol:@"arrow.clockwise" identifier:@"fleet.retry" action:^(WiFi *wifi){ [wifi retryFleet]; }];
+        } else if (!_fleet.requestTimer && [_fleet.ready containsObject:name] && [_fleet.proved containsObject:name]) {
+            NSString *action=[_fleet.fleet[@"target"] isEqual:@"linux"] ? @"Extend Linux desktop" :
+                [@"Connect to " stringByAppendingString:fleetTargetName(_fleet.fleet)];
+            [self choice:action symbol:@"rectangle.badge.plus" identifier:@"fleet.extend" action:^(WiFi *wifi){
+                [wifi requestMode:@"REQUEST"];
+            }];
+        }
+        [self choice:@"Computers" symbol:@"chevron.left" identifier:@"fleet.back" action:^(WiFi *wifi){
+            Viewer *v=viewer;
+            if (!v || v->_fleet!=wifi || v->_stream) return;
+            [wifi stop]; v->_fleet=nil; [v refreshPicker];
+        }];
+    } else if (_wifi.requestTimer) {
         UIActivityIndicatorView *busy=[[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
         busy.color=UIColor.whiteColor; [busy startAnimating]; [_picker addArrangedSubview:busy];
     } else if (!host) {
+        [self choice:@"Private displays" symbol:@"lock.shield" identifier:@"fleet.displays" action:^(WiFi *wifi){
+            [viewer chooseProfile:NO];
+        }];
+        [self choice:@"Media" symbol:@"waveform" identifier:@"fleet.media" action:^(WiFi *wifi){
+            [viewer showMedia];
+        }];
         for (NSString *name in [_wifi.services.allKeys sortedArrayUsingSelector:@selector(localizedStandardCompare:)]) {
             [self choice:name symbol:@"desktopcomputer" identifier:@"connect.host" action:^(WiFi *wifi){
                 if ([wifi.ready containsObject:name]) { wifi.selectedHost=name; wifi.message=nil; }
@@ -891,8 +1206,8 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
 #endif
     for(UIView *v in _picker.arrangedSubviews)[v removeFromSuperview];
 #if TARGET_OS_VISION
-    _status.text=_wifi.message ?: (_wifi.services.count ? @"Choose a computer" : @"Looking for computers on Wi-Fi…\nYou can also connect by USB.");
-    for(NSString *host in [_wifi.services.allKeys sortedArrayUsingSelector:@selector(compare:)]){
+    [self spatialChoices];
+    if (!_fleet) for(NSString *host in [_wifi.services.allKeys sortedArrayUsingSelector:@selector(compare:)]){
         UIButton *button=[UIButton buttonWithType:UIButtonTypeSystem];button.configuration=UIButtonConfiguration.tintedButtonConfiguration;
         [button setTitle:host forState:UIControlStateNormal];[button addAction:[UIAction actionWithHandler:^(UIAction *a){[self->_wifi request:host];}] forControlEvents:UIControlEventTouchUpInside];
         [_picker addArrangedSubview:button];
@@ -945,7 +1260,7 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
     [self presentViewController:nav animated:YES completion:nil];
 }
 - (void)appAvailability:(BOOL)empty stream:(Stream *)stream {
-    if (_stream!=stream) return;
+    if (_stream!=stream || stream.guest) return;
     if (!_canPickApps) {
         _canPickApps=YES;
         [self configureResolution:_resolutionPercent];
@@ -986,6 +1301,8 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
         _resizeAfter=CACurrentMediaTime()+0.25;
     }
     _resolution.frame=CGRectMake(bounds.size.width-self.view.safeAreaInsets.right-165,self.view.safeAreaInsets.top+6,155,44);
+    CGFloat mediaY=_canPickApps && !_appsEmpty && self.view.safeAreaLayoutGuide.layoutFrame.size.width<380 ? 58 : 6;
+    _mediaButton.frame=CGRectMake(self.view.safeAreaInsets.left+10,self.view.safeAreaInsets.top+mediaY,92,44);
     _appsButton.frame=_appsEmpty ? CGRectMake(CGRectGetMidX(bounds)-56,CGRectGetMidY(bounds)+8,112,48)
         : CGRectMake(CGRectGetMinX(_resolution.frame)-106,CGRectGetMinY(_resolution.frame),98,44);
     _stats.frame=CGRectMake(CGRectGetMaxX(_resolution.frame)-250,CGRectGetMaxY(_resolution.frame)+6,250,20);
@@ -997,6 +1314,7 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
 #else
     if (!_computers.hidden) {
         CGRect safe=self.view.safeAreaLayoutGuide.layoutFrame;
+        if (!_mediaButton.hidden) { safe.origin.y+=56; safe.size.height=MAX(0,safe.size.height-56); }
         CGFloat width=MIN(380,MAX(1,safe.size.width-40));
         CGFloat height=[_picker systemLayoutSizeFittingSize:CGSizeMake(width,0)
             withHorizontalFittingPriority:UILayoutPriorityRequired verticalFittingPriority:UILayoutPriorityFittingSizeLevel].height;
@@ -1019,7 +1337,14 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
 #endif
 }
 - (void)listen {
+#if !TARGET_OS_VISION
+    // A cold handoff needs only the review sheet, not discovery or saved routes.
+    if (_workspaceSheet) return;
+#endif
     [_wifi start]; [self refreshPicker];
+#if TARGET_OS_VISION
+    [self reviewSpatialLink];
+#endif
     if (_listener) return;
     int fd=socket(AF_INET,SOCK_STREAM,0), yes=1;
     if (fd<0) { _status.text=@"USB listener unavailable."; return; }
@@ -1035,6 +1360,7 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
     dispatch_source_set_event_handler(_listener, ^{
         int peer=accept(fd,NULL,NULL);
         if (peer<0) return;
+        if (self->_fleet || self.presentedViewController) { close(peer); return; }
         fcntl(peer,F_SETFL,0);
         setsockopt(peer,SOL_SOCKET,SO_NOSIGPIPE,&yes,sizeof yes);
 #if TARGET_OS_VISION
@@ -1048,8 +1374,15 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
 }
 - (void)stop {
     [self clearSwitch];
-    UIApplication.sharedApplication.idleTimerDisabled=NO;
+    SFSetDisplayAwake(NO);
     [_wifi stop];
+#if TARGET_OS_VISION
+    _pendingSpatialLink=nil;
+#else
+    _resumeInput=0;
+    [self closeMedia];
+#endif
+    [_fleet stop]; _fleet=nil;
     if (_listener) { dispatch_source_cancel(_listener); _listener=nil; }
     [self leave];
 }
@@ -1059,8 +1392,8 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
 #if TARGET_OS_VISION
     [self.spatial cancelMomentum];
     [self stopClipboard];
-    [_canvas setSharing:NO];
 #endif
+    [_canvas setSharing:NO];
     uint8_t request[]={5,0,0,0,0,0,0};
     if (_presented) sendAll(_stream.fd,request,sizeof request);
     _stream.ended=YES;
@@ -1071,6 +1404,7 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
     BOOL replacing=_stream && _presented;
 #if TARGET_OS_VISION
     [self stopClipboard];
+    [self resetWorkspaceInput];
     [_canvas setSharing:NO];
     _cursorView.image=nil;
     _lastImage=nil;
@@ -1080,8 +1414,14 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
     stream.cursor=[RemoteCursor new];
 #else
     [self resetApps];
+    _resumeInput=0;
+    if (stream.fleet) _overlaysHidden=NO;
+    else _overlaysHidden=[NSUserDefaults.standardUserDefaults boolForKey:@"hideStreamOverlays"];
     [_wifi clearSelection];
     _computers.hidden=YES;
+#endif
+#if !TARGET_OS_VISION
+    [_canvas setSharing:NO];
 #endif
     if (_stream) shutdown(_stream.fd,SHUT_RDWR);
     [_display invalidate];
@@ -1089,6 +1429,17 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
     [self.spatial cancelMomentum];
 #endif
     _stream=stream; _picker.hidden=YES; _presented=NO; _pressed=NO;
+#if TARGET_OS_VISION
+    if (stream.fleet) {
+        // A DCS9 greeting alone is not proof that this sender has an atlas.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,20*NSEC_PER_SEC),dispatch_get_main_queue(),^{
+            if (self->_stream==stream && !self->_presented) {
+                stream.failure=@"No spatial picture received. Check the Linux workspace and retry.";
+                shutdown(stream.fd,SHUT_RDWR);
+            }
+        });
+    }
+#endif
     if (replacing && !_pendingPercent) [self beginSwitch:_resolutionPercent status:@"Reconnecting…"];
     else if (!_pendingPercent) _status.text=@"Connecting…";
     struct timeval startup={20,0}, writeTimeout={2,0};
@@ -1134,6 +1485,8 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
                 H264Decoder *left=[H264Decoder new];
 #if TARGET_OS_VISION
                 H264Decoder *right=tiled ? [H264Decoder new] : nil;
+#else
+                BOOL reports=NO;
 #endif
                 BOOL receiving=NO;
                 for (;;) { @autoreleasepool {
@@ -1150,7 +1503,39 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
 #if TARGET_OS_VISION
                         if (pts>1) { stream.failure=@"Empty stream packet."; break; }
 #else
+                        if (pts==UINT64_C(0x5346460100)) {
+                            // DCS6 only sends feedback after a fleet sender opts in.
+                            if (stream.fleet && !reports) {
+                                __block BOOL ready=NO;
+                                dispatch_sync(dispatch_get_main_queue(), ^{
+                                    if (self->_stream!=stream || !self->_presented) return;
+                                    feedback(stream.fd,12,0,0);
+                                    ready=YES;
+                                });
+                                reports=ready;
+                            }
+                            continue;
+                        }
+                        if ((pts&~UINT64_C(7))==UINT64_C(0x5346490200)) {
+                            if (!stream.fleet) continue;
+                            dispatch_async(dispatch_get_main_queue(), ^{
+                                if (self->_stream!=stream || !self->_presented) return;
+                                unsigned roles=(unsigned)pts & stream.permittedInput;
+                                unsigned initial=stream.initialInput & roles;
+                                stream.initialInput=0;
+                                if (roles==stream.offeredInput) return;
+                                stream.offeredInput=roles;
+                                self->_resumeInput&=roles;
+                                if (self.presentedViewController || (self->_mediaNav && !self->_mediaNav.view.hidden))
+                                    initial=0;
+                                [self->_canvas selectInput:(self->_canvas.selectedInput & roles) | initial];
+                                [self configureResolution:self->_resolutionPercent];
+                                if (roles) [self resolutionNotice:initial ? @"Input on · Change in Options" : @"Choose input in Options"];
+                            });
+                            continue;
+                        }
                         if (pts==6 || pts==7) {
+                            if (stream.fleet) { stream.failure=@"Unexpected display mode."; break; }
                             dispatch_async(dispatch_get_main_queue(), ^{ [self appAvailability:pts==7 stream:stream]; });
                             continue;
                         }
@@ -1179,6 +1564,9 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
                         continue;
                     }
                     if (pts==4 && length==4) {
+#else
+                    if (reports && pts==4 && length==4) {
+#endif
                         uint32_t token;
                         if (!readAll(stream.fd,&token,sizeof token)) break;
                         dispatch_async(dispatch_get_main_queue(), ^{
@@ -1186,10 +1574,13 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
                         });
                         continue;
                     }
+#if TARGET_OS_VISION
                     if (pts<=10 && pts!=2 && pts!=5) { stream.failure=@"Invalid stream packet."; break; }
                     if (pts==5 && length>512*1024) { stream.failure=@"Invalid workspace packet size."; break; }
                     if (pts==2 && length>65536) { stream.failure=@"Invalid clipboard packet size."; break; }
+                    if (pts==2 && stream.fleet) { stream.failure=@"Unexpected clipboard packet."; break; }
 #else
+                    if (stream.fleet && pts==6) { stream.failure=@"Unexpected display mode."; break; }
                     if (pts==6 && length>2*1024*1024) { stream.failure=@"App list too large."; break; }
 #endif
                     if (length>limit) { stream.failure=@"Video packet too large."; break; }
@@ -1222,11 +1613,16 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
                     double start=CACurrentMediaTime();
                     if (tiled) image=decodePair(data,pts,left,right,stream);
                     else
+#else
+                    double start=reports ? CACurrentMediaTime() : 0;
 #endif
                     image=[left decode:data.bytes length:length timestamp:pts];
 #if TARGET_OS_VISION
                     double elapsed=(CACurrentMediaTime()-start)*1e6;
                     FrameReport report={(uint32_t)pts,(uint16_t)MIN(UINT16_MAX,lround(elapsed)),epoch};
+#else
+                    double elapsed=reports ? (CACurrentMediaTime()-start)*1e6 : 0;
+                    FrameReport report={(uint32_t)pts,(uint16_t)MIN(UINT16_MAX,lround(elapsed)),reports};
 #endif
                     stream.received+=length;
                     if (!image) {
@@ -1241,14 +1637,15 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
                     }
                     @synchronized(stream) {
                         stream.pending=image;
-#if TARGET_OS_VISION
                         stream.report=report;
-#endif
                     }
                 }}
             }
         }
         dispatch_async(dispatch_get_main_queue(), ^{
+#if !TARGET_OS_VISION
+            if (self->_stream==stream) [self->_canvas setSharing:NO];
+#endif
             shutdown(stream.fd,SHUT_RDWR);
             if (self->_stream!=stream) return; // A newer connection took over.
             // A stream that ended without a goodbye lost its link. The computer reconnects over the other one, so keep the picture.
@@ -1269,12 +1666,26 @@ static void sizeWindow(UIWindowScene *scene, CGSize current, CGFloat aspect, BOO
             [self->_display invalidate]; self->_display=nil; self->_stream=nil; self->_canvas.hidden=!resume; self->_presented=NO; self->_pressed=NO;
 #if TARGET_OS_VISION
             if (self->_curved) self->_canvas.hidden=YES;
+            if (stream.fleet) {
+                resume=NO;
+                self->_canvas.hidden=YES;
+                [self resetWorkspaceInput];
+                [self->_fleet failFleet:stream.failure ?: (stream.ended ? @"Spatial Workspace disconnected." :
+                    @"Lost the spatial connection. Retry to reconnect.")];
+            }
 #else
             [self resetApps];
+            self->_resumeInput=0;
+            if (stream.fleet) {
+                resume=NO;
+                self->_canvas.hidden=YES;
+                NSString *message=stream.failure ?: (stream.ended ? @"Display disconnected." : @"Display connection lost. Retry to reconnect.");
+                [self->_fleet failFleet:message];
+            }
 #endif
             if (resume) [self beginSwitch:self->_resolutionPercent status:@"Reconnecting…"];
             [self updateOverlays]; self->_wifi.message=stream.failure; [self refreshPicker];
-            UIApplication.sharedApplication.idleTimerDisabled=NO;
+            SFSetDisplayAwake(NO);
         });
     });
 }
@@ -1287,9 +1698,10 @@ static double appCPU(void) {
     _resolutionPercent=percent;
 #if !TARGET_OS_VISION
     NSString *current=percent==100 ? @"Native" : [NSString stringWithFormat:@"%d%%", percent];
-    [_resolution setTitle:_canPickApps ? @"Options" : [@"Resolution · " stringByAppendingString:current] forState:UIControlStateNormal];
+    BOOL quality=!_canPickApps && !_stream.fleet;
+    [_resolution setTitle:quality ? [@"Resolution · " stringByAppendingString:current] : @"Options" forState:UIControlStateNormal];
     NSMutableArray *items=[NSMutableArray new];
-    if (!_canPickApps) for(NSNumber *value in @[@100,@75,@50]){
+    if (quality) for(NSNumber *value in @[@100,@75,@50]){
         NSString *label=value.intValue==100 ? @"Native" : [NSString stringWithFormat:@"%@%%",value];
         __weak Viewer *viewer=self;
         UIAction *action=[UIAction actionWithTitle:label image:nil identifier:nil handler:^(UIAction *unused){
@@ -1304,6 +1716,29 @@ static double appCPU(void) {
         [items addObject:action];
     }
     __weak Viewer *viewer=self;
+    if (_stream.fleet) {
+        __weak Stream *session=_stream;
+        NSArray *names=@[@"Keyboard",@"Mouse",@"Trackpad and touch"];
+        for (unsigned i=0;i<3;i++) {
+            unsigned role=1u<<i;
+            if (!(_stream.offeredInput & role)) continue;
+            UIAction *toggle=[UIAction actionWithTitle:names[i] image:nil identifier:nil handler:^(UIAction *action){
+                Viewer *v=viewer;
+                if (!v || !session || v->_stream!=session || !v->_presented || !(session.offeredInput&role)) return;
+                unsigned selected=v->_canvas.selectedInput;
+                if (role!=SFKeyboard && !(selected&role)) selected&=SFKeyboard;
+                [v->_canvas selectInput:selected^role];
+                [v configureResolution:percent];
+            }];
+            toggle.state=(_canvas.selectedInput&role) ? UIMenuElementStateOn : UIMenuElementStateOff;
+            if (role!=SFKeyboard) toggle.subtitle=@"Use one pointer route at a time";
+            [items addObject:toggle];
+        }
+        UIAction *media=[UIAction actionWithTitle:@"Media" image:[UIImage systemImageNamed:@"waveform"] identifier:nil handler:^(UIAction *action){
+            [viewer showMedia];
+        }];
+        [items addObject:media];
+    }
     UIAction *stats=[UIAction actionWithTitle:@"Connection stats" image:[UIImage systemImageNamed:@"chart.bar"] identifier:nil handler:^(UIAction *action){
         Viewer *v=viewer;
         if(!v)return;
@@ -1325,7 +1760,7 @@ static double appCPU(void) {
     disconnect.attributes=UIMenuElementAttributesDestructive;
     disconnect.accessibilityIdentifier=@"stream.disconnect";
     [items addObject:disconnect];
-    _resolution.menu=[UIMenu menuWithTitle:_canPickApps ? @"" : @"Stream resolution" children:items];
+    _resolution.menu=[UIMenu menuWithTitle:quality ? @"Stream resolution" : @"" children:items];
 #endif
 }
 - (void)shown:(Stream *)stream {
@@ -1340,7 +1775,7 @@ static double appCPU(void) {
         // Pre-picker hosts ignore this resolution subcommand. Don't send
         // variable-length commands until the Send apps owner responds.
         uint8_t probe[]={5,0,0,0,0,0,3};
-        if (!sendAll(stream.fd,probe,sizeof probe)) shutdown(stream.fd,SHUT_RDWR);
+        if (!stream.fleet && !sendAll(stream.fd,probe,sizeof probe)) shutdown(stream.fd,SHUT_RDWR);
         // A replacement link may have joined the previous window's capture.
         _resizeAfter=CACurrentMediaTime()+0.25;
 #endif
@@ -1350,12 +1785,16 @@ static double appCPU(void) {
 #if TARGET_OS_VISION
         else if (_resolutionPercent==100 && kShapes[_shape].width==2*kTileWidth && _video.width!=2*kTileWidth)
             [self resolutionNotice:[NSString stringWithFormat:@"5K unavailable. Streaming %.0f × %.0f.",_video.width,_video.height]];
-        [self startClipboard];
+        if (stream.fleet) {
+            NSUserDefaults *prefs=NSUserDefaults.standardUserDefaults;
+            [prefs setObject:_fleet.fleet[@"host"] forKey:@"spatialHost"];
+            [prefs setObject:_fleet.fleet[@"workspace"] forKey:@"spatialWorkspace"];
+        } else [self startClipboard];
         if (_workspaceData) [self.spatial workspaceState:_workspaceData];
         else [self.spatial closeWorkspace];
 #endif
     }
-    UIApplication.sharedApplication.idleTimerDisabled=_presented && UIApplication.sharedApplication.applicationState==UIApplicationStateActive;
+    SFSetDisplayAwake(_presented && UIApplication.sharedApplication.applicationState==UIApplicationStateActive);
 #if TARGET_OS_VISION
     [self.spatial connectionStats:stream.link];
 #else
@@ -1372,7 +1811,7 @@ static double appCPU(void) {
 #else
     if (_presented && !_pendingPercent && _resizeAfter && now>=_resizeAfter) {
         _resizeAfter=0;
-        if (_windowPixels.width>=320 && _windowPixels.height>=240) {
+        if (!_stream.guest && _windowPixels.width>=320 && _windowPixels.height>=240) {
             uint16_t w=_windowPixels.width, h=_windowPixels.height;
             // Resolution subcommand 2 is ignored by pre-windowing hosts.
             uint8_t msg[]={5,w>>8,w&255,h>>8,h&255,0,2};
@@ -1423,6 +1862,7 @@ static double appCPU(void) {
 #endif
     }
 #if TARGET_OS_VISION
+    if (stream.fleet && !_workspaceData) return;
     BOOL desktop=!_workspaceData || self.spatial.desktopRequested;
     if (!_workspaceData && !_canvas.window) {
         // A replacement stream may no longer support spatial windows.
@@ -1453,16 +1893,14 @@ static double appCPU(void) {
     if (!target) return;
 #endif
     CIImage *image;
-#if TARGET_OS_VISION
     FrameReport report;
-#endif
     @synchronized(stream) {
 #if TARGET_OS_VISION
         if (stream.pending && stream.report.epoch!=_epoch) return;
 #endif
         image=stream.pending; stream.pending=nil;
-#if TARGET_OS_VISION
         report=stream.report;
+#if TARGET_OS_VISION
         repaint=image==nil;
         if (repaint) image=_lastImage;
         else _lastImage=image;
@@ -1514,23 +1952,43 @@ static double appCPU(void) {
         });
     }];
 #else
+#if !TARGET_OS_SIMULATOR
     [drawable addPresentedHandler:^(id<MTLDrawable> d) {
-        dispatch_async(dispatch_get_main_queue(), ^{ if (d.presentedTime>0) [self shown:stream]; });
+        dispatch_async(dispatch_get_main_queue(), ^{ if (d.presentedTime>0) [self presented:stream report:report]; });
     }];
+#endif
     [cmd addCompletedHandler:^(id<MTLCommandBuffer> c) {
-        dispatch_async(dispatch_get_main_queue(), ^{ self->_drawing=NO; });
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self->_drawing=NO;
+#if TARGET_OS_SIMULATOR
+            // Simulator drawables do not expose presentation callbacks.
+            if (c.status==MTLCommandBufferStatusCompleted) [self presented:stream report:report];
+#endif
+        });
     }];
 #endif
     if (drawable) [cmd presentDrawable:drawable];
     [cmd commit];
 }
+#if !TARGET_OS_VISION
+- (void)presented:(Stream *)stream report:(FrameReport)report {
+    if (_stream!=stream) return;
+    [self shown:stream];
+    if (_presented && report.enabled) feedback(stream.fd,13,report.pts,report.decodeUS);
+}
+#endif
 - (void)event:(uint8_t)type point:(CGPoint)p steps:(int)steps {
     CGSize size=_canvas.bounds.size;
     if (!_presented || !_stream || !size.width || !size.height) return;
-#if !TARGET_OS_VISION
+#if TARGET_OS_VISION
+    // Fleet gestures are scoped to an app and epoch (15), never the seat (7)
+    // or an implicitly selected desktop.
+    if (_stream.fleet) return;
+#else
     if (_appsEmpty && type!=2) return;
+    if (_stream.fleet && type!=19 && !_canvas.inputArmed) return;
 #endif
-    if (_pendingPercent && type!=4 && type!=7) return;
+    if (_pendingPercent && type!=4 && type!=7 && type!=19) return;
     uint16_t x=lround(MAX(0,MIN(1,p.x/size.width))*65535), y=lround(MAX(0,MIN(1,p.y/size.height))*65535);
     uint16_t s=(uint16_t)(int16_t)steps;
     uint8_t msg[]={type,x>>8,x&255,y>>8,y&255,s>>8,s&255};
@@ -1538,9 +1996,13 @@ static double appCPU(void) {
 }
 - (void)tap:(UITapGestureRecognizer *)g {
     if (!_pointer || _pendingPercent) return;
+#if !TARGET_OS_VISION
+    if (_stream.fleet && !(_canvas.selectedInput&SFTrackpad)) return;
+#endif
     CGPoint p=[g locationInView:g.view];
 #if TARGET_OS_VISION
     if (((InputSurface *)g.view).appID) {
+        if (![self acceptsSurface:(InputSurface *)g.view]) return;
         if (_sharePointer) [self event:7 point:CGPointZero steps:2];
         [self appEvent:1 point:p steps:0 surface:(InputSurface *)g.view];
         [self appEvent:2 point:p steps:0 surface:(InputSurface *)g.view];
@@ -1553,6 +2015,9 @@ static double appCPU(void) {
 }
 - (void)drag:(UIPanGestureRecognizer *)g {
     if (!_pointer) return;
+#if !TARGET_OS_VISION
+    if (_stream.fleet && !(_canvas.selectedInput&SFTrackpad)) return;
+#endif
     CGPoint p=[g locationInView:_canvas];
     if (g.state==UIGestureRecognizerStateBegan) {
         CGPoint delta=[g translationInView:_canvas]; [self event:1 point:CGPointMake(p.x-delta.x,p.y-delta.y) steps:0]; _pressed=YES;
@@ -1571,6 +2036,7 @@ static double appCPU(void) {
     }
 #if TARGET_OS_VISION
     InputSurface *surface=(InputSurface *)g.view;
+    if (surface.appID && ![self acceptsSurface:surface]) return;
     CGPoint target=[self desktopPoint:g.origin inSurface:surface];
     if (began) {
         if (surface.appID) [self appEvent:0 point:target steps:0 surface:surface];
@@ -1579,6 +2045,7 @@ static double appCPU(void) {
     CGFloat distance=-delta.y;
     const int step=16;
 #else
+    if (_stream.fleet && !(_canvas.selectedInput&SFTrackpad)) return;
     // iPad two-finger scrolling follows the fingers, not a gaze target.
     if (began) { [g setTranslation:CGPointZero inView:g.view]; return; }
     CGPoint target=[g locationInView:g.view];
@@ -1594,7 +2061,7 @@ static double appCPU(void) {
         CGSize size=surface.bounds.size;
         if (size.width>0 && size.height>0) {
             CGPoint uv=CGPointMake(target.x/size.width,target.y/size.height);
-            [self.spatial startMomentum:surface.appID at:uv velocity:-[g velocityInView:surface].y
+            [self.spatial startMomentum:surface.appID owner:surface.owner at:uv velocity:-[g velocityInView:surface].y
                               remainder:distance-g.sent*step];
         }
     }
@@ -1612,21 +2079,56 @@ static double appCPU(void) {
 #else
 @interface ReceiverScene : UIResponder <UIWindowSceneDelegate>
 @property(nonatomic,strong) UIWindow *window;
+@property(nonatomic,copy) NSDictionary *pendingWorkspace;
 @end
 @implementation ReceiverScene
 - (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session options:(UISceneConnectionOptions *)options {
     self.window=[[UIWindow alloc] initWithWindowScene:(UIWindowScene *)scene];
-    self.window.rootViewController=[Viewer new];
+    if (UIDevice.currentDevice.userInterfaceIdiom==UIUserInterfaceIdiomPhone) {
+        SFFleetProfiles *profiles=[[SFFleetProfiles alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        profiles.media=YES;
+        UINavigationController *nav=[[UINavigationController alloc] initWithRootViewController:profiles];
+        nav.navigationBar.prefersLargeTitles=YES;
+        self.window.rootViewController=nav;
+    } else
+        self.window.rootViewController=[Viewer new];
     [self.window makeKeyAndVisible];
+    [self scene:scene openURLContexts:options.URLContexts];
+}
+- (void)showPendingWorkspace {
+    NSDictionary *destination=_pendingWorkspace;
+    if (!destination) return;
+    _pendingWorkspace=nil;
+    UIViewController *root=self.window.rootViewController;
+    if ([root isKindOfClass:Viewer.class]) [(Viewer *)root showWorkspace:destination];
+    else {
+        UINavigationController *nav=(UINavigationController *)root;
+        [(SFFleetProfiles *)nav.viewControllers.firstObject showTailnet:destination];
+    }
+}
+- (void)scene:(UIScene *)scene openURLContexts:(NSSet<UIOpenURLContext *> *)contexts {
+    _pendingWorkspace=contexts.count==1 ? SFWorkspaceLink(contexts.anyObject.URL) : nil;
+    if (scene.activationState==UISceneActivationStateForegroundActive) [self showPendingWorkspace];
 }
 - (void)sceneDidBecomeActive:(UIScene *)scene {
-    [(Viewer *)self.window.rootViewController listen];
+    [self showPendingWorkspace];
+    UIViewController *root=self.window.rootViewController;
+    if ([root isKindOfClass:Viewer.class]) [(Viewer *)root listen];
+}
+- (void)stopEndpoint {
+    _pendingWorkspace=nil;
+    UIViewController *root=self.window.rootViewController;
+    if ([root isKindOfClass:Viewer.class]) [(Viewer *)root stop];
+    else {
+        UIViewController *top=[(UINavigationController *)root topViewController];
+        if ([top isKindOfClass:SFPhoneAudio.class]) [(SFPhoneAudio *)top leave];
+    }
 }
 - (void)sceneDidEnterBackground:(UIScene *)scene {
-    [(Viewer *)self.window.rootViewController stop];
+    [self stopEndpoint];
 }
 - (void)sceneDidDisconnect:(UIScene *)scene {
-    [(Viewer *)self.window.rootViewController stop];
+    [self stopEndpoint];
     self.window=nil;
 }
 @end

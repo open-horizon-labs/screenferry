@@ -1,6 +1,7 @@
-// Only outputs created by this plugin have a sink. No render hooks, access to
-// existing displays, or changes to Hyprland's screencopy or window rules.
+// Only outputs created by this plugin have a video sink. The independent
+// input endpoint accepts named fleet outputs on headless compositors only.
 #include "protocol.hpp"
+#include "../ipad_input.hpp"
 #include <hyprland/src/Compositor.hpp>
 #include <hyprland/src/plugins/PluginAPI.hpp>
 #include <hyprland/src/state/MonitorState.hpp>
@@ -280,6 +281,9 @@ struct Display {
     CFileDescriptor socket;
     wl_event_source *source = nullptr, *timer = nullptr;
     pid_t owner = 0;
+    uint64_t fleetGeneration = 0;
+    bool trackpad = false, revoked = false, desktopVisible = true;
+    CHyprSignalListener sessionLock;
     Surface desktop;
     std::list<Surface> apps;
     Rect canvas{};
@@ -390,6 +394,16 @@ struct Display {
     }
 
     void showDesktop(bool visible) {
+        if (fleetGeneration) {
+            // The fleet has no seat-wide cursor policy. Hide just this crop,
+            // keeping the parent monitor and its apps alive.
+            if (desktopVisible != visible) {
+                desktopVisible = visible;
+                invalidate();
+                queue();
+            }
+            return;
+        }
         resistance = {};
         if (visible) {
             hiddenDesktop.reset();
@@ -421,7 +435,7 @@ struct Display {
     }
 
     void deliver() {
-        if (!owner || outstanding == 2 || !header.width) return;
+        if (!owner || revoked || outstanding == 2 || !header.width) return;
         checkLock();
         if (!header.width) return;
         const auto a = pending->dmabuf();
@@ -473,8 +487,8 @@ struct Display {
 
         if (!pending) pending = pictures->next(nullptr);
         Blit blit;
-        if (!pending || !blit.begin(pending->dmabuf(), !apps.empty() || !desktop.latest) ||
-            (desktop.latest && !blit.copy(desktop.latest->dmabuf(), desktop.rect)))
+        if (!pending || !blit.begin(pending->dmabuf(), !apps.empty() || !desktop.latest || !desktopVisible) ||
+            (desktopVisible && desktop.latest && !blit.copy(desktop.latest->dmabuf(), desktop.rect)))
             return fail("cannot copy desktop into GPU display buffer");
         for (auto& app : apps) {
             if (!app.active()) app.latest.reset();
@@ -562,7 +576,8 @@ struct Display {
             const auto id = layout.tiles[i].id;
             if (std::ranges::find(apps, id, &Surface::id) != apps.end()) continue;
             if (id <= lastID) return "Retired Screenferry app ID";
-            const auto name = std::format("SCREENFERRY-APP-{}-{}", desktop.output->name.substr(prefix.size()), id);
+            const auto& parent = desktop.output->name;
+            const auto name = std::format("SCREENFERRY-APP-{}-{}", parent.substr(parent.size() - 8), id);
             auto& app = added.emplace_back();
             app.id = id;
             if (!app.create(desktop.output->getBackend(), name))
@@ -589,12 +604,125 @@ struct Display {
     }
 };
 
+// A local broker can create a fleet display only in the seatless compositor.
+// Never infer app ownership from an output name: even an identical replacement
+// is a different monitor and cannot inherit a layout or input channel.
+bool fleetReady() {
+    if (g_pSessionLockManager->isSessionLocked()) return false;
+    for (const auto& m : State::monitorState()->allMonitors()) {
+        if (m->enabled() && (!m->m_output || !m->m_output->getBackend() ||
+            m->m_output->getBackend()->type() != AQ_BACKEND_HEADLESS || m->isMirror())) return false;
+        if (!m->m_name.starts_with("SCREENFERRY-APP-")) continue;
+        auto owns = [&](const Surface& s) { return s.active() && s.monitor == m; };
+        if (std::ranges::none_of(displays, [&](const Display& d) {
+                return d.owner && d.fleetGeneration && !d.revoked && d.desktop.active() &&
+                       std::ranges::any_of(d.apps, owns);
+            })) return false;
+    }
+    return true;
+}
+
+SResponse fleetStatus(const SRequest& request) {
+    std::istringstream args(request.command);
+    std::string command, name, extra;
+    if (!(args >> command >> name) || request.pid <= 0 || !fleetReady()) return "Fleet display unavailable";
+    if (name == "all" && !(args >> extra)) return "ok";
+    uint64_t generation;
+    int epoch;
+    if (args >> generation >> epoch && !(args >> extra) && generation)
+        for (const auto& d : displays)
+            if (d.owner == request.pid && d.fleetGeneration == generation && !d.revoked &&
+                d.epoch == epoch && d.desktop.active() && d.desktop.output->name == name &&
+                std::ranges::all_of(d.apps, &Surface::active)) return "ok";
+    return "No matching spatial lease";
+}
+
+std::list<sf::input::Channel> inputs;
+
+SResponse bindInput(const SRequest& request) {
+    std::istringstream args(request.command);
+    std::string command, name, device, epoch, roles, nonce, extra;
+    if (request.pid <= 0 || !(args >> command >> name >> device >> epoch >> roles >> nonce))
+        return "Invalid input request";
+    const bool spatial = name.starts_with("SCREENFERRY-APP-");
+    int layout = 0;
+    if ((spatial && (!(args >> layout) || layout <= 0 || roles != "4")) || args >> extra)
+        return "Invalid app input request";
+    auto hex = [](std::string_view value) {
+        return value.size()==16 && value.find_first_not_of("0123456789abcdef")==std::string_view::npos;
+    };
+    uint64_t generation;
+    const auto end = epoch.data()+epoch.size();
+    auto parsed = std::from_chars(epoch.data(), end, generation);
+    constexpr std::string_view android = "SCREENFERRY-ANDROID-";
+    if (!hex(device) || !hex(nonce) || parsed.ec!=std::errc{} || parsed.ptr!=end ||
+        roles.size()!=1 || roles[0]<'1' || roles[0]>'7' ||
+        (!spatial && !(name.starts_with(prefix) && hex(std::string_view(name).substr(prefix.size()))) &&
+         !(name.starts_with(android) && hex(std::string_view(name).substr(android.size())))))
+        return "Invalid input grant";
+
+    PHLMONITOR target;
+    for (const auto& m : State::monitorState()->allMonitors()) {
+        if (!m->enabled()) continue;
+        if (!m->m_output || !m->m_output->getBackend() || m->m_output->getBackend()->type()!=AQ_BACKEND_HEADLESS)
+            return "Input requires a headless compositor";
+        if (m->m_name==name) target=m;
+    }
+    if (!target || target->isMirror() || !target->m_activeWorkspace || g_pSessionLockManager->isSessionLocked())
+        return "No unlocked fleet output";
+
+    bool owned = false;
+    for (const auto& d : displays) {
+        if (!d.fleetGeneration) continue;
+        if (d.desktop.monitor == target) return "Spatial desktop input is disabled";
+        if (spatial && d.owner == request.pid && d.trackpad && !d.revoked && d.desktop.active() &&
+            d.fleetGeneration == generation && d.epoch == layout && d.desktop.output->name.substr(prefix.size()) == device)
+            owned = std::ranges::any_of(d.apps, [&](const Surface& s) { return s.active() && s.monitor == target; });
+    }
+    if (spatial && !owned) return "No matching spatial app";
+
+    // Connect only to the process which made this command, never a path
+    // supplied by it. The sender verifies our credentials in turn.
+    CFileDescriptor socket{::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0)};
+    sockaddr_un addr{.sun_family=AF_UNIX};
+    const auto endpoint=std::format("screenferry.input2.{}.{}",request.pid,nonce);
+    memcpy(addr.sun_path+1,endpoint.data(),endpoint.size());
+    ucred peer{};
+    socklen_t size=sizeof(peer);
+    if (connect(socket.get(),reinterpret_cast<sockaddr*>(&addr),offsetof(sockaddr_un,sun_path)+1+endpoint.size()) ||
+        getsockopt(socket.get(),SOL_SOCKET,SO_PEERCRED,&peer,&size) || peer.pid!=request.pid || peer.uid!=getuid())
+        return "No matching Screenferry input owner";
+
+    std::erase_if(inputs, [](const auto& input) { return !input.ready(); });
+    const unsigned mask=roles[0]-'0';
+    unsigned missing=(!g_pSeatManager->m_keyboard ? 1u : 0u) | (!g_pSeatManager->m_mouse ? 2u : 0u);
+    for (const auto& input : inputs) {
+        // A separate pad and keyboard have independent generations, even
+        // when attached from the same tailnet peer.
+        if (input.conflicts(device,generation,mask)) return "Conflicting input generation";
+        // Do not depend on another connection's ephemeral seat devices.
+        missing |= input.devices;
+    }
+    missing &= (mask & 1) | (mask & sf::input::pointers ? 2u : 0u);
+    auto& input=inputs.emplace_back(std::move(socket),target,device,generation,mask,missing);
+    if (!input.ready()) {
+        inputs.pop_back();
+        return "Cannot bind fleet workspace";
+    }
+    return std::format("ok {}",missing);
+}
+
 SResponse extend(const SRequest& request) {
     std::istringstream args(request.command);
     std::string command, name, extra;
     int w, h, width, height;
-    if (!(args >> command >> name >> w >> h >> width >> height) || args >> extra ||
-        request.pid <= 0 || !name.starts_with(prefix) || name.size() != prefix.size() + 8 ||
+    if (!(args >> command >> name >> w >> h >> width >> height)) return "Invalid Screenferry extension";
+    const bool fleet = name.size() == prefix.size() + 16;
+    uint64_t generation = 0;
+    unsigned mask = 0;
+    if (fleet && (!(args >> generation >> mask) || !generation || (mask && mask != sf::input::trackpad) || !fleetReady()))
+        return "Invalid fleet spatial extension";
+    if (args >> extra || request.pid <= 0 || !name.starts_with(prefix) || (!fleet && name.size() != prefix.size() + 8) ||
         name.find_first_not_of("0123456789abcdef", prefix.size()) != std::string::npos ||
         width < 16 || width > 5120 || height < 2 || height > 2304 || width % 16 || height % 2 ||
         w < 16 || w > 5120 || h < 2 || h > 2304) return "Invalid Screenferry extension";
@@ -622,6 +750,13 @@ SResponse extend(const SRequest& request) {
             return "Cannot create Screenferry display";
         }
         d.owner = request.pid;
+        d.fleetGeneration = generation;
+        d.trackpad = mask == sf::input::trackpad;
+        if (fleet) {
+            // Retain the output objects for the broker's return-home pass,
+            // but never deliver another frame or re-arm this generation.
+            d.sessionLock = g_pSessionLockManager->m_events.lock.listen([&d] { d.revoked = true; });
+        }
         d.width = w;
         d.height = h;
         d.canvas = d.desktop.rect = {0, 0, width, height};
@@ -725,10 +860,17 @@ void updateShortcut(const PHLMONITOR& focused) {
 
 // Parentage isn't in Hyprland's clients JSON. Addresses are local join keys
 // only; expose no IPC accepting them and no titles, process or launch data.
-SResponse relations() {
+SResponse relations(const Display& display) {
     std::string result = "{";
     for (const auto& window : Desktop::windowState()->windows()) {
         if (!window->mapped()) continue;
+        if (display.fleetGeneration) {
+            // Also used during teardown after lock or output loss. A new
+            // monitor with the old name must never enter the return map.
+            const auto monitor = window->m_monitor.lock();
+            auto owns = [&](const Surface& s) { return s.active() && s.monitor == monitor; };
+            if (!owns(display.desktop) && !std::ranges::any_of(display.apps, owns)) continue;
+        }
         const auto& backend = window->backend();
         const auto parent = backend.parent();
         const auto traits = backend.traits();
@@ -752,8 +894,12 @@ SResponse control(const SRequest& request) {
         if (command == "screenferry:layout1") {
             Layout layout;
             if (!layout.parse(args, d.canvas)) return "Invalid Screenferry layout";
+            if (d.fleetGeneration && layout.count > 1 && (d.revoked || !fleetReady()))
+                return "Spatial lease unavailable";
             return d.apply(layout);
         }
+        if (d.fleetGeneration && command != "screenferry:relations1" && command != "screenferry:desktop1")
+            return "Unsupported fleet control";
         if (command == "screenferry:edges1") {
             std::string enabled;
             if (!(args >> enabled) || (enabled != "0" && enabled != "1") || args >> extra)
@@ -770,7 +916,7 @@ SResponse control(const SRequest& request) {
         }
         const bool both = command == "screenferry:shortcuts1";
         if (!both && args >> extra) return "Unexpected Screenferry command argument";
-        if (command == "screenferry:relations1") return relations();
+        if (command == "screenferry:relations1") return relations(d);
         if (both || command == "screenferry:palette1") {
             d.palette = true;
             d.desktopShortcut = both;
@@ -791,6 +937,10 @@ APICALL EXPORT std::string PLUGIN_API_VERSION() { return HYPRLAND_API_VERSION; }
 APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     if (strcmp(__hyprland_api_get_hash(), __hyprland_api_get_client_hash()))
         throw std::runtime_error("Rebuild Screenferry against the running Hyprland");
+    if (!HyprlandAPI::registerHyprCtlCommand(handle, {"screenferry:input2 ", COMMAND_MATCH_PREFIX, bindInput}))
+        throw std::runtime_error("Cannot register Screenferry input command");
+    if (!HyprlandAPI::registerHyprCtlCommand(handle, {"screenferry:fleet1 ", COMMAND_MATCH_PREFIX, fleetStatus}))
+        throw std::runtime_error("Cannot register Screenferry fleet command");
     if (!HyprlandAPI::registerHyprCtlCommand(handle, {"screenferry:extend1 ", COMMAND_MATCH_PREFIX, extend}))
         throw std::runtime_error("Cannot register Screenferry display command");
     for (const auto* command : {"screenferry:layout1 ", "screenferry:palette1 ", "screenferry:shortcuts1 ",
@@ -800,6 +950,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     return {"screenferry", "Private Aquamarine display output", "Screenferry", "2"};
 }
 APICALL EXPORT void PLUGIN_EXIT() {
+    inputs.clear();
     focusChanged.reset();
     if (shortcut) Keybinds::mgr()->registry().remove(shortcut);
     if (desktopKey) Keybinds::mgr()->registry().remove(desktopKey);

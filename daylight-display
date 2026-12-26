@@ -19,10 +19,13 @@ import time
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "host"))
-from broker import TILED_SIZE, aquamarine_version, encoders, even_size, find, hardware_usable, path_for, runtime, tile_devices
-from devices import SCALES, app_output, display_devices, ipad_desktop, is_app_output, tablet
+from broker import (FleetSpatial, TILED_SIZE, aquamarine_version, encoders, even_size, find, path_for,
+                    runtime, tile_devices, vaapi_candidate)
+from devices import SCALES, app_output, display_devices, fleet_adb, fleet_output, is_app_output, tablet, tablet_desktop
 
 ACTIVITY = "dev.daylight.display/.Viewer"
+# Empty video packet "SFF" v1: this computer accepts frame acknowledgements.
+FEEDBACK_OFFER = struct.pack(">IQ", 0, 0x5346460100)
 
 
 def exact(sock, n):
@@ -72,7 +75,7 @@ class Framing:
                 if len(self.header) == 12:
                     self.body = struct.unpack_from(">I", self.header)[0]
                     if not self.body and self.header[4:6] != b"\0\0":
-                        # iPad window acknowledgement, distinct from heartbeat and goodbye.
+                        # Tablet window acknowledgement, distinct from heartbeat and goodbye.
                         self.window = struct.unpack_from(">HHHH", self.header, 4)
                     self.header = b""
             view = view[n:]
@@ -167,16 +170,24 @@ def subscribe(args, name, dims, legacy):
         raise RuntimeError("Aquamarine requires a new v8 Apple display and hardware encoding, not a mirror.")
     if args.encoder == "hardware":
         nodes = encoders()
+        if not nodes and aquamarine and getattr(args, "spatial", False):
+            if not vaapi_candidate():
+                raise RuntimeError("Spatial displays require native Aquamarine capture and Apple AVE or VAAPI")
+            return open_capture(args, name, dims, legacy, [])
         try:
             if len(nodes) >= 2 or (nodes and getattr(args, "interactive", False)):
                 with (runtime() / "encoder-launch.lock").open("a") as lock:
                     fcntl.flock(lock, fcntl.LOCK_EX)
                     return open_capture(args, name, dims, legacy, nodes)
-            if nodes or hardware_usable():
+            # The broker knows the final encoder dimensions and device access.
+            # Joining an existing capture must not probe another hardware session.
+            if not aquamarine:
                 return open_capture(args, name, dims, legacy, [])
-            reason = "No hardware encoder is available."
+            reason = "No Apple hardware encoder is available."
         except Busy as busy:
             reason = str(busy)
+        if getattr(args, "fleet_spatial", None):
+            raise RuntimeError(reason)
         if aquamarine:
             raise RuntimeError(reason + " Select screencopy to use software encoding.")
         print(f"{reason} Encoding in software.", flush=True)
@@ -198,9 +209,11 @@ def open_capture(args, name, dims, legacy, nodes):
             s.close()
             return None
 
-    s = join()
-    if s:
-        return s
+    spatial = getattr(args, "fleet_spatial", None)
+    if not spatial:
+        s = join()
+        if s:
+            return s
     apps = getattr(args, "apps", None)
     pick_apps = getattr(args, "pick_apps", False)
     send_apps = pick_apps or bool(apps)
@@ -210,6 +223,7 @@ def open_capture(args, name, dims, legacy, nodes):
     isolation = []
     lease = []
     tiled = dims == TILED_SIZE and not args.mirror and args.resolution_percent == 100
+    vaapi = not nodes and aquamarine and getattr(args, "spatial", False)
     interactive = args.interactive and not args.mirror and not legacy
     candidates = tile_devices(nodes) if (tiled or interactive) and (ROOT / "build/screenferry-capture").exists() else {}
     free = []
@@ -232,10 +246,10 @@ def open_capture(args, name, dims, legacy, nodes):
         if free:
             isolation = ["--property=InaccessiblePaths=" + " ".join("/dev/" + n for n in nodes if n != free[0])]
             lease = ["flock", "--no-fork", "--nonblock", str(runtime() / (free[0] + ".lock"))]
-        if tiled:
+        if tiled and not vaapi:
             dims = even_size(*dims)
             print("5K needs two free Apple encoders. Using 4096×1152.", flush=True)
-    cmd = [
+    service = [
         "systemd-run",
         "--user",
         "--quiet",
@@ -250,6 +264,8 @@ def open_capture(args, name, dims, legacy, nodes):
         "--setenv=HYPRLAND_INSTANCE_SIGNATURE="
         + os.environ["HYPRLAND_INSTANCE_SIGNATURE"],
         *isolation,
+    ]
+    cmd = [
         *lease,
         # The system Python owns the desktop's GIO and GTK bindings. A
         # shell-managed Python on PATH may have neither the catalog nor icons.
@@ -270,7 +286,7 @@ def open_capture(args, name, dims, legacy, nodes):
     if interactive:
         cmd.append("--interactive")
     if aquamarine:
-        if not pair and (not free or free[0] not in candidates):
+        if not vaapi and not pair and (not free or free[0] not in candidates):
             raise RuntimeError("Aquamarine needs the native recorder and a free Apple encoder. Use screencopy instead.")
         cmd.append("--aquamarine")
         if getattr(args, "spatial", False):
@@ -281,8 +297,8 @@ def open_capture(args, name, dims, legacy, nodes):
         cmd.append("--legacy")
     if not args.mirror:
         cmd.append("--extend")
-    if getattr(args, "ipad_window", False):
-        cmd.append("--ipad-window")
+    if getattr(args, "tablet_window", False):
+        cmd.append("--tablet-window")
     if send_apps:
         if pick_apps:
             cmd.append("--pick-apps")
@@ -290,7 +306,20 @@ def open_capture(args, name, dims, legacy, nodes):
             for token in apps:
                 cmd += ["--send-app", token]
         args.app_unit = unit
-    subprocess.run(cmd, stderr=subprocess.DEVNULL)
+    if spatial:
+        # Never publish this private broker as a reusable capture. Inherit
+        # the pinned session and both endpoints, not the user manager's env.
+        source, viewer = socket.socketpair()
+        with viewer:
+            try:
+                args.capture = subprocess.Popen(
+                    [*cmd, "--fleet-viewer", str(viewer.fileno())],
+                    pass_fds=(spatial.fd, viewer.fileno()))
+            except BaseException:
+                source.close()
+                raise
+        return source
+    subprocess.run(service + cmd, stderr=subprocess.DEVNULL)
     for attempt in range(200 if send_apps else 90):
         s = join()
         if s:
@@ -403,34 +432,79 @@ def stop_app_capture(args):
         subprocess.run(["systemctl", "--user", "stop", args.app_unit], stderr=subprocess.DEVNULL)
 
 
+def finish_spatial_capture(args):
+    if getattr(args, "capture", None) is None:
+        return
+    # Closing the dedicated viewer stops the broker. Let it return windows
+    # before the exact display slot becomes available to the next generation.
+    try:
+        args.capture.wait(timeout=8)
+    except subprocess.TimeoutExpired:
+        args.capture.terminate()
+        args.capture.wait(timeout=1)
+
+
+def input_channel(link, version, output, args):
+    # The display owner supplies the grants for this generation, never the
+    # peer. A missing plugin or declined grant leaves a view-only stream.
+    import ipad_input
+    device = os.environ.get("SCREENFERRY_FLEET_DEVICE", "")
+    epoch = os.environ.get("SCREENFERRY_FLEET_GENERATION", "")
+    grants = os.environ.get("SCREENFERRY_FLEET_INPUT", "")
+    if (os.environ.get("SCREENFERRY_FLEET") != "1" or not grants or version != 6
+            or link != "ipad:wifi:" + device or output != "SCREENFERRY-IPAD-" + device
+            or not re.fullmatch("[0-9a-f]{16}", device) or not re.fullmatch("[0-9]{1,20}", epoch)
+            or args.mirror is not None or args.apps is not None or getattr(args, "pick_apps", False)
+            or args.only_screen or args.aquamarine):
+        return None, None
+    try:
+        roles = grants.split(",")
+        offer = struct.pack(">IQ", 0, ipad_input.OFFER | ipad_input.role_mask(roles))
+        return ipad_input.open_channel(os.environ, output, device, int(epoch), roles), offer
+    except (KeyError, RuntimeError, ValueError, OSError) as exc:
+        print(f"Fleet display is view-only: {exc}", file=sys.stderr, flush=True)
+        return None, None
+
+
 def session(args):
     pick_apps = getattr(args, "pick_apps", False)
     if args.apps is not None and (pick_apps or not args.apps or not all(args.apps)):
-        raise RuntimeError("Choose apps on the iPad or send a nonempty selection, not both.")
+        raise RuntimeError("Choose apps on the tablet or send a nonempty selection, not both.")
     send_apps = pick_apps or bool(args.apps)
     if send_apps and (args.mirror is not None or args.only_screen or args.aquamarine):
         raise RuntimeError("Send apps requires its own display and keeps the laptop screen on.")
     if args.mirror and is_app_output(args.mirror):
         raise RuntimeError("Cannot mirror a Send apps display.")
+    fleet = os.environ.get("SCREENFERRY_FLEET") == "1"
     adb = [os.environ.get("ADB", "/usr/bin/adb"), "-P", args.adb_port]
-    available = display_devices(adb)
     serial = args.serial
-    if not serial:
-        if len(available) == 1:
-            serial = next(iter(available))
-        else:
-            usb = [s for s, (_, kind) in available.items() if kind == "USB"]
-            if len(usb) == 1:
-                serial = usb[0]
-    if serial not in available:
-        raise RuntimeError(
-            "Select a connected tablet in Screenferry or pass its USB or ADB identifier with --serial"
-        )
-    if pick_apps and not serial.startswith("ipad:"):
-        raise RuntimeError("Choosing apps on the receiver requires a v6 iPad.")
-    key, name = tablet(adb, serial, available[serial][0])
-    output = app_output(serial) if send_apps else args.mirror or name
-    adb += ["-s", serial]
+    args.fleet_spatial = None
+    if fleet:
+        if send_apps or args.mirror is not None or args.only_screen or args.aquamarine:
+            raise RuntimeError("Fleet displays require an independent extended output")
+        key = os.environ.get("SCREENFERRY_FLEET_DEVICE")
+        output = fleet_output(key, serial)
+        if "SCREENFERRY_FLEET_SPATIAL" in os.environ:
+            args.fleet_spatial = FleetSpatial(output)
+            args.aquamarine = True
+        if not serial.startswith("ipad:"):
+            adb = fleet_adb(adb, serial, key)
+    else:
+        available = display_devices(adb)
+        if not serial:
+            if len(available) == 1:
+                serial = next(iter(available))
+            else:
+                usb = [s for s, (_, kind) in available.items() if kind == "USB"]
+                if len(usb) == 1:
+                    serial = usb[0]
+        if serial not in available:
+            raise RuntimeError(
+                "Select a connected tablet in Screenferry or pass its USB or ADB identifier with --serial"
+            )
+        key, name = tablet(adb, serial, available[serial][0])
+        output = app_output(serial) if send_apps else args.mirror or name
+        adb += ["-s", serial]
     with contextlib.ExitStack() as clean:
         lock = clean.enter_context((runtime() / (key + ".lock")).open("a"))
         try:
@@ -448,20 +522,37 @@ def session(args):
             if args.mirror or not serial.startswith("ipad:") or args.encoder != "hardware":
                 raise RuntimeError("Use Aquamarine only for a trusted Apple extension with hardware encoding.")
             plugin = aquamarine_version()
+            if args.fleet_spatial:
+                if plugin != 2:
+                    raise RuntimeError("Fleet spatial displays require the matching Aquamarine v2 plugin")
+                clean.callback(finish_spatial_capture, args)
             if not plugin:
                 raise RuntimeError("Load the Screenferry Aquamarine plugin in Hyprland or turn off Aquamarine in the tray.")
         if args.mirror and not find(output):
             raise RuntimeError("Unknown output: " + output)
         ipad_serial = serial if serial.startswith("ipad:") else None
         port = None
+        android_window = False
         if not ipad_serial:
-            package_info = subprocess.check_output(
-                [*adb, "shell", "dumpsys", "package", "dev.daylight.display"], text=True, timeout=10
-            )
-            installed = re.search(r"^\s*versionCode=(\d+)", package_info, re.MULTILINE)
-            if not installed or int(installed.group(1)) < 4:
+            def android_version():
+                info = subprocess.check_output(
+                    [*adb, "shell", "dumpsys", "package", "dev.daylight.display"], text=True, timeout=10
+                )
+                match = re.search(r"^\s*versionCode=(\d+)", info, re.MULTILINE)
+                return int(match.group(1)) if match else 0
+
+            installed = android_version()
+            if installed < 4:
+                if fleet:
+                    raise RuntimeError("Install Screenferry 0.4 or newer on the authorized Android device first")
                 subprocess.run([*adb, "install", "-r", str(ROOT / "build/daylight-display.apk")],
                                check=True, timeout=90)
+                installed = android_version()
+            # Android 0.4 also speaks DCS6, but treats a catalog as H.264
+            # and never acknowledges an empty display. Keep that path static.
+            android_window = not fleet and installed >= 5
+            if pick_apps and not android_window:
+                raise RuntimeError("Update Screenferry to 0.5 or newer on the Android tablet to choose apps.")
             port = int(
                 subprocess.check_output(
                     [*adb, "forward", "tcp:0", "localabstract:daylight.display.v1"]
@@ -481,20 +572,26 @@ def session(args):
             since = time.time()
             moved = None
             try:
-                peer, version, dims = connect(
-                    port, link, 40 if lost_at is None else 1 if link.startswith("ipad:wifi:") else 4)
+                tries = 40 if lost_at is None else 1 if link.startswith("ipad:wifi:") else 4
+                peer, version, dims = connect(port, link, 1 if fleet and link else tries)
                 with peer, contextlib.ExitStack() as stream:
+                    if args.fleet_spatial:
+                        if version != 9 or not args.fleet_spatial.current():
+                            raise RuntimeError("Fleet spatial displays require DCS9 and an active spatial lease")
+                    elif fleet and link and version != 6:
+                        raise RuntimeError("Fleet iPad extensions require DCS6")
                     args.interactive = version >= 8
                     args.spatial = version >= 9 and plugin == 2
-                    args.ipad_window = bool(link and version == 6 and not args.mirror and not args.aquamarine)
-                    if pick_apps and not args.ipad_window:
-                        raise RuntimeError("Choosing apps on the receiver requires a v6 iPad.")
-                    if args.ipad_window and not send_apps and not desktop_resolved:
+                    args.tablet_window = bool((link or android_window) and version == 6 and
+                                              not args.mirror and not args.aquamarine)
+                    if pick_apps and not args.tablet_window:
+                        raise RuntimeError("Choosing apps on the receiver requires a DCS6 tablet.")
+                    if not fleet and args.tablet_window and not send_apps and not desktop_resolved:
                         # A handoff must rejoin the same capture, even if profiles changed.
-                        output = ipad_desktop(name)
+                        output = tablet_desktop(name)
                         desktop_resolved = True
                         if output != name:
-                            publish("connecting", serial=link, output=output)
+                            publish("connecting", serial=link or serial, output=output)
                     src = stream.enter_context(subscribe(args, output, dims, version < 3))
                     src.settimeout(10)
                     w, h, fx, fy = struct.unpack(">HHff", exact(src, 12))
@@ -510,7 +607,7 @@ def session(args):
                     if (w, h) == TILED_SIZE and version < 7:
                         raise RuntimeError("A 5K display needs a viewer that decodes two tiles.")
                     vision = None
-                    if version >= 7:
+                    if version >= 7 and not fleet:
                         from vision import Vision
                         vision = Vision(key, src if version >= 8 else None)
                         stream.callback(vision.close)
@@ -525,9 +622,9 @@ def session(args):
                         raise RuntimeError(
                             f"Receiver cannot hardware-decode {w}×{h}; use an independent display"
                         )
-                    capture_pid, _, _ = struct.unpack(
+                    capture_pid = args.capture.pid if args.fleet_spatial else struct.unpack(
                         "3i", src.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
-                    )
+                    )[0]
                     capture_args = (
                         Path(f"/proc/{capture_pid}/cmdline")
                         .read_bytes()
@@ -546,15 +643,21 @@ def session(args):
                         fps=capture_fps,
                         # What the output really refreshes at; less than asked when the encoder cannot keep up.
                         refresh=round((find(output) or {}).get("refreshRate", capture_fps)),
-                        encoder=args.encoder,
                         resolution_percent=args.resolution_percent,
                         native_width=dims[0],
                         native_height=dims[1],
                         width=w,
                         height=h,
                     )
+
+                    def report_display(phase):
+                        encoder = args.encoder
+                        if not args.aquamarine and path_for(output, version < 3).with_suffix(".software").exists():
+                            encoder = "software"
+                        publish(phase, serial=link or serial, encoder=encoder, **metadata)
+
                     framing = Framing()
-                    live_apps = args.ipad_window and send_apps
+                    live_apps = args.tablet_window and send_apps
                     if version >= 4:
                         # On a link replacement the first frame may already be
                         # an atlas. Only its owner may receive it and the crop map.
@@ -573,15 +676,19 @@ def session(args):
                                     f"{args.encoder.capitalize()} encoder failed: {detail}"
                                 ) from exc
                             raise
+                        if fleet and version == 6 and "SCREENFERRY_FLEET_RESUME" in os.environ:
+                            from fleet_workspace import present_flat
+                            present_flat(output, os.environ["SCREENFERRY_FLEET_RESUME"] == "1")
+                            os.environ["SCREENFERRY_FLEET_RESUME"] = "0"
                         if version >= 6 and not args.spatial and not live_apps:
                             # Only negotiated receivers understand empty video packets.
                             src.sendall(b"V" + key.encode("ascii") if version >= 8 else b"H")
-                        publish("displaying", serial=link or serial, **metadata)
+                        report_display("displaying")
                         if hold:
                             hold.close()
                             hold = None
                         lost_at = None
-                        if (args.only_screen or args.spatial) and not args.mirror and not only_started:
+                        if not fleet and (args.only_screen or args.spatial) and not args.mirror and not only_started:
                             import only
                             if args.only_screen:
                                 only.enter(key, output)
@@ -593,11 +700,32 @@ def session(args):
                     sent_bytes = 0
                     heard = [0]  # when the receiver last reported; 0 until it has
                     left = [False]  # the receiver said goodbye
+                    channel, side_packet = input_channel(link, version, output, args) if fleet else (None, None)
+                    if version == 6:
+                        # Updated Android and iPad viewers answer with acknowledgements; older
+                        # ones ignore an unknown empty packet. Vision viewers would not.
+                        side_packet = (side_packet or b"") + FEEDBACK_OFFER
                     if version >= 2:
+                        fds = ()
+                        if args.fleet_spatial:
+                            fds = (args.fleet_spatial.fd,)
+                            mode = ["fleet-spatial", str(fds[0])]
+                        elif channel is not None:
+                            stream.enter_context(channel)
+                            fds = (channel.fileno(),)
+                            mode = ["reports", str(fds[0])]
+                        elif fleet:
+                            # Never create a Wayland pointer on a view-only
+                            # tablet, including older Android receivers.
+                            mode = ["reports-only"]
+                        elif version >= 5:
+                            mode = ["spatial" if args.spatial else "vision" if vision else "apps" if live_apps else "reports"]
+                        else:
+                            mode = []
                         peer.setblocking(True)
                         touch = subprocess.Popen(
-                            [str(ROOT / "build/daylight-touch"), output, str(fx), str(fy),
-                             *(["spatial" if args.spatial else "vision" if vision else "apps" if live_apps else "reports"] if version >= 5 else [])],
+                            [str(ROOT / "build/daylight-touch"), output, str(fx), str(fy), *mode],
+                            pass_fds=fds,
                             stdout=subprocess.PIPE if version >= 5 else None,
                             stdin=peer,
                         )
@@ -608,10 +736,15 @@ def session(args):
                                                       args=(touch.stdout, key, lambda: sent_bytes,
                                                             lambda: heard.__setitem__(0, time.monotonic()),
                                                             lambda: left.__setitem__(0, True), vision,
-                                                            src if args.ipad_window else None))
+                                                            src if args.tablet_window else None,
+                                                            src if version == 6 else None,
+                                                            src if args.fleet_spatial else None))
                             reader.start()
 
                         def release():
+                            if channel is not None:
+                                with contextlib.suppress(OSError):
+                                    channel.shutdown(socket.SHUT_WR)
                             try:
                                 peer.shutdown(socket.SHUT_RD)
                             except OSError:
@@ -625,12 +758,13 @@ def session(args):
                         stream.callback(release)
                     print(f"{link or serial}: {output} {w}×{h}", flush=True)
                     announced = False
-                    side_packet = None
+                    # Send the SFI2 role offer only between complete packets.
                     suspend_offset = time.clock_gettime(time.CLOCK_BOOTTIME) - time.monotonic()
                     movable = link and version >= 6
                     checked = time.monotonic()
                     try:
                         while True:
+                            waiting = False
                             if movable:
                                 # An iPad or headset that left ends the session at once, so its display and
                                 # anything turned off for it are released. One that only lost its link is
@@ -644,27 +778,32 @@ def session(args):
                                     raise Lost("The connection closed.")
                                 if heard[0] and now - heard[0] > 5:
                                     raise Lost("The receiver stopped responding.")
-                                if now - checked > 5:
+                                if not fleet and now - checked > 5:
                                     checked = now
                                     options = links(key)
                                     best = next_link(options, resting, now) if options else link
                                     if best != link and not best.startswith("ipad:wifi:"):
                                         raise Lost("USB is available.", best)
-                                if vision:
-                                    if side_packet is None:
-                                        side_packet = vision.take()
-                                    if side_packet and framing.aligned:
-                                        framing.torn = True
-                                        try:
-                                            peer.sendall(side_packet)
-                                        except OSError as exc:
-                                            raise Lost(str(exc)) from exc
-                                        framing.torn = False
-                                        side_packet = None
-                                if waiting:
-                                    continue
+                                if vision and side_packet is None:
+                                    side_packet = vision.take()
+                            if side_packet and framing.aligned:
+                                framing.torn = True
+                                try:
+                                    peer.sendall(side_packet)
+                                except OSError as exc:
+                                    if not movable:
+                                        raise
+                                    raise Lost(str(exc)) from exc
+                                framing.torn = False
+                                side_packet = None
+                            if waiting:
+                                continue
                             # A clipboard reply must not split a video header or payload.
                             data = src.recv(min(65536, framing.missing) if side_packet else 65536)
+                            if args.fleet_spatial and not args.fleet_spatial.current():
+                                return
+                            if android_window and left[0]:
+                                return
                             if not data:
                                 break
                             # After a long suspend the viewer has already gone back to its picker.
@@ -678,21 +817,25 @@ def session(args):
                                     raise
                                 raise Lost(str(exc)) from exc
                             framing.feed(data)
-                            if framing.window and args.ipad_window:
+                            if framing.window and args.tablet_window:
                                 nw, nh, w, h = framing.window
                                 framing.window = None
                                 metadata.update(native_width=nw, native_height=nh, width=w, height=h,
                                                 refresh=round((find(output) or {}).get("refreshRate", capture_fps)))
-                                publish("displaying", serial=link, **metadata)
+                                report_display("displaying")
                             sent_bytes += len(data)
                             if version < 4 and not announced:
-                                publish("unconfirmed", **metadata)
+                                report_display("unconfirmed")
                                 announced = True
                     except SystemExit:
-                        if movable:
+                        if channel is not None:
+                            channel.close()
+                        if movable and not args.fleet_spatial:
                             farewell(peer, src, framing)
                         raise
             except Lost as loss:
+                if fleet:
+                    raise RuntimeError("The authenticated display link closed") from loss
                 print(f"{link}: {loss}", flush=True)
                 now = time.monotonic()
                 if loss.to is None:
@@ -710,7 +853,7 @@ def session(args):
             else:
                 # The broker exits when the last selected window goes away.
                 # Restarting the receiver here would launch the apps again.
-                if send_apps:
+                if send_apps or fleet:
                     return
                 attempts += 1
                 if attempts == 3:
@@ -740,7 +883,7 @@ if __name__ == "__main__":
     p.add_argument("--send-app", dest="apps", action="append", metavar="SELECTION",
                    help="move window:STABLE_ID or launch app:ID.desktop; repeat to tile")
     p.add_argument("--pick-apps", action="store_true",
-                   help="start Send apps with no windows and choose them on the iPad")
+                   help="start Send apps with no windows and choose them on the tablet")
     p.add_argument("--aquamarine", action="store_true",
                    help="use the optional Hyprland display plugin for a trusted v8 Apple extension; shows private windows")
     p.add_argument("--serial", help="USB serial or wireless ADB endpoint")

@@ -1,0 +1,194 @@
+#!/usr/bin/python3
+"""Attach the SSH user's existing libvirt guest to the Screenferry stream."""
+
+from contextlib import ExitStack
+import fcntl
+import os
+from pathlib import Path
+import re
+import socket
+import stat
+import subprocess
+import sys
+import xml.etree.ElementTree as ET
+
+BRIDGE = Path(__file__).resolve().parents[1] / 'build/screenferry-qemu'
+MIRROR = BRIDGE.with_name('screenferry-qemu-mirror')
+
+
+def display_target(xml, head=0):
+    if type(head) is not int or head not in (0, 1):
+        raise ValueError('Expected VM head 0 or 1.')
+    root = ET.fromstring(xml)
+    graphics = root.findall('./devices/graphics')
+    matches = [i for i, device in enumerate(graphics)
+               if device.get('type') == 'dbus' and device.get('p2p') == 'yes']
+    if len(matches) != 1:
+        raise RuntimeError("The running VM needs one <graphics type='dbus' p2p='yes'/> display.")
+    # QEMU's Label is the libvirt device alias, not its driver. In a two-
+    # adapter Windows guest the first console can be the firmware framebuffer.
+    videos = [v for v in root.findall('./devices/video') if v.find("model[@type='virtio']") is not None]
+    adapters = {}
+    for video in videos:
+        alias = video.find('alias')
+        label = alias.get('name') if alias is not None else None
+        if not label or label in adapters:
+            raise RuntimeError('Expected uniquely named VirtIO video adapters.')
+        adapters[label] = int(video.find('model').get('heads', '1'))
+    if len(adapters) == 1:
+        label, count = next(iter(adapters.items()))
+        if head < count:
+            return matches[0], label, head
+        raise RuntimeError(f'The running VM does not expose head {head}.')
+    # The Windows VirtIO DOD driver drives scanout zero on each adapter.
+    labels = ('ua-screenferry', 'ua-screenferry-aux')
+    if adapters == dict.fromkeys(labels, 1):
+        return matches[0], labels[head], 0
+    raise RuntimeError('Expected one VirtIO adapter or the two named Screenferry adapters.')
+
+
+def check_private(path):
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        raise RuntimeError('Expected a private, user-owned runtime directory.')
+
+
+def runtime():
+    root = Path(os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{os.geteuid()}')
+    check_private(root)
+    return root
+
+
+def mirror(guest):
+    import json
+    import select
+    import signal
+    import tempfile
+    try:
+        import libvirt_qemu
+    except ImportError:
+        raise RuntimeError('Install the Python libvirt QEMU bindings on the VM host.') from None
+
+    _, label, physical = display_target(guest.XMLDesc(0))
+    if label != 'ua-screenferry' or physical != 0:
+        raise RuntimeError('Expected the named primary Screenferry VirtIO adapter.')
+    root = runtime()
+    if not root.is_absolute() or root.resolve() != root:
+        raise RuntimeError('Expected a canonical runtime path.')
+
+    def disconnect(signum, frame):
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGHUP, disconnect)
+    signal.signal(signal.SIGTERM, disconnect)
+    # A fresh directory shared only with our encoder and the session QEMU.
+    # The encoder checks tmpfs before requesting its first picture. Only one
+    # dump can exist by name; it is unlinked before conversion or SSH writes.
+    with tempfile.TemporaryDirectory(prefix='sf-mirror-', dir=root) as directory:
+        command = json.dumps({'execute': 'screendump', 'arguments': {
+            'filename': str(Path(directory) / 'primary.ppm'), 'device': label, 'head': 0, 'format': 'ppm'}})
+        parent, child = socket.socketpair()
+        with parent, child, subprocess.Popen([MIRROR, str(child.fileno())], cwd=directory,
+                                              pass_fds=(child.fileno(),)) as encoder:
+            child.close()
+            # The helper owns the SSH descriptors. Watch for disconnect even
+            # while it is blocked writing to a viewer that stopped draining.
+            poll = select.poll()
+            poll.register(0, select.POLLRDHUP)
+            poll.register(1, 0)
+            poll.register(parent, select.POLLIN)
+            try:
+                while True:
+                    events = dict(poll.poll())
+                    if 0 in events or 1 in events:
+                        return
+                    if not parent.recv(1):
+                        if encoder.wait():
+                            raise RuntimeError('VM mirror encoder stopped.')
+                        return
+                    result = json.loads(libvirt_qemu.qemuMonitorCommand(guest, command, 0))
+                    if 'return' not in result or 'error' in result:
+                        raise RuntimeError('Could not capture the primary VM display.')
+                    parent.sendall(b'\0')
+            finally:
+                encoder.terminate()
+
+
+def broker(guest, channel, index, label, physical, head, input_fd=0):
+    # A second openGraphicsFD succeeds but displaces the first QEMU peer.
+    # Serialize creation and attachment against idle shutdown, not streaming.
+    root = runtime()
+    directory = root / f'sf-vm-{guest.UUIDString()}'
+    directory.mkdir(mode=0o700, exist_ok=True)
+    check_private(directory)
+    address = str(directory / str(guest.ID()))
+    lock = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            channel.connect(address)
+        except (FileNotFoundError, ConnectionRefusedError):
+            Path(address).unlink(missing_ok=True)
+            with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener:
+                listener.bind(address)
+                listener.listen()
+                fd = guest.openGraphicsFD(index, 0)
+                try:
+                    subprocess.Popen([BRIDGE, str(fd), str(listener.fileno())],
+                                     pass_fds=(fd, listener.fileno()), start_new_session=True,
+                                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL)
+                finally:
+                    os.close(fd)
+                channel.connect(address)
+        # SSH remains the data path. The broker watches this separate control
+        # socket for launcher death even when the passed pipes stay open.
+        socket.send_fds(channel, [bytes((head, physical)) + label.encode()], [input_fd, 1])
+        channel.settimeout(12)
+        status = channel.recv(1024)
+        if status != b'OK':
+            raise RuntimeError(status.decode(errors='replace') or 'QEMU display broker exited.')
+        channel.settimeout(None)
+    finally:
+        os.close(lock)
+
+
+def attach(name, head):
+    if not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}', name):
+        raise ValueError('Expected a VM domain name.')
+    if not os.access(MIRROR if head == 'mirror-0' else BRIDGE, os.X_OK):
+        raise RuntimeError('Run host/build-vm on the VM host first.')
+    try:
+        import libvirt
+    except ImportError:
+        raise RuntimeError('Install the Python libvirt bindings on the VM host.') from None
+
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as channel, ExitStack() as resources:
+        try:
+            with libvirt.open('qemu:///session') as connection:
+                guest = connection.lookupByName(name)
+                if not guest.isActive():
+                    raise RuntimeError(f'{name} is not running.')
+                if head == 'mirror-0':
+                    return mirror(guest)
+                from vm_pointer import input_route
+                index, label, physical = display_target(guest.XMLDesc(0), head)
+                route = resources.enter_context(input_route(runtime(), guest.UUIDString(), head, label))
+                broker(guest, channel, index, label, physical, head, route[1].fileno() if route else 0)
+                if route:
+                    route[1].close()
+        except libvirt.libvirtError as exc:
+            raise RuntimeError(f'Could not attach to {name}: {exc}') from None
+        status = route[0].run(channel) if route else channel.recv(1024)
+        if status != b'DONE':
+            raise RuntimeError(status.decode(errors='replace') or 'QEMU display broker disconnected.')
+
+
+if __name__ == '__main__':
+    if len(sys.argv) not in (2, 3) or (len(sys.argv) == 3 and sys.argv[2] not in ('0', '1', 'mirror-0')):
+        sys.exit('Usage: screenferry-serve-vm DOMAIN [0|1|mirror-0]')
+    try:
+        mode = sys.argv[2] if len(sys.argv) == 3 else '0'
+        attach(sys.argv[1], mode if mode == 'mirror-0' else int(mode))
+    except (OSError, RuntimeError, ValueError, ET.ParseError) as exc:
+        sys.exit(f'Screenferry: {exc}')

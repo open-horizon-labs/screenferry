@@ -98,14 +98,16 @@ class DiscoveryTests(unittest.TestCase):
             for scope in ("extend", "apps", "mirror"):
                 self.assertFalse(request(scope))
 
-    def test_pick_apps_cannot_mix_modes_or_start_an_android_desktop(self):
+    def test_pick_apps_cannot_mix_modes_or_default_to_a_desktop(self):
         with tempfile.TemporaryDirectory() as root, patch.object(discovery, "KNOWN", Path(root) / "wifi"):
             for kwargs in ({"apps": []}, {"apps": ["window:1"]}, {"mirror": "eDP-1"},
                            {"backend": "aquamarine"}):
                 with self.assertRaises(ValueError):
                     discovery.start_command("unit", "ipad:usb", pick_apps=True, **kwargs)
-            with self.assertRaises(ValueError):
-                discovery.start_command("unit", "android", pick_apps=True)
+            discovery.save_setting("only", "unit", "1")
+            cmd = discovery.start_command("unit", "android", pick_apps=True)
+            self.assertIn("--pick-apps", cmd)
+            self.assertNotIn("--only-screen", cmd)
 
     def test_each_transport_announces_computer_and_requires_approval(self):
         for route in ("USB", "Wi-Fi"):
@@ -135,10 +137,17 @@ class DiscoveryTests(unittest.TestCase):
                                 reply.readline().decode().strip().split("\t"),
                                 ["SF1", discovery.HOST, route],
                             )
-                            conn.sendall(b"START\n")
+                            conn.sendall(b"PING\nSTART\nAPPS\n")
+                            self.assertEqual(reply.readline(), b"OK APPS\n")
                             self.assertEqual(reply.readline(), b"DECLINED\n")
-                            tray.ask.assert_called_once()
+                            self.assertEqual(reply.readline(), b"DECLINED\n")
+                            self.assertEqual([c.kwargs["scope"] for c in tray.ask.call_args_list], [None, "apps"])
                             run.assert_not_called()
+                            tray.ask.return_value = True
+                            run.return_value.returncode = 0
+                            conn.sendall(b"APPS\n")
+                            self.assertEqual(reply.readline(), b"STARTING\n")
+                            self.assertIn("--pick-apps", run.call_args.args[0])
                     finally:
                         stop.set()
                         worker.join(3)

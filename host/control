@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Manage Android display sessions and Wireless debugging pairing."""
+"""Send to tablets or receive a remote desktop on this computer."""
 
 import json
 import os
@@ -10,12 +10,13 @@ import time
 from pathlib import Path
 
 import gi
-from broker import runtime
+from broker import path_for, runtime
 
 gi.require_version("Gtk", "3.0")
 from devices import display_devices, is_app_output, tablet
 from discovery import browse, display_status, known_label, remember, start_command, resolution, save_resolution
 from gi.repository import GLib, Gtk
+from receive_panel import ReceivePanel
 from tablet_picker import manage_apps, pick_apps
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -71,8 +72,15 @@ class Control(Gtk.Application):
         self.window = Gtk.ApplicationWindow(application=self, title="Screenferry")
         self.window.set_default_size(480, 310)
         self.window.set_resizable(False)
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, margin=22)
-        self.window.add(box)
+        layout = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16, margin=22)
+        self.window.add(layout)
+        self.modes_stack = Gtk.Stack(homogeneous=False)
+        switcher = Gtk.StackSwitcher(stack=self.modes_stack, homogeneous=True)
+        layout.add(switcher)
+        layout.add(self.modes_stack)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        self.modes_stack.add_titled(box, "send", "Send")
+        self.modes_stack.add_titled(ReceivePanel(), "receive", "Receive")
         self.device = Gtk.ComboBoxText()
         self.transport = Gtk.ComboBoxText()
         self.source = Gtk.ComboBoxText()
@@ -138,8 +146,10 @@ class Control(Gtk.Application):
         self.device.connect("changed", self.choose_tablet)
         self.transport.connect("changed", self.changed)
         self.source.connect("changed", self.changed)
-        self.window.show_all()
+        layout.show_all()
         self.changed()
+        self.window.show()
+        self.modes_stack.connect("notify::visible-child", lambda *_: self.refresh())
         self.refresh()
         GLib.timeout_add_seconds(3, self.refresh)
 
@@ -186,7 +196,7 @@ class Control(Gtk.Application):
             and not active
         )
         self.live.set_visible(active and not sending)
-        self.manage.set_visible(sending and self.app_output.startswith("SCREENFERRY-IPAD-"))
+        self.manage.set_visible(sending and path_for(self.app_output).with_suffix(".apps").is_socket())
         if key and (key != self.device_key or active):
             self.size.set_active_id(str(resolution(key)))
         self.device_key = key
@@ -235,7 +245,7 @@ class Control(Gtk.Application):
         self.detail.set_text(self.error or detail)
 
     def refresh(self):
-        if self.scanning or self.busy:
+        if self.scanning or self.busy or self.modes_stack.get_visible_child_name() != "send":
             return True
         self.scanning = True
 

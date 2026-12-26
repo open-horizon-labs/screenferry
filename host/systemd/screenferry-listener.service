@@ -1,0 +1,18 @@
+[Unit]
+Description=Screenferry workspace listener
+BindsTo=screenferry-seat.service
+After=screenferry-seat.service screenferry-graph.service network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=exec
+User=screenferry
+SupplementaryGroups=render
+NoNewPrivileges=yes
+Environment=XDG_RUNTIME_DIR=/run/user/1000 PIPEWIRE_RUNTIME_DIR=/run/user/1000 LANG=C.UTF-8
+Environment=PYTHONPATH=/opt/screenferry/asr
+WorkingDirectory=/opt/screenferry
+UMask=0077
+ExecStart=/usr/bin/python -B /opt/screenferry/host/fleet_config.py --config /run/user/1000/screenferry-seat/host.toml serve
+Restart=always
+RestartSec=5

@@ -1,0 +1,155 @@
+"""host/build-vm mirror-0 && python3 -m unittest discover -s tests -p test_vm_mirror.py"""
+
+import json
+import os
+from pathlib import Path
+import random
+import runpy
+import select
+import shutil
+import struct
+import subprocess as sp
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def fixture():
+    """Run the real launcher with an isolated, capture-only libvirt session."""
+    class Session:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def lookupByName(self, name):
+            assert name == 'guest'
+            return guest
+
+    case = os.environ['CASE']
+    label = 'other' if case == 'wrong' else 'ua-screenferry'
+    xml = ("<domain><devices><graphics type='dbus' p2p='yes'/>"
+           f"<video><model type='virtio'/><alias name='{label}'/></video></devices></domain>")
+    guest = SimpleNamespace(isActive=lambda: case != 'inactive', XMLDesc=lambda _: xml)
+    count = 0
+
+    def capture(domain, command, flags):
+        nonlocal count
+        count += 1
+        print('capture', file=sys.stderr, flush=True)
+        assert domain is guest and flags == 0
+        request = json.loads(command)
+        path = Path(request['arguments'].pop('filename'))
+        assert request == {'execute': 'screendump', 'arguments': {
+            'device': 'ua-screenferry', 'head': 0, 'format': 'ppm'}}
+        assert path.parent.parent == Path(os.environ['XDG_RUNTIME_DIR'])
+        assert path.parent.stat().st_mode & 0o777 == 0o700 and not path.exists()
+        if case in ('error', 'truncated'):
+            path.write_bytes(b'P6\n64 64\n255\nprivate-raster')
+            if case == 'error':
+                return '{"error": {"desc":"private-raster"}}'
+        elif case == 'blocked':
+            path.write_bytes(b'P6\n1024 768\n255\n' + random.Random(1).randbytes(1024 * 768 * 3))
+        elif count <= 2:
+            path.write_bytes(b'P6\n64 48\n255\n' + b'\n\0\xff' * (64 * 48))
+        else:
+            path.write_bytes(b'P6\n80 48\n255\n' + b'\xff\0\0' * (80 * 48))
+        return '{"return": {}}'
+
+    sys.modules['libvirt'] = SimpleNamespace(open=lambda uri: {'qemu:///session': Session()}[uri],
+                                            libvirtError=RuntimeError)
+    sys.modules['libvirt_qemu'] = SimpleNamespace(qemuMonitorCommand=capture)
+    sys.argv.pop(0)
+    runpy.run_path(sys.argv[0], run_name='__main__')
+
+
+@unittest.skipUnless((ROOT / 'build/screenferry-qemu-mirror').is_file() and Path('/dev/shm').is_dir(),
+                     'requires host/build-vm mirror-0 and tmpfs')
+class MirrorTests(unittest.TestCase):
+    def launch(self, case='ok', domain='guest', mode='mirror-0', base='/dev/shm'):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(dir=base)))
+        if case == 'public':
+            self.root.chmod(0o755)
+        proc = sp.Popen([sys.executable, '-c', 'from test_vm_mirror import fixture; fixture()',
+                         ROOT / 'host/serve-vm', domain, mode], cwd=ROOT / 'tests',
+                        env=dict(os.environ, XDG_RUNTIME_DIR=str(self.root), CASE=case),
+                        stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.PIPE, bufsize=0)
+        self.enterContext(proc)
+        self.addCleanup(proc.kill)
+        return proc
+
+    def read(self, proc, size):
+        data = bytearray()
+        while len(data) < size:
+            self.assertTrue(select.select([proc.stdout], [], [], 3)[0], 'mirror stalled')
+            chunk = proc.stdout.read(size - len(data))
+            if not chunk:
+                self.fail(proc.stderr.read().decode())
+            data.extend(chunk)
+        return data
+
+    def frame(self, proc):
+        size, pts = struct.unpack('>IQ', self.read(proc, 12))
+        self.assertTrue(0 < size <= 8 * 1024 * 1024 and 10 < pts < 1 << 48)
+        return self.read(proc, size)
+
+    def test_named_primary_only_no_fallback(self):
+        for args in [('wrong',), ('inactive',), ('public',), ('ok', '../guest'), ('ok', 'guest', 'mirror-1')]:
+            with self.subTest(args=args):
+                proc = self.launch(*args)
+                self.assertNotEqual(proc.wait(3), 0)
+                self.assertNotIn(b'capture', proc.stderr.read())
+                self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_disk_runtime_rejected_before_capture(self):
+        base = ROOT / 'build'
+        if sp.check_output(['stat', '-f', '-c', '%T', base]).strip() == b'tmpfs':
+            self.skipTest('build directory is tmpfs')
+        proc = self.launch(base=base)
+        self.assertNotEqual(proc.wait(3), 0)
+        error = proc.stderr.read()
+        self.assertIn(b'tmpfs', error)
+        self.assertNotIn(b'capture', error)
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_failed_capture_removes_partial_dump_without_logging_data(self):
+        for case in ('error', 'truncated'):
+            with self.subTest(case=case):
+                proc = self.launch(case)
+                self.assertNotEqual(proc.wait(3), 0)
+                error = proc.stderr.read()
+                self.assertIn(b'capture', error)
+                self.assertNotIn(b'private-raster', error)
+                self.assertEqual(proc.stdout.read(), b'')
+                self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_first_picture_no_duplicate_and_resize_without_new_header(self):
+        proc = self.launch()
+        self.assertEqual(struct.unpack('>HHff', self.read(proc, 12)), (64, 48, 1., 1.))
+        first = self.frame(proc)
+        # Unexpected guest input interleaved with split delivery feedback.
+        proc.stdin.write(struct.pack('>BHHH', 17, 30, 0, 0) + b'\x18')
+        proc.stdin.write(struct.pack('>IHBIH', 12000000, 0, 25, 1, 0))
+        resized = self.frame(proc)
+        self.assertFalse(select.select([proc.stdout], [], [], 0.35)[0])
+        proc.stdin.close()
+        self.assertEqual(proc.wait(3), 0, proc.stderr.read())
+        self.assertEqual(list(self.root.iterdir()), [])
+        for frame, color in [(first, 2), (resized, 0)]:
+            self.assertTrue(frame.startswith(b'\x00\x00\x00\x01\x67'))
+            if shutil.which('ffmpeg'):
+                rgb = sp.check_output(['ffmpeg', '-v', 'error', '-f', 'h264', '-i', '-', '-vf', 'scale=1:1',
+                                       '-frames:v', '1', '-pix_fmt', 'rgb24', '-f', 'rawvideo', '-'], input=frame)
+                self.assertGreater(rgb[color], 240)
+                self.assertLess(rgb[2 - color], 25)
+
+    def test_disconnect_interrupts_blocked_write(self):
+        proc = self.launch('blocked')
+        self.read(proc, 24)
+        proc.stdin.close()
+        self.assertEqual(proc.wait(3), 0, proc.stderr.read())
+        self.assertEqual(list(self.root.iterdir()), [])

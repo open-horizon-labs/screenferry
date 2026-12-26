@@ -23,7 +23,7 @@ enum { ClipReceived=1, ClipUpdate, ClipSent, ClipError, ClipWatchFailed };
 - (void)copyToLinux { [self sendClipboard:YES]; }
 - (void)copyFromLinux { self.clips.requested=[self clipboardCommand:ClipRequest text:nil]; }
 - (BOOL)clipboardCommand:(uint8_t)op text:(NSData *)text {
-    if (!_presented || !_stream || _pendingPercent) return NO;
+    if (!_presented || !_stream || _stream.fleet || _pendingPercent) return NO;
     uint16_t n=(uint16_t)text.length;
     uint8_t msg[]={11,op,0,0,0,n>>8,n&255};
     if (!sendAll(_stream.fd,msg,sizeof msg) || (n && !sendAll(_stream.fd,text.bytes,n))) {
@@ -33,6 +33,7 @@ enum { ClipReceived=1, ClipUpdate, ClipSent, ClipError, ClipWatchFailed };
     return YES;
 }
 - (void)sendClipboard:(BOOL)manual {
+    if (_stream.fleet) return;
     UIPasteboard *board=UIPasteboard.generalPasteboard;
     self.clips.revision=board.changeCount;
     NSData *data=board.hasStrings ? [board.string dataUsingEncoding:NSUTF8StringEncoding] : nil;
@@ -85,7 +86,7 @@ enum { ClipReceived=1, ClipUpdate, ClipSent, ClipError, ClipWatchFailed };
     }];
 }
 - (void)syncClipboard:(BOOL)enabled {
-    if (!_presented || _pendingPercent || enabled==self.clips.watching) return;
+    if (!_presented || _stream.fleet || _pendingPercent || enabled==self.clips.watching) return;
     if (enabled) {
         self.clips.enabled=YES;
         [self startClipboard];

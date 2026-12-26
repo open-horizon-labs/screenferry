@@ -1,0 +1,417 @@
+#pragma once
+#include "ipad_input_state.hpp"
+
+#include <SDL.h>
+#include <algorithm>
+#include <arpa/inet.h>
+#include <bitset>
+#include <cerrno>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <iterator>
+#include <linux/input-event-codes.h>
+#include <memory>
+#include <optional>
+#include <stdexcept>
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
+#include <utility>
+
+namespace sf {
+
+// Fit the encoded picture, including any padding added by the broker. SDL
+// reports pointer positions in window units but renders in drawable pixels.
+inline SDL_Rect fit(int width, int height, int w, int h) {
+    double scale = std::min(double(width) / w, double(height) / h);
+    int rw = std::lround(w * scale), rh = std::lround(h * scale);
+    return {(width - rw) / 2, (height - rh) / 2, rw, rh};
+}
+
+// Physical USB positions, not SDL key symbols: the destination keyboard
+// layout applies shift, AltGr, compose, etc. exactly once.
+inline uint16_t evdev(SDL_Scancode key) {
+    static constexpr uint16_t main_keys[] = {
+        KEY_A, KEY_B, KEY_C, KEY_D, KEY_E, KEY_F, KEY_G, KEY_H, KEY_I, KEY_J,
+        KEY_K, KEY_L, KEY_M, KEY_N, KEY_O, KEY_P, KEY_Q, KEY_R, KEY_S, KEY_T,
+        KEY_U, KEY_V, KEY_W, KEY_X, KEY_Y, KEY_Z,
+        KEY_1, KEY_2, KEY_3, KEY_4, KEY_5, KEY_6, KEY_7, KEY_8, KEY_9, KEY_0,
+        KEY_ENTER, KEY_ESC, KEY_BACKSPACE, KEY_TAB, KEY_SPACE, KEY_MINUS, KEY_EQUAL,
+        KEY_LEFTBRACE, KEY_RIGHTBRACE, KEY_BACKSLASH, KEY_BACKSLASH, KEY_SEMICOLON,
+        KEY_APOSTROPHE, KEY_GRAVE, KEY_COMMA, KEY_DOT, KEY_SLASH, KEY_CAPSLOCK,
+        KEY_F1, KEY_F2, KEY_F3, KEY_F4, KEY_F5, KEY_F6, KEY_F7, KEY_F8, KEY_F9,
+        KEY_F10, KEY_F11, KEY_F12, KEY_SYSRQ, KEY_SCROLLLOCK, KEY_PAUSE, KEY_INSERT,
+        KEY_HOME, KEY_PAGEUP, KEY_DELETE, KEY_END, KEY_PAGEDOWN, KEY_RIGHT, KEY_LEFT,
+        KEY_DOWN, KEY_UP, KEY_NUMLOCK, KEY_KPSLASH, KEY_KPASTERISK, KEY_KPMINUS,
+        KEY_KPPLUS, KEY_KPENTER, KEY_KP1, KEY_KP2, KEY_KP3, KEY_KP4, KEY_KP5,
+        KEY_KP6, KEY_KP7, KEY_KP8, KEY_KP9, KEY_KP0, KEY_KPDOT, KEY_102ND, KEY_COMPOSE
+    };
+    static_assert(sizeof main_keys / sizeof *main_keys == SDL_SCANCODE_APPLICATION - SDL_SCANCODE_A + 1);
+    static constexpr uint16_t modifiers[] = {
+        KEY_LEFTCTRL, KEY_LEFTSHIFT, KEY_LEFTALT, KEY_LEFTMETA,
+        KEY_RIGHTCTRL, KEY_RIGHTSHIFT, KEY_RIGHTALT, KEY_RIGHTMETA
+    };
+    if (key >= SDL_SCANCODE_A && key <= SDL_SCANCODE_APPLICATION)
+        return main_keys[key - SDL_SCANCODE_A];
+    if (key >= SDL_SCANCODE_LCTRL && key <= SDL_SCANCODE_RGUI)
+        return modifiers[key - SDL_SCANCODE_LCTRL];
+    if (key >= SDL_SCANCODE_F13 && key <= SDL_SCANCODE_F24)
+        return KEY_F13 + key - SDL_SCANCODE_F13;
+    switch (key) {
+        case SDL_SCANCODE_KP_EQUALS: return KEY_KPEQUAL;
+        case SDL_SCANCODE_KP_COMMA: return KEY_KPCOMMA;
+        case SDL_SCANCODE_MENU: return KEY_MENU;
+        default: return 0;
+    }
+}
+
+enum class PasteResult { Idle, Sent, Copied, NoText, TooLarge, Failed, Disconnected };
+enum class PasteState { Inactive, Checking, Ready, Locked, Busy, Unavailable, Failed, Disconnected };
+
+// One outstanding request. Keep SDL's allocation only until the socket has
+// accepted it. Neither a full send buffer nor waiting for SSH stalls input.
+class Clipboard {
+public:
+    using Text = std::unique_ptr<char, void (*)(void *)>;
+    using Reader = Text (*)();
+
+private:
+    // A reply waiting in a socket after laptop suspend is not fresh input.
+    // Linux steady_clock excludes suspend; BOOTTIME counts it.
+    static std::chrono::nanoseconds now() {
+        timespec value;
+        if (clock_gettime(CLOCK_BOOTTIME, &value) != 0)
+            throw std::runtime_error("Cannot check the paste deadline");
+        return std::chrono::seconds(value.tv_sec) + std::chrono::nanoseconds(value.tv_nsec);
+    }
+    int fd;
+    Reader readText;
+    Text text{nullptr, std::free};
+    uint32_t header = 0;
+    size_t size = 0, sent = 0;
+    std::chrono::nanoseconds deadline{};
+    PasteResult result = PasteResult::Idle;
+    PasteState state = PasteState::Inactive;
+    bool stale = false;
+
+    // Zero length asks for readiness only. No text accompanies a probe.
+    void queue(size_t bytes, std::chrono::nanoseconds started) {
+        header = htonl(bytes);
+        size = bytes + sizeof header;
+        sent = 0;
+        deadline = started + std::chrono::seconds(30);
+    }
+
+    bool idleChannel() const {
+        // An unsolicited byte must never acknowledge the next request.
+        char c;
+        ssize_t n;
+        do n = recv(fd, &c, 1, MSG_DONTWAIT | MSG_PEEK); while (n < 0 && errno == EINTR);
+        return n < 0 && errno == EAGAIN;
+    }
+
+    PasteResult disconnect() {
+        // A late reply cannot safely be associated with a future request.
+        close(fd);
+        fd = -1;
+        text.reset();
+        size = 0;
+        state = PasteState::Disconnected;
+        return PasteResult::Disconnected;
+    }
+
+public:
+    Clipboard(int socket, Reader reader) : fd(socket), readText(socket < 0 ? nullptr : reader) {}
+    ~Clipboard() { if (fd >= 0) close(fd); }
+    bool enabled() const { return readText != nullptr; }
+    bool pending() const { return size != 0 || state == PasteState::Checking; }
+    PasteState status() const { return state; }
+
+    void videoAttached(bool attached) {
+        if (!enabled() || fd < 0) return;
+        // The same socket survives video pauses. Finish any partially sent
+        // frame and drain its reply before starting the new attachment's check.
+        if (!sent) {
+            text.reset();
+            size = 0;
+        }
+        stale = size != 0;
+        result = PasteResult::Idle;
+        state = attached ? PasteState::Checking : PasteState::Inactive;
+    }
+
+    void begin() {
+        if (state == PasteState::Inactive) return;
+        if (fd < 0) {
+            result = PasteResult::Disconnected;
+            return;
+        }
+        if (state != PasteState::Ready) {
+            // A retry only rechecks. Never save a keystroke to paste later.
+            state = PasteState::Checking;
+            return;
+        }
+        if (!idleChannel()) {
+            result = disconnect();
+            return;
+        }
+        constexpr size_t limit = 1024 * 1024;
+        const auto started = now();
+        auto value = readText();
+        const size_t bytes = value ? strnlen(value.get(), limit + 1) : 0;
+        if (!bytes || bytes > limit) {
+            result = bytes ? PasteResult::TooLarge : PasteResult::NoText;
+            return;
+        }
+        result = PasteResult::Idle;
+        text = std::move(value);
+        queue(bytes, started);
+    }
+
+    PasteResult poll() {
+        if (!size) {
+            if (enabled() && fd >= 0 && state != PasteState::Inactive && !idleChannel()) return disconnect();
+            if (state != PasteState::Checking) return std::exchange(result, PasteResult::Idle);
+            queue(0, now());
+        }
+        if (now() >= deadline) return disconnect();
+        while (sent < size) {
+            bool prefix = sent < sizeof header;
+            const char *data = prefix ? reinterpret_cast<const char *>(&header) + sent
+                                      : text.get() + (sent - sizeof header);
+            auto n = send(fd, data, (prefix ? sizeof header : size) - sent, MSG_DONTWAIT | MSG_NOSIGNAL);
+            if (n < 0 && (errno == EAGAIN || errno == EINTR)) return PasteResult::Idle;
+            if (n <= 0) return disconnect();
+            sent += n;
+        }
+        text.reset();
+        char reply[2];
+        auto n = recv(fd, reply, sizeof reply, MSG_DONTWAIT);
+        if (n < 0 && (errno == EAGAIN || errno == EINTR)) return PasteResult::Idle;
+        if (n != 1 || now() >= deadline) return disconnect();
+        size = 0;
+        if (std::exchange(stale, false)) return PasteResult::Idle;
+        if (!header) {
+            switch (reply[0]) {
+                case 'r': state = PasteState::Ready; break;
+                case 'l': state = PasteState::Locked; break;
+                case 'b': state = PasteState::Busy; break;
+                case 'u': state = PasteState::Unavailable; break;
+                default: return disconnect();
+            }
+            return PasteResult::Idle;
+        }
+        if (reply[0] == '+') return PasteResult::Copied;
+        if (reply[0] != '-') return disconnect();
+        state = PasteState::Failed;
+        return PasteResult::Failed;
+    }
+};
+
+class Input {
+    bool focused = false;
+    const std::optional<unsigned> fleet; // No value = SSH. Zero = display only.
+    const unsigned allowed;
+    const bool ctrlV;
+    std::bitset<SDL_NUM_SCANCODES> keys;
+    unsigned buttons = 0;
+    double scroll_x = 0, scroll_y = 0;
+    Clipboard clipboard;
+    bool localV = false, sameTarget = false;
+
+    static constexpr SDL_Scancode modifiers[] = {
+        SDL_SCANCODE_LCTRL, SDL_SCANCODE_RCTRL, SDL_SCANCODE_LSHIFT, SDL_SCANCODE_RSHIFT
+    };
+
+    bool shortcut(const SDL_KeyboardEvent& e) {
+        auto key = e.keysym.scancode;
+        bool down = e.type == SDL_KEYDOWN;
+        if (key == SDL_SCANCODE_V && localV) {
+            if (!down) localV = false;
+            return true;
+        }
+        auto mod = e.keysym.mod;
+        if (key == SDL_SCANCODE_V && down && !e.repeat && !keys[key] &&
+            (mod & KMOD_CTRL) && (ctrlV || (mod & KMOD_SHIFT)) && !(mod & (KMOD_ALT | KMOD_GUI | KMOD_MODE))) {
+            localV = true;
+            if (clipboard.pending()) {
+                sameTarget = false;
+            } else {
+                auto other = keys;
+                for (auto modifier : modifiers) other.reset(modifier);
+                sameTarget = !buttons && other.none();
+                clipboard.begin();
+            }
+            return true;
+        }
+        // Only releasing the original chord is safe while waiting for SSH.
+        if (down || std::find(std::begin(modifiers), std::end(modifiers), key) == std::end(modifiers))
+            sameTarget = false;
+        return false;
+    }
+
+    // Both physical and generated keys use the active transport's wire format.
+    // SFI2 takes USB usages in the last word, SSH evdev in the first.
+    bool sendKey(SDL_Scancode key, bool down) const {
+        if (fleet) {
+            if (!input::keyCode(key)) return false;
+            send(down ? 17 : 18, 0, 0, key);
+        } else {
+            auto code = evdev(key);
+            if (!code) return false;
+            send(down ? 17 : 18, code);
+        }
+        return true;
+    }
+
+    // One atomic pipe write. Don't stall the local UI or drop a key-up if
+    // the SSH peer stops reading: disconnect so the host releases the seat.
+    static bool record(uint8_t action, uint16_t x, uint16_t y, uint16_t steps) {
+        uint8_t msg[]{action, uint8_t(x >> 8), uint8_t(x), uint8_t(y >> 8),
+                      uint8_t(y), uint8_t(steps >> 8), uint8_t(steps)};
+        ssize_t n;
+        do n = write(STDOUT_FILENO, msg, sizeof msg); while (n < 0 && errno == EINTR);
+        return n == sizeof msg;
+    }
+
+public:
+    static void send(uint8_t action, uint16_t x = 0, uint16_t y = 0, uint16_t steps = 0) {
+        if (!record(action, x, y, steps))
+            throw std::runtime_error("Remote input disconnected");
+    }
+
+    explicit Input(int socket = -1, Clipboard::Reader reader = nullptr,
+                   std::optional<unsigned> roles = {}, unsigned sshRoles = input::keyboard | input::mouse,
+                   bool hostCtrlV = false)
+        : fleet(roles), allowed(roles.value_or(sshRoles)), ctrlV(hostCtrlV),
+          clipboard(socket, (allowed & input::keyboard) ? reader : nullptr) {}
+
+    bool pasting() const { return clipboard.pending(); }
+    void interruptPaste() { sameTarget = false; }
+    PasteState pasteState() const { return clipboard.status(); }
+    void videoAttached(bool attached) {
+        interruptPaste();
+        clipboard.videoAttached(attached);
+    }
+
+    // Call only after draining the event queue, including focus and pause.
+    PasteResult pollPaste(bool active) {
+        if (!active) interruptPaste();
+        auto result = clipboard.poll();
+        if (result != PasteResult::Copied || !focused || !sameTarget ||
+            !(allowed & input::keyboard) || pasteState() != PasteState::Ready) return result;
+
+        // Preserve modifiers the user is still holding for their next key.
+        bool ctrl = keys[SDL_SCANCODE_LCTRL] || keys[SDL_SCANCODE_RCTRL];
+        for (auto shift : {SDL_SCANCODE_LSHIFT, SDL_SCANCODE_RSHIFT})
+            if (keys[shift]) sendKey(shift, false);
+        if (!ctrl) sendKey(SDL_SCANCODE_LCTRL, true);
+        sendKey(SDL_SCANCODE_V, true);
+        sendKey(SDL_SCANCODE_V, false);
+        if (!ctrl) sendKey(SDL_SCANCODE_LCTRL, false);
+        for (auto shift : {SDL_SCANCODE_LSHIFT, SDL_SCANCODE_RSHIFT})
+            if (keys[shift]) sendKey(shift, true);
+        return PasteResult::Sent;
+    }
+
+    ~Input() {
+        if (focused && (!fleet || *fleet)) record(fleet ? 19 : 4, 0, 0, 0); // EOF also releases the seat.
+    }
+
+    void focus(bool active) {
+        if (focused == active) return;
+        if (!active) {
+            interruptPaste();
+            localV = false;
+            keys.reset();
+            buttons = 0;
+            scroll_x = scroll_y = 0;
+            if (!fleet) send(4);
+        }
+        // SFI2 action 4 releases buttons only. Disarm the whole lease on
+        // focus loss, including held modifiers, and explicitly re-arm on gain.
+        if (fleet && *fleet) send(19, 0, 0, active ? *fleet : 0);
+        focused = active;
+    }
+
+    // Returns true for the local fullscreen shortcut only.
+    bool handle(const SDL_Event& e, SDL_Rect view) {
+        if (!focused) return false;
+        if (e.type == SDL_KEYDOWN || e.type == SDL_KEYUP) {
+            if ((clipboard.enabled() || ctrlV) && shortcut(e.key)) return false;
+            auto key = e.key.keysym.scancode;
+            bool down = e.type == SDL_KEYDOWN;
+            if (key == SDL_SCANCODE_F11) return down && !e.key.repeat;
+            if ((allowed & input::keyboard) && !e.key.repeat && unsigned(key) < keys.size() &&
+                keys[key] != down && sendKey(key, down))
+                keys[key] = down;
+            return false;
+        }
+
+        if (!(allowed & input::mouse)) return false;
+        int x, y;
+        switch (e.type) {
+            case SDL_MOUSEMOTION: x = e.motion.x; y = e.motion.y; break;
+            case SDL_MOUSEBUTTONDOWN:
+            case SDL_MOUSEBUTTONUP: x = e.button.x; y = e.button.y; break;
+            case SDL_MOUSEWHEEL:
+#if SDL_VERSION_ATLEAST(2,26,0)
+                x = e.wheel.mouseX; y = e.wheel.mouseY;
+#else
+                SDL_GetMouseState(&x, &y);
+#endif
+                break;
+            default: return false;
+        }
+        interruptPaste();
+        // Ignore the local letterbox, but finish drags even beyond the edge.
+        // The host alone unpads the encoded frame using fx and fy.
+        SDL_Point p{x, y};
+        if (!buttons && !SDL_PointInRect(&p, &view)) return false;
+        auto normalize = [](int pos, int length) {
+            return uint16_t(std::lround(65535.0 * std::clamp(pos, 0, length - 1) / std::max(1, length - 1)));
+        };
+        if (view.w < 1 || view.h < 1) return false;
+        uint16_t nx = normalize(x - view.x, view.w), ny = normalize(y - view.y, view.h);
+        if (e.type == SDL_MOUSEMOTION) {
+            send(0, nx, ny);
+        } else if (e.type == SDL_MOUSEWHEEL) {
+            auto scroll = [&](int action, double& remainder, double delta) {
+                remainder += delta;
+                int steps = std::clamp(int(remainder), -32768, 32767);
+                if (steps) send(action, nx, ny, steps);
+                remainder -= steps;
+            };
+#if SDL_VERSION_ATLEAST(2,0,18)
+            scroll(3, scroll_y, -(e.wheel.preciseY ? e.wheel.preciseY : e.wheel.y));
+            scroll(10, scroll_x, e.wheel.preciseX ? e.wheel.preciseX : e.wheel.x);
+#else
+            scroll(3, scroll_y, -e.wheel.y);
+            scroll(10, scroll_x, e.wheel.x);
+#endif
+        } else {
+            int action;
+            switch (e.button.button) {
+                case SDL_BUTTON_LEFT: action = 1; break;
+                case SDL_BUTTON_RIGHT: action = 8; break;
+                case SDL_BUTTON_MIDDLE:
+                    if (fleet) return false; // 19 on SFI2 selects capabilities, never a button.
+                    action = 19;
+                    break;
+                default: return false;
+            }
+            unsigned mask = SDL_BUTTON(e.button.button);
+            bool down = e.type == SDL_MOUSEBUTTONDOWN;
+            if (bool(buttons & mask) != down) {
+                buttons ^= mask;
+                send(action + !down, nx, ny);
+            }
+        }
+        return false;
+    }
+};
+
+} // namespace sf

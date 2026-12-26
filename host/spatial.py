@@ -234,12 +234,17 @@ class Atlas:
 
 class AppPointer:
     """One physical seat. Switching outputs closes the old virtual pointer, releasing buttons."""
-    def __init__(self, atlas):
+    def __init__(self, atlas, fleet=None):
         self.atlas = atlas
+        self.fleet = fleet
+        self.channel = None
         self.target = None
         self.process = None
 
     def close(self):
+        if self.channel is not None:
+            self.channel.close()
+            self.target = self.channel = None
         if self.process:
             with contextlib.suppress(OSError):
                 self.process.stdin.close()
@@ -256,19 +261,37 @@ class AppPointer:
             raise ValueError('Invalid app input.')
         if epoch != self.atlas.epoch or not identifier or identifier not in self.atlas.rects:
             return  # A late pinch cannot cross a resize, put-away or reused slot.
+        if self.fleet and (not self.fleet.trackpad or not self.fleet.current()):
+            return
         if self.target != identifier:
             if message[7] in (2, 4, 9):
                 return
             self.close()
             workspace.focus(identifier)
             output = f'SCREENFERRY-APP-{self.atlas.output[-8:]}-{identifier}'
-            self.process = subprocess.Popen([str(ROOT / 'build/daylight-touch'), output, '1', '1', 'vision'],
-                                            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, bufsize=0)
+            if self.fleet:
+                from ipad_input import open_channel, BITS
+                self.channel = open_channel(os.environ, output, self.fleet.device, self.fleet.generation,
+                                            ['trackpad'], spatial_epoch=epoch)
+                try:
+                    self.channel.sendall(struct.pack('>BHHH', 19, 0, 0, BITS['trackpad']))
+                except OSError:
+                    self.close()
+                    raise
+            else:
+                self.process = subprocess.Popen([str(ROOT / 'build/daylight-touch'), output, '1', '1', 'vision'],
+                                                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, bufsize=0)
             self.target = identifier
         elif message[7] in (1, 8):
             workspace.focus(identifier)
         try:
-            self.process.stdin.write(message[7:])
+            if self.fleet:
+                if not self.fleet.current():
+                    self.close()
+                    return
+                self.channel.sendall(message[7:])
+            else:
+                self.process.stdin.write(message[7:])
         except OSError:
             self.close()
             raise
@@ -276,11 +299,12 @@ class AppPointer:
 
 class WorkspaceService:
     """Serialize compositor state and launch requests off the video/feedback threads."""
-    def __init__(self, output, width, height, publish, desktop=None):
+    def __init__(self, output, width, height, publish, desktop=None, *, fleet=None):
         from spatial_workspace import SpatialWorkspace
+        self.fleet = fleet
         self.atlas = Atlas(output, width, height, desktop)
-        self.pointer = AppPointer(self.atlas)
-        self.workspace = SpatialWorkspace(output, self.atlas.plan, self.layout, desktop)
+        self.pointer = AppPointer(self.atlas, fleet)
+        self.workspace = SpatialWorkspace(output, self.atlas.plan, self.layout, desktop, fleet=fleet is not None)
         self.publish = publish
         self.inbox = queue.Queue(maxsize=128)
         self.stopping = threading.Event()
@@ -299,8 +323,15 @@ class WorkspaceService:
         # than lose a release, or execute an unbounded backlog of app launches.
         self.inbox.put_nowait((owner, record))
 
+    def current(self):
+        if not self.fleet:
+            return True
+        return (self.fleet.current() and
+                compositor(f'screenferry:fleet1 {self.atlas.output} {self.fleet.generation} {self.atlas.epoch}') == 'ok')
+
     def run(self):
-        from only import layout_changed
+        if not self.fleet:
+            from only import layout_changed
         owner = previous = None
         sent_icons = {}
         profile_epoch = 0
@@ -328,6 +359,8 @@ class WorkspaceService:
                 if self.stopping.is_set():
                     break
                 try:
+                    if self.fleet and ((owner is not None and owner.closed) or not self.current()):
+                        return
                     dirty = False
                     if owner is not None and owner.closed:
                         self.pointer.close()
@@ -346,7 +379,7 @@ class WorkspaceService:
                                 supports_visibility = False
                                 pending_visibility = True
                                 edge_resistance = None
-                                pending_edges = False
+                                pending_edges = None if self.fleet else False
                                 visibility_viewer = client.path
                             if client.path != catalog_viewer:
                                 catalog_viewer = None
@@ -362,6 +395,9 @@ class WorkspaceService:
                                 if not isinstance(request, dict) or not isinstance(request.get('op'), str):
                                     raise ValueError('Invalid workspace request.')
                                 op = request['op']
+                                if self.fleet and (op in ('shortcuts', 'edgeResistance') or
+                                                   (op in ('palette', 'refresh', 'hide') and request.keys() != {'op'})):
+                                    raise ValueError('Unsupported fleet control.')
                                 if op == 'shortcuts':
                                     from discovery import setting
                                     launcher = setting('desktop-shortcut', owner.path.stem)
@@ -408,7 +444,8 @@ class WorkspaceService:
                                 if supports_visibility and result != 'ok':
                                     raise RuntimeError('Could not update Desktop pointer access.')
                                 supports_visibility = result == 'ok'
-                                self.workspace.set_desktop_visible(visible or not supports_visibility)
+                                if not self.fleet:
+                                    self.workspace.set_desktop_visible(visible or not supports_visibility)
                             try:
                                 if pending_edges is not None:
                                     result = compositor(f'screenferry:edges1 {self.atlas.output} {int(pending_edges)}')
@@ -417,7 +454,8 @@ class WorkspaceService:
                                         edge_resistance = enabled
                                     elif edge_resistance is not None:
                                         raise RuntimeError('Could not change edge resistance.')
-                                count = compositor(query)
+                                # Even the original palette query binds Super+P.
+                                count = '0' if self.fleet else compositor(query)
                                 if query != palette_query:
                                     parts = count.split()
                                     if len(parts) == 2 and all(n.isdecimal() for n in parts):
@@ -443,7 +481,7 @@ class WorkspaceService:
                 try:
                     snapshot = self.workspace.snapshot(catalog_viewer is not None)
                     state = self.atlas.state(snapshot, palette, error)
-                    state['focusDesktop'] = desktop
+                    state['focusDesktop'] = 0 if self.fleet else desktop
                     if supports_visibility:
                         state['supportsDesktopVisibility'] = True
                     if edge_resistance is not None:
@@ -451,12 +489,14 @@ class WorkspaceService:
                     # The sender owns the temporary monitor profile. Notify
                     # after app creation, removal, resize or a settled move,
                     # never in response to an external display change.
-                    if profile_epoch != self.atlas.epoch or position_requested:
+                    if not self.fleet and (profile_epoch != self.atlas.epoch or position_requested):
                         layout_changed(self.atlas.output)
                         profile_epoch = self.atlas.epoch
                         position_requested = False
-                    if state == previous:
+                    if state == previous and record is None:
                         continue
+                    if not self.current():
+                        return
                     payload, sent_icons = _workspace_payload(state, sent_icons if owner.workspace_state is None else {})
                     self.publish(owner, struct.pack('>IQ', len(payload), 5) + payload)
                     previous = state

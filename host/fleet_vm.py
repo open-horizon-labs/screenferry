@@ -1,0 +1,424 @@
+"""Attach one proven private iPad route to an existing Screenferry VM console."""
+
+import asyncio
+from collections import Counter
+from contextlib import suppress
+import re
+import socket
+import struct
+
+import broker
+from adaptive import Feedback
+from ipad_input import BITS, KEY_CODES, OFFER
+
+
+_PACKET = struct.Struct('>IQ')
+_IDR = re.compile(rb'\x00\x00\x01[\x25\x45\x65]')
+_RECORD = struct.Struct('>BHHH')
+_REPORT = struct.Struct('>BIH')
+_FEEDBACK_OFFER = _PACKET.pack(0, 0x5346460100)
+_STALL = 8
+_FRAME_TIMEOUT = 10
+_RELEASE = _RECORD.pack(4, 0, 0, 0)
+
+
+def _check(valid):
+    if not valid():
+        raise PermissionError('VM display grant expired')
+
+
+def _size(w, h):
+    if not (2 <= w <= 4096 and 2 <= h <= 2304) or (w | h) & 1:
+        raise ValueError('Unsupported VM display size')
+    return w, h
+
+
+def _mode(frame):
+    """Read the progressive baseline SPS before forwarding a changed picture.
+    VideoToolbox and x264 use different, equally valid NAL reference priorities."""
+    start = 4 if frame.startswith(b'\0\0\0\1') else 3
+    if not frame.startswith(b'\0\0\1', start - 3) or len(frame) <= start:
+        raise ValueError('Expected an Annex B access unit')
+    if frame[start] & 0x9f == 1:
+        return None
+    end = frame.find(b'\0\0\1', start + 1, start + 128)
+    if (frame[start] not in (0x27, 0x47, 0x67) or end < start + 5 or frame[start + 1] != 0x42 or
+            end + 3 >= len(frame) or frame[end + 3] not in (0x28, 0x48, 0x68) or
+            not _IDR.search(frame, end + 4)):
+        raise ValueError('Expected a baseline SPS/PPS and keyframe')
+    rbsp = frame[start + 4:end].replace(b'\0\0\3', b'\0\0')
+    bits = (b >> i & 1 for b in rbsp for i in range(7, -1, -1))
+
+    def ue():  # unsigned Exp-Golomb
+        zeros = 0
+        while not next(bits):
+            zeros += 1
+            if zeros > 16:
+                raise ValueError('Invalid SPS field')
+        n = 1
+        for _ in range(zeros):
+            n = n * 2 + next(bits)
+        return n - 1
+
+    try:
+        ue()  # parameter set id
+        ue()  # log2_max_frame_num_minus4
+        order = ue()
+        if order == 0:
+            ue()  # log2_max_pic_order_cnt_lsb_minus4
+        elif order != 2:
+            raise ValueError('Unsupported VM picture order')
+        ue()  # max_num_ref_frames
+        next(bits)  # gaps_in_frame_num_value_allowed_flag
+        w, h = _size(16 * (1 + ue()), 16 * (1 + ue()))
+        if not next(bits):
+            raise ValueError('Interlaced VM display')
+        next(bits)  # direct_8x8_inference_flag
+        if next(bits):  # crop offsets in progressive 4:2:0 samples
+            w -= 2 * (ue() + ue())
+            h -= 2 * (ue() + ue())
+        return _size(w, h)
+    except StopIteration:
+        raise ValueError('Truncated VM SPS') from None
+
+
+async def _drain(writer, destination):
+    try:
+        async with asyncio.timeout(_STALL):
+            await writer.drain()
+    except TimeoutError as exc:
+        raise TimeoutError(f'VM {destination} stopped accepting data') from exc
+
+
+async def _frame(source, tablet, valid, mode, first=False):
+    while True:
+        try:
+            async with asyncio.timeout(2):
+                header = await source.read(_PACKET.size)
+                if not header:
+                    raise asyncio.IncompleteReadError(header, _PACKET.size)
+            break
+        except TimeoutError:
+            # A static guest sends no frames. DCS6 expects a heartbeat.
+            _check(valid)
+            tablet.write(_PACKET.pack(0, 0))
+            await _drain(tablet, 'display receiver')
+    # Only silence is idle. From the first header byte, the whole record
+    # must arrive within one deadline, even when viewer feedback continues.
+    try:
+        async with asyncio.timeout(_FRAME_TIMEOUT):
+            if len(header) < _PACKET.size:
+                header += await source.readexactly(_PACKET.size - len(header))
+            size, pts = _PACKET.unpack(header)
+            if not 0 < size <= 8 * 1024 * 1024 or pts <= 10 or pts >> 48:
+                raise ValueError('Invalid VM video record')
+            frame = await source.readexactly(size)
+    except TimeoutError as exc:
+        raise TimeoutError('VM console stalled partway through a video frame') from exc
+    current = _mode(frame)
+    if first and current != mode:
+        raise ValueError('VM header does not match first keyframe')
+    _check(valid)
+    if current and current != mode:
+        mode = current
+        tablet.write(struct.pack('>IHHHH', 0, *mode, *mode))
+    tablet.write(header)
+    tablet.write(frame)
+    return mode, pts
+
+
+class _Input:
+    """Merge the iPad (None), pointer generations and tagged keyboard grants.
+    Only the last owner of a guest button or key can release it."""
+
+    def __init__(self, sink, allowed):
+        self.sink = sink
+        self.allowed = allowed
+        self.selected = 0
+        self.held = {}
+        self.key_counts = Counter()
+        self.buttons = {1: set(), 8: set()}
+
+    def _key_up(self, usage):
+        code = KEY_CODES[usage]
+        self.key_counts[code] -= 1
+        if not self.key_counts[code]:
+            self.sink.write(_RECORD.pack(18, code, 0, 0))
+
+    def _release_keys(self, source):
+        for usage in self.held.pop(source, ()):
+            self._key_up(usage)
+
+    def _key(self, source, action, usage):
+        # Deduplicate at the USB position, but count owners at the guest
+        # evdev code: two positions can alias even on the same keyboard.
+        held = self.held.get(source)
+        if action == 17:
+            if held is None:
+                held = self.held[source] = set()
+            if usage in held:
+                return
+            held.add(usage)
+            code = KEY_CODES[usage]
+            self.key_counts[code] += 1
+            if self.key_counts[code] == 1:
+                self.sink.write(_RECORD.pack(17, code, 0, 0))
+        elif held and usage in held:
+            held.remove(usage)
+            self._key_up(usage)
+
+    def external(self, source, record):
+        if type(source) is int:
+            return self.pointer(record, source)
+        if not (isinstance(source, tuple) and len(source) == 2 and source[0] == 'keyboard'
+                and type(source[1]) is int and source[1] > 0):
+            raise ValueError('Invalid VM input source')
+        if record is None:
+            return self._release_keys(source)
+        if len(record) != _RECORD.size:
+            raise ValueError('Invalid keyboard record')
+        action, x, y, usage = _RECORD.unpack(record)
+        if action not in (17, 18) or x or y or usage not in KEY_CODES:
+            raise ValueError('Invalid keyboard input')
+        self._key(source, action, usage)
+
+    def release(self, source):
+        for button, owners in self.buttons.items():
+            if source in owners:
+                owners.remove(source)
+                if not owners:
+                    self.sink.write(_RECORD.pack(button + 1, *self.position, 0))
+
+    def pointer(self, record, source):
+        if record is None:
+            return self.release(source)
+        if len(record) != _RECORD.size:
+            raise ValueError('Invalid pointer record')
+        action, x, y, _ = _RECORD.unpack(record)
+        if action == 4:
+            return self.release(source)
+        if action in (1, 8):
+            owners = self.buttons[action]
+            already_down = bool(owners)
+            owners.add(source)
+            if already_down:
+                return
+        elif action in (2, 9):
+            owners = self.buttons[action - 1]
+            if source not in owners:
+                return
+            owners.remove(source)
+            if owners:
+                return
+        elif action not in (0, 3, 10):
+            raise ValueError('Invalid pointer action')
+        self.position = x, y
+        self.sink.write(record)
+
+    def ipad(self, record):
+        action, x, y, value = _RECORD.unpack(record)
+        if action == 19:  # SFI2 opt-in or focus loss, never QEMU middle button
+            if x or y or value & ~self.allowed or value & 6 == 6:
+                raise PermissionError('Invalid iPad input selection')
+            self.release(None)
+            self._release_keys(None)
+            self.selected = value
+        elif action in (17, 18):
+            if self.selected & BITS['keyboard'] and not x and not y and value in KEY_CODES:
+                self._key(None, action, value)
+        elif action == 5:
+            if value == 0:
+                return False  # Leave, not a guest shutdown.
+            if value not in (2, 3):  # window size and app probe have no VM effect
+                raise ValueError('Unsupported VM display request')
+        elif action in (0, 1, 2, 3, 4, 8, 9, 10):
+            if self.selected & 6:
+                self.pointer(record, None)
+        elif action not in (6, 7):  # statistics and hover hints
+            raise ValueError('Unsupported iPad input record')
+        return True
+
+
+async def _race(*jobs):
+    tasks = [asyncio.create_task(job) for job in jobs]
+    try:
+        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for task in done:
+            task.result()
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def _session(peer, tablet, source, sink, valid, allowed, extra_input, adaptive, presented):
+    async with asyncio.timeout(18):
+        w, h, fx, fy = struct.unpack('>HHff', await source.readexactly(12))
+        mode = _size(w, h)
+        if fx != 1 or fy != 1:
+            raise ValueError('Expected the flat VM display')
+        _check(valid)
+        tablet.write(struct.pack('>4sHHB', b'DCS6', w, h, 100))
+        await tablet.drain()
+        if await peer.readexactly(1) != b'Y':
+            raise ValueError('iPad cannot decode this VM display')
+        await _frame(source, tablet, valid, mode, first=True)
+        await tablet.drain()
+        if await peer.readexactly(1) != b'R':
+            raise ValueError('iPad did not present the VM display')
+        _check(valid)
+        if presented is not None:
+            presented()
+        if allowed:
+            tablet.write(_PACKET.pack(0, OFFER | allowed))
+        if adaptive:
+            tablet.write(_FEEDBACK_OFFER)
+        await tablet.drain()
+    inputs = _Input(sink, allowed)
+    clock = asyncio.get_running_loop().time
+    flow = None
+    opted_in = asyncio.Event() if adaptive else None
+    sequence = 1  # The initial keyframe has already been presented.
+
+    async def video(size):
+        nonlocal sequence
+        while True:
+            size, pts = await _frame(source, tablet, valid, size)
+            sequence = (sequence + 1) & 0xffffffff
+            if flow:
+                now = clock()
+                flow.sent(pts, now, ready=now)
+            await _drain(tablet, 'display receiver')
+
+    async def tune():
+        await opted_in.wait()
+        while True:
+            _check(valid)
+            now = clock()
+            # Stats and input can still arrive when video is wedged. Only a
+            # matched round trip proves this head's downstream is alive.
+            if now - flow.last_pong >= _STALL:
+                raise TimeoutError('VM receiver stopped answering display probes')
+            ping = flow.ping(now)
+            if ping:
+                tablet.write(ping)
+                await _drain(tablet, 'display receiver')
+            previous = flow.rate
+            flow.sample(now, 0)
+            if flow.rate != previous:
+                # Only the relay may set the cap. Older brokers ignore opcode
+                # 24. Never skip an encoded P picture to catch up.
+                sink.write(_REPORT.pack(24, flow.rate, 0))
+                await _drain(sink, 'console bridge')
+            await asyncio.sleep(.5)
+
+    async def controls():
+        nonlocal flow
+        while True:
+            try:
+                async with asyncio.timeout(_STALL):  # DCS6 sends statistics every second
+                    record = await peer.readexactly(_RECORD.size)
+            except TimeoutError as exc:
+                raise TimeoutError('VM receiver stopped sending control and feedback records') from exc
+            _check(valid)
+            if adaptive and record[0] in (12, 13):
+                op, token, decode = _REPORT.unpack(record)
+                if flow:
+                    pending = len(flow.outstanding)
+                    flow.receive(op, token, decode, clock())
+                    # Only a matched, cumulative presentation advances the
+                    # private QEMU window. Never forward receiver-supplied
+                    # sequence numbers, input opcodes, or clock readings.
+                    remaining = len(flow.outstanding)
+                    if remaining < pending:
+                        sink.write(_REPORT.pack(25, (sequence - remaining) & 0xffffffff, 0))
+                        await _drain(sink, 'console bridge')
+                elif op == 12 and not token and not decode:
+                    flow = Feedback(60, 40_000_000, clock())
+                    opted_in.set()
+                continue
+            if not inputs.ipad(record):
+                return
+            await _drain(sink, 'console bridge')
+
+    async def external():
+        while True:
+            source, record = await extra_input()
+            _check(valid)
+            inputs.external(source, record)
+            await _drain(sink, 'console bridge')
+
+    jobs = [video(mode), controls()]
+    if adaptive:
+        jobs.append(tune())
+    if extra_input is not None:
+        jobs.append(external())
+    await _race(*jobs)
+
+
+async def _stop(proc):
+    # EOF gives the bridge a chance to release keys. A wedged SSH child must
+    # not hold the grant or survive disconnect, including during startup.
+    for signal in (proc.terminate, proc.kill):
+        try:
+            await asyncio.wait_for(proc.wait(), 0.5)
+            return
+        except TimeoutError:
+            with suppress(ProcessLookupError):
+                signal()
+    await proc.wait()
+
+
+async def serve_vm(serial, remote, valid, *, target, input_roles=(), extra_input=None, presented=None):
+    """Attach only. presented() marks the first validated frame presentation.
+    extra_input() awaits (source, authorized SFI2 record or None on loss).
+    Source is a pointer generation or ('keyboard', generation)."""
+    match = re.fullmatch(r'ipad:wifi:([0-9a-f]{16})', serial)
+    if not match:
+        raise ValueError('VM display requires a private paired iPad route')
+    allowed = 0
+    for role in input_roles:
+        if role not in BITS:
+            raise ValueError('Invalid VM input role')
+        allowed |= BITS[role]
+    _check(valid)
+    path = broker.runtime() / f'wifi-{match[1]}.sock'
+    async with asyncio.timeout(12):
+        peer, tablet = await asyncio.open_unix_connection(path)
+
+    async def watch(proc):
+        while not peer.at_eof():
+            _check(valid)
+            if proc.returncode is not None:
+                raise ConnectionError('Remote VM console disconnected')
+            await asyncio.sleep(0.25)
+
+    try:
+        async with asyncio.timeout(15):
+            version, w, h = struct.unpack('>BHH', await peer.readexactly(5))
+            if version != 6 or not (320 <= w <= 16384 and 240 <= h <= 16384):
+                raise ValueError('Expected an iPad DCS6 greeting')
+        _check(valid)
+        # Use the Linux receiver's duplex socket arrangement. Unlike a paused
+        # subprocess stdout pipe, it cannot deadlock wait() at high water.
+        local, child = socket.socketpair()
+        with child:
+            source, sink = await asyncio.open_unix_connection(sock=local)
+            try:
+                proc = await asyncio.create_subprocess_exec(*remote, stdin=child, stdout=child,
+                                                            stderr=asyncio.subprocess.DEVNULL)
+            except BaseException:
+                sink.close()
+                raise
+        try:
+            # The Mac display server uses the same framing but does not
+            # support QEMU rate controls on its input channel.
+            await _race(watch(proc), _session(peer, tablet, source, sink, valid, allowed,
+                                              extra_input, target == 'windows', presented))
+        finally:
+            if not sink.is_closing():
+                sink.write(_RELEASE)
+            sink.close()
+            await _stop(proc)
+    finally:
+        tablet.transport.abort()

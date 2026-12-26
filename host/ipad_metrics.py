@@ -8,9 +8,13 @@ import time
 
 from broker import path_for, runtime
 
+# The receiver's answer to the host's "SFF" offer: action 12, token 0.
+OPT_IN = bytes((12, 0, 0, 0, 0, 0, 0))
 
-def reports(pipe, key, sent, seen, left, vision=None, window=None):
+
+def reports(pipe, key, sent, seen, left, vision=None, window=None, viewer=None, spatial=None):
     frames = elapsed = cpu = 0
+    measured = False
     pid = os.getpid()
     stream = time.monotonic_ns()
     path = runtime() / (key + ".perf")
@@ -18,8 +22,32 @@ def reports(pipe, key, sent, seen, left, vision=None, window=None):
     with pipe:
         for row in pipe:
             fields = row.split()
-            if fields[0] == b"pointer" and vision:
+            if spatial is not None and fields[0] in (b"feedback", b"workspace"):
+                size = 7 if fields[0] == b"feedback" else int(fields[1])
+                if not 7 <= size <= 4103 or len(record := pipe.read(size)) != size:
+                    break
+                try:
+                    spatial.sendall(record)
+                except OSError:
+                    break
+            elif fields[0] == b"pointer" and vision:
                 vision.pointer(int(fields[1]))
+            elif fields[0] == b"feedback" and not vision:
+                # Binary follows: consume it even when nothing wants it.
+                record = pipe.read(7)
+                if len(record) != 7:
+                    break
+                if viewer is None:
+                    continue
+                if not measured:
+                    if record != OPT_IN:
+                        continue
+                    # The broker starts pacing this viewer only now.
+                    measured, record = True, b"V" + key.encode("ascii")
+                try:
+                    viewer.sendall(record)
+                except OSError:
+                    break
             elif fields[0] in (b"feedback", b"workspace") and vision:
                 size = 7 if fields[0] == b"feedback" else int(fields[1])
                 if not 7 <= size <= 4103:
@@ -57,7 +85,7 @@ def reports(pipe, key, sent, seen, left, vision=None, window=None):
                 if not percent:
                     # A request for no picture is the receiver saying goodbye.
                     left()
-                elif percent in (1, 50, 75, 100):
+                elif spatial is None and percent in (1, 50, 75, 100):
                     # 1 asks for the picture size the receiver will announce when it is next connected to.
                     subprocess.run(["systemd-run", "--user", "--quiet", "--collect",
                                     "--unit=screenferry-resize-" + key,

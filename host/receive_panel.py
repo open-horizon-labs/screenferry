@@ -1,0 +1,967 @@
+"""The Linux launcher's Receive tab. Its state is independent of tablet scans."""
+
+import subprocess
+import threading
+import time
+
+from gi.repository import GLib, Gtk, Pango
+
+import clipferry_windows
+import receiver
+
+
+class ReceivePanel(Gtk.Box):
+    def __init__(self, *, open_app=None):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        self.open_app = open_app
+        self.app_picker = None
+        self.cancel = None
+        self.viewing = False
+        self.settings = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self.add(self.settings)
+        self.kind = Gtk.ComboBoxText()
+        if open_app is None:
+            self.kind.append('linux', 'Linux desktop over SSH')
+            self.kind.append('fleet', 'Linux fleet workspace over Tailscale')
+            self.kind.append('fleet-windows', 'Windows fleet VM over Tailscale')
+            self.kind.append('windows', 'Windows VM over SSH')
+            self.kind.append('macos', 'macOS desktop')
+        self.kind.append('windows-app', 'Windows application window')
+        self.kind.append('macos-app', 'macOS application window')
+        self.kind.set_active(0)
+        self.host = Gtk.Entry(placeholder_text='user@host or SSH alias')
+        self.domain = Gtk.Entry(placeholder_text='VM domain name')
+        self.output = Gtk.ComboBoxText()
+        self.field('_Session', self.kind)
+        self.direct = Gtk.CheckButton.new_with_mnemonic('Connect directly to the guest over SS_H')
+        self.direct.set_no_show_all(True)
+        self.settings.add(self.direct)
+        self.ssh = self.field('SSH _host', self.host)
+        self.guest_aliases = Gtk.ComboBoxText.new_with_entry()
+        self.guest = self.guest_aliases.get_child()
+        self.guest.set_placeholder_text('Choose or type the Windows SSH alias')
+        self.guest_row = self.field('SSH _guest', self.guest_aliases)
+        self.vm = self.field('Remote _VM', self.domain)
+        self.fleet_settings = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self.settings.add(self.fleet_settings)
+        self.destinations = []
+        self._request = None
+        self._renew_request = None
+        self._renewed = None
+        self._expiry = None
+        self._suggestion = None
+        self.offers = Gtk.ComboBoxText()
+        self.offers.get_accessible().set_name('Tether suggestions')
+        self.offers.get_cells()[0].set_property('ellipsize', Pango.EllipsizeMode.END)
+        self.offers.append_text('Enter a destination below')
+        self.offers.set_active(0)
+        self.search = Gtk.Button.new_with_mnemonic('Find on _Tether')
+        discovery = Gtk.Box(spacing=8)
+        discovery.pack_start(self.offers, True, True, 0)
+        discovery.add(self.search)
+        self.fleet_settings.add(discovery)
+        self.fleet_host = Gtk.Entry(placeholder_text='machine.tailnet.ts.net')
+        self.workspace = Gtk.Entry(placeholder_text='Workspace ID')
+        self.field('_MagicDNS host', self.fleet_host, self.fleet_settings)
+        self.field('_Workspace', self.workspace, self.fleet_settings)
+        self.use = Gtk.ComboBoxText()
+        self.use.append('display', 'Display on this computer')
+        self.use.append('keyboard', 'Keyboard for an existing screen')
+        self.use.append('mouse', 'Pointer for an existing screen')
+        self.use.set_active_id('display')
+        self.use_row = self.field('_Receive as', self.use, self.fleet_settings)
+        self.resume = Gtk.CheckButton.new_with_mnemonic('_Resume a disconnected workspace here')
+        self.resume.set_tooltip_text('For this connection only, if this screen is empty and exactly one workspace can resume.')
+        self.resume.set_no_show_all(True)
+        self.fleet_settings.add(self.resume)
+        self.input_window = None
+        self.media_window = None
+        self.keyboard = Gtk.CheckButton.new_with_mnemonic('_Keyboard')
+        self.mouse = Gtk.CheckButton.new_with_mnemonic('M_ouse')
+        self.inputs = Gtk.Box(spacing=14)
+        self.input_direction = Gtk.Label(xalign=0)
+        self.inputs.add(self.input_direction)
+        self.inputs.add(self.keyboard)
+        self.inputs.add(self.mouse)
+        self.fleet_settings.show_all()
+        self.app_list = Gtk.ComboBoxText()
+        self.app_list.get_cells()[0].set_property('ellipsize', Pango.EllipsizeMode.END)
+        self.app_row = self.field('Application _window', self.app_list)
+        self.app_row.set_no_show_all(True)
+        self.settings.add(self.inputs)
+        self.inputs.show_all()
+        self.inputs.set_no_show_all(True)
+        self.clipboard = Gtk.CheckButton.new_with_mnemonic('Clipferry: send _text to Windows')
+        self.clipboard.set_tooltip_text('Ctrl+Shift+V sends this computer’s clipboard text once.')
+        self.clip_ctrl_v = Gtk.CheckButton.new_with_label('Use Ctrl+V for text from this computer too')
+        self.clip_ctrl_v.set_tooltip_text('Shift+Insert still uses the Windows clipboard.')
+        self.clip_check = Gtk.Button.new_with_mnemonic('Chec_k paste')
+        self.clip_status = Gtk.Label(xalign=0, wrap=True, max_width_chars=48)
+        self.clip_request = None
+        self.clip_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+        clip_actions = Gtk.Box(spacing=8)
+        clip_actions.pack_start(self.clipboard, True, True, 0)
+        clip_actions.add(self.clip_check)
+        self.clip_box.add(clip_actions)
+        self.clip_box.add(self.clip_ctrl_v)
+        self.clip_box.add(self.clip_status)
+        self.settings.add(self.clip_box)
+        self.clip_box.show_all()
+        self.clip_box.set_no_show_all(True)
+        self.clipboard.connect('toggled', self.update_clipboard)
+        self.clip_ctrl_v.connect('toggled', self.update_clipboard)
+        self.clip_check.connect('clicked', self.check_clipboard)
+        self.app_request = None
+        self.app_views = {}
+        self.displays = self.field('Remote _display', self.output)
+        self.devices = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.add(self.devices)
+        self.devices.add(Gtk.Separator())
+        heading = Gtk.Box(spacing=8)
+        self.device_title = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END)
+        heading.pack_start(self.device_title, True, True, 0)
+        self.stop_media = Gtk.Button.new_with_mnemonic('_Stop sharing')
+        self.stop_media.connect('clicked', lambda *_: self.media_window.action.clicked())
+        heading.add(self.stop_media)
+        self.devices.add(heading)
+        self.device_buttons = {}
+        self.device_states = {}
+        routes = Gtk.Grid(column_spacing=12, row_spacing=5)
+        self.devices.add(routes)
+        for row, role in enumerate(('mic', 'speaker', 'camera')):
+            button = Gtk.Button()
+            button.connect('clicked', self.open_media, role)
+            state = Gtk.Label(xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END, max_width_chars=24)
+            routes.attach(button, 0, row, 1, 1)
+            routes.attach(state, 1, row, 1, 1)
+            self.device_buttons[role] = button
+            self.device_states[role] = state
+        self.media = self.device_buttons['mic']
+        self.blurcam = Gtk.Button.new_with_mnemonic('Register _BlurCam')
+        self.blurcam.set_tooltip_text('Save the local BlurCam provider. This does not open or share the camera.')
+        self.blurcam.connect('clicked', lambda *_: self.check_blurcam(True))
+        self.blur_state = Gtk.Label(xalign=0, wrap=True, max_width_chars=26)
+        routes.attach(self.blurcam, 0, 3, 1, 1)
+        routes.attach(self.blur_state, 1, 3, 1, 1)
+        self.blur_request = None
+        self.blurcam.connect('map', lambda *_: self.check_blurcam(False))
+        self.devices.show_all()
+        for widget in (self.devices, self.stop_media, self.media, self.device_buttons['camera'],
+                       self.device_states['camera'], self.blurcam, self.blur_state):
+            widget.set_no_show_all(True)
+        for group in (self.ssh, self.guest_row, self.vm, self.displays, self.fleet_settings):
+            group.set_no_show_all(True)
+        self.status = Gtk.Label(xalign=0, wrap=True, max_width_chars=48)
+        self.status.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        self.add(self.status)
+        self.action = Gtk.Button.new_with_mnemonic('_Find displays')
+        self.action.get_style_context().add_class('suggested-action')
+        actions = Gtk.Box(spacing=8)
+        actions.pack_start(self.action, True, True, 0)
+        self.add_app = Gtk.Button.new_with_mnemonic('Open an _app window…')
+        self.add_app.set_no_show_all(True)
+        self.add_app.connect('clicked', self.choose_app)
+        actions.add(self.add_app)
+        self.hide_controls = Gtk.Button.new_with_mnemonic('_Hide controls')
+        self.hide_controls.set_no_show_all(True)
+        self.hide_controls.set_tooltip_text('Keep viewers running. Reopen Screenferry to return to these controls.')
+        self.hide_controls.connect('clicked', lambda *_: self.get_toplevel().hide())
+        actions.add(self.hide_controls)
+        self.add(actions)
+        self.kind.connect('changed', self.session_changed)
+        self.direct.connect('toggled', self.session_changed)
+        self.app_list.connect('changed', self._app_selected)
+        self.use.connect('changed', self.use_changed)
+        self.search.connect('clicked', self.discover)
+        self.offers.connect('changed', self.choose)
+        for entry in (self.fleet_host, self.workspace):
+            entry.connect('changed', self.destination_changed)
+            entry.connect('activate', self.submit)
+        for button in (self.keyboard, self.mouse):
+            button.connect('toggled', self._input_changed)
+        for entry in (self.host, self.guest, self.domain):
+            entry.connect('changed', self.destination_changed)
+            entry.connect('activate', self.submit)
+        self.action.connect('clicked', self.submit)
+        self.connect('map', self.discover)
+        self.connect('unmap', self._cancel_discovery)
+        self.connect('destroy', self.shutdown)
+        self.reset()
+
+    def field(self, title, widget, parent=None):
+        label = Gtk.Label(label=title, xalign=0, use_underline=True)
+        label.set_mnemonic_widget(widget)
+        label.set_width_chars(13)
+        group = Gtk.Box(spacing=8)
+        group.add(label)
+        group.pack_start(widget, True, True, 0)
+        group.show_all()
+        (parent if parent is not None else self.settings).add(group)
+        return group
+
+    @property
+    def windows(self):
+        return self.kind.get_active_id() == 'windows'
+
+    @property
+    def application(self):
+        return self.kind.get_active_id().endswith('-app')
+
+    @property
+    def fleet(self):
+        if self.application:
+            return not self.direct.get_active()
+        return self.kind.get_active_id() in ('fleet', 'fleet-windows')
+
+    @property
+    def fleet_target(self):
+        if self.application:
+            return self.kind.get_active_id().removesuffix('-app')
+        return 'windows' if self.kind.get_active_id() == 'fleet-windows' else 'linux'
+
+    def _input_changed(self, *_):
+        if not self.application:
+            self.reset()
+
+    def _cancel_discovery(self, *_):
+        self._request = self._renew_request = None
+        self._renewed = None
+        self.search.set_sensitive(True)
+
+    def session_changed(self, sender):
+        self._cancel_discovery()
+        if sender is self.kind:
+            self.host.set_text('')
+        self.guest_aliases.remove_all()
+        self.guest.set_text('')
+        if self.kind.get_active_id() == 'windows-app' and self.direct.get_active():
+            # Offer names, never inherit a clipboard permission or open an SSH
+            # connection. A broken optional mapping must not block manual SSH.
+            try:
+                aliases = sorted({route.alias for route in clipferry_windows.routes()})
+            except (OSError, ValueError):
+                aliases = []
+            for alias in aliases:
+                self.guest_aliases.append_text(alias)
+        self._show_offers([])
+        self.destination_changed()
+        self.use_changed()
+        self.discover()
+
+    def use_changed(self, *_):
+        display = self.windows or (self.fleet and not self.application and self.use.get_active_id() == 'display')
+        self.keyboard.set_active(display)
+        self.mouse.set_active(display)
+        # The viewer checks the exact guest mapping off the GTK thread.
+        paste = display and (self.windows or self.fleet_target == 'windows')
+        self.clipboard.set_active(paste)
+        self.clip_ctrl_v.set_active(paste)
+        self.resume.set_active(False)
+        self.reset()
+
+    def destination_changed(self, *_):
+        self._suggestion = None  # Edits make this a manual destination.
+        self._renew_request = None
+        self._renewed = None
+        self._discard_stale_picker()
+        self.offers.set_active(0)
+        # Keep display opt-outs while typing or accepting a suggestion.
+        self.resume.set_active(False)
+        self.reset()
+
+    def _clear_missing_suggestion(self):
+        # A live display has its own lifetime. Recheck before offering reconnect.
+        if self.cancel or not self._suggestion:
+            return
+        now = time.clock_gettime(time.CLOCK_BOOTTIME)
+        if not any((host, workspace) == self._suggestion and end > now for host, workspace, end in self.destinations):
+            self.fleet_host.set_text('')
+            self.workspace.set_text('')
+            self.status.set_text('Suggestion expired. Find it again or enter a destination.')
+
+    def _show_offers(self, destinations):
+        now = time.clock_gettime(time.CLOCK_BOOTTIME)
+        self.destinations = [row for row in destinations if row[2] > now]
+        self.offers.remove_all()
+        self.offers.append_text('Choose a suggestion' if self.destinations else 'Enter a destination below')
+        for host, workspace, _ in self.destinations:
+            self.offers.append_text(f'{workspace} on {host}')
+        self.offers.set_active(0)
+        self._clear_missing_suggestion()
+        if self._expiry:
+            GLib.source_remove(self._expiry)
+            self._expiry = None
+        if self.destinations:
+            self._schedule_expiry(min(end for _, _, end in self.destinations))
+
+    def _renew_suggestion(self, *, restore=None):
+        suggestion = restore or self._suggestion
+        if not suggestion or not self.fleet or self.cancel or self._request or self._renew_request:
+            return
+        target = self.fleet_target
+        self._renew_request = token = object()
+
+        def finish(destinations):
+            if self._renew_request is not token or self.in_destruction() or not self.get_parent():
+                return
+            self._renew_request = None
+            if self.cancel or self._request or not self.fleet or self.fleet_target != target or not destinations:
+                return
+            now = time.clock_gettime(time.CLOCK_BOOTTIME)
+            fresh = [row for row in destinations if row[2] > now]
+            if not any((h, w) == suggestion for h, w, _ in fresh):
+                return
+            if restore is not None:
+                if self._suggestion is not None or self.has_destination():
+                    return
+                status = self.status.get_text()
+                self._show_offers(fresh)
+                self.fleet_host.set_text(restore[0])
+                self.workspace.set_text(restore[1])
+                self.destination_changed()
+                self._suggestion = restore
+                self.status.set_text(status)
+            elif self._suggestion == suggestion:
+                self._renewed = None
+                self._show_offers(fresh)
+
+        def work():
+            from fleet_tether import fleet_offers
+            GLib.idle_add(finish, fleet_offers(target))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _schedule_expiry(self, deadline):
+        # GLib timers pause during suspend. Recheck boot time at least once a second.
+        now = time.clock_gettime(time.CLOCK_BOOTTIME)
+        remaining = deadline - now
+        if remaining > 0:
+            if (self._suggestion and not self.cancel and not self._request
+                    and not self._renew_request and self.fleet and self.get_mapped()):
+                selected_end = next((end for h, w, end in self.destinations if (h, w) == self._suggestion), 0)
+                if 0 < selected_end - now <= 8 and self._renewed != selected_end:
+                    self._renewed = selected_end
+                    self._renew_suggestion()
+            self._expiry = GLib.timeout_add(min(1000, int(remaining * 1000) + 1), self._schedule_expiry, deadline)
+        else:
+            self._expiry = None
+            self._show_offers(self.destinations)
+            if (not self.destinations and not self.cancel and not self._request
+                    and not self.action.get_sensitive()
+                    and not self.status.get_text().startswith('Disconnected from ')):
+                self.status.set_text('Suggestions expired. Find them again or enter a destination.')
+        return False
+
+    def discover(self, sender=None):
+        if (not self.get_mapped() or not self.fleet or self.cancel
+                or self._request or self._renew_request):
+            return
+        self._request = request = object()
+        self._renewed = None
+        self.search.set_sensitive(False)
+        target = self.fleet_target
+        name = receiver.APP_TARGETS[target] + ' host' if self.application else receiver.FLEET_TARGETS[target]
+        manual = sender is self.search
+        empty = not (self.fleet_host.get_text() or self.workspace.get_text())
+        if manual or empty:
+            self.status.set_text(f'Looking for {name}s on Tether…')
+
+        def finish(destinations):
+            if self._request is not request or self.in_destruction() or not self.get_mapped():
+                return
+            self._request = None
+            self.search.set_sensitive(True)
+            if self.cancel:
+                return
+            self._show_offers(destinations or [])
+            if empty and not (self.fleet_host.get_text() or self.workspace.get_text()) and len(self.destinations) == 1:
+                self.offers.set_active(1)  # Same boot-time expiry check as an explicit choice.
+            if manual or (empty and (self._suggestion or not self.has_destination())):
+                if destinations is None:
+                    self.status.set_text('Tether unavailable. Try again or enter a MagicDNS name and workspace ID.')
+                elif self.destinations:
+                    self.status.set_text('Check the suggested host and workspace before connecting.')
+                else:
+                    self.status.set_text(f'No {name}s found. Enter a MagicDNS name and workspace ID.')
+
+        def work():
+            from fleet_tether import fleet_offers
+            GLib.idle_add(finish, fleet_offers(target))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def choose(self, *_):
+        index = self.offers.get_active()
+        if index > 0:
+            host, workspace, end = self.destinations[index - 1]
+            # A click after suspend may arrive before GLib dispatches the timer.
+            if end <= time.clock_gettime(time.CLOCK_BOOTTIME):
+                self._show_offers(self.destinations)
+                return
+            self.fleet_host.set_text(host)
+            self.workspace.set_text(workspace)
+            self.destination_changed()
+            self._suggestion = host, workspace
+
+    def update_clipboard(self, *_):
+        self.clip_request = None
+        supported = self.windows or (self.kind.get_active_id() == 'fleet-windows'
+                                     and self.use.get_active_id() == 'display')
+        self.clip_box.set_visible(supported)
+        enabled = supported and self.keyboard.get_active()
+        self.clipboard.set_sensitive(enabled)
+        if not enabled:
+            self.clipboard.set_active(False)
+        selected = enabled and self.clipboard.get_active()
+        self.clip_ctrl_v.set_sensitive(selected)
+        if not selected:
+            self.clip_ctrl_v.set_active(False)
+        configured = self.has_destination() if self.fleet else bool(
+            self.host.get_text().strip() and self.domain.get_text().strip())
+        self.clip_check.set_sensitive(selected and configured)
+        if not enabled:
+            self.clip_status.set_text('Off. Select Keyboard to enable paste.')
+        elif not selected:
+            self.clip_status.set_text('Off. Ctrl+V uses the Windows clipboard.')
+        elif not configured:
+            self.clip_status.set_text('Enter a destination to check paste.')
+        else:
+            shortcut = 'Ctrl+V' if self.clip_ctrl_v.get_active() else 'Ctrl+Shift+V'
+            self.clip_status.set_text(f'{shortcut} sends text once. Connecting checks paste without copying.')
+
+    def paste_state(self, state):
+        self.clip_status.set_text({
+            'checking': 'Checking Windows paste…',
+            'ready': ('Ready. Ctrl+V pastes from this computer. Shift+Insert stays in Windows.'
+                      if self.clip_ctrl_v.get_active() else
+                      'Ready. Ctrl+Shift+V sends text once. Ctrl+V stays in Windows.'),
+            'locked': clipferry_windows.DESKTOP_HINT + ' Then check paste again.',
+            'busy': 'Windows clipboard busy. Try again.',
+            'unmapped': 'No guest mapped for this destination in screenferry/clipboard.toml.',
+            'paused': 'Paused. Paste will be checked when the display returns.',
+            'disconnected': 'Paste disconnected. Reconnect the viewer.',
+        }.get(state, 'Paste unavailable. Check guest SSH and the signed-in Windows broker.'))
+
+    def check_clipboard(self, *_):
+        if not self.clip_check.is_sensitive() or self.cancel:
+            return
+        if self.fleet and not self.current_destination():
+            return
+        host, vm = ((self.fleet_host, self.workspace) if self.fleet else (self.host, self.domain))
+        destination = host.get_text().strip(), vm.get_text().strip()
+        self.clip_request = token = object()
+        self.clip_check.set_sensitive(False)
+        self.paste_state('checking')
+
+        def done(state):
+            if self.clip_request is token:
+                self.clip_request = None
+                self.clip_check.set_sensitive(True)
+                self.paste_state(state)
+
+        def check():
+            try:
+                route = clipferry_windows.clipboard_guest(*destination)
+                state = {b'r': 'ready', b'l': 'locked', b'b': 'busy'}.get(
+                    clipferry_windows.clipboard_status(route), 'unavailable') if route else 'unmapped'
+            except (OSError, ValueError):
+                state = 'unavailable'
+            GLib.idle_add(done, state)
+
+        threading.Thread(target=check, daemon=True).start()
+
+    def check_blurcam(self, register):
+        if self.blur_request is not None:
+            return
+        self.blur_request = token = object()
+        self.blurcam.set_sensitive(False)
+        self.blur_state.set_text('Checking local provider…')
+
+        def done(registered, message):
+            if self.blur_request is not token:
+                return
+            self.blur_request = None
+            self.blurcam.set_sensitive(not registered)
+            self.blurcam.set_label('BlurCam registered' if registered else 'Register _BlurCam')
+            self.blur_state.set_text(message)
+            self.blur_state.set_tooltip_text('A local provider for Linux workspaces. Windows does not accept camera input.')
+            if (register and registered and self.media_window and self.media_window.phase == 'idle'
+                    and self.media_window.client.target == 'linux' and not self.media_window.selected()):
+                self.media_window.reset()
+
+        def check():
+            from fleet_endpoint import blurcam_registration
+            try:
+                registered, message = blurcam_registration(register=register)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                registered, message = False, 'Check local BlurCam and PipeWire.'
+            GLib.idle_add(done, registered, message)
+
+        threading.Thread(target=check, daemon=True).start()
+
+    def reset(self, *_):
+        self.output.remove_all()
+        self.app_request = None
+        self.app_row.hide()
+        self.app_list.remove_all()
+        self.direct.set_visible(self.application)
+        self.use_row.set_visible(not self.application)
+        self.inputs.set_visible(self.windows or (self.fleet and not self.application and
+                                                 self.use.get_active_id() == 'display'))
+        self.input_direction.set_text('Send to ' + (receiver.APP_TARGETS[self.fleet_target] if self.application
+                                      else 'Windows' if self.windows or self.fleet_target == 'windows' else 'Linux'))
+        self.update_clipboard()
+        self.displays.hide()
+        direct_windows = self.kind.get_active_id() == 'windows-app' and not self.fleet
+        self.ssh.set_visible(not self.fleet and not direct_windows)
+        self.guest_row.set_visible(direct_windows)
+        self.host.set_placeholder_text('SSH account running the VM, not the Windows login'
+                                       if self.windows else 'user@host or SSH alias')
+        self.fleet_settings.set_visible(self.fleet)
+        self.resume.set_visible(self.kind.get_active_id() == 'fleet' and self.use.get_active_id() == 'display')
+        self.vm.set_visible(self.windows)
+        self.update_media()
+        if self.application:
+            self.action.set_sensitive(self.has_destination() if self.fleet else bool(self._app_host()))
+            self.action.set_label('_Find windows')
+            if direct_windows and len(self.guest_aliases.get_model()) and not self._app_host():
+                self.status.set_text('Choose a known Windows guest or type its SSH address. Clipboard stays off.')
+            else:
+                self.status.set_text('Choose a running window without taking over a display.' if self.fleet else
+                                     'Use the signed-in guest’s SSH address, not the hypervisor.')
+            return
+        if self.fleet:
+            self.action.set_sensitive(self.has_destination())
+            self.resume.set_sensitive(self.action.get_sensitive())
+            use = self.use.get_active_id()
+            if use != 'display':
+                self.action.set_label('_Choose a screen…')
+                self.status.set_text('Use a pointer surface here to control another screen. No video opens here.'
+                                     if use == 'mouse' else 'Type on another device’s screen. No video opens here. '
+                                     'Keys stay local until you start sharing.')
+                return
+        else:
+            self.action.set_sensitive(bool(self.host.get_text().strip()) and
+                                      (not self.windows or bool(self.domain.get_text().strip())))
+        if self.fleet or self.windows:
+            self.action.set_label('_Connect')
+            sharing = self.keyboard.get_active() or self.mouse.get_active()
+            name = receiver.FLEET_TARGETS['windows' if self.windows else self.fleet_target]
+            self.status.set_text(f'Control the {name} while the viewer has focus.' if sharing else
+                                 'View only. Select Keyboard or Mouse to control the remote screen.')
+            return
+        self.action.set_label('_Find displays')
+        self.status.set_text({
+            'linux': 'Connect as the user running Hyprland. Choose a screen before sharing input.',
+            'macos': 'Connect as the signed-in Mac user. For Tart, enter the guest’s SSH host.',
+        }[self.kind.get_active_id()])
+
+    def has_destination(self):
+        return bool(self.fleet_host.get_text().strip() and self.workspace.get_text().strip())
+
+    def current_destination(self):
+        if self._suggestion:
+            now = time.clock_gettime(time.CLOCK_BOOTTIME)
+            if not any((h, w) == self._suggestion and end > now for h, w, end in self.destinations):
+                self._show_offers(self.destinations)
+                return False
+        return self.has_destination()
+
+    def _discard_stale_picker(self):
+        # Unstarted selections never follow edits. A running share stays
+        # pinned to its own destination and must remain reachable for Stop.
+        window = self.media_window
+        if window and window.phase in ('idle', 'scanning'):
+            client = window.client
+            if (not self.fleet or self.fleet_target != client.target or
+                    self.fleet_host.get_text().strip() != client.host or
+                    self.workspace.get_text().strip() != client.workspace):
+                window.destroy()
+
+    def update_media(self, *_):
+        window = self.media_window
+        visible = bool(window or (self.fleet and not self.application))
+        self.media.set_visible(visible)
+        self.stop_media.set_visible(bool(window and window.phase in ('connecting', 'live')))
+        client = window.client if window else None
+        target = client.target if client else self.fleet_target
+        system = 'Windows' if target == 'windows' else 'Linux'
+        where = f'{client.workspace} on {client.host}' if client else 'Mediaferry · Local devices'
+        self.device_title.set_markup(f'<b>{GLib.markup_escape_text(where)}</b>')
+        self.device_title.set_tooltip_text(where)
+        selected = window.selected() if window and window.devices else {}
+        labels = {'mic': f'Microphone to {system}…', 'speaker': f'{system} sound here…',
+                  'camera': 'Camera to Linux…'}
+        for role, button in self.device_buttons.items():
+            state = self.device_states[role]
+            button.set_label(labels[role])
+            button.set_sensitive(bool(window or self.has_destination()))
+            if role == 'camera':
+                for widget in (button, state, self.blurcam, self.blur_state):
+                    widget.set_visible(visible and target == 'linux')
+            if role in selected:
+                phase = {'idle': 'Selected', 'connecting': 'Connecting', 'live': 'Live', 'stopping': 'Stopping'}
+                text = f'{phase[window.phase]} · {selected[role]["label"]}'
+            elif window and window.phase == 'scanning':
+                text = 'Checking…'
+            elif window and window.devices is not None and not window.devices.get(role):
+                text = 'Unavailable'
+            else:
+                text = 'Off · Choose ' + {'mic': 'input', 'speaker': 'output', 'camera': 'camera'}[role]
+            state.set_text(text)
+            state.set_tooltip_text(text)
+        # Set the destination-specific rows before mapping the provider probe.
+        self.devices.set_visible(visible)
+
+    def _media_destination(self):
+        # A viewer pins its destination. Otherwise recheck the suggestion at
+        # each action: a wake-up click can beat the pending GLib expiry timer.
+        if self.fleet and (self.viewing or self.current_destination()):
+            return True
+        if self.media_window:
+            self.media_window.destroy()
+        return False
+
+    def open_media(self, _button=None, role='mic'):
+        if self.media_window:
+            self.media_window.present()
+            self.media_window.focus_role(role)
+            return
+        if not self._media_destination():
+            return
+        from fleet_client import Tailnet
+        from fleet_media_control import MediaController
+        from fleet_media_window import MediaWindow
+        try:
+            client = Tailnet(self.fleet_host.get_text().strip(), self.workspace.get_text().strip(), self.fleet_target)
+        except ValueError as exc:
+            self.status.set_text(str(exc))
+            return
+
+        def closed(_):
+            self.media_window = None
+            if not self.in_destruction():
+                self.update_media()
+
+        # Independent toplevel: hiding the launcher for a viewer must not
+        # hide the live capture indicator or block access to Stop.
+        self.media_window = window = MediaWindow(client, MediaController(client),
+                                                 available=self._media_destination, on_end=self._discard_stale_picker)
+        window.connect('destroy', closed)
+        window.status.connect('notify::label', self.update_media)
+        for choice in window.choices.values():
+            choice.connect('changed', self.update_media)
+        self.update_media()
+        window.show_all()
+        window.present()
+        window.focus_role(role)
+
+    def open_input(self, host, workspace, role):
+        from fleet_client import Tailnet
+        from fleet_keyboard import InputWindow
+        try:
+            client = Tailnet(host, workspace, self.fleet_target)
+        except ValueError as exc:
+            self.status.set_text(str(exc))
+            return
+
+        def closed(_):
+            self.input_window = None
+
+        self.input_window = window = InputWindow(client, pointing=role == 'mouse')
+        window.set_transient_for(self.get_toplevel())
+        window.set_destroy_with_parent(True)
+        window.set_modal(True)
+        window.connect('destroy', closed)
+        window.show_all()
+        window.present()
+
+    def _viewer_controls(self):
+        active = bool(self.viewing or self.app_views)
+        self.hide_controls.set_visible(active)
+        if not active and not self.get_toplevel().get_visible():
+            self.get_toplevel().present()
+
+    def choose_app(self, *_):
+        # Keep the live desktop's destination, controls and paste grant locked.
+        # Only the chosen app goes back to the launcher, which owns its lifetime.
+        if self.app_picker:
+            self.app_picker.present()
+            return
+        def closed(_):
+            self.app_picker = None
+
+        window = self.app_picker = Gtk.Window(title='Open an app window', transient_for=self.get_toplevel(),
+                                              destroy_with_parent=True, default_width=480, border_width=16)
+
+        window.connect('destroy', closed)
+        picker = ReceivePanel(open_app=self._open_app)
+        window.add(picker)
+        if self.kind.get_active_id() == 'macos':
+            picker.kind.set_active_id('macos-app')
+            picker.direct.set_active(True)
+            picker.host.set_text(self.host.get_text())
+        elif self.windows:
+            # A VM's SSH address belongs to its hypervisor, not its guest.
+            picker.direct.set_active(True)
+        elif self.kind.get_active_id() == 'fleet-windows':
+            if self._suggestion:
+                picker._show_offers([row for row in self.destinations if row[:2] == self._suggestion])
+                if picker.destinations:
+                    picker.offers.set_active(1)
+            else:
+                picker.fleet_host.set_text(self.fleet_host.get_text())
+                picker.workspace.set_text(self.workspace.get_text())
+        window.show_all()
+        window.present()
+
+    def _app_selected(self, *_):
+        if not self.application:
+            return
+        selected = self.app_list.get_active_id() is not None
+        self.mouse.set_active(False)
+        self.keyboard.set_active(False)
+        self.inputs.set_visible(selected)
+        self.action.set_label('_Open window' if selected else '_Find windows')
+        if selected:
+            self.status.set_text('View only unless you share input. Input requires focus on the guest window.')
+
+    def _app_host(self):
+        if self.fleet:
+            return self.fleet_host.get_text().strip()
+        return (self.guest if self.fleet_target == 'windows' else self.host).get_text().strip()
+
+    def _application_action(self):
+        if self.fleet and not self.current_destination():
+            return
+        host = self._app_host()
+        workspace = self.workspace.get_text().strip() if self.fleet else None
+        target = self.fleet_target
+        token = self.app_list.get_active_id()
+        if not token:
+            request = self.app_request = object()
+            self.action.set_sensitive(False)
+            self.status.set_text('Looking for windows…')
+
+            def listed(windows, error):
+                if self.app_request is not request:
+                    return
+                self.app_request = None
+                self.action.set_sensitive(True)
+                if self.fleet and not self.current_destination():
+                    return
+                self.app_list.remove_all()
+                if not windows:
+                    self.app_row.hide()
+                    self.status.set_text(error or 'No shareable windows. Check that the guest is unlocked.')
+                    return
+                self.app_list.append_text('Choose a window')
+                for item in windows:
+                    label = item['app'] + (' — ' + item['title'] if item['title'] else '')
+                    self.app_list.append(item['id'], label)
+                self.app_list.set_active(0)
+                self.app_row.show()
+                self.status.set_text('Choose a window, or find windows again to refresh.')
+
+            def lookup():
+                try:
+                    windows = receiver.app_windows(host, workspace, target)
+                except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+                    GLib.idle_add(listed, None, str(exc))
+                else:
+                    GLib.idle_add(listed, windows, None)
+
+            threading.Thread(target=lookup, daemon=True).start()
+            return
+
+        selection = (host, workspace, target, token, self.keyboard.get_active(), self.mouse.get_active(),
+                     self.app_list.get_active_text())
+        if self.open_app:
+            self.open_app(*selection)
+            self.get_toplevel().destroy()
+            return
+        self.app_list.set_active(0)
+        self.status.set_text('Choose another window or find windows again to refresh.')
+        self._open_app(*selection)
+
+    def _open_app(self, host, workspace, target, token, keyboard, mouse, label):
+        cancel = threading.Event()
+        row = Gtk.Box(spacing=8)
+        state = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END, max_width_chars=38)
+        state.set_text(f'Opening {label}…')
+        stop = Gtk.Button(label='Cancel')
+        row.pack_start(state, True, True, 0)
+        row.add(stop)
+        self.add(row)
+        self.app_views[cancel] = row
+        row.show_all()
+        self._viewer_controls()
+
+        def disconnect(_):
+            cancel.set()
+            stop.set_sensitive(False)
+
+        disconnect_id = stop.connect('clicked', disconnect)
+
+        def ready():
+            if not cancel.is_set():
+                state.set_text(receiver.app_label(label, host, keyboard, mouse))
+                state.set_tooltip_text(state.get_text())
+                stop.set_label('Disconnect')
+
+        def finished(error):
+            if not self.app_views.pop(cancel, None):
+                return
+            self._viewer_controls()
+            if error and not cancel.is_set() and self.cancel:
+                # A failed app must not replace the desktop's connection state.
+                state.set_text(f'{label}: {error}')
+                state.set_tooltip_text(state.get_text())
+                stop.disconnect(disconnect_id)
+                stop.set_label('Dismiss')
+                stop.connect('clicked', lambda *_: row.destroy())
+            else:
+                row.destroy()
+                if error and not cancel.is_set():
+                    self.status.set_text(f'{label}: {error}')
+
+        def view():
+            error = None
+            try:
+                receiver.connect_app(host, workspace, target, token, keyboard, mouse, cancel,
+                                     lambda: GLib.idle_add(ready))
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+                error = str(exc)
+            GLib.idle_add(finished, error)
+
+        threading.Thread(target=view).start()
+
+    def shutdown(self, *_):
+        self.clip_request = self.blur_request = None
+        self._request = self._renew_request = self.app_request = None
+        self._renewed = None
+        for cancel in self.app_views:
+            cancel.set()
+        self.app_views.clear()
+        if self.input_window:
+            self.input_window.destroy()
+        if self.media_window:
+            self.media_window.destroy()
+        if self._expiry:
+            GLib.source_remove(self._expiry)
+            self._expiry = None
+        if self.cancel:
+            self.cancel.set()
+            self.cancel = None
+
+    def submit(self, *_):
+        if not self.action.get_sensitive() or self.input_window:
+            return
+        if self.cancel:
+            self.cancel.set()
+            self.action.set_sensitive(False)
+            self.status.set_text('Disconnecting…')
+            return
+        if self.application:
+            self._application_action()
+            return
+        windows, fleet = self.windows, self.fleet
+        keyboard = not (fleet or windows) or self.keyboard.get_active()
+        mouse = not (fleet or windows) or self.mouse.get_active()
+        if fleet:
+            if not self.current_destination():
+                return
+            host = self.fleet_host.get_text().strip()
+            target = self.workspace.get_text().strip()
+            role = self.use.get_active_id()
+            if role != 'display':
+                self.open_input(host, target, role)
+                return
+            fleet_target = self.fleet_target
+            resume = self.resume.get_active()
+            self.resume.set_active(False)  # One connection attempt, even on refusal or cancellation.
+            label = receiver.fleet_label(target, keyboard, mouse, fleet_target)
+        else:
+            host = self.host.get_text().strip()
+            target = self.domain.get_text().strip() if windows else self.output.get_active_text()
+            label = receiver.fleet_label(target, keyboard, mouse, 'windows') if windows else target
+        clipboard = self.clip_box.get_visible() and self.clipboard.get_active()
+        ctrl_v = clipboard and self.clip_ctrl_v.get_active()
+        self.clip_request = None
+        if clipboard:
+            self.paste_state('checking')
+        self.cancel = cancel = threading.Event()
+        self.settings.set_sensitive(False)
+        self.status.set_text(f'Connecting to {label} on {host}…' if target else f'Looking for displays on {host}…')
+        self.action.set_label('_Cancel' if target else '_Find displays')
+        self.action.set_sensitive(bool(target))
+
+        def connected():
+            if self.cancel is cancel and not cancel.is_set():
+                self.viewing = True
+                self.add_app.show()
+                self._viewer_controls()
+                # On tiling desktops the launcher can cover the viewer or take
+                # half the workspace. Reopening Screenferry still offers Send.
+                if self.get_mapped():
+                    self.get_toplevel().hide()
+                self.action.set_label('_Disconnect')
+                self.status.set_text(f'Connected to {label} on {host}. F11 toggles full screen. Close the viewer to disconnect.')
+
+        def paste_changed(state):
+            if self.cancel is cancel and not cancel.is_set() and clipboard:
+                self.paste_state(state)
+
+        def on_paste(state):
+            GLib.idle_add(paste_changed, state)
+
+        def finish(names, error):
+            if self.cancel is not cancel:
+                return
+            self.cancel = None
+            self.viewing = False
+            self.add_app.hide()
+            self.settings.set_sensitive(True)
+            self.update_clipboard()
+            self.action.set_sensitive(True)
+            if names:
+                for name in names:
+                    self.output.append_text(name)
+                self.output.set_active(0)
+                self.displays.show()
+                self.status.set_text('Your keyboard and pointer control the remote desktop while the viewer has focus.')
+                self.action.set_label('_Connect')
+            else:
+                if error and not windows:
+                    self.reset()
+                elif target:
+                    self.action.set_label('_Connect')
+                if fleet:
+                    suggestion = self._suggestion
+                    self._clear_missing_suggestion()
+                    self.status.set_text(f'Disconnected from {label} on {host}.' + (f' {error}' if error else ''))
+                    if suggestion and self._suggestion is None:
+                        self._renew_suggestion(restore=suggestion)
+                else:
+                    self.status.set_text(error or 'Disconnected.')
+                self._viewer_controls()
+
+        def work():
+            error = names = None
+            try:
+                if fleet:
+                    receiver.connect_fleet(host, target, keyboard, mouse, cancel, lambda: GLib.idle_add(connected),
+                                           target=fleet_target, resume=resume, clipboard=clipboard,
+                                           on_paste=on_paste, ctrl_v=ctrl_v,
+                                           reconnect=(fleet_target == 'windows'))
+                elif target:
+                    receiver.connect(host, target, windows, cancel, lambda: GLib.idle_add(connected),
+                                     keyboard=keyboard, mouse=mouse, clipboard=clipboard,
+                                     on_paste=on_paste, ctrl_v=ctrl_v)
+                else:
+                    names = receiver.displays(host)
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+                error = str(exc) if not cancel.is_set() else None
+            GLib.idle_add(finish, names, error)
+
+        threading.Thread(target=work, daemon=not target).start()

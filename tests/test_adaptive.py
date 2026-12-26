@@ -49,6 +49,39 @@ class ControlTests(unittest.TestCase):
                 worker.join(1)
                 self.assertFalse(worker.is_alive())
 
+    def test_receiver_is_paced_only_after_it_opts_in(self):
+        ack = struct.pack('>BIH', 13, 0x0a0a0a0a, 3000)  # newline bytes in the body
+        opt_in = struct.pack('>BIH', 12, 0, 0)
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, XDG_RUNTIME_DIR=root):
+            hub = Fanout(b'hello', 60, 8_000_000, Path(root))
+            server, sender = socket.socketpair()
+            with sender:
+                sender.settimeout(2)
+                worker = threading.Thread(target=hub.serve, args=(server,), daemon=True)
+                worker.start()
+                self.assertEqual(sender.recv(5), b'hello')
+                sender.sendall(b'H')
+
+                def relay(data, **channel):
+                    reports(io.BytesIO(data), '0123456789abcdef', None, lambda: None, None, **channel)
+
+                relay(b'feedback\n' + ack, viewer=sender)
+                # An older receiver never acknowledges, so nothing may hold its frames back.
+                for n in range(1, 8):
+                    hub.publish(struct.pack('>IQ', 1, 100 + n) + b'x', n == 1)
+                    self.assertEqual(recv(sender), (100 + n, b'x'))
+                relay(b'feedback\n' + ack + b'feedback\n' + opt_in, viewer=sender)
+                tag, token = recv(sender)
+                self.assertEqual((tag, len(token)), (4, 4))
+                # Window requests keep working on a paced connection.
+                relay(b'window 720 1280\n', window=sender)
+                with hub.lock:
+                    self.assertTrue(hub.lock.wait_for(
+                        lambda: any(q.window == (720, 1280) for q in hub.viewers), timeout=1))
+                sender.shutdown(socket.SHUT_RDWR)
+                worker.join(1)
+                self.assertFalse(worker.is_alive())
+
     def test_skipped_presentations_are_cumulative_across_clock_wrap(self):
         f = Feedback(60, 8_000_000, 4294.)
         for i in range(-2, 2):
@@ -62,6 +95,16 @@ class ControlTests(unittest.TestCase):
         sample = f.sample(4295.1, 2)
         self.assertAlmostEqual(sample['age_ms'], 22.704)
         self.assertEqual(sample['decode_ms'], 3.141)
+
+    def test_remote_clock_is_only_a_tag_and_duplicate_pongs_do_not_extend_a_lease(self):
+        f = Feedback(60, 40_000_000, 9000.)
+        token, = struct.unpack_from('>I', f.ping(9000.), 12)
+        f.receive(12, token, 0, 9000.01)
+        f.receive(12, token, 0, 9000.9)
+        self.assertEqual(f.last_pong, 9000.01)
+        f.sent(0x7fff12345678, 9000.5, ready=9000.5)
+        f.receive(13, 0x12345678, 1000, 9000.52)
+        self.assertAlmostEqual(f.sample(9001., 0)['age_ms'], 20.)
 
     def test_pressure_reduces_bitrate_then_recovers_without_exceeding_requested(self):
         f = Feedback(60, 8_000_000, 0.)
@@ -102,6 +145,41 @@ class ControlTests(unittest.TestCase):
         f.sample(4., 0)
         self.assertLess(f.rate, before)
 
+    def test_long_fast_path_is_not_mistaken_for_congestion(self):
+        f = Feedback(60, 12_000_000, 0.)
+        token = struct.unpack_from('>I', f.ping(0.), 12)[0]
+        f.receive(12, token, 0, .3)
+        flight = []
+        for n in range(18, 318):
+            now = n / 60
+            while flight and flight[0] + .3 <= now + 1e-9:
+                f.receive(13, int(flight.pop(0) * 1e6), 3000, now)
+            self.assertFalse(f.blocked(now), now)
+            f.sent(int(now * 1e6), now)
+            flight.append(int(now * 1e6) / 1e6)
+            f.sample(now, 0)
+        self.assertEqual(f.rate, f.maximum)
+
+    def test_recovered_link_does_not_keep_losing_bitrate_to_old_probes(self):
+        f = Feedback(60, 12_000_000, 0.)
+
+        def interval(n, delay):
+            for offset in (0, .5):
+                now = n + offset
+                token = struct.unpack_from('>I', f.ping(now), 12)[0]
+                f.receive(12, token, 0, now + delay)
+            pts = n * 1_000_000 + 800_000
+            f.sent(pts, n + .8)
+            f.receive(13, pts, 3000, n + .81)
+            return f.sample(n + 1, 0)['target_bps']
+
+        initial = interval(0, .005)
+        interval(1, .300)
+        reduced = interval(2, .300)
+        self.assertLess(reduced, initial)
+        self.assertEqual(interval(3, .005), reduced)
+        self.assertEqual(interval(4, .005), reduced)
+        self.assertGreater(interval(5, .005), reduced)
     def test_idle_ping_jitter_does_not_degrade_next_picture(self):
         f = Feedback(60, 12_000_000, 0.)
         for n, delay in enumerate((.005, .250, .250, .250), 1):

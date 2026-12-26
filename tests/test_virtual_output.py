@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "host"))
 import broker
-from devices import ipad_desktop, output_name
+from devices import tablet_desktop, output_name
 from spatial_topology import adjacent
 
 
@@ -32,17 +32,17 @@ class VirtualOutputTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, XDG_CONFIG_HOME=root):
             profiles = Path(root) / "hyprmoncfg/profiles"
             profiles.mkdir(parents=True)
-            self.assertEqual(ipad_desktop(name), name)
+            self.assertEqual(tablet_desktop(name), name)
             saved = dict(name=name, x=4227, y=640, width=2048, height=1536)
             (profiles / "dock.json").write_text(json.dumps(dict(outputs=[saved])))
-            output = ipad_desktop(name)
+            output = tablet_desktop(name)
             self.assertNotEqual(output, name)
-            self.assertEqual(ipad_desktop(name), output)
+            self.assertEqual(tablet_desktop(name), output)
             (profiles / "another.json").write_text(json.dumps(dict(outputs=[dict(name=output)])))
-            self.assertNotIn(ipad_desktop(name), (output, name))
+            self.assertNotIn(tablet_desktop(name), (output, name))
 
     def test_ipad_reaches_laptop_at_half_size_and_after_resize(self):
-        args = SimpleNamespace(output="SCREENFERRY-IPAD-12345678-WINDOW", ipad_window=True, apps=None,
+        args = SimpleNamespace(output="SCREENFERRY-IPAD-12345678-WINDOW", tablet_window=True, apps=None,
                                width=1360, height=1016, scale=1.6, fps=60)
         dock = [
             dict(name="eDP-1", x=3239, y=1600, width=3024, height=1964, scale=1.3333334, transform=0),
@@ -62,7 +62,7 @@ class VirtualOutputTests(unittest.TestCase):
                 self.assertIn(f'position="4227x{updated["y"]}"', rule)
 
     def test_ipad_stays_centered_on_dock_edge_after_resize(self):
-        args = SimpleNamespace(output="SCREENFERRY-IPAD-12345678-WINDOW", ipad_window=True, apps=None,
+        args = SimpleNamespace(output="SCREENFERRY-IPAD-12345678-WINDOW", tablet_window=True, apps=None,
                                width=1360, height=1016, scale=1.6, fps=60)
         laptop = dict(name="eDP-1", x=3239, y=1600, width=3024, height=1964, scale=1.3333334, transform=0)
         portrait = dict(name=args.output, x=5507, y=1977, width=864, height=1152, scale=1.6, transform=0)
@@ -104,19 +104,19 @@ class VirtualOutputTests(unittest.TestCase):
             header = broker._stream_header(1280, 1440, 2560, 1440, interactive=True, spatial=spatial)
             self.assertEqual(struct.unpack(">HHff", header), (2560, 1440, *expected))
 
-    def test_ipad_window_keeps_portrait_shape_and_percent_after_encoder_alignment(self):
+    def test_tablet_window_keeps_portrait_shape_and_percent_after_encoder_alignment(self):
         for pixels in ((1365, 2048), (2048, 2732), (2732, 2048), (666, 1721)):
             for percent in (50, 75, 100):
                 with self.subTest(pixels=pixels, percent=percent):
-                    width, height = broker.ipad_mode(pixels, percent, True)
+                    width, height = broker.tablet_mode(pixels, percent, True)
                     self.assertEqual(width % 16, 0)
                     self.assertEqual(height % 8, 0)
                     self.assertLessEqual(height, 2304)
                     self.assertAlmostEqual(width, min(pixels[0], pixels[0]*2304/pixels[1])*percent/100,
                                            delta=16)
                     self.assertAlmostEqual(height, width*pixels[1]/pixels[0], delta=6)
-                    self.assertEqual((width, height), broker.ipad_mode(broker.even_size(*pixels), percent, True))
-        self.assertEqual(broker.ipad_mode((900, 1600), 75, False), (672, 1192))
+                    self.assertEqual((width, height), broker.tablet_mode(broker.even_size(*pixels), percent, True))
+        self.assertEqual(broker.tablet_mode((900, 1600), 75, False), (672, 1192))
 
     def test_desktop_refresh_follows_what_the_encoder_sustains(self):
         rate = broker.ave_rate

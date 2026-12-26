@@ -169,6 +169,10 @@ def connect_hyprland(sock, path, timeout):
     except BlockingIOError as exc:
         raise CompositorBusy('Hyprland is busy.') from exc
     sock.settimeout(timeout)
+    if os.environ.get('SCREENFERRY_FLEET_SPATIAL') or 'SCREENFERRY_FLEET_RESUME' in os.environ:
+        peer = struct.unpack('3i', sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        if peer[:2] != (int(os.environ['SCREENFERRY_FLEET_PID']), os.getuid()):
+            raise RuntimeError('The pinned fleet compositor changed.')
 
 
 def _app_target(output):
@@ -182,6 +186,8 @@ hl.window_rule({{name="screenferry-app-"..target.id,
 
 
 class _Hyprland:
+    fleet = False
+
     def __init__(self, primary):
         self.primary = primary
         self.path = str(Path(os.environ['XDG_RUNTIME_DIR']) / 'hypr' / os.environ['HYPRLAND_INSTANCE_SIGNATURE'] / '.socket.sock')
@@ -208,7 +214,7 @@ class _Hyprland:
 
     def windows(self, *, relations=True, owned=None, placement=False):
         self.monitors = self._json('j/monitors')
-        monitors = {m['id']: m['name'] for m in self.monitors}
+        monitors = {m['id']: m for m in self.monitors}
         clients = self._json('j/clients')
         # Lua and `clients` omit xdg_toplevel.parent and WM_TRANSIENT_FOR.
         # Missing entries can occur on close between the two requests. Never
@@ -223,10 +229,15 @@ class _Hyprland:
         windows = {}
         for c in clients:
             address = c['address']
-            monitor = monitors.get(c['monitor'])
+            screen = monitors.get(c['monitor'])
             ws = c['workspace']['address']
-            if not (monitor and ws and c['mapped']) or (links is not None and address not in links):
+            if not (screen and ws and c['mapped']) or (links is not None and address not in links):
                 continue
+            # On unplug, Hyprland reassigns even the parked workspaces to
+            # a surviving monitor. They are not part of its spatial session.
+            if self.fleet and ws != screen['activeWorkspace']['address']:
+                continue
+            monitor = screen['name']
             parent, modal, transient, override = links[address] if links is not None else ('', False, False, False)
             name = c['class'] or c['initialClass']
             # A shortcut can hand fullscreen to a new sibling. The covered
@@ -300,6 +311,7 @@ class _Hyprland:
         self._eval(f'''
 local w=hl.get_window({_quote('address:' + w.address)})
 assert(w and w.mapped and w.stable_id=={_quote(w.key)} and w.monitor and w.monitor.name=={_quote(w.output)})
+{'assert(w.workspace and w.workspace==w.monitor.active_workspace)' if self.fleet else ''}
 local d=hl.dsp.window
 {code}''')
 
@@ -317,6 +329,8 @@ local p=hl.get_cursor_pos()
 if p and (p.x<x or p.x>=x+width or p.y<y or p.y>=y+height) then
     hl.dispatch(hl.dsp.cursor.move({x=x+math.floor(width/2),y=y+math.floor(height/2)}))
 end'''
+        if self.fleet:
+            move = ''
         if w is None:
             self._eval(f'''
 local w=nil
@@ -515,16 +529,18 @@ class _ActivationWatch:
 
 class SpatialWorkspace:
     def __init__(self, output: str, plan: Callable[[dict[int, _Size], _Size | None], _Rects],
-                 layout: Callable[[_Rects, _Size | None], int], desktop: _Size | None = None):
-        if not re.fullmatch(r'SCREENFERRY-IPAD-[0-9a-f]{8}', output):
+                 layout: Callable[[_Rects, _Size | None], int], desktop: _Size | None = None, *, fleet=False):
+        digits = 16 if fleet else 8
+        if not re.fullmatch(rf'SCREENFERRY-IPAD-[0-9a-f]{{{digits}}}', output):
             raise ValueError('Spatial Workspace needs a dedicated extension.')
         self._primary = output
         self._original = self._desktop = desktop
         self._hypr = _Hyprland(output)
+        self._fleet = self._hypr.fleet = fleet
         self._plan = plan
         self._layout = layout
         self._active = False
-        self._auto_open = True
+        self._auto_open = not fleet
         self._apps: dict[int, _App] = {}
         self._next = 1
         self._known_ids: set[str] = set()
@@ -607,6 +623,8 @@ class SpatialWorkspace:
     def _pickable(self, w):
         if not w.main or any(app.home.key == w.key for app in self._apps.values()):
             return False
+        if self._fleet and not self._local(w):
+            return False
         if w.output == self._primary or not w.output.startswith(('SCREENFERRY-', 'DAYLIGHT-')):
             return True
         # A floating toplevel may have no xdg parent (e.g. an approval
@@ -653,7 +671,7 @@ class SpatialWorkspace:
         self._hypr.focus(min(dialogs, key=lambda w: (not w.modal, w.rank), default=root))
 
     def focus(self, id: int) -> None:
-        if type(id) is int and id == 0:
+        if not self._fleet and type(id) is int and id == 0:
             self._hypr.focus()
         else:
             self._focus(self._app(id), self._windows())
@@ -819,6 +837,9 @@ class SpatialWorkspace:
                   'bring': ('window',), 'launch': ('app',), 'resize': ('id', 'width', 'height')}
         if not isinstance(op, str) or op not in fields or request.keys() != {'op', *fields[op]}:
             raise ValueError('Invalid workspace command.')
+        if self._fleet and (op not in {'enter', 'desktop', 'putAll', 'focus', 'put', 'bring', 'arrange', 'resize'}
+                            or request.get('id') == 0):
+            raise ValueError('Unavailable on a fleet spatial display.')
         if op == 'launcherIcons':
             key = request['app']
             if not isinstance(key, str):
@@ -1016,7 +1037,7 @@ class SpatialWorkspace:
             self._picker = picker
             state['windows'] = [dict(id=picker[w.key][0], title=w.title, name=w.name) for w in windows]
             now = time.monotonic()
-            if now >= self._refresh:
+            if not self._fleet and now >= self._refresh:
                 self._catalog = _applications()
                 self._icon_apps = {key.removesuffix('.desktop').casefold(): app
                                    for key, app in self._catalog.items()}

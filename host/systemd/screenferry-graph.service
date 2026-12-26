@@ -1,0 +1,19 @@
+[Unit]
+Description=Screenferry private PipeWire graph
+BindsTo=screenferry-seat.service
+After=screenferry-seat.service
+
+[Service]
+Type=exec
+User=screenferry
+PrivateDevices=yes
+NoNewPrivileges=yes
+Environment=XDG_RUNTIME_DIR=/run/user/1000 PIPEWIRE_RUNTIME_DIR=/run/user/1000 LANG=C.UTF-8
+WorkingDirectory=/opt/screenferry
+UMask=0077
+ExecStartPre=/usr/bin/python -B /opt/screenferry/host/systemd/graph.py prepare
+ExecStart=/usr/bin/python -B /opt/screenferry/host/systemd/graph.py start
+ExecStartPost=/usr/bin/python -B /opt/screenferry/host/systemd/graph.py ready
+TimeoutStartSec=15
+Restart=always
+RestartSec=5

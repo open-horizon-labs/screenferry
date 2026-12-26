@@ -2,6 +2,7 @@
 import asyncio
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -20,6 +21,9 @@ from ipad import connect
 STATE = Path(os.environ.get("XDG_STATE_HOME", Path.home()/".local/state")) / "daylight-display/ipad-wifi"
 SERVICE = "_sfr-ipad._tcp"
 _APPROVAL_SUFFIX = {"extend": ".approval", "apps": ".apps.approval", "mirror": ".mirror.approval"}
+_APPROVAL_SUFFIX.update({"private-" + scope: ".private" + suffix
+                         for scope, suffix in _APPROVAL_SUFFIX.items()})
+_APPROVAL_SUFFIX["route"] = ".route.approval"
 _REQUESTS = {b"REQUEST\n": "extend", b"REQUEST APPS\n": "apps", b"REQUEST MIRROR\n": "mirror"}
 _CHOICE_TIMEOUT = 60
 
@@ -49,19 +53,78 @@ def forget_approvals(key):
         approval_file(key, scope).unlink(missing_ok=True)
 
 
-def approve_request(tray, key, record, connection, backend, *, scope="extend"):
+def _route_path(device_id):
+    if not re.fullmatch("[0-9a-f]{16}", device_id):
+        raise ValueError("Invalid pairing ID")
+    return approval_file(device_id, "route")
+
+
+def set_private_route(device_id, enabled):
+    """Settings: grant transport only, or revoke transport and its display grants."""
+    path = _route_path(device_id)
+    if enabled is True:
+        token = json.loads((STATE/device_id).read_text())["token"]
+        path.write_text(hashlib.sha256(token.encode()).hexdigest() + ":" + secrets.token_hex(16))
+    elif enabled is False:
+        path.unlink(missing_ok=True)
+        for scope in _REQUESTS.values():
+            approval_file(device_id, "private-" + scope).unlink(missing_ok=True)
+    else:
+        raise ValueError("Expected a boolean")
+
+
+def _route_generation(device_id, token=None):
+    path = _route_path(device_id)
+    try:
+        current = json.loads((STATE/device_id).read_text())["token"]
+        digest, generation = path.read_text().split(":")
+        if ((token is None or token == current) and digest == hashlib.sha256(current.encode()).hexdigest()
+                and re.fullmatch("[0-9a-f]{32}", generation)):
+            return generation
+    except (OSError, ValueError, KeyError):
+        pass
+    return None
+
+
+def private_route_enabled(device_id):
+    return _route_generation(device_id) is not None
+
+
+def _on_lan(peer, local):
+    # Neither a client-supplied mode nor an RFC1918 address proves LAN adjacency.
+    # Require a directly connected broadcast subnet on the receiving address.
+    try:
+        route, = json.loads(subprocess.check_output(
+            ["ip", "-j", "-4", "route", "get", peer, "from", local], timeout=2))
+        if "gateway" in route or "via" in route:
+            return False
+        rows = json.loads(subprocess.check_output(
+            ["ip", "-j", "-4", "address", "show", "up"], timeout=2))
+        return any(row["ifname"] == route["dev"] and "BROADCAST" in row["flags"]
+                   and "POINTOPOINT" not in row["flags"]
+                   and addr["local"] == local
+                   and ipaddress.IPv4Address(peer) in ipaddress.IPv4Network(
+                       (local, addr["prefixlen"]), strict=False)
+                   for row in rows for addr in row["addr_info"])
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        return False
+
+
+def approve_request(tray, key, record, connection, backend, *, scope="extend", generation=None):
     # Only called after CONTROL authentication. A display name, USB serial
     # or old pairing must never be enough to authorize a new session.
     # Keep the original path and grant verbatim for an ordinary REQUEST.
-    path = approval_file(key, scope)
+    path = approval_file(key, "private-" + scope if generation else scope)
     access = backend if scope == "extend" else scope
     grant = access + ":" + hashlib.sha256(record["token"].encode()).hexdigest()
+    if generation:
+        grant += ":" + generation
     try:
         if path.read_text() == grant:
             return True
     except (OSError, UnicodeError):
         pass
-    return tray.ask(record["name"], "Wi-Fi", False, connection, scope=scope,
+    return tray.ask(record["name"], "Private network" if generation else "Wi-Fi", False, connection, scope=scope,
                     remember=lambda: path.write_text(grant), private=backend == "aquamarine")
 
 
@@ -83,7 +146,7 @@ def _mirror_displays():
     return displays
 
 
-async def _control(reader, writer, tray, key, record, start_command):
+async def _control(reader, writer, tray, key, record, start_command, *, generation=None):
     """One authenticated connection. A display offer authorizes one selection here only."""
     writer.write(b"READY\nMODES\n")
     choices = {}
@@ -103,7 +166,7 @@ async def _control(reader, writer, tray, key, record, start_command):
             private = scope == "extend" and tray.trusted_display(key)
             backend = "aquamarine" if private else "screencopy"
             if not await asyncio.to_thread(approve_request, tray, key, record,
-                                           writer.get_extra_info("socket"), backend, scope=scope):
+                                           writer.get_extra_info("socket"), backend, scope=scope, generation=generation):
                 writer.write(b"DECLINED\n")
                 continue
             if scope == "extend":
@@ -145,6 +208,8 @@ async def _control(reader, writer, tray, key, record, start_command):
             options = {"mirror": selected[0]}
 
         try:
+            if generation and _route_generation(key, record["token"]) != generation:
+                return
             command = start_command("daylight-tablet-" + key, "ipad:wifi:" + key, **options)
             result = await asyncio.to_thread(subprocess.run, command)
             if not result.returncode:
@@ -155,11 +220,12 @@ async def _control(reader, writer, tray, key, record, start_command):
                      b"ERROR Could not start sharing. Check Screenferry on the computer.\n")
 
 
-def prepare():
-    STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
-    cert, key = STATE/"host.pem", STATE/"host.key"
+def prepare(directory=None):
+    directory = STATE if directory is None else directory
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    cert, key = directory/"host.pem", directory/"host.key"
     if not cert.exists() or not key.exists():
-        with tempfile.TemporaryDirectory(dir=STATE) as tmp:
+        with tempfile.TemporaryDirectory(dir=directory) as tmp:
             cp, kp = Path(tmp)/"cert", Path(tmp)/"key"
             subprocess.run(["openssl","req","-x509","-newkey","ec","-pkeyopt","ec_paramgen_curve:P-256",
                             "-nodes","-days","3650","-subj","/CN=Screenferry","-out",cp,"-keyout",kp],
@@ -184,67 +250,174 @@ def provision(serial, name, host, pin):
         return peer.recv(3).strip()==b"OK"
 
 
-async def relay(reader, writer):
-    while data := await reader.read(128*1024):
-        writer.write(data)
+class _Route:
+    """One CONTROL lifetime. DATA tickets never survive a reconnect."""
+
+    def __init__(self, key, record, writer, generation):
+        self.key, self.record, self.writer, self.generation = key, record, writer, generation
+        self.peer = writer.get_extra_info("peername")[0]
+        self.pending = None
+        self.data = None
+        self.local_task = None
+
+    def allowed(self):
+        return not self.generation or _route_generation(self.key, self.record["token"]) == self.generation
+
+    async def watch(self, owner):
+        while self.allowed():
+            await asyncio.sleep(1)
+        owner.cancel()
+
+    async def drain(self, writer):
         await writer.drain()
+
+    async def _relay(self, reader, writer):
+        while data := await reader.read(128*1024):
+            writer.write(data)
+            await self.drain(writer)
+
+    async def request(self, command):
+        ticket = secrets.token_hex(16)
+        future = asyncio.get_running_loop().create_future()
+        self.pending = (ticket, future)
+        try:
+            self.writer.write(f"{command} {ticket}\n".encode())
+            await self.drain(self.writer)
+            async with asyncio.timeout(12):
+                return await future
+        finally:
+            self.pending = None
+
+    async def accept(self, reader, writer, ticket):
+        if not self.pending or self.data or writer.get_extra_info("peername")[0] != self.peer:
+            return
+        expected, future = self.pending
+        if future.done() or not hmac.compare_digest(ticket, expected):
+            return
+        self.data = writer
+        done = self.done = asyncio.Event()
+        future.set_result((reader, writer, done))
+        await done.wait()
+
+    async def probe(self, control):
+        # Only DATA receives the nonce. A working CONTROL alone cannot publish a socket.
+        _, out, done = await self.request("PROBE")
+        try:
+            proof = secrets.token_hex(16)
+            out.write(f"PROOF {proof}\n".encode())
+            await self.drain(out)
+            reply = await asyncio.wait_for(control.readline(), 5)
+            return reply == f"PROOF {proof}\n".encode() and self.allowed()
+        finally:
+            self.data = None
+            done.set()
+
+    def release_data(self):
+        self.data = None
+        self.done.set()
+
+    async def local(self, reader, writer):
+        try:
+            if self.pending or self.data or self.writer.is_closing() or not self.allowed():
+                return
+            self.local_task = asyncio.current_task()
+            remote, out, _ = await self.request("START")
+            if self.generation:
+                if not self.allowed():
+                    return
+                out.write(b"OK\n")
+                await self.drain(out)
+            tasks = [asyncio.create_task(self._relay(remote, writer)),
+                     asyncio.create_task(self._relay(reader, out))]
+            try:
+                await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+        except (OSError, TimeoutError):
+            pass
+        finally:
+            if self.local_task is asyncio.current_task():
+                self.local_task = None
+                # DATA can arrive just before cancellation wakes request().
+                if self.data:
+                    self.release_data()
+            writer.close()
+
+
+async def _incoming(reader, writer, controls, tray, start_command):
+    route = watcher = server = None
+    try:
+        fields = (await asyncio.wait_for(reader.readline(), 5)).decode("ascii").split()
+        routed = fields[-1:] == ["PRIVATE"]
+        if routed:
+            fields.pop()
+        if len(fields) not in (3, 4):
+            return
+        mode, key, token, *extra = fields
+        if not re.fullmatch("[0-9a-f]{16}", key):
+            return
+        record = json.loads((STATE/key).read_text())
+        if not hmac.compare_digest(record["token"], token):
+            return
+        generation = None
+        if routed:
+            generation = _route_generation(key, token)
+            if not generation:
+                writer.write(b"DENIED\n")
+                await writer.drain()
+                return
+        elif not await asyncio.to_thread(_on_lan, writer.get_extra_info("peername")[0],
+                                         writer.get_extra_info("sockname")[0]):
+            return
+        if mode == "DATA" and extra:
+            current = controls.get(key)
+            if current and current.generation == generation and current.record["token"] == token:
+                await current.accept(reader, writer, extra[0])
+            return
+        if mode != "CONTROL" or extra or key in controls:
+            return
+        route = controls[key] = _Route(key, record, writer, generation)
+        if routed:
+            watcher = asyncio.create_task(route.watch(asyncio.current_task()))
+            if not await route.probe(reader):
+                return
+        path = runtime()/f"wifi-{key}.sock"
+        server = await asyncio.start_unix_server(route.local, path=str(path))
+        await _control(reader, writer, tray, key, record, start_command, generation=generation)
+    except (OSError, ValueError, KeyError, TimeoutError):
+        pass
+    finally:
+        if route:
+            controls.pop(key, None)
+            if watcher:
+                watcher.cancel()
+            # Server.wait_closed waits for local clients. Stop the relay first,
+            # including when both ends are idle and no further bytes arrive.
+            if server:
+                server.close()
+                path.unlink(missing_ok=True)
+            if route.local_task:
+                route.local_task.cancel()
+            if route.data:
+                route.data.close()
+                route.done.set()
+        writer.close()
+        if server:
+            await server.wait_closed()
 
 
 async def serve(host, tray, stop, start_command):
     pin = await asyncio.to_thread(prepare)
     ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.load_cert_chain(STATE/"host.pem",STATE/"host.key")
-    controls, pending = {}, {}
+    controls = {}
     for p in runtime().glob("wifi-*.sock"):
         p.unlink(missing_ok=True)
 
-    async def local(key, reader, writer):
-        ticket = secrets.token_hex(16)
-        future = asyncio.get_running_loop().create_future()
-        try:
-            if key in pending or key not in controls:
-                return
-            pending[key]=(ticket,future)
-            controls[key].write(f"START {ticket}\n".encode())
-            await controls[key].drain()
-            remote, out, finished = await asyncio.wait_for(future,12)
-            tasks=[asyncio.create_task(relay(remote,writer)),asyncio.create_task(relay(reader,out))]
-            try:
-                await asyncio.wait(tasks,return_when=asyncio.FIRST_COMPLETED)
-            finally:
-                for task in tasks: task.cancel()
-                await asyncio.gather(*tasks,return_exceptions=True)
-                out.close()
-                finished.set()
-        finally:
-            if pending.get(key,(None,))[0]==ticket: pending.pop(key)
-            writer.close()
-
-    async def incoming(reader,writer):
-        registered=False
-        try:
-            fields=(await asyncio.wait_for(reader.readline(),5)).decode().strip().split()
-            if len(fields) not in (3,4): return
-            mode,key,token,*extra=fields
-            if not re.fullmatch("[0-9a-f]{16}",key): return
-            record=json.loads((STATE/key).read_text())
-            if not hmac.compare_digest(record["token"],token): return
-            if mode=="DATA" and extra and key in pending:
-                expected,future=pending[key]
-                if not hmac.compare_digest(extra[0],expected) or future.done(): return
-                done=asyncio.Event(); future.set_result((reader,writer,done)); await done.wait(); return
-            if mode!="CONTROL" or extra or key in controls: return
-            path=runtime()/f"wifi-{key}.sock"
-            server=await asyncio.start_unix_server(lambda r,w:local(key,r,w),path=str(path))
-            controls[key]=writer; registered=True
-            async with server:
-                await _control(reader, writer, tray, key, record, start_command)
-        except (OSError,ValueError,KeyError,TimeoutError):
-            pass
-        finally:
-            if registered:
-                controls.pop(key,None); path.unlink(missing_ok=True)
-            writer.close()
+    async def incoming(reader, writer):
+        await _incoming(reader, writer, controls, tray, start_command)
 
     async with await asyncio.start_server(incoming,"0.0.0.0",47834,ssl=ctx,ssl_handshake_timeout=6,limit=4096) as server:
         pub=subprocess.Popen(["avahi-publish-service",host,SERVICE,str(server.sockets[0].getsockname()[1])])

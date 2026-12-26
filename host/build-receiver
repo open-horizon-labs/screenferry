@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+mkdir -p build
+deps=(sdl2 libavcodec libavutil libswscale)
+defines=()
+if pkg-config --exists wayland-client; then
+    deps+=(wayland-client)
+    defines+=(-DSF_WAYLAND)
+fi
+pkg-config --print-errors --exists "${deps[@]}"
+read -ra flags <<<"$(pkg-config --cflags --libs "${deps[@]}")"
+c++ -O2 -Wall -std=c++17 -pthread "${defines[@]}" host/receiver.cpp -o build/screenferry-view.new "${flags[@]}"
+mv build/screenferry-view.new build/screenferry-view

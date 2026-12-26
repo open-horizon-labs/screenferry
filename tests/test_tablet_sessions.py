@@ -61,22 +61,71 @@ class TabletSessionTests(unittest.TestCase):
             with self.subTest(options=options), self.assertRaises(RuntimeError):
                 sender['session'](self.picker(**options))
 
-    def test_picker_requires_ipad_transport_and_v6_on_the_wire(self):
+    def test_android_v6_without_catalog_support_never_starts_parked(self):
+        with patch.dict(sender['session'].__globals__, display_devices=lambda _: {'android': ('DC_1', 'USB')},
+                        tablet=lambda *_: (self.key, 'DAYLIGHT-DC1')), \
+                patch('subprocess.check_output', return_value='versionCode=4 minSdk=30\n'), \
+                patch('subprocess.run') as run, self.assertRaisesRegex(RuntimeError, 'Update Screenferry'):
+            sender['session'](self.picker(serial='android'))
+        run.assert_not_called()
+
+    def test_android_picker_reflows_on_same_stream_and_keeps_its_adb_identity(self):
+        args = self.picker(serial='android')
+        peer, tablet = socket.socketpair()
+        src, capture = socket.socketpair()
+        empty = struct.pack('>IQ', 0, 7)
+        resize = struct.pack('>IHHHH', 0, 785, 1184, 784, 1184)
+        published = []
+
+        def subscribe(options, output, dims, legacy):
+            self.assertTrue(devices.is_app_output(output))
+            self.assertTrue(options.tablet_window)
+            options.app_unit = 'running'
+            return src
+
+        def ready():
+            yield [src], [], []
+            capture.sendall(resize)
+            capture.shutdown(socket.SHUT_WR)
+            yield [peer], [], []
+
+        with peer, tablet, src, capture, \
+                patch.dict(sender['session'].__globals__, display_devices=lambda _: {'android': ('DC_1', 'USB')},
+                           tablet=lambda *_: (self.key, 'DAYLIGHT-DC1'), subscribe=subscribe,
+                           connect=lambda *_: (peer, 6, (1280, 720)), find=lambda _: None,
+                           stop_app_capture=lambda _: published.append(discovery.display_status(self.key))), \
+                patch('select.select', side_effect=ready()), \
+                patch('subprocess.check_output', side_effect=['versionCode=5 minSdk=30\n', b'4321']), \
+                patch('subprocess.Popen') as touch, patch('subprocess.run'):
+            capture.sendall(struct.pack('>HHff', 1280, 720, 1, 1) + empty)
+            tablet.sendall(b'YR')
+            touch.return_value.stdout = io.BytesIO()
+            sender['session'](args)
+            self.assertEqual(capture.recv(32), b'A')
+            offer = struct.pack('>IQ', 0, 0x5346460100)
+            self.assertEqual(tablet.recv(64), b'DCS6' + struct.pack('>HHB', 1280, 720, 100)
+                             + empty + offer + resize)
+            self.assertEqual(touch.call_args.args[0][-1], 'apps')
+            status = published[-1]
+            self.assertEqual((status['serial'], status['mode']), ('android', 'apps'))
+            self.assertEqual((status['native_width'], status['width'], status['height']), (785, 784, 1184))
+
+    def test_picker_requires_v6_on_the_wire(self):
         subscribe = Mock(side_effect=AssertionError('captured an incompatible display'))
-        for serial, version in [('android', 6), ('ipad:usb', 5), ('ipad:usb', 7), ('ipad:usb', 9)]:
+        for serial, version in [('ipad:usb', 5), ('ipad:usb', 7), ('ipad:usb', 9)]:
             with self.subTest(serial=serial, version=version), socket.socket() as peer, \
                     patch.dict(sender['session'].__globals__, display_devices=lambda _: {serial: ('test', 'USB')},
                                connect=lambda *_: (peer, version, (1280, 720)), subscribe=subscribe):
-                with self.assertRaisesRegex(RuntimeError, 'v6 iPad'):
+                with self.assertRaisesRegex(RuntimeError, 'DCS6 tablet'):
                     sender['session'](self.picker(serial=serial))
 
-    def test_broker_rejects_picker_outside_private_ipad_extension(self):
+    def test_broker_rejects_picker_outside_dedicated_tablet_extension(self):
         output = devices.app_output('ipad:usb')
-        for name, flags in [(output, ['--extend']), (output, ['--ipad-window']),
-                            (devices.app_output('android'), ['--extend', '--ipad-window']),
-                            ('SCREENFERRY-IPAD-12345678', ['--extend', '--ipad-window']),
-                            (output, ['--extend', '--ipad-window', '--send-app', 'window:1']),
-                            (output, ['--extend', '--ipad-window', '--interactive'])]:
+        for name, flags in [(output, ['--extend']), (output, ['--tablet-window']),
+                            (devices.app_output('android'), ['--extend', '--tablet-window', '--legacy']),
+                            ('SCREENFERRY-IPAD-12345678', ['--extend', '--tablet-window']),
+                            (output, ['--extend', '--tablet-window', '--send-app', 'window:1']),
+                            (output, ['--extend', '--tablet-window', '--interactive'])]:
             argv = ['broker.py', name, '1280', '720', '1.6', '12', 'software', '--pick-apps', *flags]
             with self.subTest(argv=argv), patch.object(sys, 'argv', argv), patch('sys.stderr', io.StringIO()), \
                     patch.object(broker, 'configure', side_effect=AssertionError('opened display')):
@@ -92,7 +141,7 @@ class TabletSessionTests(unittest.TestCase):
 
         def subscribe(options, output, dims, legacy):
             self.assertTrue(devices.is_app_output(output))
-            self.assertTrue(options.ipad_window)
+            self.assertTrue(options.tablet_window)
             options.app_unit = 'running'
             return src
 

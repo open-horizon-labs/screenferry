@@ -1,0 +1,250 @@
+"""No device, capture, codec or real media required."""
+import os
+import socket
+import stat
+import struct
+import sys
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, call, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'host'))
+import fleet_camera as cam
+
+
+SCOPE = ('workspace', 'phone', 1, 'camera')
+NEXT = ('workspace', 'phone', 2, 'camera')
+START = b'\x00\x00\x01'
+DELTA = START + b'\x41\x80'
+IDR = START + b'\x65\x80'
+CONFIG = b'\0' + START + b'\x67\x42' + START + b'\x68\x80'
+KEY = CONFIG + IDR
+BLACK = b'\x10' * 8 + b'\x80' * 4
+FRAME = bytes(range(12))
+RDEV = os.makedev(81, 42)
+
+
+class CameraTests(unittest.TestCase):
+    def setUp(self):
+        self.decoder = self.enterContext(patch.object(cam, '_Decoder')).return_value
+        self.decoder.decode.return_value = FRAME
+        self.os = self.enterContext(patch.object(cam, 'os'))
+        for name in ('major', 'O_NONBLOCK', 'O_ACCMODE', 'O_RDONLY'):
+            setattr(self.os, name, getattr(os, name))
+        self.os.fstat.return_value = SimpleNamespace(st_mode=stat.S_IFCHR, st_rdev=RDEV)
+        self.os.write.return_value = 12
+        self.driver = b'v4l2 loopback'
+        self.features = 0x01000002
+        self.adjust = False
+        ctl = self.enterContext(patch.object(cam, 'fcntl'))
+        ctl.fcntl.return_value = os.O_WRONLY | os.O_NONBLOCK
+        ctl.ioctl.side_effect = self.ioctl
+        self.allowed = Mock(return_value=True)
+        self.acquire = Mock(return_value=99)
+        self.route = cam.FleetCamera('workspace', authorize=self.allowed, acquire_fd=self.acquire,
+                                     rdev=RDEV, width=4, height=2)
+
+    def ioctl(self, fd, request, buf):
+        self.assertEqual(fd, 99)
+        if request == 0x80685600:
+            struct.pack_into('=16s32s32sIII', buf, 0, self.driver, b'Flux Camera', b'',
+                             0, 0x81000002, self.features)
+        else:
+            self.assertEqual(request, 0xC0D05605)
+            self.assertEqual(struct.unpack_from('=II4sIII', buf, 8), (4, 2, b'NV12', 1, 4, 12))
+            if self.adjust:
+                buf[24] = 8  # driver requires a padded stride
+
+    def test_camera_not_implied_by_phone_duplex_or_extended_displays(self):
+        for device, role in [('phone', 'mic'), ('phone', 'speaker'), ('ipad', 'display'),
+                             ('android', 'display'), ('phone', 'usb')]:
+            with self.assertRaises(PermissionError):
+                self.route.select('workspace', device, 1, role)
+        self.allowed.return_value = False
+        with self.assertRaises(PermissionError):
+            self.route.select(*SCOPE)
+        self.acquire.assert_not_called()
+        self.allowed.return_value = True
+        self.route.select(*SCOPE)
+        for scope in [('other', 'phone', 1, 'camera'), ('workspace', 'ipad', 1, 'camera'),
+                      ('workspace', 'android', 1, 'camera'), NEXT, ('workspace', 'phone', True, 'camera'),
+                      ('workspace', 'phone', 1, 'speaker')]:
+            with self.assertRaises(PermissionError):
+                self.route.push(*scope, 1, KEY)
+        self.decoder.decode.assert_not_called()
+        self.assertTrue(self.route.push(*SCOPE, 1, KEY))
+        self.route.disconnect(*SCOPE)
+        self.acquire.assert_called_once_with()
+        self.assertEqual(self.os.write.call_args_list, [call(99, BLACK), call(99, FRAME), call(99, BLACK)])
+
+    def test_revoke_and_resume_require_new_generation_and_self_contained_idr(self):
+        self.route.select(*SCOPE)
+        self.assertTrue(self.route.push(*SCOPE, 0, KEY))
+        self.assertTrue(self.route.push(*SCOPE, 1, DELTA))
+        self.assertTrue(self.route.disconnect(*SCOPE))
+        self.decoder.close.assert_called_once()
+        self.os.close.assert_called_once_with(99)
+        with self.assertRaises(PermissionError):
+            self.route.push(*SCOPE, 2, KEY)
+        with self.assertRaises(PermissionError):
+            self.route.select(*SCOPE)
+        self.route.select(*NEXT)
+        self.assertFalse(self.route.disconnect(*SCOPE))
+        self.decoder.reset_mock()
+        for ts, data in enumerate((DELTA, IDR, CONFIG + DELTA)):
+            self.assertFalse(self.route.push(*NEXT, ts, data))
+        self.decoder.decode.assert_not_called()
+        self.assertTrue(self.route.push(*NEXT, 3, KEY))
+        with self.assertRaises(ValueError):
+            self.route.push(*NEXT, 3, DELTA)
+        self.assertFalse(self.route.disconnect(*NEXT))
+
+    def test_revocation_during_decode_prevents_publication(self):
+        self.route.select(*SCOPE)
+        self.allowed.side_effect = [True, False]
+        with self.assertRaises(PermissionError):
+            self.route.push(*SCOPE, 0, KEY)
+        self.assertEqual(self.os.write.call_args_list, [call(99, BLACK)] * 2)
+        self.decoder.close.assert_called_once()
+        self.os.close.assert_called_once_with(99)
+
+    def test_blur_only_publishes_filtered_frames_and_fails_closed(self):
+        blurred = b'b' * 12
+        with patch('fleet_blurcam.BlurCam') as factory:
+            route = cam.FleetCamera('workspace', authorize=self.allowed, acquire_fd=self.acquire,
+                                    rdev=RDEV, width=4, height=2, blurcam='/pinned/blurcam-nv12.py')
+            blur = factory.return_value
+            blur.process.return_value = blurred
+            route.select(*SCOPE)
+            factory.assert_called_once_with('/pinned/blurcam-nv12.py', 4, 2)
+            self.assertTrue(route.push(*SCOPE, 0, KEY))
+            blur.process.assert_called_once_with(FRAME)
+            blur.process.side_effect = TimeoutError
+            with self.assertRaises(TimeoutError):
+                route.push(*SCOPE, 1, DELTA)
+            self.assertFalse(route.disconnect(*SCOPE))
+            blur.close.assert_called_once()
+            self.decoder.close.assert_called_once()
+            self.assertEqual(self.os.write.call_args_list,
+                             [call(99, BLACK), call(99, blurred), call(99, BLACK)])
+
+            route.select(*NEXT)
+            def revoke(frame):
+                self.allowed.return_value = False
+                return blurred
+            blur.process.side_effect = revoke
+            with self.assertRaises(PermissionError):
+                route.push(*NEXT, 0, KEY)
+            self.assertEqual(self.os.write.call_args_list[-2:], [call(99, BLACK)] * 2)
+            self.assertEqual(blur.close.call_count, 2)
+
+    def test_late_camera_blanks_once_and_recovers_on_a_fresh_delta(self):
+        blurred = b'b' * 12
+        now = 1_000_000_000
+        with patch('fleet_blurcam.BlurCam') as factory, patch.object(cam, 'time') as clock:
+            clock.monotonic_ns.return_value = now
+            route = cam.FleetCamera('workspace', authorize=self.allowed, acquire_fd=self.acquire,
+                                    rdev=RDEV, width=4, height=2, blurcam='/pinned/blurcam-nv12.py')
+            blur = factory.return_value
+            blur.process.return_value = blurred
+            route.select(*SCOPE)
+            self.assertTrue(route.push(*SCOPE, 0, KEY))
+            for ts in (1, 2):
+                self.assertFalse(route.push(*SCOPE, ts, DELTA, capture_ns=now - cam.MAX_AGE_NS - 1))
+            blur.process.assert_called_once_with(FRAME)
+            self.assertTrue(route.push(*SCOPE, 3, DELTA))
+            self.assertEqual(self.decoder.decode.call_count, 4)
+
+            def slow(frame):
+                clock.monotonic_ns.return_value += cam.MAX_AGE_NS + 1
+                return blurred
+            blur.process.side_effect = slow
+            self.assertFalse(route.push(*SCOPE, 4, DELTA))
+            self.assertEqual(self.os.write.call_args_list,
+                             [call(99, data) for data in (BLACK, blurred, BLACK, blurred, BLACK)])
+            self.assertTrue(route.disconnect(*SCOPE))
+
+    def test_worker_deadline_already_elapsed(self):
+        with socket.socket() as sock, self.assertRaises(TimeoutError):
+            cam._receive(sock, 1, time.monotonic() - 1)
+
+    def test_deny_physical_wrong_pin_capture_only_and_format_substitution(self):
+        for driver, pin, features, adjust in [(b'uvcvideo', RDEV, 0x01000002, False),
+                (b'v4l2loopback', RDEV + 1, 0x01000002, False),
+                (b'v4l2loopback', RDEV, 0x01000001, False),
+                (b'v4l2loopback', RDEV, 0x01000002, True)]:
+            self.driver, self.features, self.adjust = driver, features, adjust
+            self.os.fstat.return_value.st_rdev = pin
+            with self.assertRaises(OSError):
+                self.route.select(*SCOPE)
+        self.os.write.assert_not_called()
+        self.assertEqual(self.os.close.call_count, 4)
+        self.assertEqual(self.decoder.close.call_count, 4)
+
+    def test_invalid_input_revokes_before_decode(self):
+        for i, payload in enumerate((b'', b'avcc', START, CONFIG, KEY + DELTA, KEY + IDR,
+                                     START + b'\xe5\x80', (START + b'\x06\x80') * 256 + KEY,
+                                     KEY + bytes(cam.MAX_AU))):
+            scope = ('workspace', 'phone', i, 'camera')
+            self.route.select(*scope)
+            with self.assertRaises(ValueError):
+                self.route.push(*scope, 0, payload)
+            self.assertFalse(self.route.disconnect(*scope))
+        self.decoder.decode.assert_not_called()
+
+    def test_timeout_short_write_and_failed_blank_revoke(self):
+        self.route.select(*SCOPE)
+        self.decoder.decode.side_effect = TimeoutError
+        with self.assertRaises(TimeoutError):
+            self.route.push(*SCOPE, 1, KEY)
+        self.decoder.decode.side_effect = None
+        self.route.select(*NEXT)
+        self.os.write.side_effect = [4, BlockingIOError()]
+        with self.assertRaises(BlockingIOError):
+            self.route.push(*NEXT, 1, KEY)
+        self.assertFalse(self.route.disconnect(*NEXT))
+        self.assertEqual(self.os.close.call_count, 2)
+        self.assertEqual(self.decoder.close.call_count, 2)
+
+
+class DecoderTests(unittest.TestCase):
+    def test_worker_packs_padded_planes_without_padding(self):
+        class Plane(bytearray):
+            line_size = 6
+
+        av = Mock()
+        codec = av.CodecContext.create.return_value
+        frame = Mock(width=4, height=2, is_corrupt=False)
+        frame.reformat.return_value.planes = (Plane(b'abcd!!efgh!!'), Plane(b'ijkl!!'))
+        codec.decode.return_value = [frame]
+        parent, child = socket.socketpair()
+        with parent, child, patch.dict(sys.modules, {'av': av, 'resource': Mock()}), \
+                patch.object(cam.socket, 'socket', return_value=child):
+            parent.sendall(struct.pack('!I', len(KEY)) + KEY)
+            parent.shutdown(socket.SHUT_WR)
+            cam._worker(4, 2)
+            self.assertEqual(cam._receive(parent, 13), b'Rabcdefghijkl')
+            frame.reformat.assert_called_once_with(width=4, height=2, format='nv12')
+
+    def test_decoder_start_failure_reaps_worker(self):
+        with patch.object(cam.subprocess, 'Popen') as spawn:
+            with self.assertRaises(EOFError):
+                cam._Decoder(4, 2)
+            spawn.return_value.kill.assert_called_once()
+            spawn.return_value.wait.assert_called_once_with(timeout=1)
+
+    def test_truncated_and_stalled_worker_never_return_partial_frame(self):
+        reader, writer = socket.socketpair()
+        with reader, writer:
+            with self.assertRaises(TimeoutError):
+                cam._receive(reader, 12, time.monotonic() + .01)
+            writer.sendall(b'partial')
+            writer.shutdown(socket.SHUT_WR)
+            with self.assertRaises(EOFError):
+                cam._receive(reader, 12, time.monotonic() + 1)
+
+
+if __name__ == '__main__':
+    unittest.main()

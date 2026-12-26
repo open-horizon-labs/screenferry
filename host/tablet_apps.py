@@ -129,7 +129,7 @@ class TabletApps:
             raise RuntimeError('The tablet display already contains other windows.')
         if pick_apps:
             if self._tokens:
-                raise RuntimeError('Cannot choose apps on both the host and the iPad.')
+                raise RuntimeError('Cannot choose apps on both the host and the tablet.')
             self._parked = True
         elif not self._tokens or len(set(self._tokens)) != len(self._tokens):
             raise RuntimeError('Choose one or more distinct windows or apps.')

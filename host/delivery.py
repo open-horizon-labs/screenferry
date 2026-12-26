@@ -21,10 +21,12 @@ class Viewer(queue.Queue):
         super().__init__(maxsize=12)
         self.heartbeat = False
         self.closed = False
+        self.resync = False  # overflowed; owes an IDR request once it can send
         self.flow = None
         self.path = None
         self.cursor = {}
         self.workspace_state = None
+        self.awaiting_state = False
         self.window = None
         self.app_notice = None
         self.app_reply = None
@@ -52,6 +54,7 @@ class Fanout:
         with self.lock:
             if owner is self.owner and not owner.closed:
                 owner.workspace_state = packet
+                owner.awaiting_state = False
                 self.lock.notify_all()
 
     def take_window(self):
@@ -104,13 +107,17 @@ class Fanout:
                             if data[0] == ord('W'):
                                 if not self.workspace:
                                     return
+                                fleet = getattr(self.workspace, 'fleet', None)
+                                if fleet:
+                                    if key != fleet.device.encode('ascii') or self.owner or not fleet.current():
+                                        return
+                                    q.awaiting_state = True
                                 if self.owner:
                                     self.owner.closed = True
                                 self.owner = q
                             elif self.workspace:
                                 return
-                            q.flow = Feedback(self.fps, self.maximum, time.monotonic())
-                            q.path = self.directory / (key.decode() + '.flow')
+                            self.measure(q, key)
                             if q is self.owner:
                                 self.workspace.post(q, None)
                             del data[:17]
@@ -123,7 +130,17 @@ class Fanout:
                             return
                         q.heartbeat = True
                     while len(data) >= 7:
-                        if data[0] == 5 and not q.flow:
+                        if data[0] == ord('V') and not q.flow and not self.workspace:
+                            # A receiver that opted into acknowledgements after joining.
+                            if len(data) < 17:
+                                break
+                            key = bytes(data[1:17])
+                            if not re.fullmatch(b'[a-f0-9]{16}', key):
+                                return
+                            self.measure(q, key)
+                            del data[:17]
+                            continue
+                        if data[0] == 5:
                             _, w, h, op = struct.unpack_from(">BHHH", data)
                             if op == 2 and 320 <= w <= 16384 and 240 <= h <= 16384:
                                 q.window = w, h
@@ -162,6 +179,10 @@ class Fanout:
                 if self.owner is q:
                     self.owner = None
                 self.lock.notify_all()
+
+    def measure(self, q, key):
+        q.flow = Feedback(self.fps, self.maximum, time.monotonic())
+        q.path = self.directory / (key.decode() + '.flow')
 
     def serve(self, conn):
         pending = Viewer()
@@ -206,16 +227,24 @@ class Fanout:
                 notice, reply = q.app_notice, q.app_reply
                 q.app_notice = q.app_reply = None
                 frame = None
-                if not q.empty() and (not self.workspace or self.owner is q) and not (flow and flow.blocked(now)):
+                resync = False
+                ready = (not self.workspace or (self.owner is q and not q.awaiting_state)) and not (flow and flow.blocked(now))
+                if ready and not q.empty():
                     frame = q.get_nowait()
                     if flow:
                         flow.sent(struct.unpack_from('>Q', frame, 4)[0] & ((1 << 48) - 1), now)
                 elif q.heartbeat and now - last >= IDLE_INTERVAL:
                     frame = HEARTBEAT
-                if not (cursor or frame or ping or report or state or notice or reply):
+                if ready and q.resync:
+                    # An IDR is shared by every viewer and costs them all. Ask only
+                    # when this one can take it, at the pace it actually drains.
+                    resync, q.resync = True, False
+                if not (cursor or frame or ping or report or state or notice or reply or resync):
                     wait = 0.05 if flow else IDLE_INTERVAL
                     self.lock.wait(wait)
                     continue
+            if resync:
+                self.request_keyframe()
             if report:
                 tmp = q.path.with_suffix(f'.{os.getpid()}.{id(q)}.tmp')
                 tmp.write_text(json.dumps(report))
@@ -258,9 +287,9 @@ class Fanout:
         while not q.empty():
             q.get_nowait()
         self.viewers[q] = False
+        q.resync = False
 
     def publish(self, frame, random_access):
-        dropped = False
         with self.lock:
             if self.paused:
                 return
@@ -270,13 +299,12 @@ class Fanout:
                     if flow:
                         flow.drops += q.qsize()
                     self.discard(q)
-                    dropped = not random_access
+                    q.resync = not random_access
                 if random_access:
                     self.viewers[q] = True
+                    q.resync = False
                 if self.viewers[q]:
                     q.put_nowait(frame)
                 elif flow:
                     flow.drops += 1
             self.lock.notify_all()
-        if dropped:
-            self.request_keyframe()

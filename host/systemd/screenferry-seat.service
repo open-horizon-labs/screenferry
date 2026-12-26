@@ -1,0 +1,27 @@
+# Dedicated Arch guest: screenferry (uid 1000), /opt/screenferry and private
+# /etc/screenferry/ambient.toml (workspace, address, admission, no [linux]).
+# Set aquamarine = true above any tables to require the matching v2 plugin.
+# Install the three trusted *.service files into /etc/systemd/system, then
+# systemctl daemon-reload && systemctl enable screenferry-seat.service
+# Only restart screenferry-listener.service to keep running apps intact.
+[Unit]
+Description=Screenferry isolated Linux workspace
+After=systemd-user-sessions.service systemd-logind.service
+Wants=screenferry-graph.service screenferry-listener.service
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=screenferry
+SupplementaryGroups=render
+PAMName=login
+Environment=XDG_SESSION_TYPE=unspecified XDG_SESSION_CLASS=user LANG=C.UTF-8
+WorkingDirectory=/opt/screenferry
+UMask=0077
+ExecStart=/usr/bin/python -B /opt/screenferry/host/fleet_seat.py --config /etc/screenferry/ambient.toml --app foot
+TimeoutStartSec=60
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

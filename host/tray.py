@@ -29,8 +29,8 @@ class Request:
             self.action = "choose Linux apps"
             self.allow = "Allow app access"
             self.details = (
-                "This iPad can list installed apps and open window titles, launch apps, "
-                "move windows to the iPad and control them by touch."
+                "This tablet can list installed apps and open window titles, launch apps, "
+                "move windows to the tablet and control them by touch."
             )
         elif scope == "mirror":
             self.action = "mirror a display"
@@ -156,10 +156,10 @@ class Tray:
         )
         req.window.set_title("Screenferry")
         always = None
+        if req.details:
+            req.window.format_secondary_text(req.details)
         if can_remember:
-            if req.details:
-                req.window.format_secondary_text(req.details)
-            elif private:
+            if private and not req.details:
                 req.window.format_secondary_text(
                     "This device can see private windows, including password prompts, and launch apps."
                 )

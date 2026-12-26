@@ -1,0 +1,636 @@
+"""Receive a desktop, VM or individual Mac or Windows application window."""
+
+import argparse
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+import re
+import selectors
+import signal
+import socket
+import ssl
+import subprocess as sp
+import sys
+import tempfile
+import threading
+import time
+
+import clipferry_windows
+from remote_shell import ssh
+
+ROOT = Path(__file__).resolve().parents[1]
+SERVE = '.local/bin/screenferry-serve'
+VIEWER = ROOT / 'build/screenferry-view'
+
+
+def displays(host):
+    result = sp.run(ssh(host, SERVE, '--list'), stdin=sp.DEVNULL, capture_output=True,
+                    text=True, errors='replace', timeout=12)
+    if result.returncode:
+        raise RuntimeError(result.stderr.strip()[-400:] or 'Could not list the remote displays.')
+    try:
+        names = json.loads(result.stdout)
+    except ValueError:
+        raise RuntimeError('Expected a display list from screenferry-serve. Check the remote installation.') from None
+    if not isinstance(names, list) or not all(is_output(n) for n in names):
+        raise RuntimeError('The remote computer sent an invalid display list.')
+    if not names:
+        raise RuntimeError('No displays available. Check that the remote desktop is unlocked.')
+    return names
+
+
+def is_output(name):
+    return isinstance(name, str) and re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}', name)
+
+
+def vm_head(head):
+    # TOML booleans and floats compare equal to 0 or 1 in Python.
+    if type(head) is not int or head not in (0, 1):
+        raise ValueError('Expected VM head 0 or 1 as an integer.')
+    return head
+
+
+def vm_command(host, domain, head=0):
+    if not is_output(domain):
+        raise ValueError('Enter the VM domain name, not a path or network address.')
+    # The same SSH channel carries this head's video and its input in reverse.
+    return ssh(host, '.local/bin/screenferry-serve-vm', domain, str(vm_head(head)))
+
+
+def _inputs(keyboard, mouse):
+    return ' + '.join(name for name, on in [('keyboard', keyboard), ('mouse', mouse)] if on) or 'view only'
+
+
+def commands(host, target, windows, *, head=0, keyboard=True, mouse=True):
+    if windows:
+        remote = vm_command(host, target, head)
+        # VM mode changes supply new SPS/PPS and a keyframe, not a new connection.
+        title = f'{target} (head {head}) on {host} — Screenferry — {_inputs(keyboard, mouse)}'
+        mask = int(keyboard) | (int(mouse) << 1)
+        return remote, [str(VIEWER), title, '--dynamic', str(mask)]
+    if not is_output(target) or type(head) is not int or head != 0:
+        raise ValueError('Choose a display from the remote computer.')
+    return ssh(host, SERVE, target), [str(VIEWER), f'{target} on {host} — Screenferry']
+
+
+def _paste(channel, route):
+    # Isolated from both the 7-byte video input records and pause/resume SCM_RIGHTS.
+    try:
+        with channel, channel.makefile('rb') as stream:
+            verified = False
+            while len(header := stream.read(4)) == 4:
+                length = int.from_bytes(header, 'big')
+                if length == 0:  # New video attachment or explicit retry; never a copy.
+                    status = clipferry_windows.clipboard_status(route)
+                    verified = status == b'r'
+                    channel.sendall(status)
+                    continue
+                if length > clipferry_windows.PASTE_LIMIT:
+                    return
+                data = stream.read(length)
+                if len(data) != length:
+                    return
+                verified = verified and clipferry_windows.copy_text(route, data)
+                del data
+                channel.sendall(b'+' if verified else b'-')
+    except OSError:
+        return  # Viewer closed.
+
+
+def _stop(process):
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=1)
+        except sp.TimeoutExpired:
+            process.kill()
+            process.wait()
+    if process.stderr is not None:
+        process.stderr.close()
+
+
+@contextmanager
+def _viewer_channel(paste, control=None):
+    # Never let a stale environment variable give an unrelated viewer a capability.
+    env = os.environ.copy()
+    for key in ('SCREENFERRY_CONTROL_FD', 'SCREENFERRY_PASTE_FD'):
+        env.pop(key, None)
+    fds = ()
+    if control is not None:
+        fds = (control.fileno(),)
+        env['SCREENFERRY_CONTROL_FD'] = str(fds[0])
+    if not paste:
+        yield dict(env=env, pass_fds=fds)
+        return
+    server, client = socket.socketpair()
+    with client:
+        env['SCREENFERRY_PASTE_FD'] = str(client.fileno())
+        threading.Thread(target=_paste, args=(server, paste), daemon=True).start()
+        yield dict(env=env, pass_fds=(*fds, client.fileno()))
+
+
+def _viewer_ready(data):
+    return data.startswith(b'READY\n') or b'\nREADY\n' in data
+
+
+def _viewer_error(data):
+    # The viewer multiplexes status events and diagnostics on stderr. A former
+    # attachment's paste state is neither an error nor a promise for the next one.
+    return b'\n'.join(line for line in data.splitlines()
+                      if line != b'READY' and not line.startswith(b'PASTE ')).decode(errors='replace').strip()
+
+
+def _viewer_stopped(command):
+    action = 'Find the window again.' if '--window' in command else 'Choose Connect to try again.'
+    return f'The viewer stopped unexpectedly. {action}'
+
+
+def _paste_events(previous, data, callback):
+    if callback is not None:
+        for line in (previous.rpartition(b'\n')[2] + data).split(b'\n')[:-1]:
+            if line.startswith(b'PASTE '):
+                callback(line[6:].decode('ascii', errors='replace'))
+
+
+def _supervise(remote, local, path, cancel, ready, selector, control, child, paste=None, on_paste=None):
+    # Replace -S none only for this viewer. A foreground, non-persistent
+    # master can be reaped even if cancelled during authentication.
+    remote[remote.index('-S') + 1] = str(path)
+    remote[1:1] = ['-oControlPersist=no', '-oForkAfterAuthentication=no']
+    master_command = ['ssh', '-MN', *remote[1:-1]]
+    # A missing master must fail the session, not silently authenticate again.
+    remote[1:1] = ['-oControlMaster=no', '-oProxyCommand=false']
+    errors = {}
+    view = link = None
+
+    def launch(command, **kwargs):
+        process = sp.Popen(command, stderr=sp.PIPE, **kwargs)
+        errors[process] = b''
+        os.set_blocking(process.stderr.fileno(), False)
+        selector.register(process.stderr, selectors.EVENT_READ, process)
+        return process
+
+    def attach():
+        nonlocal view, link
+        # Only the endpoints keep video fds. The launcher never copies video
+        # or retains a duplicate that would mask EOF.
+        a, b = socket.socketpair()
+        with a, b:
+            link = launch(remote, stdin=a, stdout=a)
+            if view is None:
+                with child, _viewer_channel(paste, child) as options:
+                    view = launch(local, stdin=b, stdout=b, **options)
+                selector.register(control, selectors.EVENT_READ)
+            else:
+                socket.send_fds(control, [b'V'], [b.fileno()])
+
+    def failure():
+        # An exit can race the selector. Include the underlying SSH error as
+        # well as decoder/SDL diagnostics, without waiting on a live writer.
+        details = []
+        if view is not None and link is None and master.poll() is not None:
+            action = 'Find the window again.' if '--window' in local else 'Choose Connect to reopen it.'
+            details.append(f'The connection closed while this display was hidden. {action}')
+        elif view is not None and view.returncode is not None and view.returncode < 0:
+            # A signal leaves no final diagnostic. Earlier renderer warnings
+            # are useful context, but do not explain how to get back in.
+            details.append(_viewer_stopped(local))
+        elif '--window' in local and not deadline:
+            details.append('Lost the selected app window. Find the window again.')
+        for process, tail in errors.items():
+            data = tail + (process.stderr.read(4096) or b'')
+            detail = _viewer_error(data) if process is view else data.decode(errors='replace').strip()
+            if detail:
+                details.append(detail[-400:])
+        return RuntimeError('\n'.join(details) or 'The remote session ended. Reconnect to try again.')
+
+    try:
+        deadline = time.monotonic() + 20
+        master = launch(master_command, stdin=sp.DEVNULL, stdout=sp.DEVNULL)
+        while not cancel.is_set():
+            if view is None and path.is_socket():
+                attach()
+            for key, _ in selector.select(0.15 if view else 0.05):
+                process = key.data
+                if process is None:  # Drain control below, even if it arrived after select.
+                    continue
+                data = os.read(key.fd, 4096)
+                if not data:
+                    selector.unregister(key.fileobj)
+                    continue
+                if process is view and paste:
+                    _paste_events(errors[process], data, on_paste)
+                errors[process] = (errors[process] + data)[-4096:]
+                if process is view and deadline and _viewer_ready(errors[view]):
+                    deadline = None
+                    ready()
+
+            # Snapshot before draining: P is queued *before* the viewer shuts
+            # down video. Never mistake that link's exit for a new link's EOF.
+            ended = link if link and link.poll() is not None else None
+            closed = False
+            while view:
+                try:
+                    request = control.recv(2, socket.MSG_DONTWAIT)
+                except BlockingIOError:
+                    break
+                except ConnectionResetError:
+                    request = b''
+                if request == b'P' and link:
+                    if link.stderr in selector.get_map():
+                        selector.unregister(link.stderr)
+                    _stop(link)
+                    del errors[link]
+                    link = None
+                elif request == b'R' and link is None:
+                    try:
+                        attach()
+                    except (BrokenPipeError, ConnectionResetError):
+                        closed = True
+                        break
+                elif not request:
+                    closed = True
+                    break
+                else:
+                    raise RuntimeError('Invalid viewer control request.')
+
+            disconnected = closed or master.poll() is not None or (ended and ended is link)
+            if view and disconnected:
+                # The normal close path can release the sockets before waitpid
+                # sees the exit. Don't hang on a live viewer with no control fd.
+                try:
+                    view.wait(timeout=0.25)
+                except sp.TimeoutExpired:
+                    raise failure() from None
+            if view and view.poll() == 0:
+                return
+            if disconnected or (view and view.returncode is not None):
+                raise failure()
+            if deadline and time.monotonic() >= deadline:
+                raise RuntimeError('The display did not respond. Check the remote session and try again.')
+    finally:
+        for process in reversed(errors):
+            _stop(process)
+
+
+def _viewer_clipboard(command, host, target, ctrl_v, on_paste):
+    # Keep the requested shortcut even if the mapping is missing. Falling
+    # through to native Ctrl+V could paste unrelated text from Windows.
+    if ctrl_v:
+        command.append('--clipferry-ctrl-v')
+    try:
+        route = clipferry_windows.clipboard_guest(host, target)
+    except (OSError, ValueError):
+        route = None
+    if route is None and on_paste:
+        on_paste('unmapped')
+    return route
+
+
+def connect(host, target, windows, cancel, ready, *, head=0, keyboard=True, mouse=True,
+            clipboard=True, on_paste=None, ctrl_v=False):
+    if windows and clipboard and not keyboard:
+        raise ValueError('Windows clipboard sharing requires the keyboard for this display.')
+    remote, local = commands(host, target, windows, head=head, keyboard=keyboard, mouse=mouse)
+    paste = _viewer_clipboard(local, host, target, ctrl_v, on_paste) if windows and clipboard else None
+    _ssh_view(remote, local, cancel, ready, paste, on_paste)
+
+
+def _ssh_view(remote, local, cancel, ready, paste=None, on_paste=None):
+    if not os.access(VIEWER, os.X_OK):
+        raise RuntimeError('Run host/build-receiver on this laptop to receive a desktop.')
+    if cancel.is_set():
+        return
+    # Short, private (0700) path, independent of shared SSH aliases and TMPDIR.
+    with tempfile.TemporaryDirectory(prefix='screenferry-', dir='/tmp') as directory, \
+            selectors.DefaultSelector() as selector:
+        control, child = socket.socketpair(type=socket.SOCK_SEQPACKET)
+        with control, child:
+            _supervise(remote, local, Path(directory) / 'ssh', cancel, ready, selector, control, child, paste, on_paste)
+
+
+FLEET_TARGETS = {'linux': 'Linux workspace', 'windows': 'Windows VM'}
+APP_TARGETS = {'windows': 'Windows', 'macos': 'macOS'}
+
+
+def app_windows(host, workspace, target):
+    """None means an explicit SSH guest. Never infer a guest from a hypervisor."""
+    from fleet_apps import guest_command, parse_windows
+    if target not in APP_TARGETS:
+        raise ValueError('Choose a Windows or macOS window.')
+    if workspace is None:
+        command = guest_command(target, host, [])
+        with sp.Popen(command, stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.DEVNULL, bufsize=0) as proc:
+            try:
+                raw = bytearray()
+                deadline = time.monotonic() + 12
+                with selectors.DefaultSelector() as selector:
+                    selector.register(proc.stdout, selectors.EVENT_READ)
+                    while selector.select(max(0, deadline - time.monotonic())):
+                        chunk = proc.stdout.read(65537 - len(raw))
+                        if not chunk:
+                            break
+                        raw.extend(chunk)
+                        if len(raw) > 65536:
+                            raise ValueError('Window list too large.')
+                    else:
+                        raise TimeoutError('Timed out listing guest windows.')
+                if proc.wait(timeout=2):
+                    raise RuntimeError('Could not list windows. Check the guest host and signed-in session.')
+            finally:
+                _stop(proc)
+        return parse_windows(bytes(raw))
+    from fleet_client import Tailnet
+    return Tailnet(host, workspace, target).app_windows()
+
+
+def connect_app(host, workspace, target, token, keyboard, mouse, cancel, ready):
+    if target not in APP_TARGETS or not re.fullmatch('[a-f0-9]{32}', token):
+        raise ValueError('Choose a Windows or macOS window from the list.')
+    if not os.access(VIEWER, os.X_OK):
+        raise RuntimeError('Run host/build-receiver to receive application windows.')
+    if cancel.is_set():
+        return
+    mask = str(int(keyboard) | (int(mouse) << 1))
+    # Keep guest window titles out of process listings and diagnostics.
+    title = f'{APP_TARGETS[target]} app on {host} — Screenferry — {_inputs(keyboard, mouse)}'
+    command = [str(VIEWER), title]
+    if workspace is None:
+        from fleet_apps import guest_command
+        remote = guest_command(target, host, [token, mask])
+        _ssh_view(remote, [*command, '--window', mask], cancel, ready)
+    else:
+        from fleet_client import Tailnet
+        with Tailnet(host, workspace, target).channel('APPS1', token, mask) as data:
+            _fleet_view(None, data, [*command, '--fleet', mask, '--window'], cancel, ready)
+
+
+def app_label(label, host, keyboard, mouse):
+    return f'{_inputs(keyboard, mouse).capitalize()} · {label} on {host}'
+
+
+def fleet_label(workspace, keyboard, mouse, target='linux'):
+    return f'{FLEET_TARGETS[target]} {workspace} ({_inputs(keyboard, mouse)})'
+
+
+class FleetDisplayLost(RuntimeError):
+    """The display ended unexpectedly, without changing its authorization."""
+    def __init__(self, message, *, reported=False):
+        super().__init__(message)
+        self.reported = reported
+
+
+_DISPLAY_UNAVAILABLE = b'ERROR Display unavailable. Check the fleet host.\n'
+
+
+def _fleet_view(control, data, command, cancel, ready, paste=None, on_paste=None, *, retry_display=False):
+    # Keep both TLS sockets in one thread. SSL reads can consume multiple
+    # records; pending() must be drained even when the TCP socket goes idle.
+    # Each application has a dedicated connection, no desktop CONTROL lease.
+    if control is not None:
+        control.setblocking(False)
+    # APPS1 has no preliminary OK. A TLS ticket can make the socket readable
+    # before the viewer sends its greeting; never block the reverse direction.
+    data.setblocking(False)
+    # Bound backpressure from a stuck decoder; keep the reverse direction
+    # on a pipe so concurrent, short feedback and input writes stay atomic.
+    video, child = socket.socketpair()
+    with video, selectors.DefaultSelector() as selector:
+        with child, _viewer_channel(paste) as options:
+            view = sp.Popen(command, stdin=child, stdout=sp.PIPE, stderr=sp.PIPE, bufsize=0, **options)
+        try:
+            video.settimeout(1)
+            if control is not None:
+                selector.register(control, selectors.EVENT_READ)
+            for source in (data, view.stdout, view.stderr):
+                selector.register(source, selectors.EVENT_READ)
+            last_video = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+            deadline = last_video + 25_000_000_000
+            errors = b''
+            while not cancel.is_set():
+                pending = data.pending() or (control is not None and control.pending())
+                events = selector.select(0 if pending else .1)
+                # Check before draining either direction. A buffered heartbeat
+                # after laptop sleep must not revive an expired input route.
+                now = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+                if deadline and now >= deadline:
+                    raise RuntimeError('The fleet display did not start. Check the selected workspace.')
+                if not deadline and now - last_video >= 10_000_000_000:
+                    raise RuntimeError('Lost contact with the fleet display. Reconnect to try again.')
+                sources = [key.fileobj for key, _ in events]
+                if control is not None and (control in sources or control.pending()):
+                    try:
+                        signal = control.recv(128)
+                    except ssl.SSLWantReadError:
+                        pass  # TLS session ticket, not an application message.
+                    else:
+                        if retry_display and signal == _DISPLAY_UNAVAILABLE:
+                            raise FleetDisplayLost('Fleet display unavailable.', reported=True)
+                        raise RuntimeError('Fleet workspace disconnected. Reconnect to try again.')
+                if view.stderr in sources:
+                    chunk = view.stderr.read(4096)
+                    if paste:
+                        _paste_events(errors, chunk, on_paste)
+                    errors = (errors + chunk)[-4096:]
+                    if deadline and _viewer_ready(errors):
+                        deadline = None
+                        ready()
+                if view.stdout in sources:
+                    packet = view.stdout.read(4096)
+                    if not packet:
+                        if view.wait(timeout=1) == 0:
+                            return
+                        errors += view.stderr.read(4096)
+                        detail = _viewer_error(errors)[-400:]
+                        if view.returncode < 0:
+                            detail = f'{_viewer_stopped(command)}\n{detail}'.rstrip()
+                        raise RuntimeError(detail or 'Fleet viewer stopped.')
+                    data.settimeout(1)
+                    data.sendall(packet)
+                    data.setblocking(False)
+                if data in sources or data.pending():
+                    try:
+                        packet = data.recv(65536)
+                    except ssl.SSLWantReadError:
+                        pass
+                    else:
+                        if not packet:
+                            if control is None:
+                                raise RuntimeError('Window unavailable or closed. Find windows again.')
+                            raise FleetDisplayLost('Fleet display disconnected. Reconnect to try again.')
+                        last_video = now
+                        video.sendall(packet)
+        finally:
+            _stop(view)
+            view.stdout.close()
+
+
+def connect_fleet(host, workspace, keyboard, mouse, cancel, ready, *, target='linux', resume=False,
+                  clipboard=False, on_paste=None, ctrl_v=False, reconnect=False):
+    # fleet_config imports this module for the SSH VM command.
+    from fleet_client import Tailnet
+    from ipad_input import role_mask
+
+    if target not in FLEET_TARGETS:
+        raise ValueError('Choose Linux or Windows for the fleet display.')
+    if resume and target != 'linux':
+        raise ValueError('Only a Linux fleet display can resume a workspace.')
+    if clipboard and (target != 'windows' or not keyboard):
+        raise ValueError('Windows clipboard sharing requires the keyboard for this display.')
+    if reconnect and target != 'windows':
+        raise ValueError('Automatic display reattachment is only supported for Windows.')
+    client = Tailnet(host, workspace, target)
+    roles = [role for role, on in [('keyboard', keyboard), ('mouse', mouse)] if on]
+    title = f'{fleet_label(workspace, keyboard, mouse, target)} on {host} — Screenferry'
+    command = [str(VIEWER), title, '--fleet', str(role_mask(roles))]
+    if target == 'windows':
+        command.append('--dynamic')
+    if not os.access(VIEWER, os.X_OK):
+        raise RuntimeError('Run host/build-receiver on this laptop to receive a desktop.')
+    if cancel.is_set():
+        return
+    display = 'display,resume' if resume else 'display'
+    with client.channel('CONTROL', ','.join([display, *roles])) as control:
+        ticket = client._reply(control, rb'PROBE ([a-f0-9]{32})')[1].decode('ascii')
+        with client.channel('DATA', ticket) as probe:
+            control.sendall(client._reply(probe, rb'PROOF [a-f0-9]{32}')[0])
+            client._reply(control, b'READY')
+        late_error = False
+        control_timeout = control.gettimeout() if reconnect else None
+        start_reply = rb'(?:START ([a-f0-9]{32})|ERROR [^\n]+)'
+        while not cancel.is_set():
+            if reconnect:
+                # Render I/O is nonblocking, whereas the same-grant protocol
+                # request must wait for the broker's fresh START response.
+                control.settimeout(control_timeout)
+            control.sendall(b'REQUEST\n')
+            start = client._reply(control, start_reply)
+            if late_error and start[0] == _DISPLAY_UNAVAILABLE:
+                start = client._reply(control, start_reply)
+            if not start[1]:
+                raise RuntimeError(f'Display unavailable. Check the {FLEET_TARGETS[target]} on the fleet host.')
+            if cancel.is_set():
+                return
+
+            presented = False
+
+            def presented_frame():
+                nonlocal presented
+                presented = True
+                ready()
+
+            try:
+                with client.channel('DATA', start[1].decode('ascii')) as data:
+                    client._reply(data, b'OK')
+                    if not cancel.is_set():
+                        # Never contact a guest before the host grants input.
+                        view_command = command.copy() if clipboard else command
+                        paste = _viewer_clipboard(view_command, host, workspace, ctrl_v, on_paste) if clipboard else None
+                        if reconnect:
+                            _fleet_view(control, data, view_command, cancel, presented_frame, paste, on_paste,
+                                        retry_display=True)
+                        else:
+                            _fleet_view(control, data, view_command, cancel, ready, paste, on_paste)
+                return  # The owner closed the viewer; never open it again.
+            except FleetDisplayLost as exc:
+                if not reconnect or not presented or cancel.is_set():
+                    raise
+                # Reuse this exact live CONTROL grant. Never renew it on
+                # CONTROL EOF, an explicit revocation, or a host denial.
+                late_error = not exc.reported
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument('host', help='Full MagicDNS name for --fleet, otherwise SSH alias or user@host')
+    parser.add_argument('target', nargs='?', help='Fleet workspace ID, libvirt domain name or desktop display name')
+    parser.add_argument('--target', dest='fleet_target', choices=FLEET_TARGETS | APP_TARGETS,
+                        help='Platform for a fleet display or application window')
+    apps = parser.add_mutually_exclusive_group()
+    apps.add_argument('--list-windows', action='store_true', help='List Mac or Windows guest windows as JSON')
+    apps.add_argument('--window', metavar='ID', help='Receive one listed guest window, not a display')
+    parser.add_argument('--resume', action='store_true',
+                        help='Ask to resume a disconnected workspace if this Linux fleet display is empty')
+    parser.add_argument('--keyboard', action='store_true', help='Share this keyboard with the focused fleet viewer')
+    parser.add_argument('--mouse', action='store_true', help='Share the pointer with the focused fleet viewer')
+    parser.add_argument('--reconnect', action='store_true',
+                        help='Reattach an interrupted Windows fleet display without renewing its permissions')
+    parser.add_argument('--clipferry-ctrl-v', action='store_true',
+                        help='Enable mapped Windows clipboard paste via the focused viewer')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--fleet', action='store_true', help='Receive a fleet display over Tailscale (view only unless input is selected)')
+    mode.add_argument('--head', choices=('0', '1'), help='VM display (default: 0)')
+    mode.add_argument('--desktop', action='store_true', help='View the named desktop display instead of a VM')
+    mode.add_argument('--copy-clipboard', action='store_true', help='Copy UTF-8 stdin to the mapped Windows clipboard and exit')
+    mode.add_argument('--check-clipboard', action='store_true', help='Check the mapped Windows clipboard without copying anything')
+    args = parser.parse_args(argv)
+    fleet_target = args.fleet_target or 'linux'
+    app = args.list_windows or args.window is not None
+    if app:
+        if fleet_target not in APP_TARGETS or args.desktop or args.head or args.copy_clipboard or args.check_clipboard or args.resume:
+            parser.error('Window commands require --target windows or --target macos and no display options')
+        if args.fleet != bool(args.target):
+            parser.error('Specify a workspace only with --fleet; otherwise use the signed-in guest SSH host')
+        if args.list_windows and (args.keyboard or args.mouse):
+            parser.error('Listing windows cannot share input')
+    elif not args.target or fleet_target not in FLEET_TARGETS:
+        parser.error('A display requires a workspace, domain or display name and a supported target')
+    elif (args.fleet_target or args.keyboard or args.mouse) and not args.fleet:
+        parser.error('--target, --keyboard and --mouse require --fleet or a window command')
+    if args.resume and (not args.fleet or fleet_target != 'linux'):
+        parser.error('--resume requires a Linux --fleet display')
+    if (args.reconnect or args.clipferry_ctrl_v) and (app or not args.fleet or fleet_target != 'windows'):
+        parser.error('--reconnect and --clipferry-ctrl-v require a Windows --fleet display')
+    if args.clipferry_ctrl_v and not args.keyboard:
+        parser.error('--clipferry-ctrl-v requires --keyboard')
+    head = int(args.head or 0)
+
+    def ready():
+        target = args.target if args.desktop else f'{args.target} head {head}'
+        if app:
+            target = f'{APP_TARGETS[fleet_target]} application window'
+        elif args.fleet:
+            target = fleet_label(args.target, args.keyboard, args.mouse, fleet_target)
+        detail = '' if app or args.fleet or args.desktop else ' See the viewer title for Windows paste status.'
+        print(f'Connected to {target} on {args.host}. F11 toggles full screen.{detail}', flush=True)
+
+    cancel = threading.Event()
+    previous = signal.signal(signal.SIGTERM, lambda *_: cancel.set())
+    try:
+        if args.list_windows:
+            print(json.dumps(app_windows(args.host, args.target, fleet_target), ensure_ascii=False))
+        elif app:
+            connect_app(args.host, args.target, fleet_target, args.window, args.keyboard, args.mouse, cancel, ready)
+        elif args.fleet:
+            connect_fleet(args.host, args.target, args.keyboard, args.mouse, cancel, ready,
+                          target=fleet_target, resume=args.resume, reconnect=args.reconnect,
+                          clipboard=args.clipferry_ctrl_v, ctrl_v=args.clipferry_ctrl_v)
+            print('Disconnected.', flush=True)
+        elif args.copy_clipboard or args.check_clipboard:
+            route = clipferry_windows.clipboard_guest(args.host, args.target)
+            if not route:
+                raise ValueError('No clipboard guest configured for that host and VM.')
+            status = clipferry_windows.clipboard_status(route)
+            if status != b'r':
+                raise RuntimeError({b'l': clipferry_windows.DESKTOP_HINT,
+                                    b'b': 'Windows clipboard busy. Retry when it is free.',
+                                    b'u': 'Windows paste unavailable. Check guest SSH and update the signed-in broker.'}[status])
+            if args.check_clipboard:
+                print('Windows clipboard ready. No text copied.')
+            elif clipferry_windows.copy_text(route, sys.stdin.buffer.read(clipferry_windows.PASTE_LIMIT + 1)):
+                print('Copied to Windows. Use Ctrl+V in the guest.')
+            else:
+                raise RuntimeError('Windows clipboard copy failed. Check text size, SSH and the signed-in broker.')
+        else:
+            connect(args.host, args.target, not args.desktop, cancel, ready, head=head)
+    except (OSError, ValueError, RuntimeError, sp.SubprocessError) as exc:
+        raise SystemExit(f'Screenferry: {exc}') from None
+    except KeyboardInterrupt:
+        raise SystemExit(130) from None
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
+if __name__ == '__main__':
+    main()

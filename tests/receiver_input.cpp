@@ -1,0 +1,570 @@
+#include "../host/receiver_input.hpp"
+#include <array>
+#include <cassert>
+#include <fcntl.h>
+#include <string>
+#include <string_view>
+
+// No SDL video initialization, live input or access to a system clipboard.
+static constexpr auto chord = KMOD_LCTRL | KMOD_RSHIFT;
+static unsigned reads;
+static std::string sample;
+static sf::Clipboard::Text readSample() {
+    ++reads;
+    return {strdup(sample.c_str()), std::free};
+}
+
+int main() {
+    int channel[2];
+    if (pipe2(channel, O_NONBLOCK) || dup2(channel[1], STDOUT_FILENO) < 0) return 1;
+    close(channel[1]);
+    auto expect = [&](std::array<uint8_t, 7> expected) {
+        std::array<uint8_t, 7> actual;
+        ssize_t n = read(channel[0], actual.data(), actual.size());
+        assert(n == 7 && actual == expected);
+    };
+    auto quiet = [&] {
+        uint8_t byte;
+        ssize_t n = read(channel[0], &byte, 1);
+        assert(n < 0 && errno == EAGAIN);
+    };
+    for (unsigned mask = 0; mask < 4; ++mask) {
+        sf::Input app(-1, nullptr, {}, mask);
+        SDL_Rect view{0, 0, 100, 100};
+        app.focus(true);
+        SDL_Event event{};
+        event.type = SDL_KEYDOWN;
+        event.key.keysym.scancode = SDL_SCANCODE_A;
+        app.handle(event, view);
+        if (mask & 1) expect({17, 0, KEY_A, 0, 0, 0, 0});
+        quiet();
+        event = {};
+        event.type = SDL_MOUSEBUTTONDOWN;
+        event.button.button = SDL_BUTTON_LEFT;
+        app.handle(event, view);
+        if (mask & 2) expect({1, 0, 0, 0, 0, 0, 0});
+        quiet();
+        app.focus(false);
+        expect({4, 0, 0, 0, 0, 0, 0});
+    }
+    {
+        sf::Input input;
+        SDL_Rect view = sf::fit(201, 101, 100, 100);
+        auto key = [&](SDL_Scancode code, bool down, bool repeat = false) {
+            SDL_Event e{};
+            e.type = down ? SDL_KEYDOWN : SDL_KEYUP;
+            e.key.keysym.scancode = code;
+            e.key.repeat = repeat;
+            return input.handle(e, view);
+        };
+        auto button = [&](int which, int x, bool down) {
+            SDL_Event e{};
+            e.type = down ? SDL_MOUSEBUTTONDOWN : SDL_MOUSEBUTTONUP;
+            e.button.button = which;
+            e.button.x = x;
+            e.button.y = 50;
+            input.handle(e, view);
+        };
+        key(SDL_SCANCODE_A, true);
+        button(SDL_BUTTON_LEFT, 100, true);
+        input.focus(true);
+        assert(key(SDL_SCANCODE_F11, true));
+        assert(!key(SDL_SCANCODE_F11, true, true));
+        key(SDL_SCANCODE_F11, false);
+        button(SDL_BUTTON_LEFT, 49, true); // In the local letterbox.
+        quiet();
+
+        key(SDL_SCANCODE_RCTRL, true);
+        key(SDL_SCANCODE_C, true);
+        key(SDL_SCANCODE_C, true, true);
+        key(SDL_SCANCODE_C, false);
+        expect({17, 0, KEY_RIGHTCTRL, 0, 0, 0, 0});
+        expect({17, 0, KEY_C, 0, 0, 0, 0});
+        expect({18, 0, KEY_C, 0, 0, 0, 0});
+        button(SDL_BUTTON_RIGHT, 100, true);
+        expect({8, 128, 0, 128, 0, 0, 0});
+        input.focus(false);
+        expect({4, 0, 0, 0, 0, 0, 0});
+        key(SDL_SCANCODE_A, true);
+        input.focus(true);
+        key(SDL_SCANCODE_RCTRL, false);
+        button(SDL_BUTTON_RIGHT, 100, false);
+        quiet();
+
+        button(SDL_BUTTON_LEFT, 50, true);
+        expect({1, 0, 0, 128, 0, 0, 0});
+        SDL_Event drag{};
+        drag.type = SDL_MOUSEMOTION;
+        drag.motion.x = 200;
+        drag.motion.y = 100;
+        input.handle(drag, view);
+        expect({0, 255, 255, 255, 255, 0, 0});
+        button(SDL_BUTTON_LEFT, 200, false);
+        expect({2, 255, 255, 128, 0, 0, 0});
+#if SDL_VERSION_ATLEAST(2,26,0)
+        SDL_Event wheel{};
+        wheel.type = SDL_MOUSEWHEEL;
+        wheel.wheel.mouseX = 100;
+        wheel.wheel.mouseY = 50;
+        wheel.wheel.preciseY = 0.5;
+        input.handle(wheel, view);
+        quiet();
+        wheel.wheel.preciseX = 2;
+        input.handle(wheel, view);
+        expect({3, 128, 0, 128, 0, 255, 255});
+        expect({10, 128, 0, 128, 0, 0, 2});
+#endif
+        key(SDL_SCANCODE_LSHIFT, true);
+        expect({17, 0, KEY_LEFTSHIFT, 0, 0, 0, 0});
+    }
+    expect({4, 0, 0, 0, 0, 0, 0});
+    quiet();
+    using Result = sf::PasteResult;
+    using State = sf::PasteState;
+    auto key = [](sf::Input& input, SDL_Scancode key, bool down, int mod = 0, bool repeat = false) {
+        SDL_Event e{};
+        e.type = down ? SDL_KEYDOWN : SDL_KEYUP;
+        e.key.keysym.scancode = key;
+        e.key.keysym.mod = mod;
+        e.key.repeat = repeat;
+        input.handle(e, {});
+    };
+    // The same physical events must never leak SSH evdev or its middle
+    // button action (19, the capability selector on SFI2) to a fleet seat.
+    for (unsigned roles : {0u, 1u, 2u, 3u}) {
+        sf::Input fleet(-1, nullptr, roles);
+        auto button = [&](int which, bool down) {
+            SDL_Event e{};
+            e.type = down ? SDL_MOUSEBUTTONDOWN : SDL_MOUSEBUTTONUP;
+            e.button.button = which;
+            e.button.x = e.button.y = 50;
+            fleet.handle(e, {0, 0, 101, 101});
+        };
+        key(fleet, SDL_SCANCODE_A, true);
+        button(SDL_BUTTON_LEFT, true);
+        quiet();
+        fleet.focus(true);
+        if (roles) expect({19, 0, 0, 0, 0, 0, uint8_t(roles)});
+        button(SDL_BUTTON_MIDDLE, true);
+        button(SDL_BUTTON_MIDDLE, false);
+        key(fleet, SDL_SCANCODE_F24, true); // Not supported on the scoped channel.
+        quiet();
+        key(fleet, SDL_SCANCODE_LSHIFT, true);
+        key(fleet, SDL_SCANCODE_A, true);
+        key(fleet, SDL_SCANCODE_A, false);
+        if (roles & 1) {
+            expect({17, 0, 0, 0, 0, 0, 225});
+            expect({17, 0, 0, 0, 0, 0, 4});
+            expect({18, 0, 0, 0, 0, 0, 4});
+        }
+        button(SDL_BUTTON_LEFT, true);
+        if (roles & 2) expect({1, 128, 0, 128, 0, 0, 0});
+        fleet.focus(false);
+        if (roles) expect({19, 0, 0, 0, 0, 0, 0});
+        fleet.focus(true);
+        if (roles) expect({19, 0, 0, 0, 0, 0, uint8_t(roles)});
+        key(fleet, SDL_SCANCODE_LSHIFT, false);
+        button(SDL_BUTTON_LEFT, false);
+        quiet();
+        fleet.focus(false);
+        if (roles) expect({19, 0, 0, 0, 0, 0, 0});
+    }
+    quiet();
+    auto v = [&](sf::Input& input, int mod = chord) {
+        key(input, SDL_SCANCODE_V, true, mod);
+        key(input, SDL_SCANCODE_V, false, mod);
+    };
+    auto expectKey = [&](int code, bool down) {
+        expect({uint8_t(down ? 17 : 18), 0, uint8_t(code), 0, 0, 0, 0});
+    };
+    {
+        sf::Input desktop(-1, readSample);
+        desktop.focus(true);
+        v(desktop);
+        expectKey(KEY_V, true);
+        expectKey(KEY_V, false);
+    }
+    expect({4, 0, 0, 0, 0, 0, 0});
+
+    // A leaked socket cannot grant a keyboard to a mouse-only or observer lease.
+    for (auto fleet : {std::optional<unsigned>{}, std::optional<unsigned>{0}, std::optional<unsigned>{2}}) {
+        int pair[2];
+        assert(!socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, pair));
+        sf::Input denied(pair[0], readSample, fleet, 2, true);
+        denied.videoAttached(true);
+        denied.focus(true);
+        if (fleet && *fleet) expect({19, 0, 0, 0, 0, 0, 2});
+        v(denied);
+        v(denied, KMOD_LCTRL);
+        assert(denied.pollPaste(true) == Result::Idle && !reads);
+        char c;
+        assert(read(pair[1], &c, 1) == -1 && errno == EAGAIN);
+        quiet();
+        denied.focus(false);
+        if (!fleet || *fleet) expect({uint8_t(fleet ? 19 : 4), 0, 0, 0, 0, 0, 0});
+        quiet();
+        close(pair[1]);
+    }
+    auto usb = [&](uint8_t code, bool down) {
+        expect({uint8_t(down ? 17 : 18), 0, 0, 0, 0, 0, code});
+    };
+    {
+        // A keyboard grant alone doesn't intercept Ctrl+Shift+V.
+        sf::Input fleet(-1, readSample, 1);
+        fleet.videoAttached(true);
+        fleet.focus(true);
+        expect({19, 0, 0, 0, 0, 0, 1});
+        v(fleet);
+        usb(25, true);
+        usb(25, false);
+        assert(fleet.pollPaste(true) == Result::Idle && !reads);
+    }
+    expect({19, 0, 0, 0, 0, 0, 0});
+
+    int sockets[2];
+    assert(!socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sockets));
+    sf::Input vm(sockets[0], readSample);
+    auto reply = [&](char result) {
+        assert(write(sockets[1], &result, 1) == 1);
+        return vm.pollPaste(true);
+    };
+    auto request = [&] {
+        assert(vm.pollPaste(true) == Result::Idle);
+        std::array<char, 128> data;
+        assert(read(sockets[1], data.data(), data.size()) == ssize_t(sample.size() + 4));
+        assert(!data[0] && !data[1] && !data[2] && size_t(data[3]) == sample.size());
+        assert(!memcmp(data.data() + 4, sample.data(), sample.size()));
+    };
+    v(vm);
+    vm.focus(true);
+    auto probe = [&] {
+        assert(vm.pollPaste(true) == Result::Idle && vm.pasteState() == State::Checking);
+        char data[5];
+        assert(read(sockets[1], data, sizeof data) == 4 && !memcmp(data, "\0\0\0\0", 4));
+    };
+    auto noRequest = [&] {
+        char c;
+        assert(read(sockets[1], &c, 1) == -1 && errno == EAGAIN);
+    };
+    v(vm); // No picture yet.
+    assert(vm.pollPaste(true) == Result::Idle);
+    noRequest();
+    vm.videoAttached(true);
+    probe();
+    v(vm); // Checking is not an authorization. Don't queue a paste.
+    noRequest();
+    vm.videoAttached(false);
+    vm.videoAttached(true);
+    assert(vm.pollPaste(true) == Result::Idle);
+    noRequest(); // Drain the old probe first.
+    assert(reply('r') == Result::Idle);
+    assert(vm.pasteState() == State::Checking);
+    probe();
+    assert(reply('l') == Result::Idle && vm.pasteState() == State::Locked);
+    v(vm);
+    probe();
+    assert(reply('b') == Result::Idle && vm.pasteState() == State::Busy);
+    v(vm);
+    probe();
+    assert(reply('u') == Result::Idle && vm.pasteState() == State::Unavailable);
+    v(vm);
+    probe();
+    assert(reply('r') == Result::Idle && vm.pasteState() == State::Ready);
+    noRequest();
+    quiet();
+    key(vm, SDL_SCANCODE_V, true, chord, true);
+    quiet();
+    for (int mod : {int(KMOD_RCTRL), int(chord | KMOD_LALT), int(chord | KMOD_RGUI)}) {
+        v(vm, mod);
+        expectKey(KEY_V, true);
+        expectKey(KEY_V, false);
+    }
+    assert(!reads);
+
+    sample = "first\ncafé 中文";
+    key(vm, SDL_SCANCODE_LCTRL, true);
+    key(vm, SDL_SCANCODE_RSHIFT, true);
+    expectKey(KEY_LEFTCTRL, true);
+    expectKey(KEY_RIGHTSHIFT, true);
+    key(vm, SDL_SCANCODE_V, true, chord);
+    request();
+    key(vm, SDL_SCANCODE_V, true, chord, true);
+    quiet();
+    assert(reply('+') == Result::Sent);
+    expectKey(KEY_RIGHTSHIFT, false);
+    expectKey(KEY_V, true);
+    expectKey(KEY_V, false);
+    expectKey(KEY_RIGHTSHIFT, true);
+    key(vm, SDL_SCANCODE_V, true, chord, true);
+    key(vm, SDL_SCANCODE_V, false);
+    key(vm, SDL_SCANCODE_RSHIFT, false);
+    key(vm, SDL_SCANCODE_LCTRL, false);
+    expectKey(KEY_RIGHTSHIFT, false);
+    expectKey(KEY_LEFTCTRL, false);
+    assert(reads == 1);
+    quiet();
+
+    key(vm, SDL_SCANCODE_RCTRL, true);
+    key(vm, SDL_SCANCODE_LSHIFT, true);
+    expectKey(KEY_RIGHTCTRL, true);
+    expectKey(KEY_LEFTSHIFT, true);
+    v(vm, KMOD_RCTRL | KMOD_LSHIFT);
+    key(vm, SDL_SCANCODE_LSHIFT, false);
+    key(vm, SDL_SCANCODE_RCTRL, false);
+    expectKey(KEY_LEFTSHIFT, false);
+    expectKey(KEY_RIGHTCTRL, false);
+    request();
+    quiet();
+    assert(reply('+') == Result::Sent);
+    expectKey(KEY_LEFTCTRL, true);
+    expectKey(KEY_V, true);
+    expectKey(KEY_V, false);
+    expectKey(KEY_LEFTCTRL, false);
+    assert(vm.pollPaste(true) == Result::Idle);
+    quiet();
+
+    v(vm);
+    request();
+    vm.focus(false);
+    vm.focus(true);
+    expect({4, 0, 0, 0, 0, 0, 0});
+    assert(reply('+') == Result::Copied);
+    v(vm);
+    request();
+    SDL_Event click{};
+    click.type = SDL_MOUSEBUTTONDOWN;
+    click.button.button = SDL_BUTTON_LEFT;
+    vm.handle(click, {0, 0, 100, 100});
+    expect({1, 0, 0, 0, 0, 0, 0});
+    click.type = SDL_MOUSEBUTTONUP;
+    vm.handle(click, {0, 0, 100, 100});
+    expect({2, 0, 0, 0, 0, 0, 0});
+    assert(reply('+') == Result::Copied);
+    v(vm);
+    request();
+    key(vm, SDL_SCANCODE_TAB, true);
+    key(vm, SDL_SCANCODE_TAB, false);
+    expectKey(KEY_TAB, true);
+    expectKey(KEY_TAB, false);
+    assert(reply('+') == Result::Copied);
+    v(vm);
+    request();
+    assert(reply('-') == Result::Failed);
+    unsigned failedReads = reads;
+    v(vm);
+    probe();
+    assert(reply('r') == Result::Idle && reads == failedReads);
+    quiet();
+
+    v(vm);
+    request();
+    vm.focus(false);
+    expect({4, 0, 0, 0, 0, 0, 0});
+    vm.videoAttached(false);
+    vm.videoAttached(true);
+    vm.focus(true);
+    assert(reply('+') == Result::Idle);
+    quiet();
+    probe();
+    v(vm);
+    assert(reply('r') == Result::Idle && reads == failedReads + 1);
+    quiet();
+
+    // A ready but idle connection also loses readiness when hidden.
+    vm.videoAttached(false);
+    v(vm);
+    assert(vm.pollPaste(false) == Result::Idle && reads == failedReads + 1);
+    noRequest();
+    vm.videoAttached(true);
+    probe();
+    assert(reply('r') == Result::Idle && vm.pasteState() == State::Ready);
+    sample.clear();
+    v(vm);
+    assert(vm.pollPaste(true) == Result::NoText);
+    sample.assign(1048577, 'x');
+    v(vm);
+    assert(vm.pollPaste(true) == Result::TooLarge);
+    quiet();
+
+    // Backpressure must not block the viewer, queue a second request, drop
+    // part of the text or paste into the field reached by pressing Tab.
+    int small = 4096;
+    assert(!setsockopt(sockets[0], SOL_SOCKET, SO_SNDBUF, &small, sizeof small));
+    sample.resize(1048576);
+    sample.back() = 'z';
+    unsigned before = reads;
+    v(vm);
+    assert(vm.pollPaste(true) == Result::Idle);
+    v(vm);
+    assert(reads == before + 1);
+    key(vm, SDL_SCANCODE_TAB, true);
+    key(vm, SDL_SCANCODE_TAB, false);
+    expectKey(KEY_TAB, true);
+    expectKey(KEY_TAB, false);
+    std::string wire(sample.size() + 4, '\0');
+    for (size_t total = 0; total < wire.size();) {
+        auto n = read(sockets[1], wire.data() + total, wire.size() - total);
+        assert(n > 0);
+        total += n;
+        assert(vm.pollPaste(true) == Result::Idle);
+    }
+    assert(!memcmp(wire.data(), "\0\x10\0\0", 4));
+    assert(!memcmp(wire.data() + 4, sample.data(), sample.size()));
+    assert(reply('+') == Result::Copied);
+    assert(!vm.pasting());
+    sample = "test";
+    v(vm);
+    request();
+    close(sockets[1]);
+    assert(vm.pollPaste(true) == Result::Disconnected);
+    before = reads;
+    v(vm);
+    assert(vm.pollPaste(true) == Result::Disconnected && reads == before);
+    vm.focus(false);
+    expect({4, 0, 0, 0, 0, 0, 0});
+    quiet();
+    // An explicit Linux paste with a missing mapping must not type V into
+    // the guest or read any clipboard. Other keyboard input still works.
+    {
+        sf::Input unmapped(-1, readSample, {}, 1, true);
+        unmapped.videoAttached(true);
+        unmapped.focus(true);
+        v(unmapped, KMOD_LCTRL);
+        v(unmapped);
+        assert(unmapped.pollPaste(true) == Result::Idle && reads == before);
+        quiet();
+        v(unmapped, 0);
+        expectKey(KEY_V, true);
+        expectKey(KEY_V, false);
+    }
+    expect({4, 0, 0, 0, 0, 0, 0});
+    // Ordinary paste is a per-viewer choice. A keyboard-only VM can use
+    // Clipferry, but neither initial attach nor reattach may send stale text.
+    {
+        int p[2];
+        assert(!socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, p));
+        sf::Input ordinary(p[0], readSample, {}, 1, true);
+        ordinary.focus(true);
+        for (auto marker : {"first", "second"}) {
+            sample = marker;
+            ordinary.videoAttached(true);
+            assert(ordinary.pollPaste(true) == Result::Idle);
+            uint32_t length = 1;
+            assert(read(p[1], &length, 4) == 4 && !length);
+            auto prior = reads;
+            v(ordinary, KMOD_LCTRL);
+            assert(reads == prior);
+            assert(write(p[1], "r", 1) == 1);
+            assert(ordinary.pollPaste(true) == Result::Idle);
+            v(ordinary, KMOD_LCTRL);
+            assert(ordinary.pollPaste(true) == Result::Idle && reads == prior + 1);
+            assert(read(p[1], &length, 4) == 4 && ntohl(length) == sample.size());
+            char text[8];
+            assert(read(p[1], text, sizeof text) == ssize_t(sample.size()));
+            assert(std::string_view(text, sample.size()) == sample);
+            quiet();
+            assert(write(p[1], "+", 1) == 1);
+            assert(ordinary.pollPaste(true) == Result::Sent);
+            expectKey(KEY_LEFTCTRL, true);
+            expectKey(KEY_V, true);
+            expectKey(KEY_V, false);
+            expectKey(KEY_LEFTCTRL, false);
+            ordinary.videoAttached(false);
+        }
+        ordinary.focus(false);
+        expect({4, 0, 0, 0, 0, 0, 0});
+        close(p[1]);
+    }
+    sample = "test";
+    before = reads;
+    // An old or malformed endpoint must not acknowledge a probe as a copy.
+    int old[2];
+    assert(!socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, old));
+    sf::Input legacy(old[0], readSample);
+    legacy.videoAttached(true);
+    legacy.focus(true);
+    assert(legacy.pollPaste(true) == Result::Idle);
+    assert(write(old[1], "+", 1) == 1);
+    assert(legacy.pollPaste(true) == Result::Disconnected);
+    v(legacy);
+    assert(legacy.pollPaste(true) == Result::Disconnected && reads == before);
+    quiet();
+    legacy.focus(false);
+    expect({4, 0, 0, 0, 0, 0, 0});
+    close(old[1]);
+
+    // Opted-in Windows display. The private channel and the SFI2 keyboard
+    // lease are independent: an acknowledgement cannot re-arm input.
+    int pair[2];
+    assert(!socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, pair));
+    sf::Input fleet(pair[0], readSample, 1);
+    auto exchange = [&](std::string_view payload, char ack, Result result) {
+        assert(fleet.pollPaste(true) == Result::Idle);
+        std::array<char, 16> data{};
+        assert(read(pair[1], data.data(), data.size()) == ssize_t(payload.size() + 4));
+        assert(!data[0] && !data[1] && !data[2] && size_t(data[3]) == payload.size());
+        assert(std::string_view(data.data() + 4, payload.size()) == payload);
+        assert(write(pair[1], &ack, 1) == 1);
+        assert(fleet.pollPaste(true) == result);
+    };
+    fleet.videoAttached(true);
+    exchange("", 'r', Result::Idle);
+    v(fleet); // Ready but not focused.
+    assert(reads == before);
+    quiet();
+    fleet.focus(true);
+    expect({19, 0, 0, 0, 0, 0, 1});
+    v(fleet, KMOD_LCTRL);
+    usb(25, true);
+    usb(25, false);
+    assert(reads == before);
+
+    key(fleet, SDL_SCANCODE_LCTRL, true);
+    key(fleet, SDL_SCANCODE_RSHIFT, true);
+    usb(224, true);
+    usb(229, true);
+    v(fleet);
+    exchange("test", '+', Result::Sent);
+    usb(229, false);
+    usb(25, true);
+    usb(25, false);
+    usb(229, true);
+    key(fleet, SDL_SCANCODE_RSHIFT, false);
+    key(fleet, SDL_SCANCODE_LCTRL, false);
+    usb(229, false);
+    usb(224, false);
+    quiet();
+
+    v(fleet);
+    exchange("test", '-', Result::Failed);
+    assert(fleet.pasteState() == State::Failed);
+    v(fleet);
+    exchange("", 'r', Result::Idle);
+    assert(reads == before + 2);
+    quiet();
+    v(fleet);
+    exchange("test", '+', Result::Sent);
+    usb(224, true);
+    usb(25, true);
+    usb(25, false);
+    usb(224, false);
+
+    v(fleet);
+    assert(fleet.pollPaste(true) == Result::Idle);
+    fleet.focus(false);
+    expect({19, 0, 0, 0, 0, 0, 0});
+    fleet.focus(true);
+    expect({19, 0, 0, 0, 0, 0, 1});
+    exchange("test", '+', Result::Copied);
+    quiet();
+    fleet.focus(false);
+    expect({19, 0, 0, 0, 0, 0, 0});
+    fleet.videoAttached(false);
+    assert(fleet.pasteState() == State::Inactive);
+    fleet.videoAttached(true);
+    exchange("", 'l', Result::Idle);
+    assert(fleet.pasteState() == State::Locked);
+    quiet();
+    close(pair[1]);
+    close(channel[0]);
+}

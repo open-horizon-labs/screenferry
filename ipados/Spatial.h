@@ -17,8 +17,9 @@ NS_SWIFT_UI_ACTOR
 NS_SWIFT_UI_ACTOR
 @protocol SpatialDisplay <NSObject>
 - (CGPoint)surfacePoint:(CGPoint)video;
-- (void)startMomentum:(NSInteger)app at:(CGPoint)point velocity:(CGFloat)velocity remainder:(CGFloat)remainder
-    NS_SWIFT_NAME(startMomentum(_:at:velocity:remainder:));
+- (BOOL)ownsApp:(NSInteger)app owner:(nullable NSUUID *)owner NS_SWIFT_NAME(ownsApp(_:owner:));
+- (void)startMomentum:(NSInteger)app owner:(nullable NSUUID *)owner at:(CGPoint)point velocity:(CGFloat)velocity remainder:(CGFloat)remainder
+    NS_SWIFT_NAME(startMomentum(_:owner:at:velocity:remainder:));
 - (void)advanceMomentum:(double)time;
 - (void)cancelMomentum;
 - (void)workspaceState:(NSData *)json NS_SWIFT_NAME(workspaceState(_:));
@@ -46,7 +47,9 @@ NS_SWIFT_UI_ACTOR
 - (void)requestQuality:(NSInteger)percent;
 - (void)applyPreferences;
 - (void)disconnectSession;
-- (UIView *)curveInput:(NSInteger)identifier curve:(id<CurvedTarget>)curve;
+@property(nonatomic,readonly) BOOL fleetSpatial;
+@property(nonatomic,readonly) BOOL appInputEnabled;
+- (UIView *)curveInput:(NSInteger)identifier owner:(nullable NSUUID *)owner curve:(id<CurvedTarget>)curve;
 - (BOOL)pinchAction:(uint8_t)type app:(NSInteger)identifier at:(CGPoint)uv steps:(int)steps
     NS_SWIFT_NAME(pinchAction(_:app:at:steps:));
 - (void)updateCurveCursor;
@@ -59,7 +62,10 @@ NS_SWIFT_UI_ACTOR
 @end
 
 @interface Viewer (AppWindows)
+- (void)openSpatialWorkspace:(NSURL *)url NS_SWIFT_NAME(openSpatialWorkspace(_:));
+- (void)rejectWorkspace;
+- (void)appMounted;
 - (void)workspaceCommand:(NSData *)json NS_SWIFT_NAME(workspaceCommand(_:));
-- (UIView *)appSurface:(NSInteger)identifier curve:(nullable id<CurvedTarget>)curve NS_SWIFT_NAME(appSurface(_:curve:));
+- (UIView *)appSurface:(NSInteger)identifier owner:(NSUUID *)owner curve:(nullable id<CurvedTarget>)curve NS_SWIFT_NAME(appSurface(_:owner:curve:));
 @end
 NS_ASSUME_NONNULL_END

@@ -84,24 +84,48 @@ class MultiviewTests(unittest.TestCase):
             client.shutdown(socket.SHUT_RDWR)
             worker.join(1)
 
-    def test_overflow_requests_one_keyframe_unless_the_frame_resyncs(self):
+    def test_stalled_viewer_requests_one_keyframe_only_once_it_can_take_it(self):
+        sent, gate = queue.Queue(), threading.Semaphore(0)
+
+        class Conn:
+            def sendall(self, data):
+                sent.put(data)
+                gate.acquire()
+
+        requested = threading.Event()
         hub = Fanout(b"")
         hub.recorder = Mock()
-        slow = queue.Queue(maxsize=2)
+        hub.recorder.send_signal.side_effect = lambda _: requested.set()
+        slow = Viewer()
         hub.viewers = {slow: False}
-        hub.publish(b"key1", True)
-        hub.publish(b"delta1", False)
+        worker = threading.Thread(target=hub.send, args=(Conn(), slow), daemon=True)
+        worker.start()
+        key1, key2, key3 = (bytes(11) + bytes([n]) for n in (1, 2, 3))
+        hub.publish(key1, True)
+        self.assertEqual(sent.get(timeout=1), key1)
+        # Every keyframe is paid for by all viewers, so a stuck one asks for none.
+        for _ in range(100):
+            hub.publish(bytes(12), False)
         hub.recorder.send_signal.assert_not_called()
-        hub.publish(b"delta2", False)
-        self.assertTrue(slow.empty())
+        # The screen is now static: recovery must not depend on another frame.
+        gate.release()
+        self.assertTrue(requested.wait(1))
+        hub.publish(key2, True)
+        self.assertEqual(sent.get(timeout=1), key2)
         hub.recorder.send_signal.assert_called_once_with(signal.SIGUSR1)
-        hub.publish(b"delta3", False)
+        # A keyframe that arrives while it is still stuck settles the debt.
+        for _ in range(100):
+            hub.publish(bytes(12), False)
+        hub.publish(key3, True)
+        gate.release()
+        self.assertEqual(sent.get(timeout=1), key3)
         hub.recorder.send_signal.assert_called_once()
-        hub.publish(b"key2", True)
-        hub.publish(b"delta4", False)
-        hub.publish(b"key3", True)
-        self.assertEqual(slow.get_nowait(), b"key3")
-        hub.recorder.send_signal.assert_called_once()
+        with hub.lock:
+            slow.closed = True
+            hub.lock.notify_all()
+        gate.release()
+        worker.join(1)
+        self.assertFalse(worker.is_alive())
 
     def test_even_dimensions_and_hardware_limits(self):
         self.assertEqual(ave_size(2732, 2048), (2720, 2040))

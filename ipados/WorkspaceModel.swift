@@ -101,6 +101,19 @@ struct WorkspaceCommand: Encodable, Equatable {
     var centers: [[Int]]?
     var visible: Bool?
     var enabled: Bool?
+
+    // The fleet owns a persistent seat. Opening Desktop is a local action;
+    // it grants neither seat-wide input nor control of other outputs.
+    func allowedOnFleet(in model: WorkspaceModel) -> Bool {
+        switch op {
+        case "palette", "refresh", "hide", "desktopVisibility", "putAll": return true
+        case "focus", "put", "resize":
+            return model.apps.contains { $0.id == id }
+        case "bring": return model.windows?.contains { $0.id == window } == true
+        case "arrange": return epoch != nil && epoch == model.layoutEpoch
+        default: return false
+        }
+    }
 }
 
 // Wait for consecutive, stable samples. Use relative centers so translating
@@ -244,6 +257,7 @@ struct WorkspaceModel {
         case raise(Int)
         case desktop
         case enableShortcuts
+        case invalidSnapshot
     }
 
     static let capacity = 8
@@ -301,6 +315,11 @@ struct WorkspaceModel {
         contains(key) && owners[key.id] == owner
     }
 
+    func ownsApp(_ id: Int, owner: UUID?) -> Bool {
+        guard id > 0, let owner else { return false }
+        return owners[id] == owner && !returning.contains(id)
+    }
+
     mutating func requestPalette() -> Change {
         paletteRequested = true
         searchRequest += 1
@@ -320,7 +339,7 @@ struct WorkspaceModel {
         guard let next = try? JSONDecoder().decode(Snapshot.self, from: data),
               next.apps.count <= Self.capacity,
               next.apps.allSatisfy({ (1...65535).contains($0.id) }),
-              Set(next.apps.map(\.id)).count == next.apps.count else { return [] }
+              Set(next.apps.map(\.id)).count == next.apps.count else { return [.invalidSnapshot] }
 
         var changes: [Change] = []
         let first = !connected
