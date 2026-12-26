@@ -255,7 +255,7 @@ class ReceivePanel(Gtk.Box):
         # The viewer checks the exact guest mapping off the GTK thread.
         paste = display and (self.windows or self.fleet_target == 'windows')
         self.clipboard.set_active(paste)
-        self.clip_ctrl_v.set_active(paste)
+        self.clip_ctrl_v.set_active(False)
         self.resume.set_active(False)
         self.reset()
 

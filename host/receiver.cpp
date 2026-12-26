@@ -9,6 +9,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <sys/socket.h>
+#include <sys/mman.h>
 #include <fcntl.h>
 #include <memory>
 #include <mutex>
@@ -413,6 +414,56 @@ void notify(const char *message) {
     posix_spawn_file_actions_destroy(&actions);
 }
 
+// Without data-control wl-copy may create a temporary window to acquire
+// keyboard focus. Never use that fallback over the user's next application.
+bool hasDataControl() {
+#ifdef SF_WAYLAND
+    wl_display *display = wl_display_connect(nullptr);
+    if (!display) return false;
+    auto *registry = wl_display_get_registry(display);
+    static const wl_registry_listener listener{
+        [](void *data, wl_registry *, uint32_t, const char *name, uint32_t) {
+            if (!std::strcmp(name, "zwlr_data_control_manager_v1")) *static_cast<bool *>(data) = true;
+        },
+        [](void *, wl_registry *, uint32_t) {}
+    };
+    bool supported = false;
+    wl_registry_add_listener(registry, &listener, &supported);
+    wl_display_roundtrip(display);
+    wl_registry_destroy(registry);
+    wl_display_disconnect(display);
+    return supported;
+#else
+    return false;
+#endif
+}
+
+void writeClipboard(const char *text) {
+    if (SDL_GetKeyboardFocus() || std::strcmp(SDL_GetCurrentVideoDriver(), "wayland")) {
+        SDL_SetClipboardText(text);
+        return;
+    }
+    static const bool supported = hasDataControl();
+    if (!supported) return;
+    // A private memory file keeps text off argv and avoids blocking the SDL
+    // event loop on a full stdin pipe. pwrite leaves the read offset at zero.
+    int fd = memfd_create("clipboard", MFD_CLOEXEC);
+    if (fd < 0) return;
+    size_t bytes = std::strlen(text);
+    posix_spawn_file_actions_t actions;
+    if (pwrite(fd, text, bytes, 0) == ssize_t(bytes) && !posix_spawn_file_actions_init(&actions)) {
+        if (!posix_spawn_file_actions_adddup2(&actions, fd, STDIN_FILENO) &&
+            !posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0) &&
+            !posix_spawn_file_actions_adddup2(&actions, STDOUT_FILENO, STDERR_FILENO) &&
+            !posix_spawn_file_actions_addclosefrom_np(&actions, 3)) {
+            const char *args[]{"wl-copy", "--foreground", "--type", "text/plain;charset=utf-8", nullptr};
+            posix_spawnp(nullptr, args[0], &actions, nullptr, const_cast<char **>(args), environ);
+        }
+        posix_spawn_file_actions_destroy(&actions);
+    }
+    close(fd);
+}
+
 void view(const char *title, bool dynamic, int control, std::optional<int> paste,
           std::optional<unsigned> fleet, unsigned sshRoles, bool ctrlV) {
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "linear");
@@ -425,7 +476,7 @@ void view(const char *title, bool dynamic, int control, std::optional<int> paste
     check(bool(renderer));
     Picture picture(renderer.get());
     picture.draw();
-    if (paste && *paste >= 0) std::signal(SIGCHLD, SIG_IGN); // Reap notify-send automatically.
+    if (paste && *paste >= 0) std::signal(SIGCHLD, SIG_IGN); // Reap notify-send and wl-copy automatically.
     std::unique_ptr<sf::Visibility> visibility;
     if (control >= 0 || fleet) visibility = std::make_unique<sf::Visibility>(window.get());
     if (fleet) {
@@ -439,7 +490,7 @@ void view(const char *title, bool dynamic, int control, std::optional<int> paste
     auto stream = std::make_unique<Stream>(dynamic, fleet);
     stream->start();
     sf::Input input(paste.value_or(-1), [] { return sf::Clipboard::Text(SDL_GetClipboardText(), SDL_free); },
-                    fleet, sshRoles, ctrlV);
+                    fleet, sshRoles, ctrlV, writeClipboard);
     auto setStatus = [&](const char *message) {
         SDL_SetWindowTitle(window.get(), message ? (std::string(title) + " — " + message).c_str() : title);
     };

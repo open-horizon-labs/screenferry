@@ -22,6 +22,7 @@ from remote_shell import ssh
 ROOT = Path(__file__).resolve().parents[1]
 SERVE = '.local/bin/screenferry-serve'
 VIEWER = ROOT / 'build/screenferry-view'
+READ_REQUEST = 0xffffffff
 
 
 def displays(host):
@@ -85,6 +86,21 @@ def _paste(channel, route):
                     status = clipferry_windows.clipboard_status(route)
                     verified = status == b'r'
                     channel.sendall(status)
+                    continue
+                if length == READ_REQUEST:
+                    if not verified:
+                        channel.sendall(b'-')
+                        continue
+                    status, data = clipferry_windows.read_clipboard(route)
+                    if status == b'r' and data and len(data) <= clipferry_windows.PASTE_LIMIT:
+                        channel.sendall(b'<' + len(data).to_bytes(4, 'big'))
+                        channel.sendall(data)
+                    elif status in (b'e', b'b', b't'):
+                        channel.sendall(b'.')
+                    else:
+                        verified = False
+                        channel.sendall(b'l' if status == b'l' else b'-')
+                    del data
                     continue
                 if length > clipferry_windows.PASTE_LIMIT:
                     return

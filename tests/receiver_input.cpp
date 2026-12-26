@@ -9,6 +9,12 @@
 static constexpr auto chord = KMOD_LCTRL | KMOD_RSHIFT;
 static unsigned reads;
 static std::string sample;
+static unsigned writes;
+static std::chrono::nanoseconds tick{};
+static void writeSample(const char *text) {
+    ++writes;
+    sample = text;
+}
 static sf::Clipboard::Text readSample() {
     ++reads;
     return {strdup(sample.c_str()), std::free};
@@ -476,6 +482,184 @@ int main() {
         close(p[1]);
     }
     sample = "test";
+    before = reads;
+    // No clock sleeps, system clipboard or video device. Each read is tied
+    // to one real key press; simulate the SSH broker fragmenting its reply.
+    using namespace std::chrono_literals;
+    auto clock = [] { return tick; };
+    auto press = [&](sf::Input& input, SDL_Scancode sc, int code, int mod = KMOD_LCTRL) {
+        key(input, sc, true, mod);
+        key(input, sc, true, mod, true);
+        key(input, sc, false, mod);
+        expectKey(code, true);
+        expectKey(code, false);
+        quiet();
+    };
+    auto ready = [](sf::Input& input, int fd) {
+        input.videoAttached(true);
+        assert(input.pollPaste(true) == Result::Idle);
+        uint32_t request;
+        assert(read(fd, &request, 4) == 4 && request == 0);
+        assert(write(fd, "r", 1) == 1);
+        assert(input.pollPaste(true) == Result::Idle && input.pasteState() == State::Ready);
+    };
+    auto pull = [&](sf::Input& input, int fd, bool focused = true) {
+        assert(input.pasting());
+        tick += 119ms;
+        assert(input.pollPaste(focused) == Result::Idle);
+        uint32_t request;
+        assert(read(fd, &request, 4) == -1 && errno == EAGAIN);
+        tick += 1ms;
+        assert(input.pollPaste(focused) == Result::Idle && input.pasting());
+        assert(read(fd, &request, 4) == 4 && request == UINT32_MAX);
+    };
+    {
+        int p[2];
+        assert(!socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, p));
+        sf::Input copy(p[0], readSample, {}, 1, false, writeSample, clock);
+        auto idle = [&] {
+            tick += 1s;
+            assert(copy.pollPaste(true) == Result::Idle && !copy.pasting());
+            char c;
+            assert(read(p[1], &c, 1) == -1 && errno == EAGAIN);
+            quiet();
+        };
+        auto nativePaste = [&] { press(copy, SDL_SCANCODE_V, KEY_V); };
+        sample = "existing Linux text";
+        ready(copy, p[1]);
+        key(copy, SDL_SCANCODE_C, true, KMOD_LCTRL);
+        idle();
+        copy.focus(true);
+        press(copy, SDL_SCANCODE_A, KEY_A);
+        press(copy, SDL_SCANCODE_C, KEY_C, chord);
+        press(copy, SDL_SCANCODE_X, KEY_X, KMOD_LCTRL | KMOD_LALT);
+        press(copy, SDL_SCANCODE_C, KEY_C, 0);
+        idle();
+        assert(reads == before && !writes);
+        press(copy, SDL_SCANCODE_C, KEY_C);
+        nativePaste();  // Before the pull, don't overwrite a fresh Windows copy.
+        assert(reads == before);
+        pull(copy, p[1]);
+        nativePaste();  // Nor while waiting on the reply.
+        assert(write(p[1], ".", 1) == 1);
+        assert(copy.pollPaste(true) == Result::Idle && copy.pasteState() == State::Ready);
+        assert(!writes && sample == "existing Linux text");
+        nativePaste();  // First-ever copy was an image.
+        idle();
+
+        for (auto sc : {SDL_SCANCODE_C, SDL_SCANCODE_X}) {
+            bool focused = sc == SDL_SCANCODE_C;
+            int code = focused ? KEY_C : KEY_X;
+            key(copy, SDL_SCANCODE_LCTRL, true);
+            expectKey(KEY_LEFTCTRL, true);
+            press(copy, sc, code);
+            tick += 80ms;
+            press(copy, sc, code); // Restart the delay, never queue a second read.
+            key(copy, SDL_SCANCODE_LCTRL, false);
+            expectKey(KEY_LEFTCTRL, false);
+            if (!focused) {
+                copy.focus(false);
+                expect({4, 0, 0, 0, 0, 0, 0});
+            }
+            pull(copy, p[1], focused);
+            std::string value = focused ? "copy £ 漢字" : "cut \n𐀀";
+            std::string frame = "<";
+            uint32_t len = htonl(value.size());
+            frame.append(reinterpret_cast<char *>(&len), 4).append(value);
+            unsigned prior = writes;
+            for (char byte : frame) {
+                assert(writes == prior);
+                assert(write(p[1], &byte, 1) == 1);
+                assert(copy.pollPaste(focused) == Result::Idle);
+            }
+            assert(copy.pasteState() == State::Ready && writes == prior + 1 && sample == value);
+            copy.focus(true);
+            nativePaste();
+            idle();
+        }
+        unsigned prior = writes;
+        press(copy, SDL_SCANCODE_C, KEY_C);
+        pull(copy, p[1]);
+        assert(write(p[1], "-", 1) == 1);
+        assert(copy.pollPaste(true) == Result::Failed && copy.pasteState() == State::Failed);
+        assert(writes == prior);
+        nativePaste();
+        idle();
+        ready(copy, p[1]);
+
+        press(copy, SDL_SCANCODE_X, KEY_X);
+        copy.videoAttached(false);
+        idle();
+        ready(copy, p[1]);
+        press(copy, SDL_SCANCODE_X, KEY_X);
+        pull(copy, p[1]);
+        assert(write(p[1], "<\0\0\0\3a", 6) == 6);
+        assert(copy.pollPaste(true) == Result::Idle);
+        copy.videoAttached(false);
+        assert(write(p[1], "bc", 2) == 2);
+        assert(copy.pollPaste(false) == Result::Idle && writes == prior);
+        ready(copy, p[1]);
+        press(copy, SDL_SCANCODE_C, KEY_C);
+        pull(copy, p[1]);
+        assert(write(p[1], "l", 1) == 1);
+        assert(copy.pollPaste(true) == Result::Idle && copy.pasteState() == State::Locked);
+        assert(writes == prior);
+        nativePaste();
+        press(copy, SDL_SCANCODE_C, KEY_C);
+        idle();
+        copy.focus(false);
+        expect({4, 0, 0, 0, 0, 0, 0});
+        close(p[1]);
+    }
+    using namespace std::string_view_literals;
+    for (auto frame : {"<\0\x10\0\1"sv, "<\0\0\0\0"sv, "<\0\0\0\1\0"sv, "<\0\0\0\1\xff"sv,
+                       "<\0\0\0\2\xc0\x80"sv, "<\0\0\0\3\xed\xa0\x80"sv, "<\0\0\0\1x!"sv,
+                       "?"sv, "!"sv, "<\0\0\0\2x"sv}) {
+        int p[2];
+        assert(!socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, p));
+        sf::Input copy(p[0], readSample, {}, 1, false, writeSample, clock);
+        ready(copy, p[1]);
+        copy.focus(true);
+        unsigned prior = writes;
+        press(copy, SDL_SCANCODE_C, KEY_C);
+        if (frame != "!") pull(copy, p[1]); // '!' is unsolicited, before the delay.
+        assert(write(p[1], frame.data(), frame.size()) == ssize_t(frame.size()));
+        if (frame == "<\0\0\0\2x"sv) {
+            assert(copy.pollPaste(true) == Result::Idle);
+            tick += 30s;
+        }
+        assert(copy.pollPaste(true) == Result::Disconnected && !copy.pasting() && writes == prior);
+        copy.focus(false);
+        expect({4, 0, 0, 0, 0, 0, 0});
+        close(p[1]);
+    }
+    assert(reads == before);
+    sample = "test";
+    {
+        int p[2];
+        assert(!socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, p));
+        sf::Input copy(p[0], readSample, {}, 1, false, writeSample, clock);
+        ready(copy, p[1]);
+        copy.focus(true);
+        press(copy, SDL_SCANCODE_C, KEY_C);
+        v(copy); // Explicit paste wins while a read is still on its timer.
+        assert(copy.pollPaste(true) == Result::Idle);
+        char frame[8];
+        assert(read(p[1], frame, sizeof frame) == 8 && !memcmp(frame, "\0\0\0\4test", 8));
+        assert(write(p[1], "+", 1) == 1);
+        assert(copy.pollPaste(true) == Result::Sent && !copy.pasting());
+        expectKey(KEY_LEFTCTRL, true);
+        expectKey(KEY_V, true);
+        expectKey(KEY_V, false);
+        expectKey(KEY_LEFTCTRL, false);
+        press(copy, SDL_SCANCODE_C, KEY_C);
+        tick += 31s;
+        assert(copy.pollPaste(true) == Result::Disconnected);
+        assert(read(p[1], frame, sizeof frame) == 0); // No post-suspend request.
+        copy.focus(false);
+        expect({4, 0, 0, 0, 0, 0, 0});
+        close(p[1]);
+    }
     before = reads;
     // An old or malformed endpoint must not acknowledge a probe as a copy.
     int old[2];

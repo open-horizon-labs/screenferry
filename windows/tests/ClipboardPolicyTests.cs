@@ -46,6 +46,56 @@ internal static class ClipboardPolicyTests
         check(!Write(() => sequence++, () => false), "Missing Unicode text acknowledged");
         check(!Write(() => sequence++, () => { sequence++; return true; }), "Replacement acknowledged");
         check(Write(() => sequence++, () => true), "Fresh Unicode text rejected");
+
+        const int limit = 1 << 20;
+        static string? NoText() => throw new InvalidOperationException("Unexpected clipboard access");
+        static uint NoSequence() => throw new InvalidOperationException("Unexpected clipboard access");
+
+        void Reads(string name, char status, Func<string?> getText, Action? interactive = null,
+            Func<uint>? count = null, Func<bool>? available = null, int max = limit, byte[]? expected = null)
+        {
+            byte got = ClipboardPolicy.Read(interactive ?? Active, count ?? (() => 7u), available ?? (() => true),
+                getText, max, out var utf8);
+            check(got == status, $"{name}: expected {status}, got {(char)got}");
+            check(expected is null ? utf8 is null : utf8 is not null && utf8.AsSpan().SequenceEqual(expected),
+                name + ": wrong text returned");
+        }
+
+        Action LockAfter(int allowed) => () => { if (allowed-- == 0) Locked(); };
+
+        Reads("locked before read", 'l', NoText, Locked, NoSequence, Unexpected);
+        Reads("locked after read", 'l', () => "secret", LockAfter(1));
+        Reads("locked while empty", 'l', NoText, LockAfter(1), available: () => false);
+        Reads("non-text clipboard", 'e', NoText, available: () => false);
+        Reads("null text", 'e', () => null);
+        Reads("empty text", 'e', () => "");
+        Reads("busy clipboard", 'b', () => throw new COMException());
+        uint changing = 7;
+        Reads("changed mid-read", 'b', () => { changing++; return "stale"; }, count: () => changing);
+        Reads("NUL", 't', () => "a\0b");
+        Reads("unpaired surrogate", 't', () => "a\ud800");
+        Reads("over limit in characters", 't', () => new string('a', limit + 1));
+        Reads("over limit in bytes", 't', () => new string('é', limit / 2 + 1));
+        var full = new string('é', limit / 2);
+        Reads("exactly the limit", 'r', () => full, expected: Encoding.UTF8.GetBytes(full));
+        Reads("unicode text", 'r', () => "naïve\r\n\ud83d\ude00", expected: "naïve\r\n\ud83d\ude00"u8.ToArray());
+
+        foreach (var (status, line) in new[] { ('l', "LOCKED\n"), ('b', "BUSY\n"), ('e', "EMPTY\n"), ('t', "TOO_LARGE\n") })
+        {
+            using var error = new MemoryStream();
+            check(ClipboardPolicy.Refuse((byte)status, error) == 1 && Encoding.ASCII.GetString(error.ToArray()) == line,
+                "Wrong read refusal: expected " + line);
+        }
+        foreach (byte response in new byte[] { 0, 1, 0xfa, (byte)'r' })
+        {
+            using var error = new MemoryStream();
+            try
+            {
+                ClipboardPolicy.Refuse(response, error);
+                throw new InvalidOperationException("Accepted an unknown broker response as a refusal");
+            }
+            catch (IOException) { check(error.Length == 0, "Unknown broker returned a refusal"); }
+        }
         Console.WriteLine("Clipboard policy checks passed.");
     }
 }

@@ -16,6 +16,7 @@
 #include <memory>
 #include <optional>
 #include <stdexcept>
+#include <string>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
@@ -77,18 +78,31 @@ class Clipboard {
 public:
     using Text = std::unique_ptr<char, void (*)(void *)>;
     using Reader = Text (*)();
+    using Writer = void (*)(const char *);
+    using Clock = std::chrono::nanoseconds (*)();
 
-private:
     // A reply waiting in a socket after laptop suspend is not fresh input.
     // Linux steady_clock excludes suspend; BOOTTIME counts it.
-    static std::chrono::nanoseconds now() {
+    static std::chrono::nanoseconds bootTime() {
         timespec value;
         if (clock_gettime(CLOCK_BOOTTIME, &value) != 0)
             throw std::runtime_error("Cannot check the paste deadline");
         return std::chrono::seconds(value.tv_sec) + std::chrono::nanoseconds(value.tv_nsec);
     }
+
+private:
+    static constexpr uint32_t limit = 1 << 20, readRequest = UINT32_MAX;
+    struct Incoming {
+        uint32_t length = 0;
+        size_t received = 0;
+        std::string payload;
+    };
+    std::optional<Incoming> incoming;
+    std::optional<std::chrono::nanoseconds> pullAt;
     int fd;
     Reader readText;
+    Writer writeText;
+    Clock now;
     Text text{nullptr, std::free};
     uint32_t header = 0;
     size_t size = 0, sent = 0;
@@ -97,10 +111,10 @@ private:
     PasteState state = PasteState::Inactive;
     bool stale = false;
 
-    // Zero length asks for readiness only. No text accompanies a probe.
-    void queue(size_t bytes, std::chrono::nanoseconds started) {
+    // Both the zero-length probe and the read sentinel are header-only.
+    void queue(uint32_t bytes, std::chrono::nanoseconds started) {
         header = htonl(bytes);
-        size = bytes + sizeof header;
+        size = sizeof header + (bytes == readRequest ? 0 : bytes);
         sent = 0;
         deadline = started + std::chrono::seconds(30);
     }
@@ -118,20 +132,81 @@ private:
         close(fd);
         fd = -1;
         text.reset();
+        pullAt.reset();
+        incoming.reset();
         size = 0;
         state = PasteState::Disconnected;
         return PasteResult::Disconnected;
     }
 
+    // Accept Unicode scalar values in their shortest UTF-8 form, excluding
+    // embedded NULs (the local clipboard API consumes a C string).
+    static bool validText(const std::string &value) {
+        const auto *p = reinterpret_cast<const uint8_t *>(value.data());
+        const auto *end = p + value.size();
+        while (p != end) {
+            auto c = *p++;
+            if (!c) return false;
+            if (c < 0x80) continue;
+            if (c < 0xc2 || c > 0xf4) return false;
+            int extra = c < 0xe0 ? 1 : c < 0xf0 ? 2 : 3;
+            if (end - p < extra || (c == 0xe0 && *p < 0xa0) || (c == 0xed && *p >= 0xa0) ||
+                (c == 0xf0 && *p < 0x90) || (c == 0xf4 && *p >= 0x90)) return false;
+            while (extra--) if ((*p++ & 0xc0) != 0x80) return false;
+        }
+        return true;
+    }
+
+    void beginRead() {
+        // Count a suspend during the copy delay against the same deadline.
+        queue(readRequest, *pullAt);
+        pullAt.reset();
+    }
+
+    PasteResult receiveText() {
+        auto &in = *incoming;
+        for (;;) {
+            bool prefix = in.payload.empty();
+            char *dest = prefix ? reinterpret_cast<char *>(&in.length) : in.payload.data();
+            size_t bytes = prefix ? sizeof in.length : in.payload.size();
+            auto n = recv(fd, dest + in.received, bytes - in.received, MSG_DONTWAIT);
+            if (n < 0 && (errno == EAGAIN || errno == EINTR)) return PasteResult::Idle;
+            if (n <= 0 || now() >= deadline) return disconnect();
+            in.received += n;
+            if (in.received < bytes) return PasteResult::Idle;
+            if (!prefix) break;
+            auto length = ntohl(in.length);
+            if (!length || length > limit) return disconnect();
+            in.payload.resize(length);
+            in.received = 0;
+        }
+        if (!idleChannel() || !validText(in.payload)) return disconnect();
+        // A pause or newer copy supersedes this request, but its complete
+        // frame must still be drained before reusing the channel.
+        if (!stale && !pullAt) writeText(in.payload.c_str());
+        incoming.reset();
+        size = 0;
+        stale = false;
+        return PasteResult::Idle;
+    }
+
 public:
-    Clipboard(int socket, Reader reader) : fd(socket), readText(socket < 0 ? nullptr : reader) {}
+    Clipboard(int socket, Reader reader, Writer writer = nullptr, Clock clock = bootTime)
+        : fd(socket), readText(socket < 0 ? nullptr : reader), writeText(writer), now(clock) {}
     ~Clipboard() { if (fd >= 0) close(fd); }
     bool enabled() const { return readText != nullptr; }
-    bool pending() const { return size != 0 || state == PasteState::Checking; }
+    bool inFlight() const { return size != 0 || state == PasteState::Checking; }
+    bool pending() const { return pullAt || inFlight(); }
     PasteState status() const { return state; }
+
+    void armRead() {
+        if (writeText && enabled() && state == PasteState::Ready)
+            pullAt = now() + std::chrono::milliseconds(120);
+    }
 
     void videoAttached(bool attached) {
         if (!enabled() || fd < 0) return;
+        pullAt.reset();
         // The same socket survives video pauses. Finish any partially sent
         // frame and drain its reply before starting the new attachment's check.
         if (!sent) {
@@ -158,7 +233,6 @@ public:
             result = disconnect();
             return;
         }
-        constexpr size_t limit = 1024 * 1024;
         const auto started = now();
         auto value = readText();
         const size_t bytes = value ? strnlen(value.get(), limit + 1) : 0;
@@ -166,6 +240,8 @@ public:
             result = bytes ? PasteResult::TooLarge : PasteResult::NoText;
             return;
         }
+        // An explicit paste supersedes a copy still waiting on its timer.
+        pullAt.reset();
         result = PasteResult::Idle;
         text = std::move(value);
         queue(bytes, started);
@@ -174,8 +250,9 @@ public:
     PasteResult poll() {
         if (!size) {
             if (enabled() && fd >= 0 && state != PasteState::Inactive && !idleChannel()) return disconnect();
-            if (state != PasteState::Checking) return std::exchange(result, PasteResult::Idle);
-            queue(0, now());
+            if (state == PasteState::Checking) queue(0, now());
+            else if (pullAt && now() >= *pullAt) beginRead();
+            else return std::exchange(result, PasteResult::Idle);
         }
         if (now() >= deadline) return disconnect();
         while (sent < size) {
@@ -188,14 +265,20 @@ public:
             sent += n;
         }
         text.reset();
-        char reply[2];
-        auto n = recv(fd, reply, sizeof reply, MSG_DONTWAIT);
+        if (incoming) return receiveText();
+        char reply;
+        auto n = recv(fd, &reply, 1, MSG_DONTWAIT);
         if (n < 0 && (errno == EAGAIN || errno == EINTR)) return PasteResult::Idle;
         if (n != 1 || now() >= deadline) return disconnect();
+        if (header == readRequest && reply == '<') {
+            incoming.emplace();
+            return receiveText();
+        }
+        if (!idleChannel()) return disconnect();
         size = 0;
         if (std::exchange(stale, false)) return PasteResult::Idle;
         if (!header) {
-            switch (reply[0]) {
+            switch (reply) {
                 case 'r': state = PasteState::Ready; break;
                 case 'l': state = PasteState::Locked; break;
                 case 'b': state = PasteState::Busy; break;
@@ -204,8 +287,16 @@ public:
             }
             return PasteResult::Idle;
         }
-        if (reply[0] == '+') return PasteResult::Copied;
-        if (reply[0] != '-') return disconnect();
+        if (header == readRequest) {
+            if (reply == '.') return PasteResult::Idle;
+            if (reply == 'l') {
+                pullAt.reset();
+                state = PasteState::Locked;
+                return PasteResult::Idle;
+            }
+        } else if (reply == '+') return PasteResult::Copied;
+        if (reply != '-') return disconnect();
+        pullAt.reset();
         state = PasteState::Failed;
         return PasteResult::Failed;
     }
@@ -237,7 +328,7 @@ class Input {
         if (key == SDL_SCANCODE_V && down && !e.repeat && !keys[key] &&
             (mod & KMOD_CTRL) && (ctrlV || (mod & KMOD_SHIFT)) && !(mod & (KMOD_ALT | KMOD_GUI | KMOD_MODE))) {
             localV = true;
-            if (clipboard.pending()) {
+            if (clipboard.inFlight()) {
                 sameTarget = false;
             } else {
                 auto other = keys;
@@ -285,9 +376,9 @@ public:
 
     explicit Input(int socket = -1, Clipboard::Reader reader = nullptr,
                    std::optional<unsigned> roles = {}, unsigned sshRoles = input::keyboard | input::mouse,
-                   bool hostCtrlV = false)
+                   bool hostCtrlV = false, Clipboard::Writer writer = nullptr, Clipboard::Clock clock = Clipboard::bootTime)
         : fleet(roles), allowed(roles.value_or(sshRoles)), ctrlV(hostCtrlV),
-          clipboard(socket, (allowed & input::keyboard) ? reader : nullptr) {}
+          clipboard(socket, (allowed & input::keyboard) ? reader : nullptr, writer, clock) {}
 
     bool pasting() const { return clipboard.pending(); }
     void interruptPaste() { sameTarget = false; }
@@ -346,8 +437,13 @@ public:
             bool down = e.type == SDL_KEYDOWN;
             if (key == SDL_SCANCODE_F11) return down && !e.key.repeat;
             if ((allowed & input::keyboard) && !e.key.repeat && unsigned(key) < keys.size() &&
-                keys[key] != down && sendKey(key, down))
+                keys[key] != down && sendKey(key, down)) {
                 keys[key] = down;
+                auto mod = e.key.keysym.mod;
+                if (down && (key == SDL_SCANCODE_C || key == SDL_SCANCODE_X) && (mod & KMOD_CTRL) &&
+                    !(mod & (KMOD_SHIFT | KMOD_ALT | KMOD_GUI | KMOD_MODE)))
+                    clipboard.armRead();
+            }
             return false;
         }
 

@@ -1,4 +1,7 @@
-"""One-way UTF-8 clipboard transfers to explicitly mapped Windows guests."""
+"""Explicit one-item UTF-8 clipboard transfers to and from mapped Windows guests.
+
+Nothing watches either clipboard: each call moves one item on request.
+"""
 
 from dataclasses import dataclass
 import os
@@ -75,6 +78,41 @@ def clipboard_status(route):
     # A greeting, old broker, partial reply or SSH error is not a capability.
     return {(0, b'READY\n'): b'r', (1, b'LOCKED\n'): b'l', (1, b'BUSY\n'): b'b'}.get(
         (result.returncode, result.stdout.replace(b'\r\n', b'\n')), b'u')
+
+
+def read_clipboard(route) -> tuple[bytes, bytes | None]:
+    """Read the guest clipboard once.
+
+    Return (b'r', utf8_bytes), or a refusal: b'l' locked, b'b' busy, b'e' empty,
+    b't' too large or not transferable, b'u' unavailable.
+    """
+    try:
+        if not _current(route):
+            return b'u', None
+        result = sp.run(ssh(route.alias, 'screenferry-accessibility', '--clipboard-read'),
+                        stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.PIPE, timeout=10)
+    except (OSError, ValueError, sp.TimeoutExpired):
+        return b'u', None
+    if result.returncode != 0:
+        # SSH can print its own warnings first. The broker's refusal is the last line.
+        refusals = {b'LOCKED': b'l', b'BUSY': b'b', b'EMPTY': b'e', b'TOO_LARGE': b't'}
+        last = (result.stderr.splitlines() or [b''])[-1]
+        return refusals.get(last, b'u') if result.returncode == 1 else b'u', None
+    data = result.stdout
+    if not data:
+        return b'e', None
+    if len(data) > PASTE_LIMIT or b'\0' in data:
+        return b't', None
+    try:
+        data.decode('utf-8')
+    except UnicodeDecodeError:
+        return b't', None
+    return b'r', data
+
+
+def read_text(route) -> bytes | None:
+    """The guest's clipboard text as UTF-8, or None for any refusal."""
+    return read_clipboard(route)[1]
 
 
 def copy_text(route, data):

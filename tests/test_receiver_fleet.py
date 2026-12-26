@@ -36,6 +36,27 @@ def eventually(predicate, pump=lambda: None):
     raise AssertionError('Private receiver did not reach expected state')
 
 
+def private_desktop(case):
+    root = Path(case.enterContext(tempfile.TemporaryDirectory()))
+    env = dict(PATH='/usr/bin', HOME=str(root), LANG='C.UTF-8', XDG_RUNTIME_DIR=str(root),
+               XDG_SESSION_TYPE='wayland', WLR_BACKENDS='headless', WLR_RENDERER='pixman',
+               SDL_VIDEODRIVER='wayland', SDL_RENDER_DRIVER='software', GDK_BACKEND='wayland',
+               GIO_USE_VFS='local', GSETTINGS_BACKEND='memory', NO_AT_BRIDGE='1',
+               DBUS_SESSION_BUS_ADDRESS=f'unix:path={root}/none', DBUS_SYSTEM_BUS_ADDRESS=f'unix:path={root}/none')
+    sway = case.enterContext(subprocess.Popen(['sway', '-c', '/dev/null'], env=env, stderr=subprocess.DEVNULL))
+    case.addCleanup(sway.terminate)
+    env['WAYLAND_DISPLAY'] = eventually(lambda: next((p.name for p in root.glob('wayland-*') if p.is_socket()), None))
+    env['SWAYSOCK'] = eventually(lambda: next((str(p) for p in root.glob('sway-ipc*') if p.is_socket()), None))
+    return env
+
+
+def video_frame(env, color, tag=12345):
+    data = subprocess.check_output(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'color=' + color + ':s=640x360',
+                                    '-frames:v', '1', '-c:v', 'libx264', '-tune', 'zerolatency', '-f', 'h264', '-'],
+                                   env=env, timeout=3)
+    return struct.pack('>IQ', len(data), tag) + data
+
+
 class FleetTests(unittest.TestCase):
     def test_direct_window_query_rejects_extra_output_failed_guest_and_overflow(self):
         entry = dict(id='a' * 32, app='Notes', title='Work')
@@ -258,23 +279,10 @@ class FleetTests(unittest.TestCase):
                 self.assertEqual(result.stdout[5:], b'N')
                 self.assertNotIn(b'READY', result.stderr)
 
-    def private_desktop(self):
-        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        env = dict(PATH='/usr/bin', HOME=str(root), LANG='C.UTF-8', XDG_RUNTIME_DIR=str(root),
-                   XDG_SESSION_TYPE='wayland', WLR_BACKENDS='headless', WLR_RENDERER='pixman',
-                   SDL_VIDEODRIVER='wayland', SDL_RENDER_DRIVER='software', GDK_BACKEND='wayland',
-                   GIO_USE_VFS='local', GSETTINGS_BACKEND='memory', NO_AT_BRIDGE='1',
-                   DBUS_SESSION_BUS_ADDRESS=f'unix:path={root}/none', DBUS_SYSTEM_BUS_ADDRESS=f'unix:path={root}/none')
-        sway = self.enterContext(subprocess.Popen(['sway', '-c', '/dev/null'], env=env, stderr=subprocess.DEVNULL))
-        self.addCleanup(sway.terminate)
-        env['WAYLAND_DISPLAY'] = eventually(lambda: next((p.name for p in root.glob('wayland-*') if p.is_socket()), None))
-        env['SWAYSOCK'] = eventually(lambda: next((str(p) for p in root.glob('sway-ipc*') if p.is_socket()), None))
-        return env
-
     @unittest.skipUnless(os.getuid() and receiver.VIEWER.is_file() and all(shutil.which(c) for c in
                          ('sway', 'openssl', 'ffmpeg', 'wtype')), 'Needs host/build-receiver, Sway, OpenSSL, ffmpeg and wtype')
     def test_native_receive(self):
-        env = self.private_desktop()
+        env = private_desktop(self)
         if subprocess.call([PYTHON, '-c', "import gi; gi.require_version('Gtk','3.0')"], env=env):
             self.skipTest('Needs GTK3 GI bindings')
         subprocess.run([PYTHON, '-c', 'from test_receiver_fleet import exercise; exercise()'], env=env,
@@ -285,7 +293,7 @@ class FleetTests(unittest.TestCase):
                 ('sway', 'swaymsg', 'grim', 'ffmpeg', 'pkg-config')) and
                 not subprocess.call(['pkg-config', '--exists', 'wayland-client'])):
             self.skipTest('Needs built viewer, private Wayland and video tools')
-        env = self.private_desktop()
+        env = private_desktop(self)
 
         def center():
             ppm = subprocess.check_output(['grim', '-t', 'ppm', '-'], env=env, timeout=3)
@@ -295,10 +303,7 @@ class FleetTests(unittest.TestCase):
             return pixels[offset:offset + 3]
 
         def frame(color, tag=12345):
-            data = subprocess.check_output(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'color=' + color + ':s=640x360',
-                                            '-frames:v', '1', '-c:v', 'libx264', '-tune', 'zerolatency', '-f', 'h264', '-'],
-                                           env=env, timeout=3)
-            return struct.pack('>IQ', len(data), tag) + data
+            return video_frame(env, color, tag)
 
         def workspace(number):
             subprocess.run(['swaymsg', 'workspace', str(number)], env=env, check=True, stdout=subprocess.DEVNULL)
@@ -507,7 +512,7 @@ def exercise():
     panel.domain.set_text('vm')
     assert panel.inputs.get_visible() and panel.input_direction.get_text() == 'Send to Windows'
     assert panel.keyboard.get_active() and panel.mouse.get_active()
-    assert panel.clipboard.get_active() and panel.clip_ctrl_v.get_active()
+    assert panel.clipboard.get_active() and not panel.clip_ctrl_v.get_active()
     assert panel.clip_check.is_sensitive()
     panel.keyboard.set_active(False)
     assert not panel.clipboard.get_active() and not panel.clip_check.is_sensitive()
@@ -522,7 +527,7 @@ def exercise():
         eventually(lambda: panel.search.get_sensitive(), pump)
         find.assert_called_once_with('windows')
         assert panel.keyboard.get_active() and panel.mouse.get_active()
-        assert panel.clipboard.get_active() and panel.clip_ctrl_v.get_active()
+        assert panel.clipboard.get_active() and not panel.clip_ctrl_v.get_active()
         panel.keyboard.set_active(False)
         assert not panel.clipboard.get_active() and not panel.clip_ctrl_v.get_active()
         assert panel.devices.get_mapped() and not panel.blurcam.get_visible()
@@ -677,7 +682,7 @@ def exercise():
                 assert media.client.target == target
             if target == 'windows':
                 assert panel.clip_box.get_visible() and panel.clipboard.get_active() == bool(mask)
-                assert panel.clip_ctrl_v.get_active() == bool(mask)
+                assert not panel.clip_ctrl_v.get_active()
                 assert panel.clipboard.is_sensitive() == bool(mask)
                 if mask:
                     panel.keyboard.set_active(False)
@@ -741,9 +746,9 @@ def exercise():
             pump()
             assert 'Ready' not in panel.clip_status.get_text()
             panel.workspace.set_text('desk')
-            assert panel.clipboard.get_active() and panel.clip_ctrl_v.get_active()
+            assert panel.clipboard.get_active() and not panel.clip_ctrl_v.get_active()
             panel.clip_check.clicked()
-            eventually(lambda: 'Ctrl+V pastes from this computer' in panel.clip_status.get_text(), pump)
+            eventually(lambda: 'Ready. Ctrl+Shift+V' in panel.clip_status.get_text(), pump)
             probe.return_value = b'l'
             status_metric.clear()
             server = executor.submit(serve, 3, 'windows', False)
@@ -758,7 +763,7 @@ def exercise():
                 assert status_metric.is_set(), 'Keyboard stopped when clipboard was locked'
                 panel.action.clicked()
                 eventually(lambda: panel.cancel is None, pump)
-                assert panel.clipboard.get_active() and panel.clip_ctrl_v.get_active()
+                assert panel.clipboard.get_active() and not panel.clip_ctrl_v.get_active()
             finally:
                 server.result(timeout=6)
 
@@ -965,5 +970,5 @@ def exercise():
             assert panel.fleet_host.get_text() == HOST and panel.workspace.get_text() == 'desk'
             assert 'Host dropped.' in panel.status.get_text()
             assert panel.keyboard.get_active() and panel.mouse.get_active()
-            assert cf.call_args.kwargs['clipboard'] and cf.call_args.kwargs['ctrl_v']
+            assert cf.call_args.kwargs['clipboard'] and not cf.call_args.kwargs['ctrl_v']
         window.destroy()

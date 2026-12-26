@@ -27,10 +27,32 @@ from remote_shell import validate_host
 
 DESCRIPTIONS = {
     'windows': 'Send text to the selected Windows clipboard now. Paste in Windows with Ctrl+V. No keys are sent.',
+    'from-windows': 'Read the selected Windows clipboard once and copy its text here. No keys are sent.',
     'linux': 'On the other Linux computer, choose Receive in Clipferry first. It has 60 seconds to accept.',
     'flux': 'Offer text to a paired iPhone. Flux keeps sharing history and may queue it for 15 minutes. Tap Copy there to accept.',
     'receive': 'Wait up to 60 seconds for one Linux sender over SSH. Review the source before replacing this clipboard.',
 }
+
+
+def receive_from_windows(route):
+    status, data = windows.read_clipboard(route)
+    if status != b'r':
+        raise RuntimeError({
+            b'l': windows.DESKTOP_HINT,
+            b'b': 'Windows clipboard is busy. Try again.',
+            b'e': 'Windows clipboard has no text. Copy some text in Windows first.',
+            b't': 'Windows clipboard text is over 1 MiB or has unsupported characters.',
+        }.get(status, 'Windows not ready. Check your guest mapping and connection.'))
+    text = data.decode('utf-8')
+
+    def copy_here():
+        clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+        clipboard.set_text(text, -1)
+        clipboard.store()
+
+    # Queued ahead of the status update, so success is never shown first.
+    GLib.idle_add(copy_here)
+    return 'Copied from Windows. Press Ctrl+V here to paste.'
 
 
 def transfer(mode, destination, text):
@@ -62,8 +84,9 @@ class ClipWindow(Gtk.Window):
         box.add(self.setup)
         self.mode = Gtk.ComboBoxText()
         self.mode.get_accessible().set_name('Transfer direction')
-        for key, label in [('windows', 'Send to Windows'), ('linux', 'Send to Linux over SSH'),
-                           ('flux', 'Send to iPhone with Flux'), ('receive', 'Receive here from Linux')]:
+        for key, label in [('windows', 'Send to Windows'), ('from-windows', 'Receive from Windows'),
+                           ('linux', 'Send to Linux over SSH'), ('flux', 'Send to iPhone with Flux'),
+                           ('receive', 'Receive here from Linux')]:
             self.mode.append(key, label)
         self.setup.add(self.mode)
         self.description = Gtk.Label(xalign=0, wrap=True, max_width_chars=49)
@@ -106,11 +129,13 @@ class ClipWindow(Gtk.Window):
         self.destination.remove_all()
         self.destination.append_text('Choose a destination')
         self.destination.set_active(0)
-        self.row.set_visible(mode in ('windows', 'flux'))
+        windows_mode = mode in ('windows', 'from-windows')
+        self.row.set_visible(windows_mode or mode == 'flux')
         self.host.set_visible(mode == 'linux')
-        self.action.set_label('_Wait for text' if mode == 'receive' else '_Send clipboard text once')
+        self.action.set_label({'receive': '_Wait for text', 'from-windows': '_Receive clipboard text once'}.get(
+            mode, '_Send clipboard text once'))
         self.changed()
-        if mode not in ('windows', 'flux'):
+        if not windows_mode and mode != 'flux':
             return
         self.status.set_text('Checking available destinations…')
 
@@ -120,11 +145,13 @@ class ClipWindow(Gtk.Window):
             self.items = items
             for _, label in items:
                 self.destination.append_text(label)
-            self.status.set_text('Only the selected device gets this text.' if items else message)
+            ready = ('Only the selected guest is read.' if mode == 'from-windows' else
+                     'Only the selected device gets this text.')
+            self.status.set_text(ready if items else message)
 
         def load():
             try:
-                if mode == 'windows':
+                if windows_mode:
                     items = [(route, f'{route.domain} on {route.host} · {route.alias}')
                              for route in windows.routes()]
                     message = 'No Windows guests mapped. Add a guest in screenferry/clipboard.toml.'
@@ -133,7 +160,7 @@ class ClipWindow(Gtk.Window):
                     message = 'No paired iPhone with explicit Flux offers enabled.'
             except (OSError, RuntimeError, ValueError):
                 items = []
-                message = ('Check screenferry/clipboard.toml.' if mode == 'windows' else
+                message = ('Check screenferry/clipboard.toml.' if windows_mode else
                            'Flux unavailable. Check the daemon and iPhone versions and pairing.')
             GLib.idle_add(populate, items, message)
 
@@ -155,7 +182,7 @@ class ClipWindow(Gtk.Window):
             self.status.set_text('Send once over an existing trusted SSH connection.' if valid else
                                  'Enter the receiving computer’s SSH host.')
         elif index > 0:
-            self.status.set_text('To: ' + self.items[index - 1][1])
+            self.status.set_text(('From: ' if mode == 'from-windows' else 'To: ') + self.items[index - 1][1])
             valid = True
         else:
             self.status.set_text('Choose one destination. No text read yet.')
@@ -234,6 +261,10 @@ class ClipWindow(Gtk.Window):
             return
         target = (self.host.get_text().strip() if mode == 'linux' else
                   self.items[self.destination.get_active() - 1][0])
+        if mode == 'from-windows':
+            self.status.set_text('Reading the Windows clipboard once…')
+            self.run_task(lambda: receive_from_windows(target))
+            return
         self.status.set_text('Reading this clipboard once…')
 
         def selected(_clipboard, text, _data):

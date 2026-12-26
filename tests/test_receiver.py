@@ -1,6 +1,8 @@
 import json
 import os
 import socket
+import shutil
+import struct
 import tempfile
 from pathlib import Path
 import runpy
@@ -121,6 +123,45 @@ class ReceiverTests(unittest.TestCase):
             worker.join(2)
             self.assertFalse(worker.is_alive())
             transfer.assert_called_once_with(route, b'one')
+
+    def test_pull_requires_readiness_and_only_fatal_replies_revoke_it(self):
+        route = self._route()
+        text = '£\n漢字'.encode()
+        probe, pull = bytes(4), b'\xff' * 4
+        client, server = socket.socketpair()
+        results = [(b'e', None), (b'b', None), (b't', None), (b'r', text), (b'l', None), (b'u', None)]
+        with client, patch.object(clipferry_windows, 'clipboard_status', return_value=b'r'), \
+                patch.object(clipferry_windows, 'read_clipboard', side_effect=results) as read, \
+                patch.object(clipferry_windows, 'copy_text', return_value=True) as send:
+            worker = threading.Thread(target=receiver._paste, args=(server, route), daemon=True)
+            worker.start()
+            client.settimeout(2)
+            client.sendall(pull + probe + pull * 3 + b'\0\0\0\3one' + pull * 3 + probe + pull * 2)
+            client.shutdown(socket.SHUT_WR)
+            with client.makefile('rb') as replies:
+                self.assertEqual(replies.read(), b'-r...+<' + len(text).to_bytes(4, 'big') + text + b'l-r--')
+            worker.join(2)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual([call.args for call in read.call_args_list], [(route,)] * len(results))
+            send.assert_called_once_with(route, b'one')
+
+    def test_pull_rejects_empty_and_oversized_success_frames(self):
+        for text in (b'', b'x' * (clipferry_windows.PASTE_LIMIT + 1)):
+            client, server = socket.socketpair()
+            with self.subTest(size=len(text)), client, \
+                    patch.object(clipferry_windows, 'clipboard_status', return_value=b'r'), \
+                    patch.object(clipferry_windows, 'read_clipboard', return_value=(b'r', text)) as read:
+                route = self._route()
+                worker = threading.Thread(target=receiver._paste, args=(server, route), daemon=True)
+                worker.start()
+                client.settimeout(2)
+                client.sendall(bytes(4) + b'\xff' * 8)
+                client.shutdown(socket.SHUT_WR)
+                with client.makefile('rb') as replies:
+                    self.assertEqual(replies.read(), b'r--')
+                worker.join(2)
+                self.assertFalse(worker.is_alive())
+                read.assert_called_once_with(route)
 
     def test_check_only_is_not_a_fleet_or_application_input_capability(self):
         with patch.object(clipferry_windows, 'clipboard_guest') as guest, patch('sys.stderr'):
@@ -416,6 +457,99 @@ os.read(0, 1)
                         video.format(2, primary) + video.format(1, aux)):
             with self.subTest(devices=devices), self.assertRaises(RuntimeError):
                 target(xml.format(devices), 1)
+
+    @unittest.skipUnless(os.getuid() and receiver.VIEWER.is_file() and all(shutil.which(c) for c in
+                         ('sway', 'swaymsg', 'wl-copy', 'wl-paste', 'ffmpeg', 'wayland-scanner', 'cc', 'pkg-config')),
+                         'Needs built viewer, Sway, wl-clipboard and Wayland development tools')
+    def test_viewer_ctrl_c_sets_private_wayland_clipboard_without_stealing_focus(self):
+        if __package__:
+            from .test_receiver_fleet import eventually, private_desktop, video_frame
+        else:
+            from test_receiver_fleet import eventually, private_desktop, video_frame
+        env = private_desktop(self)
+        env['PATH'] += ':' + str(Path(shutil.which('wl-copy')).parent)
+        root = Path(env['XDG_RUNTIME_DIR'])
+        fixtures = Path(__file__).parent
+        protocol = fixtures / 'fleet_input_seat.xml'
+        for mode, output in [('client-header', 'fleet_input_seat.h'), ('private-code', 'seat.c')]:
+            subprocess.run(['wayland-scanner', mode, protocol, root / output], check=True)
+        flags = subprocess.check_output(['pkg-config', '--cflags', '--libs', 'wayland-client', 'xkbcommon']).decode()
+        subprocess.run(['cc', '-I', root, fixtures / 'fleet_input_seat.c', root / 'seat.c',
+                        *flags.split(), '-o', root / 'keys'], check=True)
+
+        def launch(command, **kwargs):
+            process = self.enterContext(subprocess.Popen(command, env=env, **kwargs))
+            self.addCleanup(process.terminate)
+            return process
+
+        def pair():
+            a, b = (self.enterContext(sock) for sock in socket.socketpair())
+            a.settimeout(3)
+            return a, b
+
+        def focused():
+            nodes = [json.loads(subprocess.check_output(['swaymsg', '-t', 'get_tree'], env=env, timeout=2))]
+            while nodes:
+                node = nodes.pop()
+                if node.get('focused'):
+                    return node.get('pid')
+                nodes.extend(node['nodes'] + node['floating_nodes'])
+
+        keys = launch([root / 'keys'], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.assertEqual(keys.stdout.readline(), b'PRIVATE SEAT READY\n')
+        picture = struct.pack('>HHff', 640, 360, 1., 1.) + video_frame(env, 'blue')
+        # Another ordinary Wayland window, with no clipboard or input grant.
+        other, screen = pair()
+        target = launch([receiver.VIEWER, 'Linux', '--window', '0'], stdin=screen, stdout=screen,
+                        stderr=subprocess.DEVNULL)
+        screen.close()
+        other.sendall(picture)
+        eventually(lambda: focused() == target.pid)
+        guest, screen = pair()
+        clipboard, client = pair()
+        status, report = pair()
+        env['SCREENFERRY_PASTE_FD'] = str(client.fileno())
+        viewer = launch([receiver.VIEWER, 'Windows', '--dynamic', '1'], stdin=screen, stdout=screen,
+                        stderr=report, pass_fds=[client.fileno()])
+        report.close()
+        screen.close()
+        client.close()
+        guest.sendall(picture)
+        self.assertEqual(clipboard.recv(4, socket.MSG_WAITALL), bytes(4))
+        clipboard.sendall(b'r')
+        with status.makefile('rb') as events:
+            self.assertIn(b'PASTE ready\n', events)
+        eventually(lambda: focused() == viewer.pid)
+        records = self.enterContext(guest.makefile('rb'))
+
+        def copy(text, destination):
+            keys.stdin.write(b'ctrl-c\n')
+            keys.stdin.flush()
+            for action, code in [(17, 29), (17, 46), (18, 46), (18, 29)]:
+                self.assertEqual(records.read(7), struct.pack('>BHHH', action, code, 0, 0))
+            if destination is not viewer:
+                subprocess.run(['swaymsg', f'[pid={destination.pid}]', 'focus'], env=env,
+                               stdout=subprocess.DEVNULL, check=True)
+                self.assertEqual(records.read(7), b'\x04' + bytes(6))
+            self.assertEqual(clipboard.recv(4, socket.MSG_WAITALL), b'\xff' * 4)
+            data = text.encode()
+            clipboard.sendall(b'<' + len(data).to_bytes(4, 'big') + data)
+
+            def pasted():
+                result = subprocess.run([shutil.which('wl-paste'), '-n', '-t', 'text/plain;charset=utf-8'],
+                                        env=env, capture_output=True, timeout=2)
+                self.assertEqual(focused(), destination.pid)
+                return result.returncode == 0 and result.stdout == data
+
+            eventually(pasted)
+
+        copy('Windows → Linux £ 漢字\n', target)
+        subprocess.run(['swaymsg', f'[pid={viewer.pid}]', 'focus'], env=env, stdout=subprocess.DEVNULL, check=True)
+        eventually(lambda: focused() == viewer.pid)
+        copy('Focused café\n二', viewer)
+        # SDL replaced the helper's selection. A zombie would still be listed.
+        children = Path(f'/proc/{viewer.pid}/task/{viewer.pid}/children')
+        eventually(lambda: not children.read_text().strip())
 
     def test_viewer_does_not_inhibit_screensaver_idle_or_display_sleep(self):
         viewer = receiver.ROOT / 'build/screenferry-view'

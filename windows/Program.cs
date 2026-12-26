@@ -19,7 +19,7 @@ internal static class Program
     private const int MaxClipboardBytes = 1 << 20;
     // Mode bytes aren't valid UTF-8. Old brokers must reject the handshake
     // before receiving any clipboard or window input data.
-    private const byte ClipboardCheckMode = 0xfb, AccessibilityMode = 0xfe, ClipboardMode = 0xff;
+    private const byte ClipboardReadMode = 0xfa, ClipboardCheckMode = 0xfb, AccessibilityMode = 0xfe, ClipboardMode = 0xff;
     private const int ClipboardTimeout = 3000;
     private static readonly SemaphoreSlim ClipboardWriter = new(1, 1);
 
@@ -28,9 +28,9 @@ internal static class Program
     {
         bool windows = args is ["--list-windows"] ||
             args is ["--window", var id, var mask] && WindowStream.Valid(id, mask);
-        if (!windows && args is not ([] or ["--broker"] or ["--clipboard"] or ["--clipboard-check"]))
+        if (!windows && args is not ([] or ["--broker"] or ["--clipboard"] or ["--clipboard-check"] or ["--clipboard-read"]))
         {
-            Console.Error.WriteLine("Usage: screenferry-accessibility [--broker | --clipboard | --clipboard-check | --list-windows | --window ID MASK]");
+            Console.Error.WriteLine("Usage: screenferry-accessibility [--broker | --clipboard | --clipboard-check | --clipboard-read | --list-windows | --window ID MASK]");
             return 2;
         }
         try
@@ -42,6 +42,8 @@ internal static class Program
                 Relay(name, user);
             else if (args is ["--clipboard"] or ["--clipboard-check"])
                 return SendClipboard(name, user, args[0] == "--clipboard-check").GetAwaiter().GetResult();
+            else if (args is ["--clipboard-read"])
+                return ReadClipboard(name, user).GetAwaiter().GetResult();
             else if (windows)
             {
                 using var pipe = new NamedPipeClientStream(".", name, PipeDirection.InOut, PipeOptions.Asynchronous,
@@ -120,6 +122,33 @@ internal static class Program
         return 0;
     }
 
+    private static async Task<int> ReadClipboard(string name, SecurityIdentifier user)
+    {
+        using var pipe = new NamedPipeClientStream(".", name, PipeDirection.InOut, PipeOptions.Asynchronous,
+            TokenImpersonationLevel.Identification);
+        Connect(pipe, user);
+        using var deadline = new CancellationTokenSource(ClipboardTimeout);
+        var token = deadline.Token;
+        var header = new byte[sizeof(int)];
+        header[0] = ClipboardReadMode;
+        var status = header.AsMemory(0, 1);
+        await pipe.WriteAsync(status, token);
+        await pipe.ReadExactlyAsync(status, token);
+        if (header[0] != ClipboardPolicy.Ready)
+            return ClipboardPolicy.Refuse(header[0], Console.OpenStandardError());
+        await pipe.ReadExactlyAsync(header, token);
+        int length = BinaryPrimitives.ReadInt32LittleEndian(header);
+        if (length is <= 0 or > MaxClipboardBytes)
+            throw new IOException();
+        var text = new byte[length];
+        await pipe.ReadExactlyAsync(text, token);
+        if (text.AsSpan().Contains((byte)0) || !System.Text.Unicode.Utf8.IsValid(text))
+            throw new IOException();
+        using var output = Console.OpenStandardOutput();
+        output.Write(text);
+        return 0;
+    }
+
     private static void Relay(string name, SecurityIdentifier user)
     {
         using var pipe = Client(name);
@@ -183,6 +212,9 @@ internal static class Program
             case ClipboardMode:
                 ReceiveClipboard(connection).GetAwaiter().GetResult();
                 return;
+            case ClipboardReadMode:
+                SendClipboardText(connection).GetAwaiter().GetResult();
+                return;
             case AccessibilityMode:
                 break;
             default:
@@ -233,6 +265,45 @@ internal static class Program
         thread.Start();
         // A blocked OLE call cannot be safely aborted. Don't queue more writes behind it.
         connection.WriteByte(thread.Join(2000) && written ? (byte)1 : (byte)0);
+    }
+
+    private static async Task SendClipboardText(Stream connection)
+    {
+        if (!ClipboardWriter.Wait(0))
+        {
+            connection.WriteByte(ClipboardPolicy.Busy);
+            return;
+        }
+        byte status = ClipboardPolicy.Busy;
+        byte[]? utf8 = null;
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                const uint unicodeText = 13;
+                status = ClipboardPolicy.Read(Desktop.RequireInteractive, GetClipboardSequenceNumber,
+                    () => IsClipboardFormatAvailable(unicodeText),
+                    () => System.Windows.Clipboard.GetText(System.Windows.TextDataFormat.UnicodeText),
+                    MaxClipboardBytes, out utf8);
+            }
+            finally { ClipboardWriter.Release(); }
+        }) { IsBackground = true };
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        // A blocked OLE call keeps the clipboard slot; its late result is never sent.
+        if (!thread.Join(2000))
+        {
+            connection.WriteByte(ClipboardPolicy.Busy);
+            return;
+        }
+        connection.WriteByte(status);
+        if (utf8 is null)
+            return;
+        using var deadline = new CancellationTokenSource(ClipboardTimeout);
+        var header = new byte[sizeof(int)];
+        BinaryPrimitives.WriteInt32LittleEndian(header, utf8.Length);
+        await connection.WriteAsync(header, deadline.Token);
+        await connection.WriteAsync(utf8, deadline.Token);
     }
 
     [StructLayout(LayoutKind.Sequential)]

@@ -76,6 +76,16 @@ int main(void) {
     fflush(stdout);
     char command[32];
     while (fgets(command, sizeof command, stdin)) {
+        if (!strcmp(command, "ctrl-c\n")) {
+            zwp_virtual_keyboard_v1_key(keyboard, milliseconds(), KEY_LEFTCTRL, WL_KEYBOARD_KEY_STATE_PRESSED);
+            zwp_virtual_keyboard_v1_modifiers(keyboard, 1u << 2, 0, 0, 0); // Control in the US keymap.
+            zwp_virtual_keyboard_v1_key(keyboard, milliseconds(), KEY_C, WL_KEYBOARD_KEY_STATE_PRESSED);
+            zwp_virtual_keyboard_v1_key(keyboard, milliseconds(), KEY_C, WL_KEYBOARD_KEY_STATE_RELEASED);
+            zwp_virtual_keyboard_v1_key(keyboard, milliseconds(), KEY_LEFTCTRL, WL_KEYBOARD_KEY_STATE_RELEASED);
+            zwp_virtual_keyboard_v1_modifiers(keyboard, 0, 0, 0, 0);
+            if (wl_display_roundtrip(display) < 0) return 8;
+            continue;
+        }
         if (strcmp(command, "click-shift\n")) return 6;
         zwlr_virtual_pointer_v1_motion_absolute(pointer, milliseconds(), 500, 500, 1000, 1000);
         zwlr_virtual_pointer_v1_frame(pointer);
