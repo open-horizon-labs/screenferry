@@ -1,5 +1,6 @@
 #pragma once
 #include "fast/pipeline.hpp"
+#include "offload.hpp"
 #include <array>
 #include <atomic>
 #include <x264.h>
@@ -34,24 +35,42 @@ public:
     int64_t delay(int64_t now) const;
 };
 
-class QemuEncoder {
+// Full-range SMPTE 170M NV12, borrowed until frame() returns. The hardware
+// and software paths share a single viewer stream, even across mode changes.
+class Nv12Stream {
     int output_fd;
     const std::atomic<bool> &stopping;
+    int fps;
+    Offload offload;
+    int width = 0, height = 0;
+    x264_t *codec = nullptr;
+    x264_picture_t picture{};
+    int applied_kbps = 0;
+
     void send_bytes(const uint8_t *data, size_t size);
+    void open_software();
+
+public:
+    Nv12Stream(int fd, const std::atomic<bool>& stop, int fps)
+        : output_fd(fd), stopping(stop), fps(fps) {}
+    ~Nv12Stream() { if (codec) x264_encoder_close(codec); }
+
+    void frame(int w, int h, uint8_t *y, int y_stride, uint8_t *uv, int uv_stride, int kbps);
+};
+
+class QemuEncoder {
+    Nv12Stream stream;
     int width = 0, height = 0;
     uint32_t fourcc = 0;
     SwsContext *sws = nullptr;
     AVFrame *source = nullptr, *nv12 = nullptr;
-    x264_t *codec = nullptr;
-    x264_picture_t picture{};
-    int applied_kbps = 0;
 
     void close();
     void open(const Image& image, int encoded_width, int encoded_height);
     void convert(const Image& image);
 
 public:
-    QemuEncoder(int fd, const std::atomic<bool> &stopping) : output_fd(fd), stopping(stopping) {}
+    QemuEncoder(int fd, const std::atomic<bool> &stopping) : stream(fd, stopping, 60) {}
     QemuEncoder(const QemuEncoder&) = delete;
     QemuEncoder& operator=(const QemuEncoder&) = delete;
     ~QemuEncoder() { close(); }

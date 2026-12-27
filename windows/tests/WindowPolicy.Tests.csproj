@@ -4,12 +4,13 @@
     <TargetFramework>net10.0-windows</TargetFramework>
     <RollForward>Major</RollForward>
     <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <!-- The VmPointer probes need WinForms and a Windows desktop; they build separately. -->
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Include="WindowPolicyTests.cs;ClipboardPolicyTests.cs" />
-    <Compile Include="../WindowPolicy.cs;../ClipboardPolicy.cs;../RequestLine.cs" />
+    <Compile Include="WindowPolicyTests.cs;ClipboardPolicyTests.cs;WindowNv12Tests.cs" />
+    <Compile Include="../WindowPolicy.cs;../ClipboardPolicy.cs;../RequestLine.cs;../WindowNv12.cs" />
   </ItemGroup>
 </Project>

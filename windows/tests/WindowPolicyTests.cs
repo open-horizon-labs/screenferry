@@ -2,7 +2,7 @@ using System;
 using System.IO;
 using Screenferry;
 
-// Link policies only: no broker, HWNDs, capture, real clipboard or interactive session.
+// No broker, HWNDs, capture, real clipboard or interactive session.
 static void Check(bool condition, string scenario)
 {
     if (!condition) throw new InvalidOperationException(scenario);
@@ -89,3 +89,4 @@ catch (IOException) { }
 Console.WriteLine("Window policy checks passed.");
 
 ClipboardPolicyTests.Run(Check);
+WindowNv12Tests.Run(Check);
