@@ -1,0 +1,45 @@
+{
+  "capabilityTags": [],
+  "createdAt": "2026-12-27T06:19:32Z",
+  "depth": 1,
+  "disposition": "provisional",
+  "id": "linux-desktops-low-bandwidth-and-aut-6ee268",
+  "invalidationSignal": "",
+  "necessity": "",
+  "notes": [],
+  "ohStage": "aim",
+  "owner": "project",
+  "parallelAssumption": "",
+  "parentId": "read-native-linux-and-mac-desktops-o-2efa00",
+  "refs": [
+    "issue:open-horizon-labs/screenferry#8"
+  ],
+  "repos": [
+    {
+      "branch": "",
+      "name": "screenferry",
+      "origin": "https://github.com/open-horizon-labs/screenferry.git",
+      "role": "primary"
+    }
+  ],
+  "reviewTrigger": "",
+  "stateOfPlay": {
+    "at": "2026-12-27T06:19:33Z",
+    "next": "Implement issue #8 in this step checkout now. Low mode: at most 4 Mb/s video, 15 fps, send the last static update. Leave normal quality and other media unchanged. Exercise direct SSH, fleet, adaptive bitrate under the limit and a simultaneous normal viewer. Run focused tests. Compare scrolling bytes, resolution, fps, codec and small text on the real viewer in both modes, including H.264 fallback, where available. Report any blocked checks honestly. Commit only your changes on the step branch; report the Git revision and tests. No deployments, main pushes or credentials changes.",
+    "seq": 1,
+    "stands": "Start from the recorded public commit. Windows Receive is the reference; the native desktop paths are separate.",
+    "work": [
+      {
+        "commit": "6b6672c475d06909d4a931046bd94e8344469a5d",
+        "repo": "screenferry"
+      }
+    ]
+  },
+  "status": "active",
+  "strategy": "Keep desktop text readable at native resolution on a phone hotspot. Retain the per-session choice on reconnect, default off.",
+  "sufficiency": "",
+  "sufficiencyGroup": "",
+  "tactic": "Own the native Linux Hyprland sender and Linux fleet path (not QEMU), plus shared Receive UI, viewer and client negotiation in host/ and their tests. Include the matching Mac desktop client path for #9, not individual app windows. Do not change macos/. Use the existing Windows contract for both native senders: --codecs [--low-bandwidth] returns AVC or AVC HEVC with LOW appended in low mode, one line. Start with optional --hevc and --low-bandwidth. Require hardware compatibility on both ends; fall back to H.264 for older peers, never silently drop the low budget.",
+  "title": "Linux desktops: Low bandwidth and automatic HEVC negotiation",
+  "updatedAt": "2026-12-27T06:19:33Z"
+}
