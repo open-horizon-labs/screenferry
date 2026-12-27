@@ -6,13 +6,14 @@ import struct
 import sys
 import tempfile
 import threading
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'host'))
-from adaptive import Feedback
+from adaptive import Feedback, Pacer
 from broker import fallback, video_frames
-from delivery import Fanout
+from delivery import Fanout, Viewer
 from ipad_metrics import reports
 from vision import Vision
 
@@ -27,6 +28,107 @@ def recv(sock):
 
 
 class ControlTests(unittest.TestCase):
+    def test_idr_and_many_small_frames_leave_audio_room_without_idle_credit(self):
+        # FIFO last mile: 1.2 Mbps, 1 Mbps video and one 20 ms audio packet
+        # every quantum. One unpaced IDR would block the next 16 packets.
+        now = free = audio = 0.
+        delays = []
+
+        def enqueue_audio():
+            nonlocal free, audio
+            while audio <= now:
+                delays.append(max(0., free - audio))
+                free = max(free, audio) + 200 * 8 / 1_200_000
+                audio += .020
+
+        pace = Pacer()
+        for n, data in enumerate([bytes(50000)] + [bytes(250)] * 50):
+            if n == 1:
+                now += 2.  # idle cannot buy a second burst
+            sent = 0
+            for delay, part in pace.chunks(data, 1_000_000, lambda: now):
+                now += delay
+                enqueue_audio()
+                free = max(free, now) + len(part) * 8 / 1_200_000
+                sent += len(part)
+                if n == 0 and sent == 25000:
+                    now += .3  # blocked writer, then writable again
+            self.assertEqual(sent, len(data))
+        self.assertLess(max(delays), .010)
+        self.assertLess(now, 2.82)  # no over-throttling or double charging
+        self.assertGreater(now, 2.78)
+
+    def test_render_loss_capacity_collapse_and_recovery_on_the_same_attachment(self):
+        # Reproduce end-to-end ACK times after a 5 -> 1.2 -> 5 Mbps
+        # transition. A lost ACK is covered by the next displayed picture.
+        f = Feedback(15, 4_000_000, 0.)
+        token, = struct.unpack_from('>I', f.ping(0.), 12)
+        f.receive(12, token, 0, .040)
+        flight, rates = [], []
+        free = 0.
+        for tick in range(1, 15 * 14 + 1):
+            now = tick / 15
+            while flight and flight[0][0] <= now:
+                at, pts = flight.pop(0)
+                if pts % 5:  # 20% render ACK loss
+                    f.receive(13, pts, 2000, at)
+            if not f.blocked(now):
+                capacity = 1_200_000 if 2 <= now < 6 else 5_000_000
+                size = f.rate // (8 * 15)
+                free = max(now, free) + size * 8 / capacity
+                f.sent(tick, now, ready=now, size=size)
+                flight.append((free + .040, tick))
+            if tick % 15 == 0:
+                rates.append(f.sample(now, 0)['target_bps'])
+            self.assertLessEqual(len(f.outstanding), 6)
+        self.assertEqual(rates[0], f.maximum)
+        self.assertLessEqual(min(rates[2:4]), 1_200_000, rates)
+        self.assertGreaterEqual(min(rates), 500_000)
+        self.assertEqual(rates[-1], f.maximum, rates)
+
+    def test_render_stall_is_not_a_static_desktop_and_unrelated_input_cannot_ack(self):
+        f = Feedback(60, 40_000_000, 0.)
+        for i in range(4):
+            f.sent(i, i / 60, ready=i / 60, size=50000)
+        for i in range(1, 31):
+            now = i / 10
+            f.receive(13, 0xdeadbeef, 1, now)
+            if not f.blocked(now):
+                f.sent(100 + i, now, ready=now, size=50000)
+            f.sample(now, 0)
+        self.assertLessEqual(len(f.outstanding), 10)
+        self.assertLessEqual(f.rate, 5_000_000)
+        f.receive(13, f.outstanding[-1][0], 2000, 3.1)
+        self.assertFalse(f.blocked(3.11))
+        f.sample(4., 0)
+        f.sent(250, 4.1, ready=4.1, size=1000)  # lost final presentation
+        prior = f.rate
+        for i in range(6, 15):
+            token, = struct.unpack_from('>I', f.ping(i), 12)
+            f.receive(12, token, 0, i + (.4 if i > 6 else .01))
+            f.sample(i + .5, 0)
+        self.assertEqual(f.rate, prior)
+        self.assertFalse(f.blocked(16.))
+
+    def test_quiet_desktop_replaces_even_one_stale_delta_with_a_fresh_join_point(self):
+        hub = Fanout(b'', 60, 8_000_000)
+        q = Viewer()
+        hub.viewers[q] = True
+        q.flow = Feedback(60, hub.maximum, 1.)
+        q.flow.last_ping = 1.
+        now = 1_000_000
+        stale = struct.pack('>IQ', 1, now - 300000) + b'p'
+        fresh = struct.pack('>IQ', 1, now) + b'i'
+        hub.publish(stale, False)
+        hub.recorder = SimpleNamespace(stdin=io.BytesIO(), send_signal=lambda _: hub.publish(fresh, True))
+        written = []
+        def send(data):
+            written.append(data)
+            q.closed = True
+        with patch('delivery.time.monotonic', return_value=1.):
+            hub.send(SimpleNamespace(sendall=send), q)
+        self.assertEqual(written, [fresh])
+
     def test_ipad_resize_is_bounded_coalesced_and_ignored_for_mirrors(self):
         records = b'window 720 1280\nwindow 1080 1920\nwindow 0 50\nwindow 65535 400\n'
         with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, XDG_RUNTIME_DIR=root):

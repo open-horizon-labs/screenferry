@@ -9,7 +9,7 @@ import socket
 import struct
 
 import broker
-from adaptive import Feedback
+from adaptive import Feedback, Pacer
 from ipad_input import BITS, KEY_CODES, OFFER
 
 
@@ -19,6 +19,7 @@ _RECORD = struct.Struct('>BHHH')
 _REPORT = struct.Struct('>BIH')
 _FEEDBACK_OFFER = _PACKET.pack(0, 0x5346460100)
 _AVC_FALLBACK = _PACKET.pack(0, 0x5346430100)
+_LIVE_STATE = 0x5346435400  # APPS2: watching, controlling, interrupted, busy
 _STALL = 8
 _FRAME_TIMEOUT = 10
 _RELEASE = _RECORD.pack(4, 0, 0, 0)
@@ -128,7 +129,7 @@ async def _greeting(peer, target, *, eligible):
     return flags
 
 
-async def _frame(source, tablet, valid, mode, hevc, first=False):
+async def _frame(source, tablet, valid, mode, hevc, first=False, *, send=None):
     while True:
         try:
             async with asyncio.timeout(2):
@@ -170,14 +171,17 @@ async def _frame(source, tablet, valid, mode, hevc, first=False):
     if first and current != mode:
         raise ValueError('VM header does not match first keyframe')
     _check(valid)
-    if downgrade:
-        tablet.write(_AVC_FALLBACK)
     if current and current != mode:
         mode = current
-        tablet.write(struct.pack('>IHHHH', 0, *mode, *mode))
-    tablet.write(header)
-    tablet.write(frame)
-    return mode, pts, hevc
+        header = struct.pack('>IHHHH', 0, *mode, *mode) + header
+    if downgrade:
+        header = _AVC_FALLBACK + header
+    if send:
+        await send(header, frame)
+    else:
+        tablet.write(header)
+        tablet.write(frame)
+    return mode, pts, hevc, len(frame)
 
 
 class _Input:
@@ -304,7 +308,38 @@ async def _race(*jobs):
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
-async def _session(peer, tablet, source, sink, valid, allowed, extra_input, adaptive, presented, *, allow_hevc=False):
+async def _session(peer, tablet, source, sink, valid, allowed, extra_input, adaptive, presented, *,
+                   allow_hevc=False, low_bandwidth=False, live=None):
+    clock = asyncio.get_running_loop().time
+    fps, maximum = (15, 4_000_000) if low_bandwidth else (60, 40_000_000)
+    flow = None
+    wire = asyncio.Lock()
+    credit = asyncio.Event()
+    pacer = Pacer()
+    replies = asyncio.timeout(None)
+
+    async def send(header, frame):
+        # Never splice a ping, resize or control reply into a partial DCS
+        # record. Upstream input has its own writer and doesn't take this lock.
+        async with wire:
+            _check(valid)
+            tablet.write(header)
+            rate = flow.rate if flow else maximum
+            # A legal IDR can take longer than the stall lease at the
+            # negotiated rate. Budget its serialization once, before the
+            # first chunk. A trickle of writes cannot reset this deadline.
+            paced = max(0., pacer.next - clock()) + len(frame) * 8 / rate
+            async with asyncio.timeout(paced + _STALL):
+                for delay, part in pacer.chunks(frame, rate, clock):
+                    if delay:
+                        await asyncio.sleep(delay)
+                        _check(valid)
+                    if tablet.transport.get_write_buffer_size():
+                        await _drain(tablet, 'display receiver')
+                        _check(valid)
+                    tablet.write(part)
+
+    transmit = send if low_bandwidth or adaptive else None
     async with asyncio.timeout(18):
         w, h, fx, fy = struct.unpack('>HHff', await source.readexactly(12))
         mode = _size(w, h)
@@ -316,53 +351,74 @@ async def _session(peer, tablet, source, sink, valid, allowed, extra_input, adap
         await tablet.drain()
         if await peer.readexactly(1) != b'Y':
             raise ValueError('iPad cannot decode this VM display')
-        await _frame(source, tablet, valid, mode, hevc, first=True)
+        await _frame(source, tablet, valid, mode, hevc, first=True, send=transmit)
         await tablet.drain()
         if await peer.readexactly(1) != b'R':
             raise ValueError('iPad did not present the VM display')
         _check(valid)
         if presented is not None:
             presented()
+        if live:
+            tablet.write(_PACKET.pack(0, _LIVE_STATE | live.state()))
         if allowed:
             tablet.write(_PACKET.pack(0, OFFER | allowed))
         if adaptive:
             tablet.write(_FEEDBACK_OFFER)
         await tablet.drain()
     inputs = _Input(sink, allowed)
-    clock = asyncio.get_running_loop().time
-    flow = None
     opted_in = asyncio.Event() if adaptive else None
     sequence = 1  # The initial keyframe has already been presented.
 
     async def video(size):
         nonlocal sequence, hevc
         while True:
-            size, pts, hevc = await _frame(source, tablet, valid, size, hevc)
+            # Bound the relay too: an older bridge cannot coalesce by ACK,
+            # and even a new bridge hasn't seen feedback at attachment time.
+            while flow and (delay := flow.retry_in(clock())):
+                credit.clear()
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(credit.wait(), delay)
+                _check(valid)
+            size, pts, hevc, length = await _frame(source, tablet, valid, size, hevc, send=transmit)
             sequence = (sequence + 1) & 0xffffffff
             if flow:
                 now = clock()
-                flow.sent(pts, now, ready=now)
+                flow.sent(pts, now, ready=now, size=length)
             await _drain(tablet, 'display receiver')
 
     async def tune():
         await opted_in.wait()
+        try:
+            async with replies:
+                await probe()
+        except TimeoutError as exc:
+            if not replies.expired():
+                raise
+            raise TimeoutError('VM receiver stopped answering display probes') from exc
+
+    async def probe():
         while True:
-            _check(valid)
-            now = clock()
-            # Stats and input can still arrive when video is wedged. Only a
-            # matched round trip proves this head's downstream is alive.
-            if now - flow.last_pong >= _STALL:
-                raise TimeoutError('VM receiver stopped answering display probes')
-            ping = flow.ping(now)
+            async with wire:
+                _check(valid)
+                now = clock()
+                ping = flow.ping(now)
+                if ping:
+                    tablet.write(ping)
+                    # Start at the first unanswered probe, not the previous
+                    # pong. While a picture owns the wire we cannot send a
+                    # new probe, but an existing one must still time out.
+                    if replies.when() is None:
+                        replies.reschedule(now + _STALL)
             if ping:
-                tablet.write(ping)
                 await _drain(tablet, 'display receiver')
             previous = flow.rate
             flow.sample(now, 0)
             if flow.rate != previous:
                 # Only the relay may set the cap. Older brokers ignore opcode
                 # 24. Never skip an encoded P picture to catch up.
-                sink.write(_REPORT.pack(24, flow.rate, 0))
+                # Opcode 24 is normalized to the original 40 Mbps ceiling,
+                # not the 15 Hz attachment's physical 4 Mbps ceiling.
+                sink.write(_REPORT.pack(24, flow.rate * 40_000_000 // maximum, 0))
                 await _drain(sink, 'console bridge')
             await asyncio.sleep(.5)
 
@@ -379,18 +435,43 @@ async def _session(peer, tablet, source, sink, valid, allowed, extra_input, adap
                 op, token, decode = _REPORT.unpack(record)
                 if flow:
                     pending = len(flow.outstanding)
+                    last_pong = flow.last_pong
                     flow.receive(op, token, decode, clock())
+                    if flow.last_pong != last_pong and not replies.expired():
+                        replies.reschedule(None)
                     # Only a matched, cumulative presentation advances the
                     # private QEMU window. Never forward receiver-supplied
                     # sequence numbers, input opcodes, or clock readings.
                     remaining = len(flow.outstanding)
                     if remaining < pending:
+                        credit.set()
                         sink.write(_REPORT.pack(25, (sequence - remaining) & 0xffffffff, 0))
                         await _drain(sink, 'console bridge')
                 elif op == 12 and not token and not decode:
-                    flow = Feedback(60, 40_000_000, clock())
+                    flow = Feedback(fps, maximum, clock())
                     opted_in.set()
                 continue
+            if live:
+                if record[0] == 26:
+                    _, x, y, take = _RECORD.unpack(record)
+                    if x or y or take > 1:
+                        raise PermissionError('Invalid takeover request')
+                    if not take and live.controlling:
+                        # Release held input even if the receiver missed focus loss.
+                        inputs.ipad(_RECORD.pack(19, 0, 0, 0))
+                        await _drain(sink, 'application')
+                        _check(valid)
+                    async with wire:
+                        _check(valid)
+                        tablet.write(_PACKET.pack(0, _LIVE_STATE | live.change(take)))
+                    await _drain(tablet, 'application receiver')
+                    continue
+                if record[0] == 19 and _RECORD.unpack(record)[3] not in (0, 3):
+                    raise PermissionError('Expected keyboard and mouse for takeover')
+                if not live.controlling and record[0] != 5:
+                    # Discard even pre-selected SFI2 roles; the new owner must
+                    # select input after the host has granted takeover.
+                    continue
             if not inputs.ipad(record):
                 return
             await _drain(sink, 'console bridge')
@@ -470,7 +551,8 @@ async def serve_vm(serial, remote, valid, *, target, input_roles=(), extra_input
             # The Mac display server uses the same framing but does not
             # support QEMU rate controls on its input channel.
             await _race(watch(proc), _session(peer, tablet, source, sink, valid, allowed,
-                                              extra_input, target == 'windows', presented, allow_hevc='--hevc' in flags))
+                                              extra_input, target == 'windows', presented,
+                                              allow_hevc='--hevc' in flags, low_bandwidth='--low-bandwidth' in flags))
         finally:
             if not sink.is_closing():
                 sink.write(_RELEASE)

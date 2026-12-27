@@ -10,7 +10,7 @@ import struct
 import threading
 import time
 
-from adaptive import Feedback
+from adaptive import Feedback, Pacer
 
 HEARTBEAT = bytes(12)
 IDLE_INTERVAL = 3
@@ -209,6 +209,7 @@ class Fanout:
 
     def send(self, conn, q):
         last = time.monotonic()
+        pacer = Pacer()
         while True:
             with self.lock:
                 if q.closed:
@@ -232,7 +233,16 @@ class Fanout:
                 if ready and not q.empty():
                     frame = q.get_nowait()
                     if flow:
-                        flow.sent(struct.unpack_from('>Q', frame, 4)[0] & ((1 << 48) - 1), now)
+                        pts = struct.unpack_from('>Q', frame, 4)[0] & ((1 << 48) - 1)
+                        if self.recorder and self.recorder.stdin and now - pts / 1e6 > .2:
+                            # A single stale delta can survive the count limit
+                            # on a quiet desktop. Replace its whole chain.
+                            flow.drops += 1 + q.qsize()
+                            self.discard(q)
+                            q.resync = True
+                            frame = None
+                        else:
+                            flow.sent(pts, now, size=len(frame))
                 elif q.heartbeat and now - last >= IDLE_INTERVAL:
                     frame = HEARTBEAT
                 if ready and q.resync:
@@ -260,8 +270,17 @@ class Fanout:
             for packet in cursor:
                 conn.sendall(packet)
             if frame:
-                conn.sendall(frame)
-                last = now
+                rate = flow.rate if flow else self.maximum
+                if rate and frame is not HEARTBEAT:
+                    for delay, part in pacer.chunks(frame, rate, time.monotonic):
+                        if delay:
+                            time.sleep(delay)
+                        if q.closed:
+                            return
+                        conn.sendall(part)
+                else:
+                    conn.sendall(frame)
+                last = time.monotonic()
 
     def position(self, payload):
         # Shape before position, even after coalescing or joining an idle desktop.

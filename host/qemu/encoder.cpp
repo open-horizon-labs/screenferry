@@ -30,7 +30,7 @@ AVPixelFormat source_format(uint32_t fourcc) {
 
 void limit_rate(x264_param_t& params, int kbps) {
     params.rc.i_vbv_max_bitrate = kbps;
-    params.rc.i_vbv_buffer_size = kbps * 2 / 5; // Keep the original 400 ms burst budget.
+    params.rc.i_vbv_buffer_size = kbps / 8; // 125 ms, including the first IDR
 }
 }
 
@@ -43,10 +43,11 @@ bool EncoderOptions::parse(int count, char **args) {
 bool QemuRate::record(const uint8_t *seven) {
     if (seven[0] != 24) return false;
     const uint32_t bps = AV_RB32(seven + 1);
-    // Feedback always expresses the relay's 10–40 Mbps range. Preserve its
-    // backoff and recovery fractions within this attachment's own ceiling.
-    if (!AV_RB16(seven + 5) && bps >= 10000000 && bps <= 40000000)
-        requested.store(int64_t(bps) * ceiling_kbps(fps) / 40000000, std::memory_order_relaxed);
+    // Keep opcode 24 normalized to 40 Mbps for both attachment types.
+    // The wire budget can fall below the worker's supported encoder rate.
+    const int kbps = int64_t(bps) * ceiling_kbps(fps) / 40000000;
+    if (!AV_RB16(seven + 5) && kbps >= 500 && bps <= 40000000)
+        requested.store(kbps, std::memory_order_relaxed);
     return true;
 }
 
@@ -63,10 +64,14 @@ void QemuFlight::presented(uint32_t sequence, int64_t now) {
 }
 
 int64_t QemuFlight::delay(int64_t now) const {
-    if (!window || sent - shown < window) return std::max<int64_t>(0, next - now);
-    // Permit a fresh picture after a dropped presentation, even on a
-    // desktop with only one more update pending.
-    return std::max<int64_t>(0, 200000 - (now - starts[(sent - 1) % starts.size()]));
+    int64_t due = next;
+    if (window && sent - shown >= window) {
+        // A lost presentation must not strand the last update. Repeated
+        // losses should not build an SSH backlog or waive the byte budget.
+        const auto misses = std::min(4u, sent - shown - window);
+        due = std::max(due, starts[(sent - 1) % starts.size()] + 200000 * (1 + misses));
+    }
+    return std::max<int64_t>(0, due - now);
 }
 
 void Nv12Stream::send_bytes(const uint8_t *data, size_t size) {
@@ -183,16 +188,16 @@ void QemuEncoder::convert(const Image& image) {
     }
 }
 
-void QemuEncoder::frame(const Image& image, const QemuRate& rate) {
+int QemuEncoder::frame(const Image& image, const QemuRate& rate) {
     const int w = std::max(2, image.width & ~1), h = std::max(2, image.height & ~1);
     if (!nv12 || image.width != width || image.height != height || image.fourcc != fourcc)
         open(image, w, h);
     convert(image);
-    stream.frame(w, h, nv12->data[0], nv12->linesize[0], nv12->data[1], nv12->linesize[1], rate);
+    return stream.frame(w, h, nv12->data[0], nv12->linesize[0], nv12->data[1], nv12->linesize[1], rate);
 }
 
-void Nv12Stream::frame(int w, int h, uint8_t *y, int y_stride, uint8_t *uv, int uv_stride, const QemuRate& rate) {
-    if (stopping) return;
+int Nv12Stream::frame(int w, int h, uint8_t *y, int y_stride, uint8_t *uv, int uv_stride, const QemuRate& rate) {
+    if (stopping) return 0;
     const bool first = !width;
     if (width != w || height != h) {
         if (codec) x264_encoder_close(codec);
@@ -209,14 +214,20 @@ void Nv12Stream::frame(int w, int h, uint8_t *y, int y_stride, uint8_t *uv, int 
     picture.img.i_stride[1] = uv_stride;
 
     const bool was_hevc = offload.hevc();
-    const int kbps = rate.kbps();
-    int size = offload.encode(w, h, kbps, rate.fps, picture.img);
+    // Stay within SFV1's existing profiles, including on older hardware
+    // workers. Below their floor, spend fewer pictures rather than shrinking
+    // the desktop or forcing a codec fallback. x264 keeps its original clock.
+    const int budget = rate.kbps();
+    const int worker_fps = budget <= ceiling_kbps(low_fps) ? low_fps : rate.fps;
+    const int worker_rate = std::max(budget, ceiling_kbps(worker_fps) / 4);
+    int size = offload.encode(w, h, worker_rate, worker_fps, picture.img);
     const uint8_t *payload = offload.data();
     if (!size) {
-        if (stopping) return;
+        if (stopping) return 0;
         // Lazy open means a failed hardware request always re-encodes this
         // very frame as the first IDR of a fresh software stream.
         if (!codec) open_software(rate.fps);
+        const int kbps = std::max(budget, 1000 * rate.fps / low_fps);
         if (kbps != applied_kbps) {
             x264_param_t params;
             x264_encoder_parameters(codec, &params);
@@ -254,5 +265,6 @@ void Nv12Stream::frame(int w, int h, uint8_t *y, int y_stride, uint8_t *uv, int 
     AV_WB64(header + 4, av_gettime_relative() & ((1LL << 48) - 1));
     send_bytes(header, sizeof header);
     send_bytes(payload, size);
+    return size;
 }
 }

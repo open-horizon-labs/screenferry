@@ -1,6 +1,7 @@
 #include "engine.hpp"
 #include "aquamarine.hpp"
 
+#include <algorithm>
 #include <arpa/inet.h>
 #include <atomic>
 #include <cerrno>
@@ -395,6 +396,8 @@ class Recorder final : public sf::Consumer {
     sf::Image last{};
     unsigned cached = 0, dirty = 0, refinements = 0;
     uint64_t refresh_at = 0, next_report = now_us() + 1000000;
+    uint64_t next_picture = 0;
+    bool deferred = false;
     std::string commands;
     Sink sink;
 
@@ -410,6 +413,14 @@ class Recorder final : public sf::Consumer {
     std::exception_ptr failure;
     Metrics metrics;
     uint64_t inter_bytes = 0, inter_tiles = 0;
+
+    // Trade motion for detail only on a constrained flat display. Keep the
+    // encoder's nominal clock and spend the saved frames on each picture.
+    int stride() const {
+        if (spatial || target == maximum) return 1;
+        const int factor = target <= maximum / 8 ? 4 : target <= maximum / 3 ? 2 : 1;
+        return std::min(factor, std::max(1, fps / 15));
+    }
 
     int tile_rate(unsigned i) const { return i ? bps / 2 : bps - (count == 2 ? bps / 2 : 0); }
 
@@ -489,7 +500,8 @@ class Recorder final : public sf::Consumer {
         wait_idle(lock);
         // AVE can raise the rate temporarily for a still correction. A
         // VAAPI rate change instead reopens both codecs on a common IDR.
-        int rate = refine && !idr && !vaapi ? maximum : target;
+        const int step = stride();
+        int rate = refine && !idr && !vaapi ? maximum : target * step;
         if (vaapi) {
             // libavcodec can block inside a driver instead of returning
             // EAGAIN. Kill only this recorder if a submission never drains.
@@ -505,6 +517,7 @@ class Recorder final : public sf::Consumer {
                 engines[i]->bitrate(tile_rate(i));
         }
         const auto pts = now_us();
+        next_picture = step > 1 ? pts + (1000000 * step + fps - 1) / fps : 0;
         for (unsigned i = 0; i < count; ++i)
             if (mask & (1u << i))
                 engines[i]->submit((cached >> i) & 1, pts, idr);
@@ -595,6 +608,10 @@ public:
         if (layout)
             refinements = image.epoch ? 3 : 0;
         last = image;
+        // Capture retains this image until the next one or an idle tick.
+        // Coalesce before conversion; never skip an encoded reference.
+        deferred = !idr && next_picture && now_us() < next_picture;
+        if (deferred) return;
         unsigned force = idr ? all : 0;
         auto changes = convert(force, false);
         ++metrics.frames;
@@ -615,7 +632,9 @@ public:
             return false;
         control();
         uint64_t now = now_us();
-        if (last.width) {
+        if (deferred) {
+            if (now >= next_picture || request_idr.load()) frame(last);
+        } else if (last.width) {
             bool idr = request_idr.exchange(false);
             if (idr) {
                 submit(all, true);

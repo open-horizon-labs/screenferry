@@ -291,6 +291,114 @@ while True:
         with self.assertRaisesRegex(ValueError, 'Unsupported iPad input'):
             await asyncio.wait_for(self.task, 2)
 
+    async def test_low_link_partial_idr_never_blocks_input_or_allows_a_probe_inside_it(self):
+        # Pause an actual chunked write while the opposite direction remains
+        # writable. A single send(frame), or taking the video lock for input,
+        # cannot pass the two barriers in this order.
+        source, peer = asyncio.StreamReader(), asyncio.StreamReader()
+        blocked, resume, delivered = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        input_records = asyncio.Queue()
+        payload = packet(SMALL + bytes(12000), 5678)
+        prefix = b'DCS6' + struct.pack('>HHB', 320, 240, 100) + packet(SMALL)
+        prefix += packet(b'', 0x5346490201) + packet(b'', 0x5346460100)
+
+        class Display(io.BytesIO):
+            def write(self, data):
+                n = super().write(data)
+                if self.tell() >= len(prefix) + len(payload) + 16:
+                    delivered.set()
+                return n
+
+            @property
+            def transport(self):
+                return self
+
+            def get_write_buffer_size(self):
+                return int(len(prefix) + 12 < self.tell() < len(prefix) + len(payload))
+
+            async def drain(self):
+                if self.get_write_buffer_size():
+                    blocked.set()
+                    await resume.wait()
+
+        class Bridge:
+            def write(self, data):
+                input_records.put_nowait(data)
+
+            async def drain(self):
+                pass
+
+        display = Display()
+        source.feed_data(HEADER + packet(SMALL) + payload)
+        peer.feed_data(b'YR')
+        job = asyncio.create_task(vm._session(peer, display, source, Bridge(), lambda: True,
+                                              1, None, True, None, low_bandwidth=True))
+        try:
+            await asyncio.wait_for(blocked.wait(), 1)
+            peer.feed_data(report(12, 0, 0) + record(19, 0, 0, 1) + record(17, 0, 0, 4))
+            self.assertEqual(await asyncio.wait_for(input_records.get(), 1), record(17, 30, 0, 0))
+            resume.set()
+            # Have the viewer retire only after the complete record and probe.
+            await asyncio.wait_for(delivered.wait(), 1)
+            self.assertEqual(display.getvalue()[:-4], prefix + payload + struct.pack('>IQ', 4, 4))
+        finally:
+            job.cancel()
+            await asyncio.gather(job, return_exceptions=True)
+
+    async def test_long_paced_idr_counts_neither_as_a_stall_nor_as_proof_of_liveness(self):
+        # Compress the lease, not the protocol. At 4 Mbps this record takes
+        # 0.7 s, spanning both the 0.15 s lease and the 0.5 s probe interval.
+        self.enterContext(patch.object(vm, '_STALL', .15))
+        picture = packet(SMALL + bytes(350000), 5678)
+        stats = record(6, 60, 1000, 15)
+        for fault in (None, 'missing pong', 'blocked drain'):
+            with self.subTest(fault=fault):
+                source, peer = asyncio.StreamReader(), asyncio.StreamReader()
+                source.feed_data(HEADER + packet(SMALL))
+                peer.feed_data(b'YR' + report(12, 0, 0))
+
+                class Display(io.BytesIO):
+                    start = None
+
+                    @property
+                    def transport(self):
+                        return self
+
+                    def get_write_buffer_size(self):
+                        return fault == 'blocked drain' and self.start and self.tell() > self.start
+
+                    async def drain(self):
+                        if self.get_write_buffer_size():
+                            # Keep upstream healthy while downstream stalls.
+                            await asyncio.sleep(.075)
+                            peer.feed_data(stats)
+                            await asyncio.Event().wait()
+
+                    def write(self, data):
+                        n = super().write(data)
+                        if n == 16 and data[:12] == struct.pack('>IQ', 4, 4):
+                            if fault != 'missing pong':
+                                peer.feed_data(report(12, int.from_bytes(data[12:], 'big'), 0))
+                            if self.start is None:
+                                self.start = self.tell()
+                                source.feed_data(picture)
+                            else:
+                                peer.feed_data(record(5, 0, 0, 0))
+                        elif self.start:
+                            peer.feed_data(stats)
+                        return n
+
+                display = Display()
+                job = vm._session(peer, display, source, display, lambda: True, 0, None,
+                                  True, None, low_bandwidth=True)
+                if fault:
+                    message = 'answering display probes' if fault == 'missing pong' else 'stopped accepting data'
+                    with self.assertRaisesRegex(TimeoutError, message):
+                        await asyncio.wait_for(job, 2)
+                else:
+                    await asyncio.wait_for(job, 2)
+                    self.assertEqual(display.getvalue()[display.start:-16], picture)
+
     async def test_vm_pacing_credits_only_presented_frames_not_pings_input_or_replays(self):
         self.echo_step = 1
         await self.start(('keyboard',))
@@ -361,8 +469,10 @@ while True:
         self.writer.write(b'R' + report(12, 0, 0))
         await self.expect(packet(b'', 0x5346460100) + struct.pack('>IQ', 4, 4))
         token, = struct.unpack('>I', await self.reader.readexactly(4))
+        # Keep control live past the probe deadline without trying to write
+        # to the retired socket after the watchdog has closed it.
         for _ in range(4):
-            await asyncio.sleep(.1)
+            await asyncio.sleep(.05)
             self.writer.write(record(6, 60, 1000, 15) + report(12, token ^ 1, 0))
         with self.assertRaisesRegex(TimeoutError, 'display probes'):
             await asyncio.wait_for(self.task, 2)

@@ -214,7 +214,9 @@ private:
             sf::Image image{width, height, width * 4, DRM_FORMAT_XRGB8888,
                             reinterpret_cast<const uint8_t *>(pixels.data())};
             guard.unlock();
-            encoder.frame(image, rate);
+            const int bytes = encoder.frame(image, rate);
+            guard.lock();
+            flight.encoded(bytes, rate.kbps());
         }
     }
 

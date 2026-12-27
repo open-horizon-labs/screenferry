@@ -16,6 +16,7 @@ _FILTERS = {'role', 'name', 'enabled', 'value'}
 _FIELDS = {
     'list_windows': set(), 'inspect_window': {'window_id', 'limit'},
     'press': {'element_id'}, 'set_value': {'element_id', 'value'},
+    'control_status': set(),
     'screenshot': {'window_id'}, 'find': {'window_id', *_FILTERS},
     'click': {'window_id', 'screenshot_id', 'x', 'y'},
     'wait_for': {'window_id', 'timeout_ms', 'present', *_FILTERS},
@@ -161,7 +162,7 @@ class Viewer:
             self.busy = False
 
 
-async def serve_agent(reader, writer, target, destination, roles, valid, *, viewers=None):
+async def serve_agent(reader, writer, target, destination, roles, valid, *, viewers=None, live=None):
     if 'accessibility' not in roles or not valid():
         raise PermissionError
     proc = env = last_view = None
@@ -193,7 +194,7 @@ async def serve_agent(reader, writer, target, destination, roles, valid, *, view
             raise ConnectionError('Invalid native response')
         return result
 
-    async def dispatch(request):
+    async def route(request):
         nonlocal unavailable, last_view
         op = request['op']
         window = request.get('window_id', '')
@@ -228,6 +229,50 @@ async def serve_agent(reader, writer, target, destination, roles, valid, *, view
                 if 'error' in result:
                     result = {'windows': [], 'native_error': result['error']}
                 result['receivers'] = surfaces
+        return result
+
+    generation = 0
+    capture = elements = None
+
+    async def dispatch(request):
+        nonlocal generation, capture, elements, last_view
+        op = request['op']
+        if op == 'control_status':
+            return live.status() if live else {'error': 'Live app sharing unavailable for this target'}
+        if not live:
+            return await route(request)
+        if live.owner:
+            return {'error': 'Human has control. Wait for Continue, then inspect again.'}
+        if live.legacy_apps:
+            return {'error': 'A legacy app viewer has input. Inspect again after it disconnects.'}
+        if generation != live.generation:
+            # Invalidate handles on *every* agent connection, including ones
+            # that were idle throughout takeover and did not observe the pause.
+            generation = live.generation
+            capture = elements = last_view = None
+        writing = op in ('press', 'set_value', 'click')
+        if writing:
+            if live.writing:
+                return {'error': 'Another agent action is in progress; inspect again'}
+            if generation:
+                if op == 'click':
+                    if capture != (request['window_id'], request['screenshot_id']):
+                        return {'error': 'Capture the window again after handback'}
+                elif not elements or request['element_id'] not in elements:
+                    return {'error': 'Inspect the controls again after handback'}
+            capture = None
+            live.writing = True
+        try:
+            result = await route(request)
+        finally:
+            if writing:
+                live.writing = False
+        if generation != live.generation:
+            return {'error': 'Control changed while reading. Wait for Continue, then inspect again.'}
+        if generation and op == 'screenshot':
+            capture = (request['window_id'], result.get('screenshot_id'))
+        elif generation and op == 'inspect_window':
+            elements = {item['element_id'] for item in result.get('elements', ()) if 'element_id' in item}
         return result
 
     try:

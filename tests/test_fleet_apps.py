@@ -1,5 +1,6 @@
 """Loopback TLS, fixture tailscaled and synthetic subprocesses; no genuine SSH."""
 import asyncio
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,7 @@ import test_fleet_tailnet as tailnet
 import test_hevc
 from test_fleet_vm import HEADER, HELLO, SMALL, packet, record
 from fleet_apps import guest_command, parse_windows
+from fleet_client import Tailnet
 from fleet_config import Config
 
 
@@ -21,6 +23,14 @@ ENTRY = dict(id=A, app='Text Editor', title='Über "docs"')
 WIN = 'screenferry-accessibility.exe'
 MAC = '.local/bin/screenferry-serve'
 PREFIX = 'TAILNET APPS1 desk '
+LIVE = 'TAILNET APPS2 desk windows '
+TAKE = record(26, 0, 0, 1)
+BACK = record(26, 0, 0, 0)
+SELECT = record(19, 0, 0, 3)
+
+
+def state(value):
+    return packet(b'', 0x5346435400 | value)
 
 
 def listing(items):
@@ -77,6 +87,21 @@ while data := sys.stdin.buffer.read(7):
 '''
 
 
+# Deliberately accept stale handles in the guest. The service must reject
+# them even if the accessibility backend would still accept the old action.
+_AGENT = '''
+import json, sys
+if sys.argv[-1] == 'screenferry-accessibility':
+    for line in sys.stdin:
+        op = json.loads(line)['op']
+        print(json.dumps({
+            'inspect_window': {'elements':[{'element_id':'control'}], 'truncated':False},
+            'screenshot': {'screenshot_id':'before'},
+        }.get(op, {'ok':True})), flush=True)
+    sys.exit()
+''' + _STREAM
+
+
 class ApplicationTests(unittest.IsolatedAsyncioTestCase):
     localapi = tailnet.TailnetTests.localapi
     send = tailnet.TailnetTests.send
@@ -130,6 +155,179 @@ class ApplicationTests(unittest.IsolatedAsyncioTestCase):
         if desktop:
             await self.expect(reader, packet(b'', 0x5346460100))
         return self.children[alias, command]
+
+    async def show(self, token=A, ip=tailnet.PAD, initial=0):
+        reader, writer = await self.send(LIVE + token, ip)
+        await self.handshake(reader, writer, 'windows-guest-ssh', f'{WIN} --window {token} 3', 0)
+        await self.expect(reader, state(initial) + packet(b'', 0x5346490203))
+        return reader, writer
+
+    async def agent(self, ip):
+        reader, writer = await self.send('TAILNET ACCESS1 desk windows', ip)
+        await self.expect(reader, b'OK windows\n')
+
+        async def call(op, **kwargs):
+            data = json.dumps(dict(op=op, **kwargs)).encode()
+            writer.write(len(data).to_bytes(4, 'big') + data)
+            async with asyncio.timeout(2):
+                size = int.from_bytes(await reader.readexactly(4), 'big')
+                return json.loads(await reader.readexactly(size))
+
+        return call
+
+    async def test_live_window_is_view_only_until_taken_then_requires_fresh_agent_input(self):
+        self.code = _AGENT
+        for bad in ('', A.upper(), A + ' 3', '--list-windows', A + ';echo'):
+            await self.denied(LIVE + bad)
+        for target, args in (('linux', [A]), ('windows', [A, '3']), ('macos', ['--list-windows'])):
+            with self.assertRaises(ValueError), Tailnet(tailnet.NAME, 'desk', target).channel('APPS2', *args):
+                self.fail('Invalid app arguments opened a channel')
+        first = await self.agent(tailnet.PHONE)
+        second = await self.agent(tailnet.TABLET)
+        view, owner = await self.show()
+        await self.denied(LIVE + A, tailnet.PHONE)
+        self.assertEqual(await first('control_status'), {'state': 'agent', 'viewing': [A]})
+        self.assertTrue((await first('press', element_id='control'))['ok'])
+        await first('inspect_window', window_id='w')
+        await second('screenshot', window_id='w')
+        click = dict(window_id='w', screenshot_id='before', x=12, y=34)
+        move = record(0, 42, 84, 0)
+        owner.write(SELECT + move + TAKE)
+        await self.expect(view, state(1))
+        await self.denied(PREFIX + f'windows {B} 1', tailnet.PHONE)
+        for op, args in [('press', dict(element_id='control')), ('set_value', dict(element_id='control', value='x')),
+                         ('click', click), ('screenshot', dict(window_id='w'))]:
+            self.assertIn('Continue', (await first(op, **args))['error'])
+        self.assertIn('error', await first('continue'))
+        self.assertEqual((await second('control_status'))['state'], 'human')
+        owner.write(move + SELECT + record(17, 0, 0, 4))
+        await self.expect(view, packet(b'\0\0\1\x41' + record(17, 30, 0, 0)))
+        owner.write(BACK + SELECT + move)
+        # The release must reach the guest; the packet and the acknowledgement
+        # travel in independent directions.
+        released = packet(b'\0\0\1\x41' + record(18, 30, 0, 0))
+        both = await asyncio.wait_for(view.readexactly(len(released) + len(state(0))), 2)
+        self.assertIn(both, [state(0) + released, released + state(0)])
+        self.assertIn('error', await first('press', element_id='control'))
+        self.assertIn('error', await second('click', **click))
+        await first('inspect_window', window_id='w')
+        self.assertTrue((await first('set_value', element_id='control', value='x'))['ok'])
+        await second('screenshot', window_id='w')
+        self.assertTrue((await second('click', **click))['ok'])
+        self.assertIn('error', await second('click', **click))
+        owner.write(TAKE)
+        await self.expect(view, state(1))
+
+    async def test_interrupted_takeover_survives_replacement_connections(self):
+        self.code = _AGENT
+        view, owner = await self.show()
+        other, observer = await self.show(B, tailnet.PHONE)
+        owner.write(TAKE)
+        await self.expect(view, state(1))
+        observer.write(TAKE + BACK)
+        await self.expect(other, state(3) * 2)
+        del self.nodes[tailnet.PAD]
+        self.assertEqual(await asyncio.wait_for(view.read(), 2), b'')
+        self.nodes[tailnet.PAD] = dict(StableID='pad', Addresses=[tailnet.PAD + '/32'])
+        agent = await self.agent(tailnet.TABLET)
+        self.assertEqual(await agent('control_status'), {'state': 'paused', 'window_id': A, 'viewing': [B]})
+        self.assertIn('error', await agent('press', element_id='control'))
+        await self.denied(LIVE + A, tailnet.PHONE)
+        observer.write(TAKE + BACK)
+        await self.expect(other, state(3) * 2)
+        view, owner = await self.show(initial=2)
+        owner.write(SELECT + record(0, 1, 2, 0) + TAKE)
+        await self.expect(view, state(1))
+        owner.write(record(5, 0, 0, 0))
+        self.assertEqual(await asyncio.wait_for(view.read(), 2), b'')
+        view, owner = await self.show(initial=2)
+        self.assertEqual((await agent('control_status'))['state'], 'paused')
+        owner.write(BACK)
+        await self.expect(view, state(0))
+        self.assertEqual((await agent('control_status'))['state'], 'agent')
+        observer.write(TAKE)
+        await self.expect(other, state(1))
+
+    async def test_closed_window_can_only_be_handed_back_from_original_node_after_loss(self):
+        self.enterContext(patch('socket.gethostbyname', return_value=tailnet.IP))
+        self.enterContext(patch.dict(os.environ, SSL_CERT_FILE=self.settings['cert_file']))
+        fleet = Tailnet(tailnet.NAME, 'desk', 'windows', self.port)
+        agent = await self.agent(tailnet.PHONE)
+        view, owner = await self.show(ip=tailnet.IP)
+        owner.write(TAKE)
+        await self.expect(view, state(1))
+        with self.assertRaises(PermissionError):
+            await asyncio.to_thread(fleet.continue_show, A)
+        owner.write(record(5, 0, 0, 0))
+        self.assertEqual(await asyncio.wait_for(view.read(), 2), b'')
+        await self.denied(LIVE + A + ' continue')
+        with self.assertRaises(PermissionError):
+            await asyncio.to_thread(fleet.continue_show, B)
+        self.assertEqual((await agent('control_status'))['state'], 'paused')
+        await asyncio.to_thread(fleet.continue_show, A)
+        self.assertEqual((await agent('control_status'))['state'], 'agent')
+        with self.assertRaises(PermissionError):
+            await asyncio.to_thread(fleet.continue_show, A)
+
+    async def test_takeover_refuses_inflight_reverse_click_and_legacy_input(self):
+        started, release = asyncio.Event(), asyncio.Event()
+
+        class Viewer:
+            async def call(self, request):
+                if request['op'] == 'screenshot':
+                    return {'clickable': True, 'screenshot_id': 'shot'}
+                started.set()
+                await release.wait()
+                return {'ok': True}
+
+        self.enterContext(patch.object(self.service, 'viewers', return_value={'viewer:live': Viewer()}))
+        agent = await self.agent(tailnet.TABLET)
+        view, owner = await self.show()
+        legacy, keys = await self.send(PREFIX + f'windows {B} 1')
+        await self.handshake(legacy, keys, 'windows-guest-ssh', f'{WIN} --window {B} 1', 1)
+        owner.write(TAKE)
+        await self.expect(view, state(3))
+        keys.write(record(5, 0, 0, 0))
+        self.assertEqual(await asyncio.wait_for(legacy.read(), 2), b'')
+        await agent('screenshot', window_id='viewer:live')
+        click = dict(window_id='viewer:live', screenshot_id='shot', x=1, y=2)
+        pending = asyncio.create_task(agent('click', **click))
+        try:
+            await asyncio.wait_for(started.wait(), 2)
+            owner.write(TAKE)
+            await self.expect(view, state(3))
+        finally:
+            release.set()
+        self.assertTrue((await pending)['ok'])
+        await agent('screenshot', window_id='viewer:live')
+        owner.write(TAKE + BACK)
+        await self.expect(view, state(1) + state(0))
+        self.assertIn('error', await agent('click', **click))
+
+    @unittest.skipUnless(importlib.util.find_spec('mcp'), 'Needs MCP SDK')
+    async def test_mcp_show_only_the_exact_relisted_guest_window(self):
+        from agent_mcp import Desktop, server
+        from mcp.shared.memory import create_connected_server_and_client_session
+
+        self.enterContext(patch('socket.gethostbyname', return_value=tailnet.IP))
+        self.enterContext(patch.dict(os.environ, SSL_CERT_FILE=self.settings['cert_file']))
+        desktop = Desktop(Tailnet(tailnet.NAME, 'desk', 'windows', self.port))
+        self.enterContext(desktop.connection)
+        self.code = f'import sys; sys.stdout.buffer.write({listing([ENTRY])!r})'
+        async with create_connected_server_and_client_session(server(desktop)) as client:
+            available = await client.call_tool('list_app_windows', {})
+            self.assertEqual(available.structuredContent, {'windows': [ENTRY]})
+            shown = await client.call_tool('show_me', {'window_id': A})
+            result = shown.structuredContent
+            self.assertEqual(result['window'], ENTRY)
+            self.assertTrue(result['view_only'])
+            receiver = ['python3', 'host/receiver.py', '--fleet', tailnet.NAME, 'desk', '--target', 'windows']
+            self.assertEqual(result['receiver_argv'], [*receiver, '--show', A])
+            self.assertEqual(result['recovery_argv'], [*receiver, '--continue-show', A])
+            self.code = f'import sys; sys.stdout.buffer.write({listing([dict(ENTRY, id=B)])!r})'
+            self.assertTrue((await client.call_tool('show_me', {'window_id': A})).isError)
+            self.assertFalse(self.service.controls)
+            self.assertFalse(self.service.screens)
 
     async def test_only_explicit_guest_aliases_and_exact_wire_arguments(self):
         for aliases in (True, {'macos': 'unconfigured'}, {'windows': '-Jproxy'}, {'linux': 'default'},

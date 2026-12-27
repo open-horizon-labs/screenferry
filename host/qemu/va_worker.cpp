@@ -215,11 +215,11 @@ class Worker {
         codec->color_trc = AVCOL_TRC_IEC61966_2_1;
         codec->colorspace = m.matrix;
         // The viewer sends a ceiling, not a constant traffic target. Give VCN
-        // headroom for detailed text and the same 400 ms VBV budget as x264.
+        // headroom for detailed text and the same 125 ms VBV budget as x264.
         // Explicit VBR: fail rather than let auto select unbounded constant QP.
         codec->rc_max_rate = m.kbps * 1000;
         codec->bit_rate = codec->rc_max_rate * 9 / 10;
-        codec->rc_buffer_size = codec->rc_max_rate * 2 / 5;
+        codec->rc_buffer_size = codec->rc_max_rate / 8;
         check(av_opt_set(codec->priv_data, "rc_mode", "VBR", 0), "VBR rate control");
         check(av_opt_set_int(codec->priv_data, "async_depth", 1, 0), "async depth");
         check(av_opt_set_int(codec->priv_data, "idr_interval", 0, 0), "IDR interval");

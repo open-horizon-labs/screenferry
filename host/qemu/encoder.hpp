@@ -44,6 +44,13 @@ public:
         starts[sent++ % starts.size()] = now;
         if (fps == low_fps) next = now + low_interval_us;
     }
+    // Charge the actual access unit, not the encoder's nominal frame size.
+    // While the relay meters it out, keep replacing the pending raw scanout.
+    void encoded(int bytes, int kbps) {
+        const auto start = starts[(sent - 1) % starts.size()];
+        const int64_t due = start + (int64_t(bytes) * 8000 + kbps - 1) / kbps;
+        if (due > next) next = due;
+    }
     void presented(uint32_t sequence, int64_t now);
     int64_t delay(int64_t now) const;
 };
@@ -67,7 +74,7 @@ public:
         : output_fd(fd), stopping(stop), offload(hevc) {}
     ~Nv12Stream() { if (codec) x264_encoder_close(codec); }
 
-    void frame(int w, int h, uint8_t *y, int y_stride, uint8_t *uv, int uv_stride, const QemuRate& rate);
+    int frame(int w, int h, uint8_t *y, int y_stride, uint8_t *uv, int uv_stride, const QemuRate& rate);
 };
 
 class QemuEncoder {
@@ -89,6 +96,7 @@ public:
     ~QemuEncoder() { close(); }
 
     // One damaged scanout in, one complete Annex B access unit on stdout.
-    void frame(const Image& image, const QemuRate& rate);
+    // Return its size so the producer can coalesce damage before encoding.
+    int frame(const Image& image, const QemuRate& rate);
 };
 }

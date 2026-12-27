@@ -110,7 +110,7 @@ void serve(int sync, const sf::EncoderOptions& options) {
         if (frame.width != last.width || frame.height != last.height ||
             memcmp(frame.pixels, last.pixels, size_t(frame.stride) * frame.height)) {
             flight.start(start);
-            encoder.frame(frame, rate);
+            flight.encoded(encoder.frame(frame, rate), rate.kbps());
             last = frame;
             std::swap(previous, current);
             idle = 0;

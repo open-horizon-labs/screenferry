@@ -1,5 +1,6 @@
 """A private listener for one persistent workspace. No desktop or media defaults."""
 import asyncio
+from contextlib import nullcontext
 from dataclasses import dataclass
 import hmac
 import logging
@@ -15,6 +16,7 @@ import fleet_tailnet
 from aux_channels import Binding
 from broker import runtime
 from devices import fleet_output
+from fleet_apps import LiveControl
 from fleet_config import Grant, DEVICE
 from fleet_media import AUDIO, FleetMedia
 from fleet_pipewire import remote_name
@@ -117,6 +119,7 @@ class Service:
         self.roles = WorkspaceRoles(self.workspace)
         self.grants = config.grants()
         self.controls = {}
+        self.live = {target: LiveControl() for target in ('windows', 'macos')}
         self.screens = {}
         self.clients = set()
         self.publisher = None
@@ -283,9 +286,24 @@ class Service:
                     if route.viewer is viewer:
                         route.viewer = None
                     viewer.close()
-            elif mode == 'APPS1' and target in self.config.applications:
+            elif mode in ('APPS1', 'APPS2') and target in self.config.applications:
                 from fleet_apps import serve
-                await serve(reader, writer, target, self.config.applications[target], args, valid)
+                seat = self.live[target]
+                alias = self.config.applications[target]
+                if mode == 'APPS2' and len(args) == 2 and args[1] == 'continue':
+                    seat.continue_interrupted(device, args[0])
+                    writer.write(b'OK\n')
+                    await writer.drain()
+                elif mode == 'APPS2':
+                    if len(args) != 1:
+                        raise PermissionError
+                    with seat.attach(device, args[0]) as live:
+                        await serve(reader, writer, target, alias, [args[0], '3'], valid, live=live)
+                else:
+                    if args and seat.owner and args[0] == seat.owner[1]:
+                        raise PermissionError
+                    with seat.legacy_input(app=True) if len(args) == 2 and args[1] != '0' else nullcontext():
+                        await serve(reader, writer, target, alias, args, valid)
             elif mode == 'MEDIA1' and not args and target == 'linux':
                 roles = self.media.linux_roles(self.workspace, device)
                 writer.write(('ROLES ' + (','.join(roles) or '-') + '\n').encode('ascii'))
@@ -396,6 +414,8 @@ class Service:
         watcher = asyncio.create_task(watch())
         try:
             options = {'viewers': lambda: self.viewers(grant.target)} if self.config.tailnet else {}
+            if grant.target in self.config.applications:
+                options['live'] = self.live[grant.target]
             await serve_agent(reader, writer, grant.target, route, grant.roles, current, **options)
         finally:
             watcher.cancel()
@@ -441,7 +461,9 @@ class Service:
                     raise PermissionError
                 try:
                     route.requested = True
-                    await self.display(grant, 'ipad:wifi:' + key, route.allowed)
+                    seat = self.live.get(grant.target)
+                    with seat.legacy_input() if seat and grant.roles & INPUT else nullcontext():
+                        await self.display(grant, 'ipad:wifi:' + key, route.allowed)
                 except (RuntimeError, OSError, ValueError, asyncio.IncompleteReadError,
                         subprocess.SubprocessError) as exc:
                     logging.warning('Display unavailable for %s (%s): %s', key, grant.target,
@@ -608,10 +630,12 @@ class Service:
                         raise
 
             options = {'vm': inject, 'target': screen.target} if screen.queue is not None else {'pin': self.linux.pin}
-            if keyboard:
-                await serve_keyboard(reader, writer, session, screen.output, current, **options)
-            else:
-                await serve_pointer(reader, writer, session, role, screen.output, current, **options)
+            seat = self.live.get(grant.target)
+            with seat.legacy_input() if seat else nullcontext():
+                if keyboard:
+                    await serve_keyboard(reader, writer, session, screen.output, current, **options)
+                else:
+                    await serve_pointer(reader, writer, session, role, screen.output, current, **options)
         finally:
             if keyboard and screen.target == 'linux':
                 screen.keyboard = False

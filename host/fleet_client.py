@@ -111,6 +111,10 @@ class Tailnet:
 
     @contextmanager
     def channel(self, mode, *args):
+        if mode == 'APPS2' and (self.target not in ('windows', 'macos') or not args
+                                or args[1:] not in ((), ('continue',)) or not isinstance(args[0], str)
+                                or not re.fullmatch('[0-9a-f]{32}', args[0])):
+            raise ValueError('Expected exactly one fleet application window')
         fields = ('TAILNET', mode, self.workspace, self.target, *args)
         if not all(re.fullmatch('[A-Za-z0-9_,.:-]{1,128}', field) for field in fields):
             raise ValueError('Invalid channel arguments')
@@ -201,6 +205,15 @@ class Tailnet:
         if not match:
             raise ValueError('Invalid fleet identity reply')
         return match[1].decode('ascii')
+
+    def continue_show(self, token):
+        """Explicit handback only after a viewer has disconnected. Never retry."""
+        reply = self._discovery('APPS2', token, 'continue')
+        if reply == b'DENIED\n':
+            raise PermissionError('No interrupted takeover for this window on this device. '
+                                  'Use F9 in the active viewer, or the original device and window ID.')
+        if reply != b'OK\n':
+            raise RuntimeError('Handback not confirmed. Check control status before continuing.')
 
     def app_windows(self):
         from fleet_apps import parse_windows

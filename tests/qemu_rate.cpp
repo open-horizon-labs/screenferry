@@ -115,6 +115,26 @@ int main() {
     paced.presented(4, 501000);
     assert(paced.delay(501000) == 65667); // no catch-up burst
 
+    // An oversized IDR is not one ordinary frame of credit. Even a fast
+    // ACK (or a lost ACK probe) must not queue deltas behind it.
+    sf::QemuFlight costly(15);
+    costly.start(0);
+    costly.encoded(25000, 500);
+    costly.presented(1, 10000);
+    assert(costly.delay(10000) == 390000);
+    assert(!costly.delay(400000));
+    costly.start(400000);
+    costly.encoded(1000, 500);
+    assert(costly.delay(400000) == 66667);
+    costly.start(466667);
+    costly.encoded(25000, 500);
+    assert(costly.delay(666667) == 200000);
+    costly.start(866667);
+    costly.encoded(500, 500);
+    assert(costly.delay(1066667) == 200000);
+    costly.presented(4, 1066667);
+    assert(!costly.delay(1066667));
+
     assert(sf::supported_rate(15, 1000) && sf::supported_rate(15, 4000));
     assert(!sf::supported_rate(15, 999) && !sf::supported_rate(15, 4001));
     assert(!sf::supported_rate(30, 4000) && !sf::supported_rate(60, 4000));
@@ -123,7 +143,10 @@ int main() {
     const double metered = tether.measure(512, 288);
     tether.request(21345789);
     assert(tether.rate.kbps() == 2134);
+    tether.request(5000000);
+    assert(tether.rate.kbps() == 500);
     tether.request(10000000);
+    tether.request(4999999);
     tether.request(40000001);
     tether.request(40000000, 1);
     assert(tether.rate.kbps() == 1000);
@@ -142,9 +165,11 @@ int main() {
     const double initial = a.measure(512, 288);
     a.request(21345789);
     assert(a.rate.kbps() == 21345);
+    a.request(750000);
+    assert(a.rate.kbps() == 750);
     a.request(10000000);
     a.request(40000001);
-    a.request(9999999);
+    a.request(499999);
     a.request(40000000, 1);
     a.request(40000000, 256);
     assert(a.rate.kbps() == 10000);

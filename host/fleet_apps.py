@@ -1,5 +1,6 @@
 """One guest application per authenticated connection, independent of display leases."""
 import asyncio
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,95 @@ _TOKEN = re.compile('[0-9a-f]{32}')
 _CONTROL = re.compile(r'[\x00-\x1f\x7f-\x9f\ud800-\udfff]')
 _LIMIT = 65536
 _FILTER = Path(__file__).resolve().parents[1] / 'build/screenferry-window-filter'
+
+
+class LiveControl:
+    """One authority per guest seat, not per ACCESS1 process or window.
+
+    Native actions (including foreground changes) can cross window boundaries.
+    Claims are synchronous on the service event loop. Never queue a mutation
+    to run after a handback or infer handback from a dead transport.
+    """
+
+    def __init__(self):
+        self.windows = {}
+        self.owner = None
+        self.writing = False
+        self.legacy = 0
+        self.legacy_apps = 0
+        self.generation = 0
+
+    def status(self):
+        viewing = [key for key, window in self.windows.items() if window.visible]
+        result = {'state': 'busy' if self.legacy_apps else 'agent', 'viewing': viewing}
+        if self.owner:
+            _, key = self.owner
+            window = self.windows.get(key)
+            result.update(state='human' if window and window.controlling else 'paused', window_id=key)
+        return result
+
+    @contextmanager
+    def legacy_input(self, *, app=False):
+        # Older app, display and auxiliary HID routes cannot negotiate a pause.
+        # Preserve their existing coexistence, but never mix them with takeover.
+        if self.owner or (app and self.writing):
+            raise PermissionError
+        self.legacy += 1
+        if app:
+            self.generation += 1
+            self.legacy_apps += 1
+        try:
+            yield
+        finally:
+            self.legacy -= 1
+            if app:
+                self.legacy_apps -= 1
+
+    def continue_interrupted(self, device, token):
+        # Closing the guest window itself can make reattaching impossible.
+        # Only that same viewer node may hand back the exact suspended claim.
+        if self.owner != (device, token) or token in self.windows:
+            raise PermissionError
+        self.owner = None
+
+    @contextmanager
+    def attach(self, device, token):
+        if (not _TOKEN.fullmatch(token) or token in self.windows
+                or (self.owner and self.owner[1] == token and self.owner[0] != device)):
+            raise PermissionError
+        window = self.windows[token] = _LiveWindow(self, (device, token))
+        try:
+            yield window
+        finally:
+            # Keep only the authenticated node and exact window on interruption.
+            # A replacement starts view-only even on the very same node.
+            del self.windows[token]
+
+
+class _LiveWindow:
+    def __init__(self, seat, key):
+        self.seat, self.key = seat, key
+        self.visible = self.controlling = False
+
+    def state(self):
+        self.visible = True
+        if self.seat.owner == self.key:
+            return 1 if self.controlling else 2
+        return 3 if self.seat.owner or self.seat.legacy else 0
+
+    def change(self, take):
+        seat = self.seat
+        if take:
+            if seat.writing or seat.legacy or seat.owner not in (None, self.key):
+                return 3
+            if seat.owner is None:
+                seat.generation += 1
+                seat.owner = self.key
+            self.controlling = True
+        elif seat.owner == self.key:
+            self.controlling = False
+            seat.owner = None
+        return self.state()
 
 
 def _window(fields):
@@ -74,7 +164,7 @@ async def _list(source, proc, writer, valid):
         await writer.drain()
 
 
-async def serve(reader, writer, target, alias, args, valid):
+async def serve(reader, writer, target, alias, args, valid, *, live=None):
     # Keep the shared parser independent of host and platform dependencies.
     import fleet_vm
 
@@ -118,7 +208,8 @@ async def serve(reader, writer, target, alias, args, valid):
             # SFI2 still requires explicit selection within the requested mask.
             # No external input, QEMU feedback or display presentation callback.
             job = fleet_vm._session(reader, writer, source, sink, valid, int(args[1]),
-                                    extra_input=None, adaptive=False, presented=None, allow_hevc='--hevc' in flags)
+                                    extra_input=None, adaptive=False, presented=None, allow_hevc='--hevc' in flags,
+                                    low_bandwidth='--low-bandwidth' in flags, live=live)
         else:
             sink.write_eof()
             job = _list(source, proc, writer, valid)
