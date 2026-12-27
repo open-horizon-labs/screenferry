@@ -895,12 +895,139 @@ int main() {
         assert(read(p[1], &length, 4) == 4 && ntohl(length) == sample.size());
         char buf[16];
         assert(read(p[1], buf, sample.size()) == ssize_t(sample.size()));
+        assert(!memcmp(buf, sample.data(), sample.size()));
         assert(write(p[1], "+", 1) == 1);
-        assert(alt.pollPaste(true) == Result::Copied);
+        assert(alt.pollPaste(true) == Result::Copied && !alt.pasting());
         quiet();
         alt.focus(false);
         expect({4, 0, 0, 0, 0, 0, 0});
         close(p[1]);
+    }
+
+    // Physical computers have no clipboard broker. Only the explicit chord
+    // may read local text, and only a focused keyboard can type it.
+    constexpr int kvmChord = KMOD_LCTRL | KMOD_LALT;
+    sample = "a!";
+    for (unsigned mask : {0u, 2u}) {
+        sf::Input denied(-1, readSample, {}, mask, sf::PasteMode::Kvm, writeSample, clock);
+        auto prior = reads;
+        denied.focus(true);
+        v(denied, kvmChord);
+        denied.pollPaste(true);
+        assert(reads == prior && !denied.pasting());
+        quiet();
+        denied.focus(false);
+        expect({4, 0, 0, 0, 0, 0, 0});
+    }
+    {
+        sf::Input kvm(-1, readSample, {}, 3, sf::PasteMode::Kvm, writeSample, clock);
+        auto poll = [&] {
+            tick += 16ms;
+            kvm.pollPaste(true);
+        };
+        auto prior = reads;
+        v(kvm, kvmChord);
+        poll();
+        quiet();
+        kvm.focus(true);
+        for (int mod : {int(KMOD_LCTRL), chord, int(KMOD_LGUI), kvmChord | KMOD_LSHIFT})
+            press(kvm, SDL_SCANCODE_V, KEY_V, mod);
+        assert(reads == prior && !kvm.pasting());
+
+        key(kvm, SDL_SCANCODE_LCTRL, true, KMOD_LCTRL);
+        key(kvm, SDL_SCANCODE_LALT, true, kvmChord);
+        expectKey(KEY_LEFTCTRL, true);
+        expectKey(KEY_LEFTALT, true);
+        key(kvm, SDL_SCANCODE_V, true, kvmChord);
+        assert(reads == prior + 1);
+        sample = "changed";
+        key(kvm, SDL_SCANCODE_V, true, kvmChord, true);
+        poll();
+        quiet();
+        key(kvm, SDL_SCANCODE_V, false, kvmChord);
+        key(kvm, SDL_SCANCODE_LALT, false, KMOD_LCTRL);
+        expectKey(KEY_LEFTALT, false);
+        poll();
+        quiet();
+        key(kvm, SDL_SCANCODE_LCTRL, false);
+        expectKey(KEY_LEFTCTRL, false);
+        poll();
+        expectKey(KEY_A, true);
+        kvm.pollPaste(true); // No burst on a second poll at the same instant.
+        quiet();
+        poll();
+        expectKey(KEY_A, false);
+        poll();
+        expectKey(KEY_LEFTSHIFT, true);
+        poll();
+        expectKey(KEY_1, true);
+        poll();
+        expectKey(KEY_1, false);
+        poll();
+        expectKey(KEY_LEFTSHIFT, false);
+        assert(reads == prior + 1 && !kvm.pasting());
+        quiet();
+
+        for (const auto& invalid : std::array<std::string, 6>{
+                 "", "a\nb", "a\t", "a\x7f", "a\xc3\xa9", std::string(257, 'a')}) {
+            sample = invalid;
+            v(kvm, kvmChord);
+            poll();
+            assert(!kvm.pasting());
+            quiet();
+        }
+
+        sample = "AB";
+        v(kvm, kvmChord);
+        poll();
+        expectKey(KEY_LEFTSHIFT, true);
+        poll();
+        expectKey(KEY_A, true);
+        key(kvm, SDL_SCANCODE_ESCAPE, true);
+        key(kvm, SDL_SCANCODE_ESCAPE, false);
+        expectKey(KEY_A, false);
+        expectKey(KEY_LEFTSHIFT, false);
+        assert(!kvm.pasting());
+        quiet();
+
+        v(kvm, kvmChord);
+        tick += 3s; // A stale clipboard must not replay on wake.
+        poll();
+        assert(!kvm.pasting());
+        quiet();
+
+        sample.assign(256, 'a');
+        auto cancel = [&](auto interrupt) {
+            key(kvm, SDL_SCANCODE_V, true, kvmChord);
+            poll(); // Even without forwarded modifiers, wait for V up.
+            quiet();
+            key(kvm, SDL_SCANCODE_V, false);
+            poll();
+            expectKey(KEY_A, true);
+            poll();
+            expectKey(KEY_A, false);
+            assert(kvm.pasting());
+            interrupt();
+            poll();
+            assert(!kvm.pasting());
+            quiet();
+        };
+        cancel([&] { kvm.pollPaste(false); });
+        cancel([&] {
+            kvm.focus(false);
+            expect({4, 0, 0, 0, 0, 0, 0});
+            kvm.focus(true);
+        });
+        cancel([&] { press(kvm, SDL_SCANCODE_B, KEY_B, 0); });
+        cancel([&] {
+            SDL_Event click{};
+            click.type = SDL_MOUSEBUTTONDOWN;
+            click.button.button = SDL_BUTTON_LEFT;
+            kvm.handle(click, {0, 0, 100, 100});
+            expect({1, 0, 0, 0, 0, 0, 0});
+        });
+        kvm.focus(false);
+        expect({4, 0, 0, 0, 0, 0, 0});
     }
 
     close(channel[0]);

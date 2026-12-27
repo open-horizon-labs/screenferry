@@ -416,6 +416,11 @@ PasteStatus pasteStatus(sf::PasteState state, sf::PasteMode mode) {
 }
 
 const char *pasteNotice(sf::PasteResult result, sf::PasteMode mode) {
+    if (mode == sf::PasteMode::Kvm) {
+        if (result == sf::PasteResult::TooLarge) return "KVM typing is limited to 256 characters.";
+        if (result == sf::PasteResult::Unsupported) return "Use printable US ASCII without tabs or line breaks.";
+        if (result == sf::PasteResult::Failed) return "KVM typing timed out. Check the field before retrying.";
+    }
     switch (result) {
         case sf::PasteResult::Copied:
             if (mode == sf::PasteMode::CtrlAltV) return "Copied to Windows. Press Ctrl+V or Ctrl+Shift+V.";
@@ -570,7 +575,7 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
     for (;;) {
         SDL_Event e;
         bool redraw = false;
-        if (SDL_WaitEventTimeout(&e, input.pasting() ? 16 : 100)) {
+        if (SDL_WaitEventTimeout(&e, input.pasting() ? (pasteMode == sf::PasteMode::Kvm ? 8 : 16) : 100)) {
             do {
                 if (e.type == SDL_QUIT) return;
                 if (e.type == SDL_KEYDOWN || e.type == SDL_MOUSEBUTTONDOWN || e.type == SDL_MOUSEWHEEL)
@@ -635,10 +640,11 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
             picture.detach();
             stream.reset();
         }
-        if (paste && *paste >= 0) {
+        if (pasteMode == sf::PasteMode::Kvm || (paste && *paste >= 0)) {
             // Report retries even when the probe gets a reply in the same poll.
             if (input.pasteState() != shown) showPaste();
-            showPaste(input.pollPaste(ready && announced && !fleetHidden && SDL_GetKeyboardFocus() == window.get()));
+            showPaste(input.pollPaste(ready && announced && !fleetHidden && !minimized &&
+                                      SDL_GetKeyboardFocus() == window.get()));
         }
         if (!stream) {
             if (!reconnecting) {
@@ -660,7 +666,7 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
             if (!ready) {
                 ready = true;
                 if (announced) setStatus(nullptr);
-                if (pasteMode != sf::PasteMode::Standard && paste.value_or(-1) < 0)
+                if (pasteMode != sf::PasteMode::Standard && pasteMode != sf::PasteMode::Kvm && paste.value_or(-1) < 0)
                     setStatus(pasteMode == sf::PasteMode::CtrlV
                                   ? "Ctrl+V unavailable. Check the Clipferry mapping and reconnect."
                                   : "Linux paste unavailable. Check the Clipferry mapping and reconnect.");
@@ -750,17 +756,18 @@ int main(int argc, char **argv) {
     }
     const bool window = argc == 4 && !std::strcmp(argv[2], "--window");
     const bool sshVM = (argc == 3 || argc == 4) && !std::strcmp(argv[2], "--dynamic");
+    const bool kvm = argc == 4 && !std::strcmp(argv[2], "--kvm");
     const bool fleetVM = argc == 5 && !std::strcmp(argv[4], "--dynamic");
     const bool fleetWindow = argc == 5 && !std::strcmp(argv[4], "--window");
-    const bool vm = sshVM || fleetVM;
+    const bool vm = sshVM || fleetVM || kvm;
     const bool fleetMode = (argc == 4 || fleetWindow || fleetVM) && !std::strcmp(argv[2], "--fleet");
     if (lowBandwidth && !(fleetMode && (fleetVM || fleetWindow))) return 2;
-    if ((window || (sshVM && argc == 4) || fleetMode) &&
+    if ((window || kvm || (sshVM && argc == 4) || fleetMode) &&
         std::strlen(argv[3]) == 1 && argv[3][0] >= '0' && argv[3][0] <= '3') {
         if (fleetMode) fleet = argv[3][0] - '0';
         else sshRoles = argv[3][0] - '0';
     } else if (argc != 2 && !(argc == 3 && sshVM)) {
-        std::fputs("Usage: screenferry-view --probe-hevc | TITLE [--window MASK | --dynamic [MASK] | --fleet MASK [--dynamic | --window] [--low-bandwidth]]\n", stderr);
+        std::fputs("Usage: screenferry-view --probe-hevc | TITLE [--kvm MASK | --window MASK | --dynamic [MASK] | --fleet MASK [--dynamic | --window] [--low-bandwidth]]\n", stderr);
         return 2;
     }
     std::signal(SIGPIPE, SIG_IGN);
@@ -772,7 +779,8 @@ int main(int argc, char **argv) {
         const int control = fleet ? -1 : inheritedSocket("SCREENFERRY_CONTROL_FD");
         // VM displays and Windows application windows with keyboard input may
         // inherit an explicit Clipferry channel; macOS windows never pass one.
-        const bool canPaste = vm || window || fleetWindow;
+        const bool canPaste = !kvm && (vm || window || fleetWindow);
+        if (kvm && (sshRoles & sf::input::keyboard)) pasteMode = sf::PasteMode::Kvm;
         std::optional<int> paste;
         if (canPaste && (fleet.value_or(sshRoles) & sf::input::keyboard) &&
             ((vm && !fleet) || std::getenv("SCREENFERRY_PASTE_FD"))) {

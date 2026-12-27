@@ -17,6 +17,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
@@ -69,9 +70,9 @@ inline uint16_t evdev(SDL_Scancode key) {
     }
 }
 
-enum class PasteResult { Idle, Sent, Copied, NoText, TooLarge, Failed, Disconnected };
+enum class PasteResult { Idle, Sent, Copied, NoText, TooLarge, Unsupported, Failed, Disconnected };
 enum class PasteState { Inactive, Checking, Ready, Locked, Busy, Unavailable, Failed, Disconnected };
-enum class PasteMode { Standard, Terminal, CtrlV, CtrlAltV };
+enum class PasteMode { Standard, Terminal, CtrlV, CtrlAltV, Kvm };
 
 // One outstanding request. Keep SDL's allocation only until the socket has
 // accepted it. Neither a full send buffer nor waiting for SSH stalls input.
@@ -314,6 +315,95 @@ class Input {
     Clipboard clipboard;
     bool localV = false, sameTarget = false;
 
+    // A physical computer has no clipboard channel. Send ordinary evdev
+    // records on the viewer's existing keyboard lease, never a second SSH
+    // session that could keep typing after this window loses focus.
+    struct KvmTyping {
+        Clipboard::Reader read;
+        Clipboard::Clock now;
+        Clipboard::Text text{nullptr, std::free};
+        std::chrono::nanoseconds due{};
+        size_t offset = 0;
+        uint16_t held = 0;
+        bool shift = false;
+        PasteResult result = PasteResult::Idle;
+
+        // US physical key positions, as in KVMferry's one-shot typing mode.
+        static std::pair<uint16_t, bool> key(char c) {
+            struct Row { uint16_t first; std::string_view plain, shifted; };
+            static constexpr Row rows[] = {
+                {KEY_1, "1234567890-=", "!@#$%^&*()_+"},
+                {KEY_Q, "qwertyuiop[]", "QWERTYUIOP{}"},
+                {KEY_A, "asdfghjkl;'`", "ASDFGHJKL:\"~"},
+                {KEY_BACKSLASH, "\\zxcvbnm,./", "|ZXCVBNM<>?"},
+            };
+            if (c == ' ') return {KEY_SPACE, false};
+            for (auto &row : rows) {
+                auto i = row.plain.find(c);
+                if (i != row.plain.npos) return {row.first + i, false};
+                i = row.shifted.find(c);
+                if (i != row.shifted.npos) return {row.first + i, true};
+            }
+            return {};
+        }
+
+        void begin() {
+            if (text) return;
+            due = now();
+            auto value = read();
+            size_t length = value ? strnlen(value.get(), 257) : 0;
+            if (!length) result = PasteResult::NoText;
+            else if (length > 256) result = PasteResult::TooLarge;
+            else {
+                // Validate the entire item before sending even its first key.
+                for (size_t i = 0; i < length; ++i) {
+                    if (!key(value.get()[i]).first) {
+                        result = PasteResult::Unsupported;
+                        return;
+                    }
+                }
+                offset = 0;
+                text = std::move(value);
+                result = PasteResult::Idle;
+            }
+        }
+
+        void cancel() {
+            if (held) send(18, std::exchange(held, 0));
+            if (std::exchange(shift, false)) send(18, KEY_LEFTSHIFT);
+            text.reset();
+            result = PasteResult::Idle;
+        }
+
+        PasteResult poll(bool released) {
+            if (!text) return std::exchange(result, PasteResult::Idle);
+            auto time = now();
+            // Never resume an old paste after sleep or a stalled event loop.
+            if (time > due + std::chrono::seconds(2)) {
+                cancel();
+                return PasteResult::Failed;
+            }
+            if (!released || time < due) return PasteResult::Idle;
+            // One transition per tick. Keep pumping SDL between HID reports.
+            due = time + std::chrono::milliseconds(8);
+            auto [code, shifted] = key(text.get()[offset]);
+            if (held) {
+                send(18, std::exchange(held, 0));
+                ++offset;
+            } else if (shift != shifted) {
+                shift = shifted;
+                send(shift ? 17 : 18, KEY_LEFTSHIFT);
+            } else {
+                held = code;
+                send(17, code);
+            }
+            if (text.get()[offset] || shift) return PasteResult::Idle;
+            text.reset();
+            return PasteResult::Sent;
+        }
+    };
+    std::optional<KvmTyping> typing;
+
     static constexpr SDL_Scancode modifiers[] = {
         SDL_SCANCODE_LCTRL, SDL_SCANCODE_RCTRL, SDL_SCANCODE_LSHIFT, SDL_SCANCODE_RSHIFT
     };
@@ -350,7 +440,16 @@ class Input {
         auto mod = e.keysym.mod;
         if (key == SDL_SCANCODE_V && down && !e.repeat && !keys[key] && (mod & KMOD_CTRL) &&
             !(mod & (KMOD_GUI | KMOD_MODE))) {
-            if (pasteMode == PasteMode::CtrlAltV) {
+            if (pasteMode == PasteMode::Kvm) {
+                if (typing && (mod & KMOD_ALT) && !(mod & KMOD_SHIFT)) {
+                    localV = true;
+                    auto other = keys;
+                    for (auto k : {SDL_SCANCODE_LCTRL, SDL_SCANCODE_RCTRL, SDL_SCANCODE_LALT, SDL_SCANCODE_RALT})
+                        other.reset(k);
+                    if (!buttons && other.none()) typing->begin();
+                    return true;
+                }
+            } else if (pasteMode == PasteMode::CtrlAltV) {
                 if ((mod & KMOD_ALT) && !(mod & KMOD_SHIFT)) {
                     localV = true;
                     sameTarget = false;
@@ -377,6 +476,10 @@ class Input {
                     return true;
                 }
             }
+        }
+        if (down && typing && typing->text) {
+            typing->cancel();
+            if (key == SDL_SCANCODE_ESCAPE) return true;
         }
         // Only releasing the original chord is safe while waiting for SSH.
         if (down || std::find(std::begin(modifiers), std::end(modifiers), key) == std::end(modifiers))
@@ -419,10 +522,16 @@ public:
                    PasteMode mode = PasteMode::Standard, Clipboard::Writer writer = nullptr,
                    Clipboard::Clock clock = Clipboard::bootTime)
         : fleet(roles), allowed(roles.value_or(sshRoles)), pasteMode(mode),
-          clipboard(socket, (allowed & input::keyboard) ? reader : nullptr, writer, clock) {}
+          clipboard(socket, (allowed & input::keyboard) ? reader : nullptr, writer, clock) {
+        if (mode == PasteMode::Kvm && !fleet && (allowed & input::keyboard) && reader)
+            typing.emplace(KvmTyping{reader, clock});
+    }
 
-    bool pasting() const { return clipboard.pending(); }
-    void interruptPaste() { sameTarget = false; }
+    bool pasting() const { return (typing && typing->text) || clipboard.pending(); }
+    void interruptPaste() {
+        sameTarget = false;
+        if (typing) typing->cancel();
+    }
     PasteState pasteState() const { return clipboard.status(); }
     void videoAttached(bool attached) {
         interruptPaste();
@@ -432,6 +541,7 @@ public:
     // Call only after draining the event queue, including focus and pause.
     PasteResult pollPaste(bool active) {
         if (!active) interruptPaste();
+        if (typing) return typing->poll(focused && !localV && keys.none() && !buttons);
         auto result = clipboard.poll();
         if (result != PasteResult::Copied || !focused || !sameTarget ||
             !(allowed & input::keyboard) || pasteState() != PasteState::Ready) return result;
@@ -513,7 +623,7 @@ public:
                 break;
             default: return false;
         }
-        interruptPaste();
+        if (!typing || e.type != SDL_MOUSEMOTION) interruptPaste();
         // Ignore the local letterbox, but finish drags even beyond the edge.
         // The host alone unpads the encoded frame using fx and fy.
         SDL_Point p{x, y};

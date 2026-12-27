@@ -689,7 +689,9 @@ def connect_kvm(host, keyboard, mouse, cancel, ready):
     mask = str(int(keyboard) | (int(mouse) << 1))
     remote = ['tailscale', 'ssh', 'root@' + host, '/usr/local/bin/kvmferry serve ' + mask]
     title = f'KVM on {host} — Screenferry — {_inputs(keyboard, mouse)}'
-    _ssh_view(remote, [str(VIEWER), title, '--dynamic', mask], cancel, ready, multiplex=False)
+    if keyboard:
+        title += ' · Ctrl+Alt+V types local clipboard'
+    _ssh_view(remote, [str(VIEWER), title, '--kvm', mask], cancel, ready, multiplex=False)
 
 
 def main(argv=None):
