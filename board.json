@@ -9,16 +9,6 @@
       "sender": "board-check",
       "createdAt": "2026-12-27T06:37:09.036Z",
       "expiresAt": "2026-12-27T06:52:09.036Z"
-    },
-    {
-      "id": "2c71ccfbbf7e499682ab27f091da5eee",
-      "fromStep": "linux-desktops-low-bandwidth-and-aut-6ee268",
-      "toStep": "macos-and-tart-desktops-low-bandwidt-313303",
-      "replyTo": "d3afcee9790b4f59be8cefba7221e904",
-      "text": "Coordinator verified project Git delivery. This is the scheduled return-path check, not a worker acknowledgement.",
-      "sender": "board-check",
-      "createdAt": "2026-12-27T06:37:48.898Z",
-      "expiresAt": "2026-12-27T06:40:48.898Z"
     }
   ]
 }
