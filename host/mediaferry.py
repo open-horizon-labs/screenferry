@@ -1,4 +1,4 @@
-"""Choose local devices for a Linux or Windows workspace without a viewer."""
+"""Choose local devices for a workspace or physical computer without a viewer."""
 
 import argparse
 import threading
@@ -16,6 +16,14 @@ from fleet_media_window import (
     send_instance_command,
 )
 from fleet_tether import fleet_offers
+import kvm_media
+import kvm_tether
+
+
+def _client(host, workspace, target):
+    if target == 'kvm':
+        return kvm_media.Client(host)
+    return Tailnet(host, workspace, target)
 
 
 class DestinationWindow(Gtk.Window):
@@ -30,7 +38,7 @@ class DestinationWindow(Gtk.Window):
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         self.add(box)
         heading = Gtk.Label(xalign=0)
-        heading.set_markup(f'<b>{TITLE}</b>\nChoose a workspace for your audio or camera.')
+        heading.set_markup(f'<b>{TITLE}</b>\nChoose a destination for your audio or camera.')
         box.add(heading)
         grid = Gtk.Grid(column_spacing=12, row_spacing=8)
         box.add(grid)
@@ -40,10 +48,12 @@ class DestinationWindow(Gtk.Window):
             label.set_mnemonic_widget(widget)
             grid.attach(label, 0, row, 1, 1)
             grid.attach(widget, 1, row, 2, 1)
+            return label
 
         self.target = Gtk.ComboBoxText(hexpand=True)
         self.target.append('linux', 'Linux workspace')
         self.target.append('windows', 'Windows VM')
+        self.target.append('kvm', 'Physical computer · NanoKVM')
         self.target.set_active_id(target)
         field(0, '_Destination', self.target)
         self.offers = Gtk.ComboBoxText(hexpand=True)
@@ -56,14 +66,16 @@ class DestinationWindow(Gtk.Window):
         self.host = Gtk.Entry(placeholder_text='machine.tailnet.ts.net')
         self.workspace = Gtk.Entry(placeholder_text='Workspace ID')
         field(2, '_MagicDNS host', self.host)
-        field(3, '_Workspace', self.workspace)
+        self.workspace_label = field(3, '_Workspace', self.workspace)
+        for widget in (self.workspace_label, self.workspace):
+            widget.set_no_show_all(True)
         self.status = Gtk.Label(xalign=0, wrap=True, max_width_chars=50)
         box.add(self.status)
         self.action = Gtk.Button.new_with_mnemonic('_Choose devices…')
         self.action.get_style_context().add_class('suggested-action')
         box.add(self.action)
 
-        self.target.connect('changed', self.reset)
+        self.target.connect('changed', self.change_target)
         self.search.connect('clicked', self.discover)
         self.offers.connect('changed', self.choose)
         self.host.connect('changed', self.edited)
@@ -71,8 +83,19 @@ class DestinationWindow(Gtk.Window):
         self.workspace.connect('activate', self.open_devices)
         self.action.connect('clicked', self.open_devices)
         self.connect('destroy', self.shutdown)
-        self.reset()
+        self.change_target()
         self.host.grab_focus()
+
+    def change_target(self, *_):
+        kvm = self.target.get_active_id() == 'kvm'
+        self.workspace_label.set_visible(not kvm)
+        self.workspace.set_visible(not kvm)
+        if kvm:
+            self.host.set_text('')
+            self.workspace.set_text('')
+            self.discover()
+        else:
+            self.reset()
 
     def shutdown(self, *_):
         self._request = None
@@ -94,7 +117,8 @@ class DestinationWindow(Gtk.Window):
 
     def edited(self, *_):
         self._deadline = None  # Typing a destination is independent of discovery.
-        self.action.set_sensitive(bool(self.host.get_text().strip() and self.workspace.get_text().strip()))
+        self.action.set_sensitive(bool(self.host.get_text().strip() and
+                                       (self.target.get_active_id() == 'kvm' or self.workspace.get_text().strip())))
         self.status.set_text('Nothing is shared until you select devices and start sharing.')
 
     def discover(self, *_):
@@ -102,7 +126,8 @@ class DestinationWindow(Gtk.Window):
         self._request = request = object()
         target = self.target.get_active_id()
         self.search.set_sensitive(False)
-        self.status.set_text('Looking for workspaces on Tether…')
+        kvm = target == 'kvm'
+        self.status.set_text('Looking for physical computers on Tether…' if kvm else 'Looking for workspaces on Tether…')
 
         def finish(destinations):
             if request is not self._request:
@@ -111,7 +136,10 @@ class DestinationWindow(Gtk.Window):
             self.search.set_sensitive(True)
             self.destinations = destinations or []
             self.refresh()
-            if destinations is None:
+            if kvm:
+                self.status.set_text('Choose a NanoKVM or enter its full MagicDNS name.' if self.destinations
+                                     else 'No NanoKVM found. Check Tailscale SSH or enter its full MagicDNS name.')
+            elif destinations is None:
                 self.status.set_text('Tether unavailable. Try again or enter a MagicDNS host and workspace ID.')
             elif self.destinations:
                 self.status.set_text('Choose a suggestion and check the host and workspace.')
@@ -119,7 +147,12 @@ class DestinationWindow(Gtk.Window):
                 self.status.set_text('No suggestions found. Enter a MagicDNS host and workspace ID.')
 
         def work():
-            GLib.idle_add(finish, fleet_offers(target))
+            if kvm:
+                devices = kvm_tether.offers() or []
+                end = time.clock_gettime(time.CLOCK_BOOTTIME) + 30
+                GLib.idle_add(finish, [(host, '', end) for host, _ in devices])
+            else:
+                GLib.idle_add(finish, fleet_offers(target))
 
         threading.Thread(target=work, daemon=True).start()
 
@@ -132,7 +165,7 @@ class DestinationWindow(Gtk.Window):
         self.offers.remove_all()
         self.offers.append_text('Choose a suggestion' if self.destinations else 'Enter a destination below')
         for host, workspace, _ in self.destinations:
-            self.offers.append_text(f'{workspace} on {host}')
+            self.offers.append_text(f'{workspace} on {host}' if workspace else host)
         self.offers.set_active(0)
         self.offers.set_sensitive(bool(self.destinations))
         self.available()
@@ -175,7 +208,7 @@ class DestinationWindow(Gtk.Window):
         if self.media_window or not self.action.get_sensitive() or not self.available():
             return
         try:
-            client = Tailnet(self.host.get_text().strip(), self.workspace.get_text().strip(), self.target.get_active_id())
+            client = _client(self.host.get_text().strip(), self.workspace.get_text().strip(), self.target.get_active_id())
         except ValueError as error:
             self.status.set_text(str(error))
             return
@@ -195,15 +228,17 @@ class DestinationWindow(Gtk.Window):
         self.hide()
         window.show_all()
         window.present()
+        if client.target == 'kvm':
+            window.discover()
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('host', nargs='?', help='Full MagicDNS hostname')
     parser.add_argument('workspace', nargs='?', help='Workspace ID')
-    parser.add_argument('--target', choices=('linux', 'windows'), default='linux')
+    parser.add_argument('--target', choices=('linux', 'windows', 'kvm'), default='linux')
     parser.add_argument('--scan', action='store_true',
-                        help='Scan available devices immediately when HOST and WORKSPACE are given')
+                        help='Scan available devices immediately when a destination is given')
     parser.add_argument('--show', action='store_true',
                         help='Bring an already-running Mediaferry window forward')
     parser.add_argument('--stop', action='store_true',
@@ -215,12 +250,15 @@ def main(argv=None):
         return 0 if send_instance_command('SHOW') else 1
     if args.stop:
         return 0 if send_instance_command('STOP') else 1
-    if (args.host is None) != (args.workspace is None):
+    if args.target == 'kvm':
+        if args.workspace is not None:
+            parser.error('A NanoKVM takes a MagicDNS host without a workspace.')
+    elif (args.host is None) != (args.workspace is None):
         parser.error('Provide both HOST and WORKSPACE, or neither to choose a destination.')
     if args.scan and args.host is None:
-        parser.error('--scan requires both HOST and WORKSPACE.')
+        parser.error('--scan requires HOST.' if args.target == 'kvm' else '--scan requires both HOST and WORKSPACE.')
     try:
-        client = Tailnet(args.host, args.workspace, args.target) if args.host is not None else None
+        client = _client(args.host, args.workspace, args.target) if args.host is not None else None
     except ValueError as error:
         parser.error(str(error))
     if send_instance_command('SHOW'):

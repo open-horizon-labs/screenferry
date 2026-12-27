@@ -1,0 +1,91 @@
+#!/bin/sh
+# Run on the Go. The vendor process keeps /dev/hidg* open for its lifetime;
+# re-open them whenever the gadget is rebound, including on rollback.
+set -eu
+unit=kvmferry-usb.service
+stock=nanokvm-go.service
+rollback=kvmferry-usb-recovery
+state=/sys/class/udc/8000000.dwc3/state
+
+restore() {
+    systemctl disable "$unit"
+    systemctl stop "$stock"
+    result=0
+    systemctl stop "$unit" || result=1
+    /usr/local/bin/kvm-gadget disable --rebind || result=1
+    systemctl start "$stock"
+    return "$result"
+}
+
+case "${1-}" in
+    load)
+        # Vendor kernels can have the same vermagic but incompatible struct
+        # layouts. Refuse an unverified firmware update, including at boot.
+        test "$(uname -r)" = 4.19.125
+        test "$(uname -v)" = '#1 SMP PREEMPT Thu Oct 8 15:41:53 CST 2026'
+        echo '758afe5560f1867f3187f8026604bf780edb4d21e900b4a0a38c0bb7b19402cd  /boot/kernel.img' | sha256sum -c -
+        if [ ! -d /sys/module/usb_f_uvc ]; then
+            /usr/sbin/insmod /usr/local/lib/kvmferry/usb_f_uvc.ko
+        fi
+        exit ;;
+    disable) restore; exit ;;
+    enable|rebind) ;;
+    *) echo 'usage: kvm-go-media enable|rebind|disable' >&2; exit 2 ;;
+esac
+if systemctl is-active --quiet "$unit"; then
+    exec /usr/local/bin/kvm-gadget status
+fi
+before=$(cat "$state")
+if [ "$before" != 'not attached' ] && [ "$1" != rebind ]; then
+    echo 'Unplug the USB data cable, or pass --rebind to interrupt the keyboard and mouse.' >&2
+    exit 1
+fi
+systemctl is-active --quiet "$stock"
+# A rejected module must not interrupt even one HID report.
+/usr/local/bin/kvm-go-media load
+systemd-run --quiet --collect --unit="$rollback" --on-active=360s /usr/local/bin/kvm-go-media disable
+trap 'restore && systemctl stop "$rollback.timer"' EXIT
+systemctl stop "$stock"
+systemctl start "$unit"
+systemctl start "$stock"
+/usr/bin/python3 -I - "$before" <<'PY'
+import json
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+# A Mac may require the owner to unlock and approve the new USB functions.
+if sys.argv[1] == 'configured':
+    print('Waiting up to five minutes for USB approval on the attached computer…', flush=True)
+end = time.monotonic() + (300 if sys.argv[1] == 'configured' else 22)
+while True:
+    status = json.loads(subprocess.check_output(['/usr/local/bin/kvm-gadget', 'status'], timeout=4))
+    # Before a client logs in, the vendor may hold only the mouse open.
+    hid = [Path('/dev', f'hidg{i}') for i in range(3)]
+    opened = set()
+    for pid in subprocess.run(['pidof', 'NanoKVM-Server'], capture_output=True, text=True).stdout.split():
+        for fd in Path('/proc', pid, 'fd').glob('*'):
+            try:
+                dest = fd.readlink()
+                if dest in hid and fd.samefile(dest):
+                    opened.add(dest)
+            except FileNotFoundError:
+                continue
+    if (status['ready'] and opened and all(dev.is_char_device() for dev in hid)
+            and (sys.argv[1] != 'configured' or status['state'] == 'configured')):
+        print(json.dumps(status))
+        break
+    if time.monotonic() > end:
+        print(status, 'HID:', sorted(map(str, opened)), file=sys.stderr)
+        regs = Path('/sys/kernel/debug/8000000.dwc3/regdump')
+        if regs.exists():
+            for line in regs.read_text().splitlines():
+                if line.startswith(('DCTL ', 'DCFG ', 'DSTS ')):
+                    print(line, file=sys.stderr)
+        raise SystemExit('USB or vendor HID handles did not recover; restoring stock configuration')
+    time.sleep(1)
+PY
+systemctl enable "$unit"
+systemctl stop "$rollback.timer"
+trap - EXIT

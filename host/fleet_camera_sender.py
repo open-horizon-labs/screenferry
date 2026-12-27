@@ -1,4 +1,4 @@
-"""One pinned PipeWire capture/encode child. stdout: boottime-us size LF + Annex B.
+"""One pinned PipeWire capture/encode child. stdout: boottime-us size LF + Annex B or JPEG.
 
 Only raw frames may be coalesced. The endpoint requests a new IDR on stdin if
 it has to discard an already encoded access unit. Never switch codecs on a lane.
@@ -211,17 +211,21 @@ def adapt_bitrate(current, base, *, congested):
     return min(base, current + max(50_000, base // 10))
 
 
-def _capture(stack, name, width, height, fps):
+def _capture(stack, name, width, height, fps, *, jpeg=False):
     props = (f'props,node.name={name},node.autoconnect=false,node.dont-fallback=true,'
              'node.dont-reconnect=true,node.dont-move=true')
+    # A USB webcam advertises a fixed frame size. Letterbox other aspect
+    # ratios locally; never stretch the source or transcode on the appliance.
+    encoder = 'jpegenc quality=80 ! ' if jpeg else ''
+    source_caps = 'video/x-raw,pixel-aspect-ratio=1/1' if jpeg else 'video/x-raw'
     pipeline = Gst.parse_launch(
         f'pipewiresrc name=camera autoconnect=false on-disconnect=error stream-properties="{props}" ! '
-        f'video/x-raw ! videorate drop-only=true skip-to-first=true max-rate={fps} ! videoconvertscale ! '
+        f'{source_caps} ! videorate drop-only=true skip-to-first=true max-rate={fps} ! videoconvertscale ! '
         f'video/x-raw,format=I420,width={width},height={height},pixel-aspect-ratio=1/1 ! '
-        'appsink name=raw sync=false max-buffers=1 drop=true enable-last-sample=false')
+        f'{encoder}appsink name=raw sync=false max-buffers=1 drop=true enable-last-sample=false')
     stack.callback(pipeline.set_state, Gst.State.NULL)
     start = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
-    bad_mode = []
+    bad_mode = ['ok'] if jpeg else []
 
     def ingress(pad, info):
         # Verify the camera's actual negotiated native mode once: never upscale
@@ -266,6 +270,16 @@ def _capture(stack, name, width, height, fps):
 
 def run(name, codec, width, height, fps):
     Gst.init(None)
+    if codec == 'mjpeg':
+        with ExitStack() as stack:
+            for stamp, buffer in _capture(stack, name, width, height, fps, jpeg=True):
+                size = buffer.get_size()
+                if size > 512 * 1024:
+                    raise ValueError('USB camera frame exceeds negotiated size')
+                sys.stdout.buffer.write(f'{stamp} {size}\n'.encode('ascii'))
+                sys.stdout.buffer.write(buffer.extract_dup(0, size))
+                sys.stdout.buffer.flush()
+        return
     base_rate = bitrate(width, height, fps, codec)
     current_rate = base_rate
     clean_since = time.monotonic()

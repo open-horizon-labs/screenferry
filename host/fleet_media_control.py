@@ -12,6 +12,7 @@ import threading
 from gi.repository import GLib
 
 import fleet_endpoint
+import kvm_media
 from fleet_client import Tailnet
 
 
@@ -21,6 +22,7 @@ _COMMAND = (sys.executable, '-B', os.path.abspath(__file__))
 # diagnostic, a remote reply, a command line or an exception's raw text.
 _FAILURES = {
     b'denied': 'The workspace denied the media request. Check permissions and available roles.',
+    b'kvm': 'Cannot open the NanoKVM media devices. Check USB, Tailscale SSH and other active shares.',
     b'busy': 'The selected PipeWire device is busy or linked elsewhere. Choose a free device.',
     b'changed': 'The selected PipeWire device or route changed. Scan again and reselect it.',
     b'pipewire': 'PipeWire could not open the selected route. Check the local graph and audio tools.',
@@ -35,6 +37,8 @@ _FAILURES = {
 
 
 def _failure(error):
+    if isinstance(error, kvm_media.Unavailable):
+        return b'kvm'
     if isinstance(error, ssl.SSLError):
         return b'tls'
     if isinstance(error, subprocess.CalledProcessError):
@@ -78,7 +82,7 @@ def _share(parent):
         return
     try:
         host, workspace, target, port, remote, selection, expected = json.load(sys.stdin)
-        client = Tailnet(host, workspace, target, port)
+        client = kvm_media.Client(host) if target == 'kvm' else Tailnet(host, workspace, target, port)
         asyncio.run(fleet_endpoint.join(client, remote, expected=expected,
                                         ready=lambda: os.write(1, b'R\n'), **selection))
     except (OSError, ValueError, EOFError, asyncio.LimitOverrunError, subprocess.SubprocessError) as error:
@@ -87,8 +91,8 @@ def _share(parent):
 
 class MediaController:
     def __init__(self, client):
-        if client.target not in ('linux', 'windows'):
-            raise ValueError('Media requires a Linux or Windows workspace')
+        if client.target not in ('linux', 'windows', 'kvm'):
+            raise ValueError('Media requires a Linux or Windows workspace or a physical KVM')
         self.client = client
         self._scan = None
         self._active = None

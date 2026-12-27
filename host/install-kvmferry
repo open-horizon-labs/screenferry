@@ -1,14 +1,20 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-[[ $# == 1 && $1 =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]] || { echo 'usage: host/install-kvmferry NODE' >&2; exit 2; }
-arch=$(tailscale ssh "root@$1" 'uname -m' </dev/null)
+[[ ( $# == 1 || ( ${2-} == --media && ( $# == 2 || ( $# == 3 && ${3-} == --rebind ) ) ) ) &&
+    $1 =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]] ||
+    { echo 'usage: host/install-kvmferry NODE [--media [--rebind]]' >&2; exit 2; }
+node=$1
+arch=$(tailscale ssh "root@$node" 'uname -m' </dev/null)
+if [[ $arch == armv7l && ${2-} == --media && ! -s build/usb_f_uvc.ko ]]; then
+    echo 'First build the matched NanoKVM Go module with host/build-kvm-go-uvc.' >&2
+    exit 1
+fi
 case "$arch" in
     armv7l) binary=build/kvmferry ;;
     riscv64) binary=build/kvmferry-riscv64 ;;
     *) echo "Unsupported NanoKVM architecture: $arch" >&2; exit 1 ;;
 esac
-hash=$(sha256sum "$binary" | cut -d' ' -f1)
 installer=$(cat <<'REMOTE'
 set -eu
 case "$(uname -m)" in
@@ -16,18 +22,47 @@ case "$(uname -m)" in
     riscv64) [ -x /kvmapp/server/NanoKVM-Server ] && [ -d /kvmapp/kvm ] || { echo "Expected stock original NanoKVM" >&2; exit 1; } ;;
     *) exit 1 ;;
 esac
-mkdir -p /usr/local/bin
-cd /usr/local/bin
-stage=$(mktemp .kvmferry.XXXXXXXX)
+mkdir -p "${dest%/*}"
+stage=$(mktemp "${dest%/*}/.kvmferry.XXXXXXXX")
 trap 'rm -f "$stage"' EXIT
 cat > "$stage"
 printf "%s  %s\n" "$expected" "$stage" | sha256sum -c -
-chmod 700 "$stage"
-"./$stage" --version
-if [ -f kvmferry ] && ! cmp -s "$stage" kvmferry; then
-    ln -f kvmferry kvmferry.previous
+case "$dest" in
+    *.service) chmod 644 "$stage" ;;
+    *.ko) chmod 600 "$stage" ;;
+    *) chmod 700 "$stage" ;;
+esac
+if [ "$dest" = /usr/local/bin/kvmferry ]; then
+    "$stage" --version
 fi
-mv -f "$stage" kvmferry
+if [ -f "$dest" ]; then
+    if cmp -s "$stage" "$dest"; then exit 0; fi
+    if [ "$dest" = /usr/local/bin/kvmferry ]; then
+        ln -f "$dest" "$dest.previous"
+    fi
+fi
+mv -f "$stage" "$dest"
 REMOTE
 )
-tailscale ssh "root@$1" "expected=$hash; $installer" < "$binary"
+upload() {
+    local hash
+    hash=$(sha256sum "$1" | cut -d' ' -f1)
+    tailscale ssh "root@$node" "dest=$2; expected=$hash; $installer" < "$1"
+}
+
+upload "$binary" /usr/local/bin/kvmferry
+if [[ ${2-} == --media ]]; then
+    upload host/kvm-gadget /usr/local/bin/kvm-gadget
+    # Never detach a connected target implicitly. Only persist a working setup.
+    if [[ $arch == armv7l ]]; then
+        upload build/usb_f_uvc.ko /usr/local/lib/kvmferry/usb_f_uvc.ko
+        upload host/kvm-go-media /usr/local/bin/kvm-go-media
+        upload host/kvmferry-usb.service /etc/systemd/system/kvmferry-usb.service
+        action=enable
+        if [[ ${3-} == --rebind ]]; then action=rebind; fi
+        tailscale ssh "root@$node" "systemctl daemon-reload && /usr/local/bin/kvm-go-media $action" </dev/null
+    else
+        tailscale ssh "root@$node" "/usr/local/bin/kvm-gadget enable ${3-}" </dev/null
+        upload host/S99kvmferry /etc/init.d/S99kvmferry
+    fi
+fi

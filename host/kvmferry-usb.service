@@ -1,0 +1,18 @@
+[Unit]
+Description=KVMferry USB camera and duplex audio
+Requires=usbdev.service
+After=usbdev.service
+PartOf=usbdev.service
+Before=nanokvm-go.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStartPre=/usr/local/bin/kvm-go-media load
+ExecStart=/usr/local/bin/kvm-gadget enable --rebind
+ExecStop=/usr/local/bin/kvm-gadget disable --rebind
+TimeoutStartSec=20
+TimeoutStopSec=20
+
+[Install]
+WantedBy=multi-user.target

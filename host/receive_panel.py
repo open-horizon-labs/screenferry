@@ -1,6 +1,7 @@
 """The Linux launcher's Receive tab. Its state is independent of tablet scans."""
 
 import os
+from pathlib import Path
 import subprocess
 import threading
 import time
@@ -41,6 +42,8 @@ class ReceivePanel(Gtk.Box):
         self.kvm_list.get_accessible().set_name('Physical computers')
         self.kvm_list.get_style_context().add_class('frame')
         self.kvm_search = Gtk.Button.new_with_mnemonic('Find on _Tether')
+        self.kvm_clip = Gtk.Button.new_with_mnemonic('_Clipferry…')
+        self.kvm_clip.connect('clicked', self.open_kvm_clip)
         self.kvm_search.set_halign(Gtk.Align.END)
         self.physical.add(self.kvm_list)
         self.physical.add(self.kvm_search)
@@ -151,6 +154,8 @@ class ReceivePanel(Gtk.Box):
         self.stop_media = Gtk.Button.new_with_mnemonic('_Stop sharing')
         self.stop_media.connect('clicked', self._stop_media)
         heading.add(self.stop_media)
+        heading.add(self.kvm_clip)
+        self.kvm_clip.set_no_show_all(True)
         self.devices.add(heading)
         self.device_buttons = {}
         self.device_states = {}
@@ -396,8 +401,15 @@ class ReceivePanel(Gtk.Box):
                 self.status.set_text('Suggestions expired. Find them again or enter a destination.')
         return False
 
+    def open_kvm_clip(self, *_):
+        selected = self.kvm_list.get_selected_row()
+        if selected and self.kvm:
+            subprocess.Popen(['/usr/bin/python3', str(Path(__file__).with_name('clipferry.py')),
+                              '--kvm', selected.host], stdin=subprocess.DEVNULL)
+
     def _select_kvm(self, *_):
         if self.kvm and not self.cancel:
+            self._discard_stale_picker()
             selected = self.kvm_list.get_selected_row()
             enabled = bool(selected and selected.usb)
             self.keyboard.set_active(enabled)
@@ -646,6 +658,7 @@ class ReceivePanel(Gtk.Box):
                                                              self.use.get_active_id() == 'display'))
         selected = self.kvm_list.get_selected_row()
         self.inputs.set_sensitive(not self.kvm or bool(selected and selected.usb))
+        self.kvm_clip.set_visible(self.kvm and selected is not None)
         self.input_direction.set_text('Send input' if self.kvm else 'Send to ' + (
             receiver.APP_TARGETS[self.fleet_target] if self.application else
             'Windows' if self.windows or self.fleet_target == 'windows' else 'Linux'))
@@ -730,6 +743,11 @@ class ReceivePanel(Gtk.Box):
         window = self.media_window
         if window and window.phase in ('idle', 'scanning'):
             client = window.client
+            if client.target == 'kvm':
+                row = self.kvm_list.get_selected_row()
+                if not self.kvm or not row or row.host != client.host:
+                    window.destroy()
+                return
             if (not self.fleet or self.fleet_target != client.target or
                     self.fleet_host.get_text().strip() != client.host or
                     self.workspace.get_text().strip() != client.workspace):
@@ -758,7 +776,8 @@ class ReceivePanel(Gtk.Box):
     def update_media(self, *_):
         window = self.media_window
         external = None if window else self._external_media()
-        visible = bool(window or external or (self.fleet and not self.application))
+        kvm = self.kvm_list.get_selected_row() if self.kvm else None
+        visible = bool(window or external or kvm or (self.fleet and not self.application))
         self.media.set_visible(visible)
         self.stop_media.set_visible(bool((window and window.phase in ('connecting', 'live')) or external))
         client = window.client if window else None
@@ -768,10 +787,13 @@ class ReceivePanel(Gtk.Box):
         elif external and external['workspace'] and external['host']:
             target = external['target'] or self.fleet_target
             where = f'{external["workspace"]} on {external["host"]}'
+        elif kvm:
+            target = 'kvm'
+            where = 'Mediaferry · ' + kvm.host.split('.')[0]
         else:
             target = self.fleet_target
             where = 'Mediaferry · Local devices'
-        system = 'Windows' if target == 'windows' else 'Linux'
+        system = 'NanoKVM' if target == 'kvm' else 'Windows' if target == 'windows' else 'Linux'
         self.device_title.set_markup(f'<b>{GLib.markup_escape_text(where)}</b>')
         self.device_title.set_tooltip_text(where)
         selected = window.selected() if window and window.devices else {}
@@ -782,12 +804,15 @@ class ReceivePanel(Gtk.Box):
         for role, button in self.device_buttons.items():
             state = self.device_states[role]
             button.set_label(labels[role])
-            button.set_sensitive(bool(window or external or self.has_destination()))
+            button.set_sensitive(bool(window or external or kvm or self.has_destination()))
             if role == 'camera':
-                button.set_tooltip_text('The host must configure a camera route to this Windows VM.'
+                button.set_tooltip_text('Choose a camera for the attached computer.' if target == 'kvm' else
+                                        'The host must configure a camera route to this Windows VM.'
                                         if target == 'windows' else 'Choose a camera for this Linux workspace.')
-                for widget in (button, state, self.blurcam, self.blur_settings, self.blur_state):
-                    widget.set_visible(visible)
+                button.set_visible(visible)
+                state.set_visible(visible)
+                for widget in (self.blurcam, self.blur_settings, self.blur_state):
+                    widget.set_visible(visible and target != 'kvm')
             if role in selected:
                 phase = {'idle': 'Selected', 'connecting': 'Connecting', 'live': 'Live', 'stopping': 'Stopping'}
                 text = f'{phase[window.phase]} · {selected[role]["label"]}'
@@ -799,6 +824,8 @@ class ReceivePanel(Gtk.Box):
                 text = 'Checking…'
             elif window and window.devices is not None and not window.devices.get(role):
                 text = 'Unavailable'
+            elif kvm and not kvm.usb and not (window or external):
+                text = 'USB not ready'
             else:
                 text = 'Off · Choose ' + {'mic': 'input', 'speaker': 'output', 'camera': 'camera'}[role]
             state.set_text(text)
@@ -809,6 +836,13 @@ class ReceivePanel(Gtk.Box):
     def _media_destination(self):
         # A viewer pins its destination. Otherwise recheck the suggestion at
         # each action: a wake-up click can beat the pending GLib expiry timer.
+        if self.kvm:
+            row = self.kvm_list.get_selected_row()
+            if row and (self.viewing or time.clock_gettime(time.CLOCK_BOOTTIME) < self._kvm_deadline):
+                return not self.media_window or self.media_window.client.host == row.host
+            if not self.cancel:
+                self._show_kvms([])
+                self.discover()
         if self.fleet and (self.viewing or self.current_destination()):
             return True
         if self.media_window:
@@ -830,7 +864,11 @@ class ReceivePanel(Gtk.Box):
         from fleet_media_control import MediaController
         from fleet_media_window import MediaWindow
         try:
-            client = Tailnet(self.fleet_host.get_text().strip(), self.workspace.get_text().strip(), self.fleet_target)
+            if self.kvm:
+                from kvm_media import Client
+                client = Client(self.kvm_list.get_selected_row().host)
+            else:
+                client = Tailnet(self.fleet_host.get_text().strip(), self.workspace.get_text().strip(), self.fleet_target)
         except ValueError as exc:
             self.status.set_text(str(exc))
             return
@@ -851,6 +889,8 @@ class ReceivePanel(Gtk.Box):
         self.update_media()
         window.show_all()
         window.present()
+        if self.kvm:
+            window.discover()
         window.focus_role(role)
 
     def open_input(self, host, workspace, role):

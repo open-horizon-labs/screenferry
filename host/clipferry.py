@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Copy one text item. No desktop session, key injection or clipboard watcher."""
+"""Transfer one text item. Only an explicit KVM typing request sends keys."""
 
 import os
 import shutil
@@ -23,16 +23,22 @@ gi.require_version('Gdk', '3.0')
 from gi.repository import Gdk, GLib, Gtk, Pango
 
 import clipferry_flux as flux
+import clipferry_kvm as kvm
 import clipferry_windows as windows
 from remote_shell import validate_host
 
 
+KVM_MODES = {'kvm': 'put', 'from-kvm': 'get', 'type-kvm': 'type', 'type-staged': 'type-staged'}
 DESCRIPTIONS = {
     'windows': 'Send text to the selected Windows clipboard now. Paste in Windows with Ctrl+V. No keys are sent.',
     'from-windows': 'Read the selected Windows clipboard once and copy its text here. No keys are sent.',
     'linux': 'On the other Linux computer, choose Receive in Clipferry first. It has 60 seconds to accept.',
     'flux': 'Offer text to a paired iPhone. Flux keeps sharing history and may queue it for 15 minutes. Tap Copy there to accept.',
     'receive': 'Wait up to 60 seconds for one Linux sender over SSH. Review the source before replacing this clipboard.',
+    'kvm': 'Replace the KVM’s temporary text for 60 seconds (up to 64 KiB). This does not type or change the attached computer’s clipboard.',
+    'from-kvm': 'Move staged text from the KVM to this clipboard. This cannot read the attached computer’s clipboard.',
+    'type-kvm': 'Type this clipboard into the focused field on the attached computer. ' + kvm.TYPE_HINT,
+    'type-staged': 'Use the KVM’s staged text once in the focused field on the attached computer. ' + kvm.TYPE_HINT,
 }
 
 
@@ -86,7 +92,15 @@ def receive_from_windows(route):
     return 'Copied from Windows. Press Ctrl+V here to paste.'
 
 
+def receive_from_kvm(destination):
+    data = kvm.transfer(destination, 'get')
+    _write_local_clipboard(data, data.decode('utf-8'))
+    return 'Copied staged KVM text here. Press Ctrl+V to paste.'
+
+
 def transfer(mode, destination, text):
+    if mode in ('kvm', 'type-kvm'):
+        return kvm.transfer(destination, KVM_MODES[mode], text.encode('utf-8'))
     data = linux.checked(text.encode('utf-8'))
     if mode == 'linux':
         return linux.send(destination, data)
@@ -104,8 +118,9 @@ def transfer(mode, destination, text):
 
 
 class ClipWindow(Gtk.Window):
-    def __init__(self):
+    def __init__(self, kvm_host=None):
         super().__init__(title='Clipferry', border_width=18, default_width=460, resizable=False)
+        self.kvm_host = kvm_host
         self.busy = False
         self.listener = None
         self.request = None
@@ -117,7 +132,10 @@ class ClipWindow(Gtk.Window):
         self.mode.get_accessible().set_name('Transfer direction')
         for key, label in [('windows', 'Send to Windows'), ('from-windows', 'Receive from Windows'),
                            ('linux', 'Send to Linux over SSH'), ('flux', 'Send to iPhone with Flux'),
-                           ('receive', 'Receive here from Linux')]:
+                           ('receive', 'Receive here from Linux'),
+                           ('kvm', 'Stage text on a KVM'), ('from-kvm', 'Receive staged text from a KVM'),
+                           ('type-kvm', 'Type this clipboard via KVM'),
+                           ('type-staged', 'Type staged text via KVM')]:
             self.mode.append(key, label)
         self.setup.add(self.mode)
         self.description = Gtk.Label(xalign=0, wrap=True, max_width_chars=49)
@@ -150,7 +168,7 @@ class ClipWindow(Gtk.Window):
         box.show_all()
         self.host.set_no_show_all(True)
         self.row.set_no_show_all(True)
-        self.mode.set_active_id('windows')
+        self.mode.set_active_id('kvm' if kvm_host is not None else 'windows')
 
     def reset(self, *_):
         mode = self.mode.get_active_id()
@@ -158,15 +176,20 @@ class ClipWindow(Gtk.Window):
         self.request = token = object()
         self.items = []
         self.destination.remove_all()
-        self.destination.append_text('Choose a destination')
+        kvm_mode = mode in KVM_MODES
+        self.destination.append_text('Choose a KVM' if kvm_mode else 'Choose a destination')
+        self.destination.get_accessible().set_name('KVM' if kvm_mode else 'Send text to')
         self.destination.set_active(0)
         windows_mode = mode in ('windows', 'from-windows')
-        self.row.set_visible(windows_mode or mode == 'flux')
+        self.row.set_visible(windows_mode or kvm_mode or mode == 'flux')
         self.host.set_visible(mode == 'linux')
-        self.action.set_label({'receive': '_Wait for text', 'from-windows': '_Receive clipboard text once'}.get(
-            mode, '_Send clipboard text once'))
+        self.action.set_label({
+            'receive': '_Wait for text', 'from-windows': '_Receive clipboard text once',
+            'kvm': '_Stage this clipboard once', 'from-kvm': '_Copy staged text here',
+            'type-kvm': '_Type this clipboard…', 'type-staged': '_Type staged text…',
+        }.get(mode, '_Send clipboard text once'))
         self.changed()
-        if not windows_mode and mode != 'flux':
+        if not windows_mode and not kvm_mode and mode != 'flux':
             return
         self.status.set_text('Checking available destinations…')
 
@@ -176,6 +199,13 @@ class ClipWindow(Gtk.Window):
             self.items = items
             for _, label in items:
                 self.destination.append_text(label)
+            if kvm_mode and items:
+                for index, ((host, _), _) in enumerate(items, 1):
+                    if self.kvm_host in (host, host.partition('.')[0]):
+                        self.destination.set_active(index)
+                        return
+                self.status.set_text('Choose a KVM. No text read yet.')
+                return
             ready = ('Only the selected guest is read.' if mode == 'from-windows' else
                      'Only the selected device gets this text.')
             self.status.set_text(ready if items else message)
@@ -186,12 +216,16 @@ class ClipWindow(Gtk.Window):
                     items = [(route, f'{route.domain} on {route.host} · {route.alias}')
                              for route in windows.routes()]
                     message = 'No Windows guests mapped. Add a guest in screenferry/clipboard.toml.'
+                elif kvm_mode:
+                    items = kvm.destinations()
+                    message = 'No online KVMs found. Check KVMferry and Tailscale SSH, then refresh.'
                 else:
                     items = flux.destinations()
                     message = 'No paired iPhone with explicit Flux offers enabled.'
             except (OSError, RuntimeError, ValueError):
                 items = []
                 message = ('Check screenferry/clipboard.toml.' if windows_mode else
+                           'Check Tailscale and refresh.' if kvm_mode else
                            'Flux unavailable. Check the daemon and iPhone versions and pairing.')
             GLib.idle_add(populate, items, message)
 
@@ -212,6 +246,15 @@ class ClipWindow(Gtk.Window):
                 pass
             self.status.set_text('Send once over an existing trusted SSH connection.' if valid else
                                  'Enter the receiving computer’s SSH host.')
+        elif index > 0 and mode in KVM_MODES:
+            self.kvm_host, ready = self.items[index - 1][0]
+            typing = KVM_MODES[mode] in kvm.TYPING
+            valid = not typing or ready
+            if not valid:
+                self.status.set_text(kvm.USB_HINT)
+            else:
+                prefix = 'USB keyboard: ' if typing else 'From: ' if mode == 'from-kvm' else 'To: '
+                self.status.set_text(prefix + self.kvm_host)
         elif index > 0:
             self.status.set_text(('From: ' if mode == 'from-windows' else 'To: ') + self.items[index - 1][1])
             valid = True
@@ -272,6 +315,19 @@ class ClipWindow(Gtk.Window):
 
         threading.Thread(target=run, daemon=True).start()
 
+    def confirm_typing(self, host, staged):
+        source = 'staged text' if staged else 'this clipboard'
+        prompt = Gtk.MessageDialog(transient_for=self, modal=True, destroy_with_parent=True,
+                                   text=f'Type {source} through {host}?')
+        prompt.format_secondary_text('Check the focused field on the attached computer. Use a US keyboard '
+                                     'layout with Caps Lock off. Release other keys. No Enter will be sent.')
+        prompt.add_button('_Cancel', Gtk.ResponseType.CANCEL)
+        prompt.add_button('_Type once', Gtk.ResponseType.ACCEPT)
+        prompt.set_default_response(Gtk.ResponseType.CANCEL)
+        accepted = prompt.run() == Gtk.ResponseType.ACCEPT
+        prompt.destroy()
+        return accepted
+
     def submit(self, *_):
         if self.busy or not self.action.get_sensitive():
             return
@@ -292,6 +348,18 @@ class ClipWindow(Gtk.Window):
             return
         target = (self.host.get_text().strip() if mode == 'linux' else
                   self.items[self.destination.get_active() - 1][0])
+        if mode == 'from-kvm':
+            self.status.set_text('Retrieving staged text…')
+            self.run_task(lambda: receive_from_kvm(target))
+            return
+        if KVM_MODES.get(mode) in kvm.TYPING:
+            if not self.confirm_typing(target[0], mode == 'type-staged'):
+                self.finish('Canceled. No keys sent.')
+                return
+            if mode == 'type-staged':
+                self.status.set_text('Sending staged text as keystrokes…')
+                self.run_task(lambda: kvm.transfer(target, 'type-staged'))
+                return
         if mode == 'from-windows':
             self.status.set_text('Reading the Windows clipboard once…')
             self.run_task(lambda: receive_from_windows(target))
@@ -324,10 +392,10 @@ class ClipWindow(Gtk.Window):
 
 
 if __name__ == '__main__':
-    if len(sys.argv) != 1:
-        sys.exit('Usage: clipferry')
+    if len(sys.argv) != 1 and not (len(sys.argv) == 3 and sys.argv[1] == '--kvm'):
+        sys.exit('Usage: clipferry [--kvm HOST]')
     GLib.set_prgname('clipferry')
-    window = ClipWindow()
+    window = ClipWindow(kvm_host=sys.argv[2] if len(sys.argv) == 3 else None)
     window.connect('destroy', Gtk.main_quit)
     window.show()
     Gtk.main()

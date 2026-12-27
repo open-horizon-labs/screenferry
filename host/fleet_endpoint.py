@@ -916,6 +916,29 @@ async def _run(graph, peers, streams, workspace, generation, ready, speaker_open
     await _race(graph.watch(), forward())
 
 
+async def bind_streams(graph, targets, names, deadline):
+    """Pin each newly created stream before making any PipeWire links."""
+    nodes = _Nodes(graph)
+    try:
+        async with asyncio.timeout_at(deadline):
+            for role, name in names.items():
+                while not (stream := nodes.resolve(name, role, stream=True)):
+                    await graph.update()
+                    nodes = _Nodes(graph)
+                own, = graph.select(*stream)
+                for target in targets[role]:
+                    graph.links.add((own, target) if role == 'speaker' else (target, own))
+    except TimeoutError as error:
+        raise TimeoutError(f'PipeWire {role} stream did not start') from error
+
+
+async def link_streams(graph, env, deadline):
+    async with asyncio.timeout_at(deadline):
+        for out, inp in graph.links:
+            subprocess.run(['pw-link', link_option(), str(out), str(inp)], env=env, timeout=1,
+                           stdout=subprocess.DEVNULL, check=True)
+
+
 async def join(client, remote, *, expected=None, ready=None, **selection):
     """Recheck any inventory pins before requesting MEDIA1; own all resources until cancellation."""
     if not selection or not selection.keys() <= _CLASSES.keys() or sys.byteorder != 'little':
@@ -932,6 +955,7 @@ async def join(client, remote, *, expected=None, ready=None, **selection):
         nodes = _Nodes(graph)
         targets = {}
         cam_pin = None
+        kvm = getattr(client, 'target', None) == 'kvm'
         blurred = hevc = False
         for role, name in selection.items():
             node, ports = nodes.resolve(name, role)
@@ -940,12 +964,14 @@ async def join(client, remote, *, expected=None, ready=None, **selection):
                 raise PermissionError('Selected PipeWire device changed')
             shared = role != 'camera' and nodes.wireplumber
             targets[role] = graph.select(node, ports, shared=shared)
-            if role == 'camera':
+            if role == 'camera' and not kvm:
                 cam_pin = (node, list(ports)), ident
                 # Resolve registration against this same live registry and the
                 # selected node, never a description or an unrelated BlurCam.
                 blurred = _sender_blurred(graph, remote, node)
                 hevc = await asyncio.to_thread(_offer_hevc, env)
+        if kvm:
+            return await client.forward(stack, env, graph, targets, nodes.wireplumber, ready)
         # Bound sleep during admission separately from normal TLS latency.
         # Sample monotonic outside the two boottime reads so a scheduling
         # delay cannot be mistaken for suspend.
@@ -962,18 +988,7 @@ async def join(client, remote, *, expected=None, ready=None, **selection):
         streams = {r: await _stream(stack, env, names[r], r, wireplumber=nodes.wireplumber)
                    for r in audio_roles}
         deadline = asyncio.get_running_loop().time() + STARTUP
-        try:
-            async with asyncio.timeout_at(deadline):
-                for role, name in names.items():
-                    while not (stream := nodes.resolve(name, role, stream=True)):
-                        await graph.update()
-                        nodes = _Nodes(graph)
-                    own, = graph.select(*stream)
-                    for target in targets[role]:
-                        graph.links.add((own, target) if role == 'speaker' else (target, own))
-        except TimeoutError as error:
-            # A failed pw-cat may never register a node.
-            raise TimeoutError(f'PipeWire {role} stream did not start') from error
+        await bind_streams(graph, targets, names, deadline)
         async with asyncio.timeout_at(deadline):
             peers = {}
             speaker_opened = None
@@ -1014,20 +1029,8 @@ async def join(client, remote, *, expected=None, ready=None, **selection):
             else:
                 cam_name = f'fleet.{secrets.token_hex(12)}.camera'
                 streams['camera'] = await _camera_stream(stack, env, cam_name, fmt)
-                try:
-                    async with asyncio.timeout_at(deadline):
-                        while not (stream := nodes.resolve(cam_name, 'camera', stream=True)):
-                            await graph.update()
-                            nodes = _Nodes(graph)
-                        own, = graph.select(*stream)
-                        for target in targets['camera']:
-                            graph.links.add((target, own))
-                except TimeoutError as error:
-                    raise TimeoutError('PipeWire camera stream did not start') from error
-        async with asyncio.timeout_at(deadline):
-            for out, inp in graph.links:
-                subprocess.run(['pw-link', link_option(), str(out), str(inp)], env=env, timeout=1,
-                               stdout=subprocess.DEVNULL, check=True)
+                await bind_streams(graph, targets, {'camera': cam_name}, deadline)
+        await link_streams(graph, env, deadline)
         await _race(asyncio.to_thread(control.recv, 1),
                     _run(graph, peers, streams, client.workspace, generation, ready, speaker_opened))
 

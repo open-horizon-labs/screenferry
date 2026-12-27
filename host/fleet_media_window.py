@@ -1,4 +1,4 @@
-"""Pick local PipeWire devices for one fleet workspace, independently of any display."""
+"""Pick local PipeWire devices for a workspace or physical computer without a display session."""
 
 from collections import Counter
 import json
@@ -14,6 +14,7 @@ from gi.repository import GLib, Gtk, Pango
 
 from blurcam_settings import settings_button
 from fleet_client import preview_error
+from kvm_media import Unavailable
 
 
 ROLES = {'mic': '_Microphone', 'speaker': 'S_peaker', 'camera': '_Camera'}
@@ -233,14 +234,18 @@ class MediaWindow(Gtk.Window):
         self.add(box)
         destination = Gtk.Label(xalign=0, wrap=True, width_chars=40, max_width_chars=50)
         destination.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
-        target = GLib.markup_escape_text(f'{client.workspace} on {client.host}')
-        system = 'Windows VM' if windows else 'Linux workspace'
+        target = GLib.markup_escape_text(client.host if client.target == 'kvm'
+                                         else f'{client.workspace} on {client.host}')
+        system = 'Physical computer' if client.target == 'kvm' else 'Windows VM' if windows else 'Linux workspace'
         destination.set_markup(f'<b>{TITLE}</b>\n{system}: {target}')
         box.add(destination)
-        system = 'Windows' if windows else 'Linux'
+        system = 'NanoKVM' if client.target == 'kvm' else 'Windows' if windows else 'Linux'
         self.media_name = f'{system} media'
         description = (f'Send your microphone or camera to {system}, '
                        f'or play {system} audio on this computer.')
+        if client.target == 'kvm':
+            description = ('Choose the USB devices on the attached computer. On a Mac, look for UVC Camera, '
+                           'Capture Inactive (microphone) and Playback Inactive (speakers).')
         box.add(Gtk.Label(label=description, xalign=0, wrap=True, max_width_chars=50))
 
         grid = Gtk.Grid(column_spacing=12, row_spacing=8)
@@ -346,7 +351,9 @@ class MediaWindow(Gtk.Window):
             return
         self.populate(None)
         self.scan_controls(True)
-        self.status.set_text('Scan to check the workspace and local devices. Nothing is shared until you start.')
+        self.status.set_text('Scan to check USB and local devices. Nothing is shared until you start.'
+                             if self.client.target == 'kvm' else
+                             'Scan to check the workspace and local devices. Nothing is shared until you start.')
 
     def register(self, *_):
         if not self.blurcam.get_sensitive() or not self.available():
@@ -385,7 +392,8 @@ class MediaWindow(Gtk.Window):
             self.scan_controls(True)
             if isinstance(devices, Exception):
                 self.populate(None)
-                self.status.set_text(preview_error(self.media_name, devices))
+                self.status.set_text(str(devices) if isinstance(devices, Unavailable)
+                                     else preview_error(self.media_name, devices))
                 return
             if devices is None:
                 self.status.set_text('Could not scan PipeWire. Check the local graph and scan again.')

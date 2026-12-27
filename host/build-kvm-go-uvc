@@ -1,0 +1,220 @@
+#!/usr/bin/env bash
+# Build only the USB function, never an image. No device access or installation.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+output=$PWD/build/usb_f_uvc.ko
+cache=${KVM_GO_UVC_CACHE:-$PWD/build/kvm-go-uvc}
+mkdir -p "$cache" build
+cache=$(cd "$cache" && pwd)
+work=$(mktemp -d "$cache/work.XXXXXXXX")
+trap 'rm -rf "$work"' EXIT
+rev=fd3114bfd3f984b5570fa8a5a564f1770cb8f751
+host=$(uname -m)
+case "$host" in
+    aarch64) gcc_sha=fccd7af76988da2b077f939eb2a78baa9935810918d2bf3f837bc74f52efa825 ;;
+    x86_64) gcc_sha=aa074fa8371a4f73fecbd16bd62c8b1945f23289e26414794f130d6ccdf8e39c ;;
+    *) echo 'Go UVC requires an aarch64 or x86_64 Linux build host' >&2; exit 1 ;;
+esac
+fetch() {
+    local path=$cache/$1
+    if [[ ! -f $path ]]; then
+        curl -fsSL "$2" -o "$work/$1"
+        mv "$work/$1" "$path"
+    fi
+    echo "$3  $path" | sha256sum -c -
+}
+fetch "$rev.tar.gz" "https://codeload.github.com/sipeed/maix_ax620e_sdk_kernel/tar.gz/$rev" \
+    de3c1acf55284dd84ef29dd94892ab79298408a2ac891226b6e48c276928fceb
+pkg=gcc-arm-10.3-2021.07-$host-arm-none-linux-gnueabihf.tar.xz
+fetch "$pkg" "https://armkeil.blob.core.windows.net/developer/Files/downloads/gnu-a/10.3-2021.07/binrel/$pkg" "$gcc_sha"
+mkdir "$work/toolchain" "$work/linux"
+tar -xJf "$cache/$pkg" -C "$work/toolchain" --strip-components=1
+tar -xzf "$cache/$rev.tar.gz" -C "$work/linux" --strip-components=3 \
+    "maix_ax620e_sdk_kernel-$rev/linux/linux-4.19.125"
+export ARCH=arm CROSS_COMPILE="$work/toolchain/bin/arm-none-linux-gnueabihf-"
+cd "$work/linux"
+function_dir=drivers/usb/gadget/function
+# This module advertises UVC 1.1. Its processing unit must include the final
+# bmVideoStandards byte (zero for a digital input), even in a non-H264 build.
+patch -s -F0 -p0 <<'PATCH'
+--- include/uapi/linux/usb/video.h
++++ include/uapi/linux/usb/video.h
+@@ -304,9 +304,6 @@
+ 	__u8  iProcessing;
++	__u8  bmVideoStandards;
+ } __attribute__((__packed__));
+ 
+-#ifdef CONFIG_UVC_H264
+ #define UVC_DT_PROCESSING_UNIT_SIZE(n)			(10+(n))
+-#else
+-#define UVC_DT_PROCESSING_UNIT_SIZE(n)			(9+(n))
+-#endif
+ 
+PATCH
+# ARM32 cannot resolve __aeabi_uldivmod. AXERA omits the interrupt EP but
+# leaves its class descriptor. Configfs 4.19 doesn't balance bind_deactivated
+# on purge: release it once, at SETUP subscription or on rollback, never on close.
+patch -s -F0 -d "$function_dir" <<'PATCH'
+--- uvc_video.c
++++ uvc_video.c
+@@ -57,5 +57,6 @@
+ 	u64 nanoseconds = ktime_get_ns();
+-	u64 ticks = div_u64(nanoseconds, 1000) * 48;
++	u32 remainder;
++	u64 ticks = div_u64_rem(nanoseconds, 1000, &remainder) * 48;
+ 
+-	ticks += div_u64((nanoseconds % 1000) * 48, 1000);
++	ticks += remainder * 48 / 1000;
+ 	return (u32)ticks;
+--- uvc.h
++++ uvc.h
+@@ -155,2 +155,5 @@
+ 	enum uvc_state state;
++	atomic_t gate;
++	atomic_t opened;
++	bool ready;
+ 	struct usb_function func;
+@@ -207,2 +210,1 @@
+-extern void uvc_function_connect(struct uvc_device *uvc);
+-extern void uvc_function_disconnect(struct uvc_device *uvc);
++int uvc_release_gate(struct uvc_device *uvc);
+--- f_uvc.c
++++ f_uvc.c
+@@ -117,1 +117,2 @@
++#ifndef CONFIG_ARCH_AXERA
+ static struct uvc_control_endpoint_descriptor uvc_control_cs_ep = {
+@@ -121,4 +122,5 @@
+ 	.wMaxTransferSize	= cpu_to_le16(UVC_STATUS_MAX_PACKET_SIZE),
+ };
++#endif
+ 
+ static struct usb_interface_descriptor uvc_streaming_intf_alt0 = {
+@@ -320,1 +322,4 @@
++	if (!READ_ONCE(uvc->ready))
++		return -EOPNOTSUPP;
++
+ 	vendor_control_request =
+@@ -513,2 +518,4 @@
+ 		case 1:
++			if (!READ_ONCE(uvc->ready))
++				return -EOPNOTSUPP;
+ 			if (uvc->state != UVC_STATE_CONNECTED)
+@@ -618,19 +625,6 @@
+-void
+-uvc_function_connect(struct uvc_device *uvc)
++int uvc_release_gate(struct uvc_device *uvc)
+ {
+-	struct usb_composite_dev *cdev = uvc->func.config->cdev;
+-	int ret;
+-
+-	if ((ret = usb_function_activate(&uvc->func)) < 0)
+-		INFO(cdev, "UVC connect failed with %d\n", ret);
+-}
+-
+-void
+-uvc_function_disconnect(struct uvc_device *uvc)
+-{
+-	struct usb_composite_dev *cdev = uvc->func.config->cdev;
+-	int ret;
+-
+-	if ((ret = usb_function_deactivate(&uvc->func)) < 0)
+-		INFO(cdev, "UVC disconnect failed with %d\n", ret);
++	if (!atomic_xchg(&uvc->gate, 0))
++		return 0;
++	return usb_function_activate(&uvc->func);
+ }
+@@ -776,4 +770,2 @@
+ 	      + uvc_control_ep.bLength + uvc_control_cs_ep.bLength
+-#else
+-	      + uvc_control_cs_ep.bLength
+ #endif
+@@ -789,3 +781,3 @@
+ #else
+-		n_desc = 5;
++	n_desc = 3; /* IAD, control, streaming alt 0 */
+ #endif
+@@ -810,5 +802,5 @@
+ 	mem = kmalloc((n_desc + 1) * sizeof(*src) + bytes, GFP_KERNEL);
+ 	if (mem == NULL)
+-		return NULL;
++		return ERR_PTR(-ENOMEM);
+ 
+ 	hdr = mem;
+@@ -832,5 +824,4 @@
+ 		UVC_COPY_DESCRIPTOR(mem, dst, &uvc_ss_control_comp);
+-#endif
+-
+ 	UVC_COPY_DESCRIPTOR(mem, dst, &uvc_control_cs_ep);
++#endif
+ 	UVC_COPY_DESCRIPTOR(mem, dst, streaming_intf_alt0);
+@@ -863,2 +854,5 @@
++	atomic_set(&uvc->gate, 1);
++	uvc->control_req = NULL;
++	uvc->control_buf = NULL;
+ 	opts = fi_to_f_uvc_opts(f->fi);
+ 	INFO(cdev, "uvc_function_bind, bulk_mode is %d\n", opts->streaming_bulk);
+@@ -1077,1 +1071,2 @@
+-	if (v4l2_device_register(&cdev->gadget->dev, &uvc->v4l2_dev)) {
++	ret = v4l2_device_register(&cdev->gadget->dev, &uvc->v4l2_dev);
++	if (ret < 0) {
+@@ -1102,2 +1097,3 @@
+ error:
++	uvc_release_gate(uvc);
+ 	v4l2_device_unregister(&uvc->v4l2_dev);
+@@ -1265,2 +1261,3 @@
+ 	INFO(cdev, "%s\n", __func__);
++	uvc_release_gate(uvc);
+ 	flush_delayed_work(&uvc->stop_work);
+--- uvc_v4l2.c
++++ uvc_v4l2.c
+@@ -246,4 +246,11 @@
++	struct uvc_device *uvc = video_get_drvdata(fh->vdev);
++	int ret;
++
+ 	if (sub->type < UVC_EVENT_FIRST || sub->type > UVC_EVENT_LAST)
+ 		return -EINVAL;
+ 
+-	return v4l2_event_subscribe(fh, sub, 2, NULL);
++	ret = v4l2_event_subscribe(fh, sub, 2, NULL);
++	if (ret || sub->type != UVC_EVENT_SETUP)
++		return ret;
++	WRITE_ONCE(uvc->ready, true);
++	return uvc_release_gate(uvc);
+@@ -256,1 +263,6 @@
+-	return v4l2_event_unsubscribe(fh, sub);
++	struct uvc_device *uvc = video_get_drvdata(fh->vdev);
++	int ret = v4l2_event_unsubscribe(fh, sub);
++
++	if (!ret && (sub->type == UVC_EVENT_SETUP || sub->type == V4L2_EVENT_ALL))
++		WRITE_ONCE(uvc->ready, false);
++	return ret;
+@@ -304,2 +316,6 @@
++	if (atomic_xchg(&uvc->opened, 1)) {
++		kfree(handle);
++		return -EBUSY;
++	}
+ 
+ 	v4l2_fh_init(&handle->vfh, vdev);
+@@ -311,2 +327,1 @@
+-	uvc_function_connect(uvc);
+ 	return 0;
+@@ -324,1 +339,1 @@
+-	uvc_function_disconnect(uvc);
++	WRITE_ONCE(uvc->ready, false);
+@@ -336,4 +351,5 @@
+ 	v4l2_fh_exit(&handle->vfh);
+ 	kfree(handle);
++	atomic_set(&uvc->opened, 0);
+ 
+ 	return 0;
+PATCH
+make -s axera_AX620Q_emmc_arm32_k419_sipeed_nanoagent_defconfig
+# Skip the unrelated host extract-cert tool (uses OpenSSL's removed ENGINE API).
+make -s -j6 CONFIG_SYSTEM_TRUSTED_KEYRING= modules_prepare
+echo '3af8c1974b8829d18752b885eb8dbfb376a2962963b2710d6c251f1cde87ea05  .config' | sha256sum -c -
+make -s -j6 M="$function_dir" CONFIG_USB_F_UVC=m modules
+ko=$function_dir/usb_f_uvc.ko
+[[ $(modinfo -F vermagic "$ko") == '4.19.125 SMP preempt mod_unload ARMv7 thumb2 p2v8 ' ]]
+[[ $(modinfo -F alias "$ko") == usbfunc:uvc ]]
+install -m 644 "$ko" "$output"
+sha256sum "$output"

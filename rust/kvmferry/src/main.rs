@@ -1,6 +1,9 @@
 //! One process per Tailscale SSH attachment. Never open vin_video.sock: accepting
 //! another reader there disconnects the stock NanoKVM server.
+mod audio;
+mod clipboard;
 mod hid;
+mod uvc;
 mod vendor;
 
 use hid::Hid;
@@ -215,6 +218,24 @@ fn run() -> io::Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     match args.as_slice() {
         [cmd] if cmd == "--version" => println!("kvmferry {}", env!("CARGO_PKG_VERSION")),
+        [cmd, action] if cmd == "clipboard" => return clipboard::run(action),
+        [cmd] if cmd == "camera-device" => return uvc::device(),
+        [cmd] if cmd == "audio-probe" => {
+            if usb_state()? != "not attached" {
+                return Err(io::Error::other("unplug USB before the duplex bench test"));
+            }
+            audio::probe()?;
+            println!("USB audio duplex: 48000 Hz mono S16_LE");
+        }
+        [role] if matches!(role.as_str(), "camera" | "mic" | "speaker") => {
+            if usb_state()? != "configured" {
+                return Err(io::Error::other("NanoKVM USB is not configured"));
+            }
+            if role == "camera" {
+                return uvc::serve();
+            }
+            return audio::serve(role);
+        }
         [cmd] if cmd == "status" => {
             println!("USB: {}", usb_state()?);
             println!("Video: {}", video_status()?);
@@ -238,7 +259,7 @@ fn run() -> io::Result<()> {
         }
         _ => {
             return Err(io::Error::other(
-                "usage: kvmferry status | probe | serve MASK (keyboard=1, mouse=2)",
+                "usage: kvmferry status | probe | serve MASK | clipboard put|get|type|type-staged | mic | speaker | camera",
             ));
         }
     }

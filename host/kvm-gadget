@@ -1,0 +1,373 @@
+#!/usr/bin/python3 -I
+"""Add or remove KVMferry media on the stock NanoKVM or NanoKVM Go HID gadget."""
+import argparse
+import fcntl
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import time
+
+
+HID = {'hid.GS0', 'hid.GS1', 'hid.GS2'}
+VIDEO = 'uvc.kvmferry'
+FRAME = 'streaming/mjpeg/m/480p'
+CONTROL = 'control/header/h'
+STREAM = 'streaming/header/h'
+DIRECTORIES = (CONTROL, 'streaming/mjpeg/m', FRAME, STREAM)
+# On Linux 5.10 control/class/fs provides the header for both FS and HS.
+HEADERS = {
+    'control/class/fs/h': CONTROL,
+    'control/class/ss/h': CONTROL,
+    'streaming/header/h/m': 'streaming/mjpeg/m',
+    'streaming/class/fs/h': STREAM,
+    'streaming/class/hs/h': STREAM,
+    'streaming/class/ss/h': STREAM,
+}
+MAX_FRAME = 512 * 1024
+PCM = {'c_chmask': 1, 'p_chmask': 1, 'c_srate': 48000, 'p_srate': 48000,
+       'c_ssize': 2, 'p_ssize': 2}
+MJPEG = {
+    'streaming_interval': 1, 'streaming_maxpacket': 1024, 'streaming_maxburst': 0,
+    f'{CONTROL}/bcdUVC': 0x0110, f'{CONTROL}/dwClockFrequency': 48000000,
+    f'{FRAME}/wWidth': 640, f'{FRAME}/wHeight': 480,
+    f'{FRAME}/dwMinBitRate': 128000, f'{FRAME}/dwMaxBitRate': MAX_FRAME * 8 * 15,
+    f'{FRAME}/dwMaxVideoFrameBufferSize': MAX_FRAME,
+    f'{FRAME}/dwDefaultFrameInterval': 666666, f'{FRAME}/dwFrameInterval': 666666,
+}
+# Bind UVC last: on the original it deactivates the whole gadget until opened.
+ORIGINAL_MEDIA = {'uac1.kvmferry': PCM, VIDEO: MJPEG}
+# The Go's DWC3 EP3-7 each have 131 64-bit FIFO words. Its HS driver limits
+# packets to half that (524 bytes). Keep all three HID interfaces first.
+GO_MEDIA = {
+    'uac2.kvmferry': dict(PCM, c_sync='adaptive', function_name='KVMferry Audio'),
+    VIDEO: {**MJPEG, 'streaming_bulk': 0, 'streaming_mult': 0, 'streaming_maxpacket': 512,
+            f'{FRAME}/dwMaxBitRate': 510 * 8000 * 8},
+}
+RECOVERY = ('Stock Linux 5.10 may keep the USB pull-up inactive after UVC unbind; '
+            'if HID does not enumerate, reboot the NanoKVM with media autostart off.')
+
+
+def read(path):
+    return path.read_text().strip()
+
+
+def write(path, value):
+    # UDC requires an actual newline to detach; a zero-length write does nothing.
+    path.write_text(f'{value}\n')
+
+
+# BusyBox ash is much smaller than leaving a Python interpreter on the board.
+# Own the whole session so shutdown cannot leave the camera or its retry alive.
+WATCH = '''trap 'exit 0' TERM INT
+while :; do
+    "$@" camera-device
+    sleep 1
+done'''
+WATCH_ARGS = ['/bin/sh', '-c', WATCH, 'kvmferry-camera-watch', '/usr/local/bin/kvmferry']
+PID_FILE = Path('/run/kvmferry-camera-watch.pid')
+SOCKET = Path('/run/kvmferry-camera.sock')
+
+
+class Camera:
+    def __init__(self):
+        self.process = None
+
+    @staticmethod
+    def watcher():
+        try:
+            pid = int(read(PID_FILE))
+            args = Path(f'/proc/{pid}/cmdline').read_bytes().split(b'\0')
+            if (pid > 1 and args[:2] == [b'/bin/sh', b'-c'] and
+                    args[3:4] == [b'kvmferry-camera-watch'] and os.getsid(pid) == pid):
+                return pid
+        except (FileNotFoundError, ProcessLookupError):
+            return None
+
+    @staticmethod
+    def ready():
+        # Connecting as a probe would consume the single camera client slot.
+        if not SOCKET.is_socket():
+            return False
+        with open('/proc/net/unix') as sockets:
+            for line in sockets:
+                fields = line.split()
+                if (fields[3:6] == ['00010000', '0001', '01'] and
+                        fields[7:] == [str(SOCKET)]):
+                    return True
+        return False
+
+    def start(self):
+        if self.ready():
+            return
+        try:
+            if not self.watcher():
+                self.process = subprocess.Popen(
+                    WATCH_ARGS, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL, start_new_session=True)
+                write(PID_FILE, self.process.pid)
+            deadline = time.monotonic() + 5
+            while not self.ready():
+                if time.monotonic() >= deadline or (self.process and self.process.poll() is not None):
+                    raise RuntimeError('camera-device failed to open the UVC gadget')
+                time.sleep(0.05)
+        except (OSError, RuntimeError, KeyboardInterrupt):
+            if self.process:
+                self.stop()
+            raise
+
+    def stop(self):
+        proc = self.process
+        pid = proc.pid if proc and proc.poll() is None else self.watcher()
+        if pid:
+            try:
+                os.killpg(pid, signal.SIGTERM)
+                deadline = time.monotonic() + 5
+                while True:
+                    if proc:
+                        proc.poll()
+                    os.killpg(pid, 0)
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError('camera-device did not stop; refusing USB unbind')
+                    time.sleep(0.05)
+            except ProcessLookupError:
+                self.process = None
+                PID_FILE.unlink(missing_ok=True)
+        if self.ready():
+            raise RuntimeError('stop the external camera-device before USB unbind')
+
+
+class Gadget:
+    def __init__(self, root=Path('/'), arch=None):
+        self.root = root
+        self.arch = arch or os.uname().machine
+        self.go = self.arch == 'armv7l'
+        self.media = GO_MEDIA if self.go else ORIGINAL_MEDIA
+        self.base = root / 'sys/kernel/config/usb_gadget/g0'
+        self.udc = self.base / 'UDC'
+        self.controller = root / 'sys/class/udc' / ('8000000.dwc3' if self.go else '4340000.usb')
+        self.config = self.base / 'configs/c.1'
+        self.functions = self.base / 'functions'
+        self.video = self.functions / VIDEO
+        self.camera = Camera()
+
+    def check_board(self):
+        if self.go:
+            expected = 'NanoKVM-Go'
+            stock = (self.root / 'opt/scripts/usbdev.sh').is_file()
+        else:
+            expected = 'LicheeRv Nano'
+            stock = (self.arch == 'riscv64' and
+                     (self.root / 'kvmapp/server/NanoKVM-Server').is_file() and
+                     (self.root / 'kvmapp/kvm').is_dir())
+        if (not stock or not self.controller.is_dir() or
+                read(self.root / 'proc/device-tree/model').rstrip('\0') != expected):
+            raise RuntimeError('expected a stock NanoKVM or NanoKVM Go')
+
+    def linked(self):
+        return {p.name for p in self.config.iterdir() if p.is_symlink()}
+
+    def check_layout(self):
+        links = self.linked()
+        # DWC2 has seven IN EPs but only six nonzero dedicated TX FIFOs.
+        # 3 HID + UAC1 IN + UVC interrupt + UVC isochronous use all six.
+        # Its best-fit allocator leaves >= 256 words for the 1024-byte ISO EP.
+        if (read(self.udc) != self.controller.name or links not in (HID, HID.union(self.media)) or
+                any(not (self.config / name).samefile(self.functions / name) for name in links)):
+            raise RuntimeError('expected bound stock g0/c.1 with three HIDs only; '
+                               'disable other USB functions first')
+        return links != HID
+
+    def check_detached(self, rebind):
+        if not rebind and read(self.controller / 'state') != 'not attached':
+            raise RuntimeError('USB may be in use; unplug it or use --rebind to interrupt HID')
+
+    def audio_card(self):
+        # Never fall back to the onboard ADC/DAC or assume the next ALSA index.
+        target = 'UAC2 PCM' if self.go else 'UAC1_PCM'
+        matches = []
+        for line in (self.root / 'proc/asound/pcm').read_text().splitlines():
+            device, name, *streams = map(str.strip, line.split(':'))
+            if (name == target and device.endswith('-00') and
+                    'playback 1' in streams and 'capture 1' in streams):
+                matches.append(int(device.split('-')[0]))
+        return matches[0] if len(matches) == 1 else None
+
+    def video_device(self):
+        for name in (self.root / 'sys/class/video4linux').glob('video*/function_name'):
+            if read(name) == VIDEO:
+                return '/dev/' + name.parent.name
+        return None
+
+    def soft_disconnected(self):
+        # The vendor 5.10 configfs unbind path predates the upstream fix that
+        # clears gadget->deactivated. UDC can read as bound with no USB pull-up.
+        if self.go:
+            return None
+        try:
+            with (self.root / 'sys/kernel/debug/usb' / self.controller.name / 'state').open() as state:
+                dctl = state.readline().partition('DCTL=')[2].partition(',')[0]
+                return bool(int(dctl, 0) & 2) if dctl else None
+        except (FileNotFoundError, PermissionError):
+            return None
+
+    def status(self):
+        enabled = self.media.keys() <= self.linked()
+        bound = read(self.udc)
+        card = self.audio_card() if enabled else None
+        video = self.video_device() if enabled else None
+        disconnected = self.soft_disconnected()
+        ready = bool(bound == self.controller.name and video and card is not None and
+                     not disconnected and self.camera.ready())
+        return dict(enabled=enabled, ready=ready, udc=bound, state=read(self.controller / 'state'),
+                    alsa_card=card, video=video, soft_disconnected=disconnected)
+
+    def stage(self):
+        for name in self.media:
+            (self.functions / name).mkdir()
+        for directory in DIRECTORIES:
+            (self.video / directory).mkdir()
+        for name, attrs in self.media.items():
+            for attr, value in attrs.items():
+                write(self.functions / name / attr, value)
+        for link, target in HEADERS.items():
+            (self.video / link).symlink_to(self.video / target)
+
+    def remove_staged(self):
+        # Configfs creates attribute files and default groups itself. Never recurse.
+        for link in reversed(HEADERS):
+            (self.video / link).unlink(missing_ok=True)
+        for path in [self.video / d for d in reversed(DIRECTORIES)] + [
+                self.functions / name for name in reversed(self.media)]:
+            if path.exists():
+                path.rmdir()
+
+    def set_links(self, enable):
+        for name in self.media:
+            path = self.config / name
+            if enable and not path.is_symlink():
+                path.symlink_to(self.functions / name)
+            elif not enable:
+                path.unlink(missing_ok=True)
+
+    def wait_for_video_probe(self):
+        # On the original, 60-persistent-v4l.rules opens the gadget with v4l_id.
+        # Every 5.10 f_uvc close deactivates the WHOLE composite, even when our
+        # owner still has an fd. Drain the add event and require its probe result
+        # before starting the owner. The Go module gates on SETUP subscription.
+        result = subprocess.run([self.root / 'usr/sbin/udevadm', 'settle', '--timeout=5'],
+                                stdout=subprocess.DEVNULL)
+        video = self.video_device()
+        if result.returncode or not video:
+            raise RuntimeError('udev did not settle the UVC gadget before camera startup')
+        dev = read(self.root / 'sys/class/video4linux' / Path(video).name / 'dev')
+        database = self.root / f'run/udev/data/c{dev}'
+        if (not database.is_file() or
+                f'E:ID_V4L_PRODUCT={self.controller.name}' not in database.read_text().splitlines()):
+            raise RuntimeError('udev has not finished probing the UVC gadget')
+
+    def start_media(self):
+        if not self.camera.ready():
+            if not self.go:
+                self.wait_for_video_probe()
+            self.camera.start()
+        if self.audio_card() is None or not self.video_device():
+            raise RuntimeError('missing duplex USB PCM or UVC video device after bind')
+
+    def stop_media(self):
+        card = self.audio_card()
+        if card is not None:
+            for status in (self.root / f'proc/asound/card{card}').glob('pcm0*/sub*/status'):
+                if read(status) != 'closed':
+                    raise RuntimeError('stop microphone and speaker sessions before USB unbind')
+        self.camera.stop()
+
+    def change(self, enable, rebind=False):
+        was_enabled = self.check_layout()
+        if enable == was_enabled:
+            if enable:
+                self.start_media()
+            else:
+                self.remove_staged()
+            return
+
+        self.check_detached(rebind)
+        if enable:
+            if not os.access(self.root / 'usr/local/bin/kvmferry', os.X_OK):
+                raise RuntimeError('install /usr/local/bin/kvmferry before enabling media')
+            if self.go and not (self.root / 'sys/module/usb_f_uvc').is_dir():
+                raise RuntimeError('load the matching Go usb_f_uvc module first')
+            if not self.go and not os.access(self.root / 'usr/sbin/udevadm', os.X_OK):
+                raise RuntimeError('udevadm is required to coordinate original NanoKVM camera startup')
+            if any((self.functions / name).exists() for name in self.media):
+                raise RuntimeError('stale KVMferry functions; run disable before enabling')
+            # The Go vendor UVC driver uses static configfs groups even for
+            # instances not yet linked into c.1. Never allocate a second one.
+            if self.go and any(self.functions.glob('uvc.*')):
+                raise RuntimeError('another UVC instance already exists')
+            if self.camera.ready() or self.camera.watcher():
+                raise RuntimeError('unexpected camera-device already running')
+        else:
+            self.stop_media()
+
+        try:
+            if enable:
+                # Prepare and validate configfs before disconnecting the stock HIDs.
+                self.stage()
+                self.check_detached(rebind)
+            write(self.udc, '')
+            self.set_links(enable)
+            write(self.udc, self.controller.name)
+            if enable:
+                self.start_media()
+        except (OSError, RuntimeError, KeyboardInterrupt) as error:
+            try:
+                if enable and VIDEO in self.linked():
+                    if not self.go:
+                        print(RECOVERY, file=sys.stderr)
+                    self.camera.stop()
+                    if read(self.udc):
+                        write(self.udc, '')
+                if not read(self.udc):
+                    self.set_links(was_enabled)
+                    write(self.udc, self.controller.name)
+                if was_enabled:
+                    self.start_media()
+                else:
+                    self.remove_staged()
+            except (OSError, RuntimeError) as rollback:
+                raise RuntimeError(f'{error}; rollback failed: {rollback}') from error
+            raise
+        if not enable:
+            self.remove_staged()
+            if not self.go and self.soft_disconnected() is not False:
+                print(RECOVERY, file=sys.stderr)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument('command', choices=['status', 'enable', 'disable'])
+    parser.add_argument('--rebind', action='store_true', help='allow interrupting an attached USB host')
+    args = parser.parse_args()
+    gadget = Gadget()
+    gadget.check_board()
+    # Finish or roll back even if the remote shell goes away mid-rebind.
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    fd = os.open(gadget.base, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        if args.command != 'status':
+            gadget.change(args.command == 'enable', args.rebind)
+        print(json.dumps(gadget.status()))
+    finally:
+        os.close(fd)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (OSError, RuntimeError, ValueError) as exc:
+        sys.exit(f'kvm-gadget: {exc}')

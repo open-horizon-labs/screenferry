@@ -356,6 +356,27 @@ def exercise():
             assert not destination.destinations and destination.media_window is None
         destination.destroy()
 
+    with (patch.object(mediaferry.kvm_tether, 'offers', return_value=[(client.host, False)]),
+          patch.object(mediaferry.kvm_media.Client, 'media_roles',
+                       side_effect=mediaferry.kvm_media.Unavailable('Connect the USB cable.')),
+          patch.object(fleet_endpoint, 'inventory') as inventory):
+        destination = mediaferry.DestinationWindow('kvm')
+        destination.show_all()
+        until(destination.search.get_sensitive)
+        assert not destination.workspace.get_visible()
+        destination.offers.set_active(1)
+        assert destination.action.get_sensitive()
+        destination.action.clicked()
+        window = destination.media_window
+        until(lambda: window.phase == 'idle')
+        assert window.client.host == client.host and window.client.target == 'kvm'
+        assert window.status.get_text() == 'Connect the USB cable.'
+        inventory.assert_not_called()
+        window.destroy()
+        destination.target.set_active_id('linux')
+        assert destination.workspace.get_visible() and not destination.action.get_sensitive()
+        destination.destroy()
+
     # A wake-up click can precede the offer timer. Expiry must close stale
     # selections but never take Stop away from a live share.
     server = dict(address=client.host + ':47834', workspace=client.workspace, targets=['windows'])
