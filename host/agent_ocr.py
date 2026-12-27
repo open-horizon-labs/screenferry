@@ -1,4 +1,6 @@
 """Local, in-memory OCR of one window or crop. Coordinates always refer to the window."""
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
 from io import BytesIO
 import os
 import struct
@@ -50,16 +52,11 @@ def _parse(tsv, width, height, left, top):
     return dict(lines=lines, truncated=truncated)
 
 
-def recognize(png: bytes, *, left: int = 0, top: int = 0) -> dict:
-    """Use sparse-text segmentation for scattered labels as well as blocks of text."""
-    if (len(png) < 24 or not png.startswith(b'\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR')
-            or left < 0 or top < 0):
-        raise ValueError('Invalid PNG screenshot or crop origin')
-    width, height = struct.unpack_from('!II', png, 16)
+def _read(pixels, width, height, left, top):
     try:
         result = subprocess.run(
             ['tesseract', 'stdin', 'stdout', '-l', 'eng', '--psm', '11', 'tsv'],
-            input=png, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=15,
+            input=pixels, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=15,
             env={'OMP_THREAD_LIMIT': '1', **os.environ})
     except OSError:
         raise ValueError('Install Tesseract and English (eng) language data on the MCP machine') from None
@@ -71,6 +68,103 @@ def recognize(png: bytes, *, left: int = 0, top: int = 0) -> dict:
         return _parse(result.stdout, width, height, left, top)
     except ValueError:
         raise ValueError('Invalid Tesseract TSV output; check the local Tesseract installation') from None
+
+
+def _bands(gray, count):
+    """Split near evenly spaced rows, but only in gaps between lines of text."""
+    from PIL import Image, ImageChops
+
+    edges = ImageChops.difference(gray, ImageChops.offset(gray, 1, 0)).point([0] * 20 + [255] * 236)
+    # A window border or column divider can otherwise obstruct every possible cut.
+    borders = edges.resize((gray.width, 1), Image.Resampling.BOX).point([0] * 224 + [255] * 32)
+    if borders.getbbox():
+        edges.paste(0, (0, 0, *gray.size), borders.resize(gray.size, Image.Resampling.NEAREST))
+    rows = bytes(edges.getprojection()[1])
+    height = gray.height
+    radius = height // (3 * count)
+    cuts = [0]
+    gap = bytes(12)
+    for i in range(1, count):
+        target = height * i // count
+        # Leave at least six pixels of margin on both sides. Never force a cut
+        # through a dense area just to keep another worker busy.
+        before = rows.rfind(gap, target - radius, target + 6)
+        after = rows.find(gap, target - 6, target + radius)
+        choices = [y + 6 for y in (before, after) if y >= 0]
+        if choices:
+            cuts.append(min(choices, key=lambda y: abs(y - target)))
+    cuts.append(height)
+    return list(zip(cuts, cuts[1:]))
+
+
+def recognize(png: bytes, *, left: int = 0, top: int = 0, cache: dict | None = None) -> dict:
+    """OCR one fresh capture, optionally reusing identical regions of the previous frame."""
+    if (len(png) < 24 or not png.startswith(b'\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR')
+            or left < 0 or top < 0):
+        raise ValueError('Invalid PNG screenshot or crop origin')
+    width, height = struct.unpack_from('!II', png, 16)
+    frame_key = None
+    if cache is not None:
+        frame_key = (left, top, hashlib.sha256(png).digest())
+        previous = cache.get(frame_key)
+        if previous is not None:
+            return previous
+    cpus = getattr(os, 'process_cpu_count', os.cpu_count)() or 1
+    workers = min(12, cpus, height // 190, width * height // 500_000)
+    image = None
+    bands = [(0, height)]
+    if workers > 1:
+        from PIL import Image
+        image = Image.open(BytesIO(png), formats=['PNG'])
+        bands = _bands(image.convert('L'), workers)
+        if len(bands) > 1 and image.mode not in ('RGB', 'L'):
+            image = image.convert('RGB')
+
+    def band(bounds):
+        y, end = bounds
+        # Preserve color for Tesseract's own thresholding. Binary PPM/PGM avoids
+        # compressing each band back to PNG.
+        magic = b'P6' if image.mode == 'RGB' else b'P5'
+        pixels = b'%s\n%d %d\n255\n' % (magic, width, end - y) + image.crop((0, y, width, end)).tobytes()
+        key = None
+        if cache is not None:
+            key = (left, top + y, hashlib.sha256(pixels).digest())
+            previous = cache.get(key)
+            if previous is not None:
+                return key, previous
+        return key, _read(pixels, width, end - y, left, top + y)
+
+    if len(bands) == 1:
+        result = _read(png, width, height, left, top)
+        parts = []
+    else:
+        with ThreadPoolExecutor(max_workers=len(bands)) as pool:
+            parts = list(pool.map(band, bands))
+        result = _combine(parts)
+    # Retain only the last frame's text and geometry, never pixels or click tickets.
+    if cache is not None:
+        cache.clear()
+        if not result['truncated']:
+            cache.update(parts)
+            cache[frame_key] = result
+    return result
+
+
+def _combine(parts):
+    lines = []
+    remaining = MAX_WORDS
+    for _, part in parts:
+        for line in part['lines']:
+            n = len(line['words'])
+            if n > remaining:
+                if remaining:
+                    lines.append(dict(text=' '.join(line['text'].split()[:remaining]), words=line['words'][:remaining]))
+                return dict(lines=lines, truncated=True)
+            lines.append(line)
+            remaining -= n
+        if part['truncated']:
+            return dict(lines=lines, truncated=True)
+    return dict(lines=lines, truncated=False)
 
 
 def match_text(ocr: dict, text: str) -> tuple[int, int]:

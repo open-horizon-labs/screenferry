@@ -40,6 +40,65 @@ class Recognition(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'confidence'):
             ocr.match_text(result, 'Save as')
 
+    def test_cache_never_reuses_changed_text_or_wrong_crop_origin(self):
+        cache = {}
+        first = HEADER + SAVE
+        next_frame = HEADER + SAVE.replace(b'Save', b'Edit')
+        with patch('agent_ocr.subprocess.run', side_effect=[
+                subprocess.CompletedProcess([], 0, data) for data in (first, next_frame, next_frame)]) as run:
+            ocr.recognize(PNG, cache=cache)
+            self.assertEqual(ocr.match_text(ocr.recognize(PNG, cache=cache), 'Save'), (28, 17))
+            changed = ocr.recognize(PNG + b'changed', cache=cache)
+            self.assertEqual(ocr.match_text(changed, 'Edit'), (28, 17))
+            moved = ocr.recognize(PNG + b'changed', left=22, top=43, cache=cache)
+            self.assertEqual(ocr.match_text(moved, 'Edit'), (50, 60))
+            self.assertEqual(run.call_count, 3)
+
+    @unittest.skipUnless(importlib.util.find_spec('PIL'), 'Needs Pillow')
+    def test_parallel_reads_keep_distinct_rows_and_global_word_limit(self):
+        from PIL import Image
+        image = Image.new('L', (2000, 1000), 255)
+        buf = BytesIO()
+        image.save(buf, format='PNG')
+        with patch.object(os, 'process_cpu_count', return_value=2, create=True), engine(HEADER + SAVE):
+            result = ocr.recognize(buf.getvalue(), left=10, top=25)
+            self.assertEqual([l['words'][0][:2] for l in result['lines']], [[20, 37], [20, 537]])
+            with self.assertRaisesRegex(ValueError, 'Ambiguous'):
+                ocr.match_text(result, 'Save')
+            with patch.object(ocr, 'MAX_WORDS', 1):
+                partial = ocr.recognize(buf.getvalue())
+                self.assertEqual(len(partial['lines']), 1)
+                self.assertTrue(partial['truncated'])
+                with self.assertRaisesRegex(ValueError, 'truncated'):
+                    ocr.match_text(partial, 'Save')
+
+    @unittest.skipUnless(shutil.which('tesseract') and importlib.util.find_spec('PIL'),
+                         'Needs Tesseract and Pillow')
+    def test_label_across_nominal_cut_and_unchanged_neighbors(self):
+        from PIL import Image, ImageDraw, ImageFont
+        image = Image.new('RGB', (1920, 1080), 'white')
+        draw = ImageDraw.Draw(image)
+        font = ImageFont.load_default(size=44)
+        draw.rectangle((0, 0, 3, 1079), fill='black')
+        draw.text((50, 80), 'Settings', font=font, fill='black')
+        draw.text((50, 518), 'Continue', font=font, fill='black')
+        cache = {}
+
+        def read():
+            buf = BytesIO()
+            image.save(buf, format='PNG')
+            with patch.object(os, 'process_cpu_count', return_value=2, create=True):
+                return ocr.recognize(buf.getvalue(), left=113, top=42, cache=cache)
+
+        first = read()
+        x, y = ocr.match_text(first, 'Continue')
+        self.assertTrue(163 <= x < 390 and 560 <= y < 614)
+        draw.text((50, 840), 'Continue', font=font, fill='black')
+        second = read()
+        self.assertEqual(ocr.match_text(first, 'Settings'), ocr.match_text(second, 'Settings'))
+        with self.assertRaisesRegex(ValueError, 'Ambiguous'):
+            ocr.match_text(second, 'Continue')
+
     def test_truncation_requires_an_extra_nonempty_word(self):
         full = HEADER + SAVE * ocr.MAX_WORDS + SAVE.replace(b'Save', b' ')
         with engine(full):

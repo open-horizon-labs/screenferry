@@ -151,6 +151,7 @@ def server(desktop):
     # a slow OCR result cannot restore a snapshot already superseded or consumed.
     lock = asyncio.Lock()
     last_ocr = None
+    ocr_cache = {}
 
     async def capture_view(window, region=None, *, observation=None, image=False):
         nonlocal last_ocr
@@ -166,7 +167,8 @@ def server(desktop):
                 return _result(meta, png)
             result = dict(observation or {}, screenshot=meta)
             try:
-                ocr = await asyncio.to_thread(agent_ocr.recognize, png, left=meta['origin_x'], top=meta['origin_y'])
+                ocr = await asyncio.to_thread(agent_ocr.recognize, png, left=meta['origin_x'],
+                                              top=meta['origin_y'], cache=ocr_cache)
             except ValueError as exc:
                 if observation is None:
                     raise ToolError(str(exc)) from exc
