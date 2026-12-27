@@ -149,10 +149,35 @@ class FleetTests(unittest.TestCase):
             for args in (['--target', 'linux', '--list-windows'], ['--target', 'macos', '--window', 'wrong'],
                          ['--target', 'windows', '--window', 'a' * 32, '--head', '0'],
                          ['--target', 'macos', '--list-windows', '--fleet'],
-                         ['--target', 'windows', 'unintended-workspace', '--list-windows']):
+                         ['--target', 'windows', 'unintended-workspace', '--list-windows'],
+                         ['--target', 'windows', '--show', 'a' * 32],
+                         ['--fleet', 'desk', '--target', 'macos', '--show', 'a' * 32, '--mouse'],
+                         ['--fleet', 'desk', '--target', 'windows', '--show', 'a' * 32, '--keyboard'],
+                         ['--fleet', 'desk', '--target', 'windows', '--show', 'a' * 32, '--clipferry-ctrl-v']):
                 with self.assertRaises(SystemExit):
                     receiver.main(['host', *args])
             tls.assert_not_called()
+            ssh.assert_not_called()
+
+    def test_return_after_disconnect_does_not_open_a_viewer_or_change_target(self):
+        with patch('fleet_client.Tailnet') as client, patch.object(receiver, 'connect_app') as view, \
+                patch('sys.stdout'), patch('sys.stderr'):
+            args = ['--fleet', HOST, 'desk', '--target', 'macos', '--continue-show']
+            for tail in (['bad-id'], ['a' * 32, '--keyboard']):
+                with self.assertRaises(SystemExit):
+                    receiver.main(args + tail)
+            client.assert_not_called()
+            receiver.main(args + ['a' * 32])
+            client.assert_called_once_with(HOST, 'desk', 'macos')
+            client.return_value.continue_show.assert_called_once_with('a' * 32)
+            view.assert_not_called()
+
+    def test_watch_never_retries_as_an_input_lease(self):
+        with patch('fleet_client.Tailnet.channel', side_effect=OSError('unsupported')) as channel, \
+                patch.object(receiver, '_ssh_view') as ssh, patch.object(receiver.os, 'access', return_value=True):
+            with self.assertRaisesRegex(SystemExit, 'unsupported'):
+                receiver.main(['--fleet', HOST, 'desk', '--target', 'windows', '--show', 'a' * 32])
+            channel.assert_called_once_with('APPS2', 'a' * 32)
             ssh.assert_not_called()
 
     def test_offers_cannot_supply_a_port_ip_ssh_target_or_implicit_windows(self):
@@ -369,6 +394,74 @@ class FleetTests(unittest.TestCase):
 
         return env, center, frame, workspace
 
+    @unittest.skipUnless(shutil.which('wtype'), 'Needs wtype')
+    def test_watch_waits_for_explicit_grant_and_disarms_before_continue(self):
+        env, center, frame, workspace = self.visibility_desktop()
+        keyboard = self.enterContext(subprocess.Popen(['wtype', '-s', '30000'], env=env))
+        self.addCleanup(keyboard.terminate)
+        peer, video = (self.enterContext(sock) for sock in socket.socketpair())
+        view = self.enterContext(subprocess.Popen([receiver.VIEWER, 'Demo', '--fleet', '3', '--show'],
+                                 env=env, stdin=video, stdout=video, stderr=subprocess.PIPE))
+        self.addCleanup(view.terminate)
+        video.close()
+        peer.settimeout(4)
+        stream = self.enterContext(peer.makefile('rb'))
+
+        def control(state):
+            peer.sendall(struct.pack('>IQ', 0, 0x5346435400 + state))
+
+        def key(name):
+            subprocess.run(['wtype', '-k', name], env=env, timeout=3, check=True)
+
+        def record():
+            while True:
+                action, coords, value = struct.unpack('>BIH', stream.read(7))
+                if action != 6:  # A stationary viewer can send a periodic speed report.
+                    return action, coords, value
+
+        self.assertEqual(stream.read(5)[0], 6)
+        peer.sendall(struct.pack('>4sHHB', b'DCS6', 640, 360, 100))
+        self.assertEqual(stream.read(1), b'Y')
+        peer.sendall(frame('red'))
+        self.assertEqual(stream.read(1), b'R')
+        control(0)
+        peer.sendall(struct.pack('>IQ', 0, 0x5346490203))
+        eventually(lambda: center()[0] > 225)
+        def title(text):
+            eventually(lambda: text in subprocess.check_output(['swaymsg', '-t', 'get_tree', '-r'], env=env,
+                                                               timeout=3, text=True))
+        title('Watching')
+        key('a')
+        key('F8')
+        self.assertEqual(record(), (26, 0, 1))  # No select or key while watching.
+        key('b')
+        control(3)
+        title('Another viewer')
+        key('F8')
+        self.assertEqual(record(), (26, 0, 1))  # No speculative input pending a grant.
+        control(1)
+        self.assertEqual(record(), (19, 0, 3))
+        key('a')
+        self.assertEqual(record(), (17, 0, 4))
+        self.assertEqual(record(), (18, 0, 4))
+        workspace(2)
+        self.assertEqual(record(), (19, 0, 0))
+        workspace(1)
+        self.assertEqual(record(), (19, 0, 3))
+        key('F9')
+        self.assertEqual(record(), (19, 0, 0))
+        self.assertEqual(record(), (26, 0, 0))
+        control(0)
+        title('Watching')
+        key('a')
+        control(2)
+        title('Agent paused')
+        key('F9')
+        self.assertEqual(record(), (26, 0, 0))
+        control(1)  # Cannot grant control spontaneously after a disconnect.
+        self.assertNotEqual(view.wait(timeout=3), 0)
+        self.assertIn(b'Unexpected control grant', view.stderr.read())
+
     def test_hidden_app_does_not_expose_previous_frame_while_resuming(self):
         env, center, frame, workspace = self.visibility_desktop()
         header = struct.pack('>HHff', 640, 360, 1., 1.)
@@ -552,6 +645,15 @@ def exercise_low_bandwidth(panel, pump):
             panel.action.clicked()
             eventually(lambda: not panel.app_views, pump)
             assert connect.call_args.kwargs['low_bandwidth'] is expected
+        panel.app_list.set_active(1)
+        assert panel.watch.get_visible()
+        panel.watch.set_active(True)
+        assert not panel.inputs.get_visible() and not panel.clip_box.get_visible()
+        panel.action.clicked()
+        eventually(lambda: not panel.app_views, pump)
+        assert connect.call_args.kwargs['show'] and not connect.call_args.kwargs['clipboard']
+        assert connect.call_args.args[4:6] == (False, False)
+        assert not panel.watch.get_active()
 
     panel.low_bandwidth.set_active(True)
     panel.direct.set_active(True)

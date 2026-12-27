@@ -123,7 +123,7 @@ def relay(src, name, header, touch, incoming, outgoing):
                     poll.modify(capture, select.POLLIN)
 
 
-def serve(name, outgoing):
+def serve(name, outgoing, *, native_text=False):
     monitor = selected(name)
     size = monitor["width"], monitor["height"]
     if monitor["transform"] % 2:
@@ -139,9 +139,16 @@ def serve(name, outgoing):
         if not (width and height and 0 < fx <= 1 and 0 < fy <= 1):
             raise RuntimeError("Capture is not a flat desktop mirror")
         selected(name)  # starting a broker can take several seconds
-        touch = subprocess.Popen([TOUCH, name, str(fx), str(fy), "receiver"],
-                                 stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
+        touch = subprocess.Popen([TOUCH, name, str(fx), str(fy), "receiver-text" if native_text else "receiver"],
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE if native_text else subprocess.DEVNULL)
         try:
+            if native_text:
+                with touch.stdout as status:
+                    if not select.select([status], [], [], 2)[0] or status.read(1) != b"Y":
+                        raise RuntimeError("Native desktop text input is unavailable; update the host and its input helper")
+                # An opted-in viewer requires the native-text marker. Other
+                # viewers get the unchanged header and input protocol.
+                header = struct.pack(">HHff", width, height, -fx, -fy)
             relay(src, name, header, touch, sys.stdin.fileno(), outgoing)
         finally:
             # EOF lets the helper release held buttons and keys before exiting.
@@ -154,8 +161,9 @@ def serve(name, outgoing):
 
 
 def main():
-    if len(sys.argv) != 2:
-        sys.exit("Usage: screenferry-serve OUTPUT | --list")
+    native_text = len(sys.argv) == 3 and sys.argv[2] == "--native-text" and sys.argv[1] != "--list"
+    if len(sys.argv) != 2 and not native_text:
+        sys.exit("Usage: screenferry-serve OUTPUT [--native-text] | --list")
     session()
     name = sys.argv[1]
     if name == "--list":
@@ -164,7 +172,7 @@ def main():
     # Keep even subprocess diagnostics and encoder fallback notices off the wire.
     with os.fdopen(os.dup(1), "wb", buffering=0) as wire:
         os.dup2(2, 1)
-        serve(name, wire.fileno())
+        serve(name, wire.fileno(), native_text=native_text)
 
 
 if __name__ == "__main__":

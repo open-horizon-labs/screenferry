@@ -63,7 +63,9 @@ def _inputs(keyboard, mouse):
     return ' + '.join(name for name, on in [('keyboard', keyboard), ('mouse', mouse)] if on) or 'view only'
 
 
-def commands(host, target, windows, *, head=0, keyboard=True, mouse=True):
+def commands(host, target, windows, *, head=0, keyboard=True, mouse=True, native_text=False):
+    if native_text and (windows or not keyboard):
+        raise ValueError('Native text requires the keyboard on a Linux SSH desktop.')
     if windows:
         remote = vm_command(host, target, head)
         # VM mode changes supply new SPS/PPS and a keyframe, not a new connection.
@@ -72,7 +74,9 @@ def commands(host, target, windows, *, head=0, keyboard=True, mouse=True):
         return remote, [str(VIEWER), title, '--dynamic', str(mask)]
     if not is_output(target) or type(head) is not int or head != 0:
         raise ValueError('Choose a display from the remote computer.')
-    return ssh(host, SERVE, target), [str(VIEWER), f'{target} on {host} — Screenferry']
+    flags = ('--native-text',) if native_text else ()
+    title = f'{target} on {host} — Screenferry' + (' — Local IME' if native_text else '')
+    return ssh(host, SERVE, target, *flags), [str(VIEWER), title, *flags]
 
 
 def _paste(channel, route):
@@ -206,7 +210,7 @@ def _ssh_hevc(remote, low_bandwidth=False):
 
 
 def _viewer_stopped(command):
-    action = 'Find the window again.' if '--window' in command else 'Choose Connect to try again.'
+    action = 'Find the window again.' if '--window' in command or '--show' in command else 'Choose Connect to try again.'
     return f'The viewer stopped unexpectedly. {action}'
 
 
@@ -388,12 +392,14 @@ def _viewer_clipboard(command, host, target, ctrl_v, on_paste, *, direct_alias=F
 
 
 def connect(host, target, windows, cancel, ready, *, head=0, keyboard=True, mouse=True,
-            clipboard=True, on_paste=None, ctrl_v=False, paste_mode=None, low_bandwidth=False):
+            clipboard=True, on_paste=None, ctrl_v=False, paste_mode=None, low_bandwidth=False,
+            native_text=False):
     if low_bandwidth and not windows:
         raise ValueError('Low bandwidth requires a Windows VM.')
     if windows and clipboard and not keyboard:
         raise ValueError('Windows clipboard sharing requires the keyboard for this display.')
-    remote, local = commands(host, target, windows, head=head, keyboard=keyboard, mouse=mouse)
+    remote, local = commands(host, target, windows, head=head, keyboard=keyboard, mouse=mouse,
+                             native_text=native_text)
     paste = (_viewer_clipboard(local, host, target, ctrl_v, on_paste, paste_mode=paste_mode)
              if windows and clipboard else None)
     _ssh_view(remote, local, cancel, ready, paste, on_paste, low_bandwidth=low_bandwidth)
@@ -453,7 +459,9 @@ def app_windows(host, workspace, target):
 
 
 def connect_app(host, workspace, target, token, keyboard, mouse, cancel, ready, *,
-                clipboard=False, on_paste=None, ctrl_v=False, paste_mode=None, low_bandwidth=False):
+                clipboard=False, on_paste=None, ctrl_v=False, paste_mode=None, low_bandwidth=False, show=False):
+    if show and (not workspace or keyboard or mouse or clipboard or ctrl_v or paste_mode):
+        raise ValueError('Watch an agent through a fleet host without input or clipboard flags.')
     if low_bandwidth and (target != 'windows' or workspace is None):
         raise ValueError('Low bandwidth requires a Windows app via a fleet host.')
     if target not in APP_TARGETS or not re.fullmatch('[a-f0-9]{32}', token):
@@ -466,7 +474,9 @@ def connect_app(host, workspace, target, token, keyboard, mouse, cancel, ready, 
         return
     mask = str(int(keyboard) | (int(mouse) << 1))
     # Keep guest window titles out of process listings and diagnostics.
-    title = f'{APP_TARGETS[target]} app on {host} — Screenferry — {_inputs(keyboard, mouse)}'
+    title = f'{APP_TARGETS[target]} app on {host} — Screenferry'
+    if not show:
+        title += f' — {_inputs(keyboard, mouse)}'
     command = [str(VIEWER), title]
     if workspace is None:
         from fleet_apps import guest_command
@@ -478,8 +488,10 @@ def connect_app(host, workspace, target, token, keyboard, mouse, cancel, ready, 
         _ssh_view(remote, view_command, cancel, ready, paste, on_paste)
     else:
         from fleet_client import Tailnet
-        view_command = [*command, '--fleet', mask, '--window']
-        with Tailnet(host, workspace, target).channel('APPS1', token, mask) as data:
+        # APPS2 offers both roles but neither is selected until explicit takeover.
+        route = ('APPS2', token) if show else ('APPS1', token, mask)
+        view_command = [*command, '--fleet', '3', '--show'] if show else [*command, '--fleet', mask, '--window']
+        with Tailnet(host, workspace, target).channel(*route) as data:
             paste = (_viewer_clipboard(view_command, host, workspace, ctrl_v, on_paste,
                                        paste_mode=paste_mode)
                      if clipboard else None)
@@ -704,6 +716,8 @@ def main(argv=None):
     apps = parser.add_mutually_exclusive_group()
     apps.add_argument('--list-windows', action='store_true', help='List Mac or Windows guest windows as JSON')
     apps.add_argument('--window', metavar='ID', help='Receive one listed guest window, not a display')
+    apps.add_argument('--show', metavar='ID', help='Watch a fleet app. F8 takes control; F9 returns it to the agent.')
+    apps.add_argument('--continue-show', metavar='ID', help='Return control after a disconnected takeover')
     parser.add_argument('--resume', action='store_true',
                         help='Ask to resume a disconnected workspace if this Linux fleet display is empty')
     parser.add_argument('--keyboard', action='store_true', help='Share this keyboard with the focused viewer')
@@ -722,9 +736,19 @@ def main(argv=None):
     mode.add_argument('--desktop', action='store_true', help='View the named desktop display instead of a VM')
     mode.add_argument('--copy-clipboard', action='store_true', help='Copy UTF-8 stdin to the mapped Windows clipboard and exit')
     mode.add_argument('--check-clipboard', action='store_true', help='Check the mapped Windows clipboard without copying anything')
+    parser.add_argument('--native-text', action='store_true',
+                        help='Use the local input method on a Linux SSH desktop instead of the remote layout')
     args = parser.parse_args(argv)
     fleet_target = args.fleet_target or 'linux'
-    app = args.list_windows or args.window is not None
+    show = args.show is not None
+    handback = args.continue_show is not None
+    app = args.list_windows or args.window is not None or show or handback
+    if (show or handback) and (not args.fleet or args.keyboard or args.mouse or args.clipferry_ctrl_v or args.clipferry_paste):
+        parser.error('Watching and returning control require --fleet without keyboard, mouse or clipboard flags')
+    if handback and not re.fullmatch('[a-f0-9]{32}', args.continue_show):
+        parser.error('Use the original window ID to return control')
+    if args.native_text and (not args.desktop or app):
+        parser.error('--native-text requires a Linux --desktop connection')
     if args.view_only and (not args.kvm or args.keyboard or args.mouse):
         parser.error('--view-only requires --kvm without --keyboard or --mouse')
     if args.kvm:
@@ -766,6 +790,8 @@ def main(argv=None):
         elif args.fleet:
             target = fleet_label(args.target, args.keyboard, args.mouse, fleet_target)
         detail = '' if app or args.kvm or args.fleet or args.desktop else ' See the viewer title for Windows paste status.'
+        if show:
+            detail = ' F8 takes control. F9 lets the agent continue.'
         print(f'Connected to {target} on {args.host}. F11 toggles full screen.{detail}', flush=True)
 
     cancel = threading.Event()
@@ -778,9 +804,14 @@ def main(argv=None):
             connect_kvm(args.host, args.keyboard, args.mouse, cancel, ready)
         elif args.list_windows:
             print(json.dumps(app_windows(args.host, args.target, fleet_target), ensure_ascii=False))
+        elif handback:
+            from fleet_client import Tailnet
+            Tailnet(args.host, args.target, fleet_target).continue_show(args.continue_show)
+            print('Control returned to the agent.')
         elif app:
-            connect_app(args.host, args.target, fleet_target, args.window, args.keyboard, args.mouse, cancel, ready,
-                        clipboard=clip_enabled, paste_mode=paste_mode)
+            connect_app(args.host, args.target, fleet_target, args.show if show else args.window,
+                        args.keyboard, args.mouse, cancel, ready, clipboard=clip_enabled,
+                        paste_mode=paste_mode, show=show)
         elif args.fleet:
             connect_fleet(args.host, args.target, args.keyboard, args.mouse, cancel, ready,
                           target=fleet_target, resume=args.resume, reconnect=args.reconnect,
@@ -802,7 +833,8 @@ def main(argv=None):
             else:
                 raise RuntimeError('Windows clipboard copy failed. Check text size, SSH and the signed-in broker.')
         else:
-            connect(args.host, args.target, not args.desktop, cancel, ready, head=head)
+            connect(args.host, args.target, not args.desktop, cancel, ready, head=head,
+                    native_text=args.native_text)
     except (OSError, ValueError, RuntimeError, sp.SubprocessError) as exc:
         raise SystemExit(f'Screenferry: {exc}') from None
     except KeyboardInterrupt:

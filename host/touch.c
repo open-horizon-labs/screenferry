@@ -89,7 +89,8 @@ int main(int argc,char **argv) {
     int channel = scoped || fleet_spatial ? atoi(argv[5]) : -1;
     if ((scoped || fleet_spatial) && (channel < 3 || prctl(PR_SET_PDEATHSIG, SIGTERM) || getppid() == 1)) return 2;
     target = argv[1];
-    receiver = argc == 5 && !strcmp(argv[4], "receiver");
+    const int native_text = argc == 5 && !strcmp(argv[4], "receiver-text");
+    receiver = native_text || (argc == 5 && !strcmp(argv[4], "receiver"));
 #ifndef SCREENFERRY_RECEIVER
     if (receiver || seat_only) {
         fprintf(stderr,"Receiver input requires building with xkbcommon and virtual keyboard support\n");
@@ -136,6 +137,7 @@ int main(int argc,char **argv) {
         }
 #endif
         p = zwlr_virtual_pointer_manager_v1_create_virtual_pointer_with_output(manager,pointer_seat,output);
+        if (native_text && (!p || wl_display_roundtrip(display)<0 || write(1,"Y",1)!=1)) return 1;
     }
     int apps = argc == 5 && !strcmp(argv[4], "apps");
     int spatial = argc == 5 && !strcmp(argv[4], "spatial");
@@ -147,6 +149,12 @@ int main(int argc,char **argv) {
         int steps=(int16_t)word(msg+5);
         uint32_t now=milliseconds();
 #ifdef SCREENFERRY_RECEIVER
+        if (native_text && action == SF_TEXT_COMMIT) {
+            uint8_t text[SF_TEXT_LIMIT];
+            if (x || y || steps < 1 || steps > SF_TEXT_LIMIT || !read_record(text, steps) ||
+                !keyboard_commit(now, text, steps) || wl_display_roundtrip(display)<0) break;
+            continue;
+        }
         if (receiver && (action == 17 || action == 18)) {
             if (y || steps) break;
             keyboard_event(now, x, action == 17);

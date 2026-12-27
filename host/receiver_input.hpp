@@ -1,5 +1,6 @@
 #pragma once
 #include "ipad_input_state.hpp"
+#include "receiver_text.h"
 
 #include <SDL.h>
 #include <algorithm>
@@ -32,6 +33,37 @@ inline SDL_Rect fit(int width, int height, int w, int h) {
     int rw = std::lround(w * scale), rh = std::lround(h * scale);
     return {(width - rw) / 2, (height - rh) / 2, rw, rh};
 }
+
+struct PointerView {
+    SDL_Rect image{};
+    int windowWidth = 1, windowHeight = 1;
+    int drawableWidth = 1, drawableHeight = 1;
+
+    PointerView(SDL_Rect rect = {}) : image(rect) {}
+    PointerView(int x, int y, int w, int h) : image{x, y, w, h} {}
+    PointerView(SDL_Rect rect, int ww, int wh, int dw, int dh)
+        : image(rect), windowWidth(ww), windowHeight(wh), drawableWidth(dw), drawableHeight(dh) {}
+
+    struct Point { uint16_t x, y; bool inside; };
+    std::optional<Point> point(int x, int y) const {
+        if (image.w < 1 || image.h < 1 || windowWidth < 1 || windowHeight < 1 ||
+            drawableWidth < 1 || drawableHeight < 1) return {};
+        // Project the SDL window coordinate into the exact drawable rectangle
+        // used by SDL_RenderCopy, without rounding the letterbox to window units.
+        double dx = double(x) * drawableWidth / windowWidth - image.x;
+        double dy = double(y) * drawableHeight / windowHeight - image.y;
+        auto normalize = [](double pos, int length, double unit) {
+            if (length == 1) return uint16_t(0);
+            // At HiDPI the last addressable SDL position may be more than
+            // one drawable pixel short of the trailing edge.
+            if (pos > 0 && pos + unit >= length) return uint16_t(65535);
+            return uint16_t(std::lround(65535.0 * std::clamp(pos, 0.0, length - 1.0) / (length - 1)));
+        };
+        return Point{normalize(dx, image.w, double(drawableWidth) / windowWidth),
+                     normalize(dy, image.h, double(drawableHeight) / windowHeight),
+                     dx >= 0 && dx < image.w && dy >= 0 && dy < image.h};
+    }
+};
 
 // Physical USB positions, not SDL key symbols: the destination keyboard
 // layout applies shift, AltGr, compose, etc. exactly once.
@@ -309,6 +341,9 @@ class Input {
     const std::optional<unsigned> fleet; // No value = SSH. Zero = display only.
     const unsigned allowed;
     const PasteMode pasteMode;
+    const bool nativeText;
+    bool composing = false;
+    Uint16 textMods = 0;
     std::bitset<SDL_NUM_SCANCODES> keys;
     unsigned buttons = 0;
     double scroll_x = 0, scroll_y = 0;
@@ -487,6 +522,45 @@ class Input {
         return false;
     }
 
+    static bool shortcutModifiers(Uint16 mods) {
+        return (mods & (KMOD_GUI | KMOD_LALT)) ||
+               ((mods & (KMOD_CTRL | KMOD_RALT)) && !(mods & KMOD_MODE));
+    }
+
+    bool localTextKey(const SDL_KeyboardEvent& e) const {
+        if (shortcutModifiers(e.keysym.mod)) return false;
+        const auto sym = e.keysym.sym;
+        if (sym >= SDLK_SPACE && sym != SDLK_DELETE && !(sym & SDLK_SCANCODE_MASK)) return true;
+        const auto key = e.keysym.scancode;
+        // Dead keys can have no SDL key symbol on the local keyboard map.
+        if (sym == SDLK_UNKNOWN && ((key >= SDL_SCANCODE_A && key <= SDL_SCANCODE_0) ||
+            (key >= SDL_SCANCODE_SPACE && key <= SDL_SCANCODE_SLASH) ||
+            key == SDL_SCANCODE_NONUSBACKSLASH)) return true;
+        if ((key >= SDL_SCANCODE_KP_DIVIDE && key <= SDL_SCANCODE_KP_PLUS) ||
+            ((e.keysym.mod & KMOD_NUM) && key >= SDL_SCANCODE_KP_1 && key <= SDL_SCANCODE_KP_PERIOD) ||
+            key == SDL_SCANCODE_KP_EQUALS || key == SDL_SCANCODE_KP_COMMA ||
+            (key >= SDL_SCANCODE_INTERNATIONAL1 && key <= SDL_SCANCODE_LANG9)) return true;
+        if (!composing) return false;
+        return key == SDL_SCANCODE_BACKSPACE || key == SDL_SCANCODE_ESCAPE ||
+               key == SDL_SCANCODE_RETURN || key == SDL_SCANCODE_KP_ENTER || key == SDL_SCANCODE_TAB ||
+               key == SDL_SCANCODE_HOME || key == SDL_SCANCODE_END ||
+               (key >= SDL_SCANCODE_RIGHT && key <= SDL_SCANCODE_UP) ||
+               key == SDL_SCANCODE_PAGEUP || key == SDL_SCANCODE_PAGEDOWN;
+    }
+
+    void commitText(const SDL_TextInputEvent& e) {
+        composing = false;
+        if (shortcutModifiers(textMods)) return;
+        const size_t size = strnlen(e.text, sizeof e.text);
+        uint32_t codes[SF_TEXT_LIMIT];
+        if (!sf_text_decode(reinterpret_cast<const uint8_t*>(e.text), size, codes)) return;
+        interruptPaste();
+        uint8_t message[7 + SF_TEXT_LIMIT]{SF_TEXT_COMMIT, 0, 0, 0, 0, 0, uint8_t(size)};
+        std::memcpy(message + 7, e.text, size);
+        if (!writeRecord(message, 7 + size))
+            throw std::runtime_error("Remote input disconnected");
+    }
+
     // Both physical and generated keys use the active transport's wire format.
     // SFI2 takes USB usages in the last word, SSH evdev in the first.
     bool sendKey(SDL_Scancode key, bool down) const {
@@ -506,9 +580,13 @@ class Input {
     static bool record(uint8_t action, uint16_t x, uint16_t y, uint16_t steps) {
         uint8_t msg[]{action, uint8_t(x >> 8), uint8_t(x), uint8_t(y >> 8),
                       uint8_t(y), uint8_t(steps >> 8), uint8_t(steps)};
+        return writeRecord(msg, sizeof msg);
+    }
+
+    static bool writeRecord(const uint8_t* message, size_t length) {
         ssize_t n;
-        do n = write(STDOUT_FILENO, msg, sizeof msg); while (n < 0 && errno == EINTR);
-        return n == sizeof msg;
+        do n = write(STDOUT_FILENO, message, length); while (n < 0 && errno == EINTR);
+        return n == ssize_t(length);
     }
 
 public:
@@ -520,8 +598,9 @@ public:
     explicit Input(int socket = -1, Clipboard::Reader reader = nullptr,
                    std::optional<unsigned> roles = {}, unsigned sshRoles = input::keyboard | input::mouse,
                    PasteMode mode = PasteMode::Standard, Clipboard::Writer writer = nullptr,
-                   Clipboard::Clock clock = Clipboard::bootTime)
+                   Clipboard::Clock clock = Clipboard::bootTime, bool localText = false)
         : fleet(roles), allowed(roles.value_or(sshRoles)), pasteMode(mode),
+          nativeText(localText && !fleet && (allowed & input::keyboard)),
           clipboard(socket, (allowed & input::keyboard) ? reader : nullptr, writer, clock) {
         if (mode == PasteMode::Kvm && !fleet && (allowed & input::keyboard) && reader)
             typing.emplace(KvmTyping{reader, clock});
@@ -551,11 +630,18 @@ public:
     }
 
     ~Input() {
+        if (nativeText && focused) SDL_StopTextInput();
         if (focused && (!fleet || *fleet)) record(fleet ? 19 : 4, 0, 0, 0); // EOF also releases the seat.
     }
 
     void focus(bool active) {
         if (focused == active) return;
+        if (nativeText) {
+            if (active) SDL_StartTextInput();
+            else SDL_StopTextInput();
+            composing = false;
+            textMods = 0;
+        }
         if (!active) {
             interruptPaste();
             localV = false;
@@ -568,6 +654,11 @@ public:
         // focus loss, including held modifiers, and explicitly re-arm on gain.
         if (fleet && *fleet) send(19, 0, 0, active ? *fleet : 0);
         focused = active;
+    }
+
+    static bool pointerEvent(Uint32 type) {
+        return type == SDL_MOUSEMOTION || type == SDL_MOUSEBUTTONDOWN ||
+               type == SDL_MOUSEBUTTONUP || type == SDL_MOUSEWHEEL;
     }
 
     bool canClick() const {
@@ -583,20 +674,41 @@ public:
         event.button.x = x;
         event.button.y = y;
         event.type = SDL_MOUSEBUTTONDOWN;
-        handle(event, {0, 0, width, height});
+        handle(event, SDL_Rect{0, 0, width, height});
         event.type = SDL_MOUSEBUTTONUP;
-        handle(event, {0, 0, width, height});
+        handle(event, SDL_Rect{0, 0, width, height});
         return true;
     }
 
     // Returns true for the local fullscreen shortcut only.
-    bool handle(const SDL_Event& e, SDL_Rect view) {
+    bool handle(const SDL_Event& e, PointerView view) {
         if (!focused) return false;
+        if (nativeText) {
+            if (e.type == SDL_TEXTINPUT) {
+                commitText(e.text);
+                return false;
+            }
+            if (e.type == SDL_TEXTEDITING) {
+                composing = e.edit.text[0] != '\0';
+                return false;
+            }
+#if SDL_VERSION_ATLEAST(2,0,22)
+            if (e.type == SDL_TEXTEDITING_EXT) {
+                composing = e.editExt.text && e.editExt.text[0];
+                return false;
+            }
+#endif
+            if (e.type == SDL_KEYDOWN || e.type == SDL_KEYUP) textMods = e.key.keysym.mod;
+        }
         if (e.type == SDL_KEYDOWN || e.type == SDL_KEYUP) {
             if ((clipboard.enabled() || pasteMode != PasteMode::Standard) && shortcut(e.key)) return false;
             auto key = e.key.keysym.scancode;
             bool down = e.type == SDL_KEYDOWN;
             if (key == SDL_SCANCODE_F11) return down && !e.key.repeat;
+            if (nativeText && down && localTextKey(e.key)) {
+                if (key == SDL_SCANCODE_ESCAPE) composing = false;
+                return false;
+            }
             if ((allowed & input::keyboard) && !e.key.repeat && unsigned(key) < keys.size() &&
                 keys[key] != down && sendKey(key, down)) {
                 keys[key] = down;
@@ -626,13 +738,10 @@ public:
         if (!typing || e.type != SDL_MOUSEMOTION) interruptPaste();
         // Ignore the local letterbox, but finish drags even beyond the edge.
         // The host alone unpads the encoded frame using fx and fy.
-        SDL_Point p{x, y};
-        if (!buttons && !SDL_PointInRect(&p, &view)) return false;
-        auto normalize = [](int pos, int length) {
-            return uint16_t(std::lround(65535.0 * std::clamp(pos, 0, length - 1) / std::max(1, length - 1)));
-        };
-        if (view.w < 1 || view.h < 1) return false;
-        uint16_t nx = normalize(x - view.x, view.w), ny = normalize(y - view.y, view.h);
+        const auto point = view.point(x, y);
+        if (!point || (!point->inside &&
+            (!buttons || (e.type != SDL_MOUSEMOTION && e.type != SDL_MOUSEBUTTONUP)))) return false;
+        const uint16_t nx = point->x, ny = point->y;
         if (e.type == SDL_MOUSEMOTION) {
             send(0, nx, ny);
         } else if (e.type == SDL_MOUSEWHEEL) {
@@ -642,12 +751,13 @@ public:
                 if (steps) send(action, nx, ny, steps);
                 remainder -= steps;
             };
+            const int direction = e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -1 : 1;
 #if SDL_VERSION_ATLEAST(2,0,18)
-            scroll(3, scroll_y, -(e.wheel.preciseY ? e.wheel.preciseY : e.wheel.y));
-            scroll(10, scroll_x, e.wheel.preciseX ? e.wheel.preciseX : e.wheel.x);
+            scroll(3, scroll_y, -direction * (e.wheel.preciseY ? e.wheel.preciseY : e.wheel.y));
+            scroll(10, scroll_x, direction * (e.wheel.preciseX ? e.wheel.preciseX : e.wheel.x));
 #else
-            scroll(3, scroll_y, -e.wheel.y);
-            scroll(10, scroll_x, e.wheel.x);
+            scroll(3, scroll_y, -direction * e.wheel.y);
+            scroll(10, scroll_x, direction * e.wheel.x);
 #endif
         } else {
             int action;

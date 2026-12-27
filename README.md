@@ -80,11 +80,20 @@ With two or more Linux windows visible, press **Super+P** and choose **Arrangeme
 
 **Mediaferry** — Choose a Linux workspace or Windows VM, find it on Tether or enter its MagicDNS name and workspace, then scan devices. Send a microphone or camera, play the remote sound here, or combine them. Audio negotiates Opus VoIP with raw PCM fallback; camera encoding enforces host-native resolutions and pauses capture automatically when nothing on the remote host is reading the camera. Saved device selections per workspace restore on the next scan. Click **Hide** (or close the window while live) to keep sharing running in the background; reopen or stop from the Screenferry tray menu (which lists each active service and device) or `mediaferry.py --show`/`--stop`. Closing a viewer doesn’t stop the call. BlurCam is a camera provider; registration alone doesn’t share it. Call recording is a separate choice.
 
-**Clipferry** — Transfer UTF-8 text on demand without continuous background polling. No screen or keyboard grant is needed for standalone transfers; only the viewer’s keyboard shortcuts require keyboard access.
+**Clipferry** — Transfer one item on demand. No screen or keyboard grant is needed for standalone transfers; only the viewer’s keyboard shortcuts require keyboard access.
 
 - **Windows:** Pick a mapped guest (see `clipboard.toml` below) to **Send clipboard text once** or **Receive from Windows** on demand. The signed-in broker must be unlocked. Sending replaces the guest clipboard without typing or pasting; receiving pulls up to 1 MiB of UTF-8 text to your local clipboard.
 - **Linux:** On the destination, run `host/install-launcher` once to install the SSH helper, then choose **Receive here from Linux → Wait for text**. On the sender, enter the trusted SSH host. The receiver has 60 seconds to check the SSH source and byte count and approve replacement. Requires `wl-copy` on the receiver. No retry or offline queue. Linux and Windows accept up to 1 MiB of UTF-8 text.
 - **iPhone:** With a compatible Flux daemon and an already paired, push-enabled iPhone, offer up to 256 KiB and tap **Copy** there. Flux keeps its own history and may queue an offer for up to 15 minutes. Queued or sent does not mean copied.
+
+**PNG images and files:** Update both ends first. On Linux, choose **Receive PNG** or **Receive file** and approve the source and size. The receiver picks the new filename; existing files are never replaced. PNG transfers use the Wayland clipboard (up to 32 MiB). Files up to 1 GiB travel over SSH between Linux machines only. For command-line use, arm one receive with the sender’s SSH source IP, then send from the other machine:
+
+```sh
+clipferry receive-file /absolute/new-path --from SOURCE_IP
+clipferry send-file TRUSTED_SSH_HOST /absolute/source
+```
+
+For an image, use `receive-image --from SOURCE_IP` and `send-image TRUSTED_SSH_HOST` without paths. A mapped Windows guest can send or receive a registered PNG clipboard item with `clipferry receive-image-from-windows HOST WORKSPACE` or `clipferry send-image-to-windows HOST WORKSPACE`. Accept the incoming image on the unlocked Windows desktop. Neither operation sends keystrokes.
 
 The time limits apply to the transfer, not clipboard contents after acceptance. Clipferry does not change the settings of any other clipboard manager.
 
@@ -126,13 +135,17 @@ macos = "mac-guest"
 
 From the terminal, `python3 host/receiver.py --fleet --target windows HOST WORKSPACE --list-windows` lists windows. Replace `--list-windows` with `--window ID` to open one. For direct SSH, omit `--fleet` and `WORKSPACE` and supply the guest as `HOST`.
 
+**Watch an agent** on a Windows or Mac fleet app starts with no clipboard, keyboard or mouse access. Choose it after picking the window, or use `--show ID` instead of `--window ID`. Press **F8** in the viewer and wait for **You have control** before typing. **F9** releases input and lets the agent continue. Losing focus disarms input but doesn't return control. If you disconnect while in control, the agent stays paused: reopen the same window from the same device and press F8 or F9. An older host cannot grant this mode; Screenferry won't silently switch to ordinary sharing.
+
+If the guest window itself closed, use the original command with `--continue-show ID` in place of `--show ID` on the device that took control. This releases a disconnected pause without opening another window.
+
 A hidden **fleet** viewer keeps its selected display or app. It stops drawing and reporting pictures as shown, but still receives video and checks for disconnects. Returning shows the latest picture on the same connection. Close the viewer to stop the stream entirely.
 
 ### Receive a full desktop over SSH
 
 For a direct SSH connection, use an alias or `user@host` that already works without a prompt. Verify the host key in your terminal first.
 
-- **Linux desktop:** Choose **Find displays**, pick an existing Hyprland display, then **Connect**. Run the Linux host setup below on the remote computer as the desktop user.
+- **Linux desktop:** Choose **Find displays**, pick an existing Hyprland display, then **Connect**. Run the Linux host setup below on the remote computer as the desktop user. For a local input method, use `python3 host/receiver.py HOST OUTPUT --desktop --native-text` with an updated host and viewer. This sends committed text without using the clipboard. Ordinary connections send physical keys for the remote layout.
 - **Windows VM:** Enter the SSH host running the VM and its libvirt domain name. Select **Keyboard** and **Mouse** to control Windows, or leave both off to watch. Choose **Connect**. Input goes to Windows only while the viewer has focus. The terminal shortcut still shares both inputs. No hypervisor is needed on the laptop.
 - **macOS desktop:** Connect to the signed-in Mac user, choose **Find displays**, then **Connect**. For Tart, use the guest’s SSH address, not the physical Mac’s. Only the selected guest display is shared.
 
@@ -220,7 +233,7 @@ For Windows app sharing, update the signed-in broker and SSH relay together, ins
 
 **On a phone hotspot**, select **Low bandwidth** in Receive before opening a Windows desktop or a fleet Windows app. It keeps the original pixel dimensions and prefers hardware HEVC, but limits motion to 15 fps and sets a 4 Mb/s video ceiling instead of 40 Mb/s. The same limits apply to H.264 fallback. This is a video encoder budget, not a whole-connection data cap: keyframes can burst, and audio and camera are separate. Direct SSH app windows don't use the fleet encoder. For direct VM connections, allow `--codecs --low-bandwidth` and the VM command with a final `--low-bandwidth` (with or without `--hevc`) in the SSH dispatcher.
 
-With the updated bridge and a fleet viewer that reports frame delivery, each screen adjusts its own video bitrate. When a viewer falls behind, the host keeps the latest desktop update instead of encoding a backlog for that screen. If a viewer stops answering video probes for eight seconds, the host releases its screen and held input. Reconnect to claim a free screen. An idle desktop with a responsive viewer stays connected.
+With the updated bridge and a fleet viewer that reports frame delivery, each screen adjusts its own video bitrate. Delayed or missing presentations reduce the rate without downscaling text. The rate recovers as the link clears. The host sends video in paced chunks so input can get through during a large frame, and keeps only the newest pending desktop update. If a viewer stops answering a sent video probe for eight seconds, the host releases its screen and held input. Reconnect to claim a free screen. An idle desktop with a responsive viewer stays connected.
 
 **Paste from Linux:** Install the Windows broker below and set up a key-only SSH alias for the signed-in Windows user. In `~/.config/screenferry/clipboard.toml`, map the exact hypervisor SSH name and VM domain to that guest alias:
 
@@ -374,6 +387,8 @@ uv run /path/to/screenferry/host/agent_mcp.py --host machine.tailnet.ts.net --wo
 ```
 
 Start with `list_windows`. Use `inspect_window` or `find` to locate native controls, `press` or `set_value` to operate them, and `wait_for` to verify the result. Native controls work without a viewer.
+
+For “show me”, use `list_app_windows` and choose the exact **app** ID, not an accessibility ID or a title match. On ambiguity, ask. `show_me` checks that window and returns the receiver command. Run it only on the requested viewing device. A command isn't proof of a live view: check `control_status` for the window. While a person has control or the session is paused, stop acting. After handback, inspect the current window again; earlier screenshots and controls can be stale.
 
 For text inside a canvas or nested remote desktop, install **Tesseract and English language data** on the machine running the MCP command (`tesseract --list-langs` should include `eng`). If inspection finds no usable controls or a native search misses, Screenferry reads the window locally. The response retains the native result and adds `ocr.lines` and `screenshot` metadata, **not the image**. Each line pairs its text with `[x, y, width, height, confidence]` for each word. If OCR is unavailable the result reports `ocr_error`; native tools and explicit screenshots still work.
 

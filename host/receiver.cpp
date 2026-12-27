@@ -38,8 +38,11 @@ struct Feedback {
     uint64_t mode = 0;
 };
 
+// Positive SDL_USEREVENT codes are APPS2 acknowledgements, in wire order.
+enum class Control { Waiting, Watching, Yours, Paused, Busy, Taking, Returning };
+
 class Stream {
-    const bool dynamic;
+    const bool dynamic, nativeText, watching;
     const sf::HevcOffer &offer;
     const std::optional<unsigned> fleet;
     std::atomic<bool> rendered{false}, offered{false};
@@ -80,9 +83,10 @@ class Stream {
         return value > 0 && value <= 1;
     }
 
-    static void wake() {
+    static void wake(int code = 0) {
         SDL_Event event{};
         event.type = SDL_USEREVENT;
+        event.user.code = code;
         SDL_PushEvent(&event);
     }
 
@@ -100,6 +104,12 @@ class Stream {
         // negative crop fraction is valid, even when the codec was offered.
         bool hevc = offer.codec && (fleet ? !std::memcmp(header, "DCS7", 4)
                                           : AV_RB64(header + 4) == 0xbf8000003f800000ULL);
+        if (nativeText) {
+            if (!(header[4] & header[8] & 0x80))
+                throw std::runtime_error("Remote Linux desktop does not support native text; update the host");
+            header[4] &= 0x7f;
+            header[8] &= 0x7f;
+        }
         bool valid = fleet ? ((hevc || !std::memcmp(header, "DCS6", 4)) && w >= 2 && h >= 2 &&
                               (header[8] == 100 || header[8] == 75 || header[8] == 50))
                            : (hevc || (fraction(header + 4) && fraction(header + 8)));
@@ -134,6 +144,10 @@ class Stream {
                         if (pts == 0) continue; // Idle heartbeat.
                         if (pts == 1) throw std::runtime_error("Fleet display ended");
                         if (!rendered) throw std::runtime_error("Premature fleet capability");
+                        if (watching && (pts & ~uint64_t(3)) == 0x5346435400ULL) {
+                            wake(int(Control::Watching) + int(pts & 3));
+                            continue;
+                        }
                         // fleet_vm announces each new guest mode twice (native
                         // and encoded dimensions) before the corresponding IDR.
                         if (dynamic && pts >> 48 && (pts >> 32) == uint32_t(pts)) {
@@ -204,8 +218,8 @@ class Stream {
     }
 
 public:
-    Stream(bool dynamic, const sf::HevcOffer &offer, std::optional<unsigned> roles = {})
-        : dynamic(dynamic), offer(offer), fleet(roles) {}
+    Stream(bool dynamic, const sf::HevcOffer &offer, std::optional<unsigned> roles, bool watching, bool nativeText)
+        : dynamic(dynamic), nativeText(nativeText), watching(watching), offer(offer), fleet(roles) {}
 
     void presented() {
         rendered = true;
@@ -274,10 +288,12 @@ public:
         SDL_DestroyTexture(texture);
     }
 
-    SDL_Rect bounds(SDL_Window *window) const {
-        int w, h;
-        SDL_GetWindowSize(window, &w, &h);
-        return texture ? sf::fit(w, h, width, height) : SDL_Rect{};
+    sf::PointerView bounds(SDL_Window *window) const {
+        if (!texture) return {};
+        int ww, wh, dw, dh;
+        SDL_GetWindowSize(window, &ww, &wh);
+        check(SDL_GetRendererOutputSize(renderer, &dw, &dh) == 0);
+        return {sf::fit(dw, dh, width, height), ww, wh, dw, dh};
     }
 
     const AVFrame *current(const Stream &stream) const {
@@ -504,7 +520,8 @@ void writeClipboard(const char *text) {
 }
 
 void view(const char *title, bool windowMode, bool vm, int control, std::optional<int> paste,
-          std::optional<unsigned> fleet, unsigned sshRoles, sf::PasteMode pasteMode, int viewerFd, bool lowBandwidth) {
+          std::optional<unsigned> fleet, unsigned sshRoles, sf::PasteMode pasteMode, int viewerFd,
+          bool lowBandwidth, bool watching, bool nativeText) {
     const bool dynamic = windowMode || vm;
     const sf::HevcOffer hevc(fleet || vm);
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "linear");
@@ -531,10 +548,10 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
         uint8_t hello[]{version, uint8_t(w >> 8), uint8_t(w), uint8_t(h >> 8), uint8_t(h)};
         reply(hello, sizeof hello);
     }
-    auto stream = std::make_unique<Stream>(dynamic, hevc, fleet);
+    auto stream = std::make_unique<Stream>(dynamic, hevc, fleet, watching, nativeText);
     stream->start();
     sf::Input input(paste.value_or(-1), [] { return sf::Clipboard::Text(SDL_GetClipboardText(), SDL_free); },
-                    fleet, sshRoles, pasteMode, writeClipboard);
+                    fleet, sshRoles, pasteMode, writeClipboard, sf::Clipboard::bootTime, nativeText);
     auto setStatus = [&](const char *message) {
         SDL_SetWindowTitle(window.get(), message ? (std::string(title) + " — " + message).c_str() : title);
     };
@@ -545,6 +562,26 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
     Uint64 noticeUntil = 0;
     bool ready = false, announced = false, reconnecting = false;
     bool minimized = false, fleetHidden = false;
+    Control owner = Control::Waiting;
+    auto focus = [&](bool active) {
+        input.focus(active && (!watching || owner == Control::Yours));
+    };
+    auto ownership = [&](Control state) {
+        // A reconnect is never an implicit takeover, even on the same device.
+        if (state == Control::Yours && owner != Control::Taking)
+            throw std::runtime_error("Unexpected control grant. Reopen the window.");
+        owner = state;
+        focus(ready && announced && !fleetHidden && !minimized && SDL_GetKeyboardFocus() == window.get());
+        switch (owner) {
+            case Control::Watching: setStatus("Watching · F8 to take control"); break;
+            case Control::Yours: setStatus("You have control · F9 to let the agent continue"); break;
+            case Control::Paused: setStatus("Agent paused · F8 to take control · F9 to continue"); break;
+            case Control::Busy: setStatus("Another viewer has control · F8 to try again"); break;
+            case Control::Taking: setStatus("Requesting control…"); break;
+            case Control::Returning: setStatus("Returning control…"); break;
+            case Control::Waiting: break;
+        }
+    };
     auto showPaste = [&](sf::PasteResult result = sf::PasteResult::Idle) {
         auto state = input.pasteState();
         if (state != shown) std::fprintf(stderr, "PASTE %s\n", pasteStatus(state, pasteMode).code);
@@ -571,23 +608,39 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
         showPaste();
     };
     Uint64 resumeStarted = 0;
-    SDL_Rect bounds{};
     for (;;) {
         SDL_Event e;
         bool redraw = false;
         if (SDL_WaitEventTimeout(&e, input.pasting() ? (pasteMode == sf::PasteMode::Kvm ? 8 : 16) : 100)) {
             do {
                 if (e.type == SDL_QUIT) return;
-                if (e.type == SDL_KEYDOWN || e.type == SDL_MOUSEBUTTONDOWN || e.type == SDL_MOUSEWHEEL)
+                if (e.type == SDL_KEYDOWN || e.type == SDL_TEXTINPUT ||
+                    e.type == SDL_MOUSEBUTTONDOWN || e.type == SDL_MOUSEWHEEL)
                     viewer.invalidate(); // Local takeover supersedes an earlier screenshot.
-                if (e.type == SDL_WINDOWEVENT) {
+                if (watching && e.type == SDL_USEREVENT && e.user.code > 0) {
+                    ownership(Control(e.user.code));
+                } else if (watching && (e.type == SDL_KEYDOWN || e.type == SDL_KEYUP) &&
+                           (e.key.keysym.sym == SDLK_F8 || e.key.keysym.sym == SDLK_F9)) {
+                    if (!announced || fleetHidden || minimized || SDL_GetKeyboardFocus() != window.get() ||
+                        e.type != SDL_KEYDOWN || e.key.repeat || owner == Control::Taking || owner == Control::Returning)
+                        continue;
+                    if (e.key.keysym.sym == SDLK_F8 && owner != Control::Yours) {
+                        ownership(Control::Taking);
+                        sf::Input::send(26, 0, 0, 1);
+                    } else if (e.key.keysym.sym == SDLK_F9 && (owner == Control::Yours || owner == Control::Paused)) {
+                        ownership(Control::Returning); // Release the seat before handing it back.
+                        sf::Input::send(26);
+                    }
+                } else if (e.type == SDL_WINDOWEVENT) {
                     if (visibility) visibility->event(e.window);
                     switch (e.window.event) {
                         case SDL_WINDOWEVENT_CLOSE: return;
+#if SDL_VERSION_ATLEAST(2,0,18)
+                        case SDL_WINDOWEVENT_DISPLAY_CHANGED:
+#endif
                         case SDL_WINDOWEVENT_SIZE_CHANGED:
                             viewer.invalidate();
                             input.interruptPaste();
-                            bounds = picture.bounds(window.get());
                             redraw = true;
                             break;
                         case SDL_WINDOWEVENT_EXPOSED: redraw = true; break;
@@ -603,7 +656,7 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
                             minimized = false;
                             break;
                         case SDL_WINDOWEVENT_FOCUS_GAINED:
-                            input.focus(ready && announced && !fleetHidden && !minimized);
+                            focus(ready && announced && !fleetHidden && !minimized);
                             break;
                         case SDL_WINDOWEVENT_FOCUS_LOST:
                             viewer.invalidate();
@@ -612,10 +665,16 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
                     }
                 } else if (e.type == SDL_RENDER_DEVICE_RESET || e.type == SDL_RENDER_TARGETS_RESET) {
                     viewer.invalidate();
-                } else if (ready && SDL_GetKeyboardFocus() == window.get() && input.handle(e, bounds)) {
+                } else if (ready && SDL_GetKeyboardFocus() == window.get() &&
+                           ((watching && owner != Control::Yours && e.type == SDL_KEYDOWN &&
+                             !e.key.repeat && e.key.keysym.sym == SDLK_F11) ||
+                            input.handle(e, sf::Input::pointerEvent(e.type) ? picture.bounds(window.get()) : sf::PointerView{}))) {
                     bool fullscreen = SDL_GetWindowFlags(window.get()) & SDL_WINDOW_FULLSCREEN;
                     check(SDL_SetWindowFullscreen(window.get(), fullscreen ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP) == 0);
                 }
+#if SDL_VERSION_ATLEAST(2,0,22)
+                if (e.type == SDL_TEXTEDITING_EXT) SDL_free(e.editExt.text);
+#endif
             } while (SDL_PollEvent(&e));
         }
         const bool hidden = visibility && visibility->hidden();
@@ -656,13 +715,12 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
             }
             if (!reattach(control)) continue;
             reconnecting = false;
-            stream = std::make_unique<Stream>(dynamic, hevc);
+            stream = std::make_unique<Stream>(dynamic, hevc, fleet, watching, nativeText);
             stream->start();
         }
         Feedback report;
         if (picture.update(*stream, report, fleetHidden && ready, viewer)) {
             picture.draw();
-            if (!ready || dynamic) bounds = picture.bounds(window.get());
             if (!ready) {
                 ready = true;
                 if (announced) setStatus(nullptr);
@@ -680,7 +738,7 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
                 }
                 if (announced) { // First picture after SSH resume.
                     attachPaste(true);
-                    input.focus(SDL_GetKeyboardFocus() == window.get());
+                    focus(SDL_GetKeyboardFocus() == window.get());
                 }
             }
             if (report.tag != AV_NOPTS_VALUE)
@@ -691,10 +749,10 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
         }
         if (restored && ready && announced) {
             attachPaste(true);
-            input.focus(SDL_GetKeyboardFocus() == window.get());
+            focus(SDL_GetKeyboardFocus() == window.get());
         }
-        if (ready && !announced && stream->authorized()) {
-            input.focus(!fleetHidden && SDL_GetKeyboardFocus() == window.get());
+        if (ready && !announced && stream->authorized() && (!watching || owner != Control::Waiting)) {
+            focus(!fleetHidden && SDL_GetKeyboardFocus() == window.get());
             std::fputs("READY\n", stderr);
             announced = true;
             viewer.ready();
@@ -732,6 +790,8 @@ int main(int argc, char **argv) {
     unsigned sshRoles = 3;
     sf::PasteMode pasteMode = sf::PasteMode::Standard;
     bool hasPasteFlag = false;
+    const bool nativeText = argc == 3 && !std::strcmp(argv[2], "--native-text");
+    if (nativeText) --argc;
     const bool lowBandwidth = argc >= 6 && !std::strcmp(argv[argc - 1], "--low-bandwidth");
     if (lowBandwidth) --argc;
     if (argc >= 4) {
@@ -758,7 +818,9 @@ int main(int argc, char **argv) {
     const bool sshVM = (argc == 3 || argc == 4) && !std::strcmp(argv[2], "--dynamic");
     const bool kvm = argc == 4 && !std::strcmp(argv[2], "--kvm");
     const bool fleetVM = argc == 5 && !std::strcmp(argv[4], "--dynamic");
-    const bool fleetWindow = argc == 5 && !std::strcmp(argv[4], "--window");
+    const bool watching = argc == 5 && !std::strcmp(argv[4], "--show");
+    if (watching && (std::strcmp(argv[2], "--fleet") || std::strcmp(argv[3], "3") || hasPasteFlag)) return 2;
+    const bool fleetWindow = watching || (argc == 5 && !std::strcmp(argv[4], "--window"));
     const bool vm = sshVM || fleetVM || kvm;
     const bool fleetMode = (argc == 4 || fleetWindow || fleetVM) && !std::strcmp(argv[2], "--fleet");
     if (lowBandwidth && !(fleetMode && (fleetVM || fleetWindow))) return 2;
@@ -767,7 +829,7 @@ int main(int argc, char **argv) {
         if (fleetMode) fleet = argv[3][0] - '0';
         else sshRoles = argv[3][0] - '0';
     } else if (argc != 2 && !(argc == 3 && sshVM)) {
-        std::fputs("Usage: screenferry-view --probe-hevc | TITLE [--kvm MASK | --window MASK | --dynamic [MASK] | --fleet MASK [--dynamic | --window] [--low-bandwidth]]\n", stderr);
+        std::fputs("Usage: screenferry-view --probe-hevc | TITLE [--native-text | --kvm MASK | --window MASK | --dynamic [MASK] | --fleet MASK [--dynamic | --window | --show] [--low-bandwidth]]\n", stderr);
         return 2;
     }
     std::signal(SIGPIPE, SIG_IGN);
@@ -779,7 +841,7 @@ int main(int argc, char **argv) {
         const int control = fleet ? -1 : inheritedSocket("SCREENFERRY_CONTROL_FD");
         // VM displays and Windows application windows with keyboard input may
         // inherit an explicit Clipferry channel; macOS windows never pass one.
-        const bool canPaste = !kvm && (vm || window || fleetWindow);
+        const bool canPaste = !watching && !kvm && (vm || window || fleetWindow);
         if (kvm && (sshRoles & sf::input::keyboard)) pasteMode = sf::PasteMode::Kvm;
         std::optional<int> paste;
         if (canPaste && (fleet.value_or(sshRoles) & sf::input::keyboard) &&
@@ -809,9 +871,16 @@ int main(int argc, char **argv) {
         // the lock that blanks the panel). Override any environment default
         // before SDL_Init so no transient inhibitor is ever registered.
         SDL_SetHintWithPriority(SDL_HINT_VIDEO_ALLOW_SCREENSAVER, "1", SDL_HINT_OVERRIDE);
+        if (nativeText) {
+            SDL_SetHint(SDL_HINT_IME_SHOW_UI, "1");
+#if SDL_VERSION_ATLEAST(2,0,22)
+            SDL_SetHint(SDL_HINT_IME_SUPPORT_EXTENDED_TEXT, "1");
+#endif
+        }
         check(SDL_Init(SDL_INIT_VIDEO) == 0);
+        SDL_StopTextInput(); // Local IME is selected only for opted-in desktop input.
         SDL_EnableScreenSaver();
-        view(argv[1], window || fleetWindow, vm, control, paste, fleet, sshRoles, pasteMode, viewerFd, lowBandwidth);
+        view(argv[1], window || fleetWindow, vm, control, paste, fleet, sshRoles, pasteMode, viewerFd, lowBandwidth, watching, nativeText);
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
         SDL_Quit();

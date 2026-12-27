@@ -125,6 +125,130 @@ int main() {
     }
     expect({4, 0, 0, 0, 0, 0, 0});
     quiet();
+    {
+        sf::Input input;
+        input.focus(true);
+        // Two monitors report the same logical window size, but fractional
+        // scaling shifts the first drawable column of the centered picture.
+        sf::PointerView view{sf::fit(302, 150, 100, 100), 201, 100, 302, 150};
+        SDL_Event button{};
+        button.type = SDL_MOUSEBUTTONDOWN;
+        button.button.button = SDL_BUTTON_LEFT;
+        button.button.x = 50;
+        button.button.y = 50;
+        input.handle(button, view);
+        quiet(); // 50 * 302 / 201 is still left of drawable column 76.
+        button.button.x = 51;
+        input.handle(button, view);
+        expect({1, 1, 20, 128, 219, 0, 0});
+        button.button.x = 0;
+        button.button.button = SDL_BUTTON_RIGHT;
+        input.handle(button, view);
+        quiet(); // Don't start a second button in the letterbox while dragging.
+        // Resize during the drag: release uses the new axes and clamps x.
+        sf::PointerView resized{sf::fit(361, 202, 100, 100), 241, 101, 361, 202};
+        button.type = SDL_MOUSEBUTTONUP;
+        button.button.button = SDL_BUTTON_LEFT;
+        input.handle(button, resized);
+        expect({2, 0, 0, 127, 92, 0, 0});
+        const sf::PointerView twoX{sf::fit(400, 200, 200, 100), 200, 100, 400, 200};
+        SDL_Event motion{};
+        motion.type = SDL_MOUSEMOTION;
+        motion.motion.x = 199;
+        motion.motion.y = 99;
+        input.handle(motion, twoX);
+        expect({0, 255, 255, 255, 255, 0, 0});
+#if SDL_VERSION_ATLEAST(2,26,0)
+        SDL_Event wheel{};
+        wheel.type = SDL_MOUSEWHEEL;
+        wheel.wheel.mouseX = 199;
+        wheel.wheel.mouseY = 99;
+        wheel.wheel.y = 1;
+        wheel.wheel.direction = SDL_MOUSEWHEEL_FLIPPED;
+        input.handle(wheel, twoX);
+        expect({3, 255, 255, 255, 255, 0, 1});
+#endif
+        input.focus(false);
+        expect({4, 0, 0, 0, 0, 0, 0});
+        assert(!input.click(0, 0, 100, 100));
+        input.focus(true);
+        assert(input.click(99, 99, 100, 100));
+        expect({1, 255, 255, 255, 255, 0, 0});
+        expect({2, 255, 255, 255, 255, 0, 0});
+    }
+    expect({4, 0, 0, 0, 0, 0, 0});
+    quiet();
+    {
+        sf::Input input(-1, readSample, {}, 3, sf::PasteMode::Standard, writeSample,
+                        sf::Clipboard::bootTime, true);
+        auto key = [&](SDL_Scancode scan, SDL_Keycode sym, Uint16 mods, bool down) {
+            SDL_Event e{};
+            e.type = down ? SDL_KEYDOWN : SDL_KEYUP;
+            e.key.keysym = {scan, sym, mods, 0};
+            input.handle(e, {});
+        };
+        SDL_Event preedit{};
+        preedit.type = SDL_TEXTEDITING;
+        strcpy(preedit.edit.text, "draft");
+        SDL_Event commit{};
+        commit.type = SDL_TEXTINPUT;
+        const char* composition = "漢字 e\u0301🙂";
+        strcpy(commit.text.text, composition);
+        auto expectText = [&] {
+            const size_t len = strlen(composition);
+            expect({SF_TEXT_COMMIT, 0, 0, 0, 0, 0, uint8_t(len)});
+            char bytes[SF_TEXT_LIMIT];
+            assert(read(channel[0], bytes, sizeof bytes) == ssize_t(len));
+            assert(std::string_view(bytes, len) == composition);
+            quiet();
+        };
+
+        const auto priorReads = reads, priorWrites = writes;
+        input.focus(true);
+        key(SDL_SCANCODE_LSHIFT, SDLK_LSHIFT, KMOD_LSHIFT, true);
+        expect({17, 0, KEY_LEFTSHIFT, 0, 0, 0, 0});
+        key(SDL_SCANCODE_APOSTROPHE, SDLK_UNKNOWN, KMOD_LSHIFT, true);
+        key(SDL_SCANCODE_APOSTROPHE, SDLK_UNKNOWN, KMOD_LSHIFT, false);
+        key(SDL_SCANCODE_E, SDLK_e, KMOD_LSHIFT, true);
+        input.handle(preedit, {});
+        key(SDL_SCANCODE_RETURN, SDLK_RETURN, KMOD_LSHIFT, true);
+        key(SDL_SCANCODE_RETURN, SDLK_RETURN, KMOD_LSHIFT, false);
+        quiet(); // No raw letter, confirmation key, or uncommitted preedit.
+        input.handle(commit, {});
+        expectText();
+        key(SDL_SCANCODE_E, SDLK_e, KMOD_LSHIFT, false);
+        key(SDL_SCANCODE_LSHIFT, SDLK_LSHIFT, 0, false);
+        expect({18, 0, KEY_LEFTSHIFT, 0, 0, 0, 0});
+
+        key(SDL_SCANCODE_LCTRL, SDLK_LCTRL, KMOD_LCTRL, true);
+        key(SDL_SCANCODE_V, SDLK_v, KMOD_LCTRL, true);
+        key(SDL_SCANCODE_V, SDLK_v, KMOD_LCTRL, false);
+        expect({17, 0, KEY_LEFTCTRL, 0, 0, 0, 0});
+        expect({17, 0, KEY_V, 0, 0, 0, 0});
+        expect({18, 0, KEY_V, 0, 0, 0, 0});
+        input.handle(commit, {});
+        quiet(); // A shortcut has exactly one physical dispatch.
+        key(SDL_SCANCODE_LCTRL, SDLK_LCTRL, 0, false);
+        expect({18, 0, KEY_LEFTCTRL, 0, 0, 0, 0});
+        assert(reads == priorReads && writes == priorWrites);
+
+        input.handle(preedit, {});
+        input.focus(false);
+        expect({4, 0, 0, 0, 0, 0, 0});
+        input.handle(commit, {});
+        quiet();
+        input.focus(true);
+        key(SDL_SCANCODE_RETURN, SDLK_RETURN, 0, true);
+        key(SDL_SCANCODE_RETURN, SDLK_RETURN, 0, false);
+        expect({17, 0, KEY_ENTER, 0, 0, 0, 0});
+        expect({18, 0, KEY_ENTER, 0, 0, 0, 0});
+        key(SDL_SCANCODE_KP_1, SDLK_KP_1, 0, true);
+        key(SDL_SCANCODE_KP_1, SDLK_KP_1, 0, false);
+        expect({17, 0, KEY_KP1, 0, 0, 0, 0});
+        expect({18, 0, KEY_KP1, 0, 0, 0, 0});
+    }
+    expect({4, 0, 0, 0, 0, 0, 0});
+    quiet();
     using Result = sf::PasteResult;
     using State = sf::PasteState;
     auto key = [](sf::Input& input, SDL_Scancode key, bool down, int mod = 0, bool repeat = false) {
@@ -144,7 +268,7 @@ int main() {
             e.type = down ? SDL_MOUSEBUTTONDOWN : SDL_MOUSEBUTTONUP;
             e.button.button = which;
             e.button.x = e.button.y = 50;
-            fleet.handle(e, {0, 0, 101, 101});
+            fleet.handle(e, SDL_Rect{0, 0, 101, 101});
         };
         key(fleet, SDL_SCANCODE_A, true);
         button(SDL_BUTTON_LEFT, true);
