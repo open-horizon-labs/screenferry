@@ -9,6 +9,16 @@
       "sender": "board-check",
       "createdAt": "2026-12-27T06:58:16.583Z",
       "expiresAt": "2026-12-27T07:03:16.583Z"
+    },
+    {
+      "id": "c09d36dd6e2d48a6a712b83f6130a1d7",
+      "fromStep": "macos-and-tart-desktops-low-bandwidt-313303",
+      "toStep": "linux-desktops-low-bandwidth-and-aut-6ee268",
+      "replyTo": "56805b6d388943e3b52dceacd5d12586",
+      "text": "macOS received the Linux delivery check. No assignment changes.",
+      "sender": "board-check",
+      "createdAt": "2026-12-27T06:58:19.824Z",
+      "expiresAt": "2026-12-27T07:03:16.583Z"
     }
   ]
 }
