@@ -15,9 +15,10 @@ Follow the arrows to see what each device sends. Choose only the connections you
 - **Reach a physical computer.** [KVMferry](#reach-a-physical-computer-with-kvmferry) lets you see its HDMI output and send USB keyboard and mouse input through a NanoKVM or NanoKVM Go. Install nothing on the computer you control.
 - **Watch an agent work.** [Follow a Windows or Mac app](#watch-an-agent) on Linux, take control when needed, then hand it back.
 - **Leave the screen where it is.** [Share devices with Mediaferry or transfer an item with Clipferry](#without-a-shared-screen). You can also [control an existing screen](#receive-on-linux) without receiving video.
+- **Read colored text.** [Text clarity](#keep-fine-colored-text-sharp) preserves color on thin strokes in Windows apps and VM desktops on Linux.
 - **Work over a phone hotspot.** [Low bandwidth](#work-over-a-phone-hotspot) trades motion for lower video traffic while keeping text at its original resolution.
 
-[Set up Screenferry](#setup) · [Receive on Linux](#receive-on-linux) · [Connect an agent](#give-an-agent-its-own-connection)
+[Set up Screenferry](#setup) · [Ask an agent to install it](#ask-an-agent-to-install-screenferry) · [Receive on Linux](#receive-on-linux) · [Connect an agent](#give-an-agent-its-own-connection)
 
 ## Tablet as a monitor
 
@@ -168,6 +169,18 @@ If you disconnect while in control, the agent stays paused. Reopen the same wind
 
 If the guest window itself closed, use the original command with `--continue-show ID` in place of `--show ID` on the device that took control. This releases a disconnected pause without opening another window.
 
+### Keep fine colored text sharp
+
+In Linux **Receive**, select **Text clarity** before opening a Windows VM desktop (fleet or SSH) or a Windows app through a fleet host. It applies to the next viewer, including **Watch an agent**. For example:
+
+```sh
+python3 host/receiver.py --fleet machine.tailnet.ts.net desk --target windows --text-clarity
+```
+
+Most video shares one color sample across four pixels (4:2:0). **Text clarity** gives each pixel its own color sample (4:4:4). Look for **Text clarity (4:4:4)** in the viewer title to confirm it’s active. If a component doesn’t offer it, the viewer can still open with ordinary 4:2:0 video. It can’t restore detail already lost inside a remote app.
+
+This mode uses software H.264 on the host and costs more CPU. Choose it for code and small colored type, or choose **Low bandwidth** for a constrained link. You can’t select both. Direct SSH app windows, KVMs and non-Windows sessions don’t offer this setting. See [host setup](#set-up-a-desktop-host) for the required updates.
+
 ### Work over a phone hotspot
 
 On Linux, select **Low bandwidth** in **Receive** before opening a Windows VM desktop (fleet or SSH) or a Windows app through a fleet host. Screenferry keeps the original pixel dimensions, prefers hardware HEVC and limits video to 15 fps and 4 Mb/s instead of 40 Mb/s. The same limits apply to H.264 fallback. Direct SSH app windows don’t use this mode.
@@ -269,6 +282,11 @@ Use a private, two-endpoint virtual link with no physical ports, gateway or forw
 For Windows app sharing, update the signed-in broker and SSH relay together, install Brotli development headers and run `host/build-vm window-filter`. Set the same endpoint plus `SCREENFERRY_NV12_GUEST=win-vdi-guest` in the fleet service, using the exact **local** guest SSH alias. Only that alias sends lossless pixel changes over guest SSH. Direct SSH viewers and other guests keep their existing encoders. Remove the variables and restart the service to revert.
 
 **Automatic H.265 (HEVC).** Build the Linux viewer with `host/build-receiver` and libva development headers. `build/screenferry-view --probe-hevc` succeeds when the viewer can offer hardware HEVC decoding. Updated fleet hosts and Linux viewers negotiate HEVC for Windows apps and desktops. Set `SCREENFERRY_HEVC_VM` in the fleet service to the exact updated hypervisor SSH alias for desktop sharing. A restricted SSH dispatcher must allow the existing VM command with a trailing `--hevc` and, for direct VM viewers, `.local/bin/screenferry-serve-vm --codecs`. Reconnect after updating both ends. Older viewers, incompatible hardware and direct SSH app windows use H.264. Set `SCREENFERRY_HEVC=off` on the viewer to force H.264.
+
+**[Text clarity](#keep-fine-colored-text-sharp).** Rebuild the Linux viewer (`host/build-receiver`) and update the fleet listener if used. `build/screenferry-view --probe-text-clarity` checks decoder support without opening a display. The sender needs an 8-bit 4:4:4-capable x264 build, not a hardware encoder.
+
+- **VM:** Update `host/serve-vm` and run `host/build-vm` on the hypervisor. Rebuild `host/build-vm mirror-0` if you use the optional mirror. A restricted SSH dispatcher must allow `.local/bin/screenferry-serve-vm --codecs --text-clarity` (expect `AVC AVC444`) and the existing authorized domain and head with `--text-clarity` appended.
+- **Fleet app:** Update the Windows broker and SSH relay together. `screenferry-accessibility.exe --window-codecs` should print `BGRA`. Rebuild `host/build-vm window-filter` on the fleet host and set `SCREENFERRY_NV12_GUEST` to the exact **local** guest SSH alias as above. This alias permits the original pixel changes to cross the guest link. It needs more local bandwidth than NV12. `build/screenferry-window-filter --probe-text-clarity` should print `AVC444`.
 
 For [Low bandwidth](#work-over-a-phone-hotspot) on direct VM connections, allow `--codecs --low-bandwidth` and the VM command with a final `--low-bandwidth` (with or without `--hevc`) in the SSH dispatcher.
 
@@ -446,6 +464,16 @@ On Linux, native window clicks invoke the accessible control under the pixel. Fo
 </details>
 
 ## Setup
+
+### Ask an agent to install Screenferry
+
+Give your coding agent the [installation skill](SKILL.md) and describe which devices should do what. For example:
+
+> Read https://raw.githubusercontent.com/open-horizon-labs/screenferry/main/SKILL.md and set up this Linux laptop to view one Windows app. Check whether I can use the laptop’s microphone and camera in that VM, but don’t turn either on.
+
+The skill covers installation, checks and troubleshooting. It doesn’t require giving the agent remote desktop control.
+
+### Install manually
 
 Build from source. For iPad or Vision Pro, you’ll also need macOS and Xcode to sign the receiver.
 
