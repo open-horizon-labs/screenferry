@@ -219,6 +219,17 @@ class ReceiverTests(unittest.TestCase):
         with patch.object(receiver.sp, 'run', return_value=result), self.assertRaisesRegex(RuntimeError, 'Host key'):
             receiver.displays('fleet')
 
+    def test_direct_hevc_requires_local_decoder_and_exact_master_reply(self):
+        remote = receiver.vm_command('user@fleet', 'win-1', 1)
+        with patch.dict(os.environ, SCREENFERRY_HEVC='auto'):
+            with patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], 1)) as run:
+                self.assertIsNone(receiver._ssh_hevc(remote))
+                self.assertEqual(run.call_count, 1)
+            for reply, expected in [(b'AVC\n', None), (b'AVC HEVC\nextra', None), (b'AVC HEVC\n', 'auto')]:
+                with patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, reply)) as run:
+                    self.assertEqual(receiver._ssh_hevc(remote), expected)
+                    self.assertEqual(run.call_args.args[0], [*remote[:-1], '.local/bin/screenferry-serve-vm --codecs'])
+
     def test_cli_selects_vm_head_on_the_duplex_connection(self):
         for args, head in (([], '0'), (['--head', '0'], '0'), (['--head', '1'], '1')):
             with self.subTest(args=args), patch.object(receiver, '_supervise') as session, \
@@ -344,6 +355,7 @@ signal.pause()
             return child
 
         self.enterContext(patch.object(receiver, 'VIEWER', Path(sys.executable)))
+        self.enterContext(patch.dict(os.environ, SCREENFERRY_HEVC='off'))
         self.enterContext(patch.object(receiver.sp, 'Popen', side_effect=launch))
         self.addCleanup(self._check_cleanup, kvm)
 

@@ -1,4 +1,5 @@
-// SSH broker or DCS6 fleet display on stdin, reverse channel on stdout.
+// SSH broker or DCS6/DCS7 fleet display on stdin, reverse channel on stdout.
+#include "receiver_decoder.hpp"
 #include "receiver_input.hpp"
 #include "receiver_visibility.hpp"
 #include "receiver_viewer.hpp"
@@ -20,9 +21,7 @@
 #include <sys/wait.h>
 #include <thread>
 extern "C" {
-#include <libavcodec/avcodec.h>
 #include <libavutil/intreadwrite.h>
-#include <libswscale/swscale.h>
 }
 
 namespace {
@@ -41,14 +40,13 @@ struct Feedback {
 
 class Stream {
     const bool dynamic;
+    const sf::HevcOffer &offer;
     const std::optional<unsigned> fleet;
     std::atomic<bool> rendered{false}, offered{false};
     Feedback feedback;
     std::atomic<uint64_t> mode{0};
     std::atomic<bool> stopping{false};
     std::mutex mutex;
-    const AVCodec *codec = avcodec_find_decoder(AV_CODEC_ID_H264);
-    AVCodecContext *decoder = avcodec_alloc_context3(codec);
     AVPacket *packet = av_packet_alloc();
     AVFrame *decoded = av_frame_alloc(), *latest = av_frame_alloc();
     std::exception_ptr failure;
@@ -98,20 +96,21 @@ class Stream {
             throw std::runtime_error("No remote display stream");
         const auto dims = header + (fleet ? 4 : 0);
         int w = AV_RB16(dims), h = AV_RB16(dims + 2);
-        bool valid = fleet ? (!std::memcmp(header, "DCS6", 4) && w >= 2 && h >= 2 &&
+        // SSH VM sources reserve exactly (-1.0, +1.0) for HEVC. No other
+        // negative crop fraction is valid, even when the codec was offered.
+        bool hevc = offer.codec && (fleet ? !std::memcmp(header, "DCS7", 4)
+                                          : AV_RB64(header + 4) == 0xbf8000003f800000ULL);
+        bool valid = fleet ? ((hevc || !std::memcmp(header, "DCS6", 4)) && w >= 2 && h >= 2 &&
                               (header[8] == 100 || header[8] == 75 || header[8] == 50))
-                           : (fraction(header + 4) && fraction(header + 8));
+                           : (hevc || (fraction(header + 4) && fraction(header + 8)));
         if (fleet && dynamic) valid = valid && vmSize(w, h) && header[8] == 100;
         if (!valid || !w || !h || w > 8192 || h > 8192 || w * h > 16 * 1024 * 1024) {
             if (fleet) reply("N", 1);
             throw std::runtime_error("Invalid remote display header");
         }
-        decoder->max_pixels = dynamic ? 16 * 1024 * 1024 : ((w + 63) & ~63) * ((h + 63) & ~63);
-        decoder->thread_type = FF_THREAD_SLICE; // No frame-thread delay on idle desktops.
-        decoder->thread_count = 4;
-        decoder->err_recognition = AV_EF_EXPLODE;
-        if (avcodec_open2(decoder, codec, nullptr) < 0)
-            throw std::runtime_error("Cannot open H.264 decoder");
+        const int maxPixels = dynamic ? 16 * 1024 * 1024 : ((w + 63) & ~63) * ((h + 63) & ~63);
+        sf::VideoDecoder decoder;
+        decoder.open(maxPixels, hevc ? &offer : nullptr);
 
         if (fleet) reply("Y", 1);
         bool received = false, reports = false;
@@ -122,8 +121,15 @@ class Stream {
             if (stopping) return;
             if (!eof) {
                 uint32_t size = AV_RB32(header);
+                uint64_t pts = AV_RB64(header + 4);
+                if (!size && pts == 0x5346430100ULL) {
+                    if (!hevc || !received) throw std::runtime_error("Unexpected display codec change");
+                    decoder.open(maxPixels, nullptr);
+                    hevc = false;
+                    std::fputs("HEVC downgraded to H.264\n", stderr);
+                    continue;
+                }
                 if (fleet) {
-                    uint64_t pts = AV_RB64(header + 4);
                     if (!size) {
                         if (pts == 0) continue; // Idle heartbeat.
                         if (pts == 1) throw std::runtime_error("Fleet display ended");
@@ -173,10 +179,7 @@ class Stream {
             // presented picture gets an ACK, not a superseded queued frame.
             if (reports && !eof) packet->pts = AV_RB32(header + 8);
             auto started = reports ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-            int result = avcodec_send_packet(decoder, eof ? nullptr : packet);
-            av_packet_unref(packet);
-            if (result < 0) throw std::runtime_error("Invalid H.264 packet");
-            while ((result = avcodec_receive_frame(decoder, decoded)) == 0) {
+            decoder.decode(eof ? nullptr : packet, decoded, [&] {
                 if (decoded->width > 8192 || decoded->height > 8192 || decoded->decode_error_flags ||
                     ((!dynamic || fleet || !received) && (decoded->width != w || decoded->height != h)))
                     throw std::runtime_error("Invalid remote picture");
@@ -194,15 +197,15 @@ class Stream {
                 }
                 feedback.mode = mode;
                 if (empty) wake();
-            }
-            if (result != AVERROR(EAGAIN) && result != AVERROR_EOF)
-                throw std::runtime_error("Cannot decode remote picture");
+            });
+            av_packet_unref(packet);
             if (eof) throw std::runtime_error(received ? "Remote display disconnected" : "No remote frames");
         }
     }
 
 public:
-    explicit Stream(bool dynamic, std::optional<unsigned> roles = {}) : dynamic(dynamic), fleet(roles) {}
+    Stream(bool dynamic, const sf::HevcOffer &offer, std::optional<unsigned> roles = {})
+        : dynamic(dynamic), offer(offer), fleet(roles) {}
 
     void presented() {
         rendered = true;
@@ -213,8 +216,7 @@ public:
     bool current(uint64_t presentedMode) const { return mode == presentedMode; }
 
     void start() {
-        if (!codec || !decoder || !packet || !decoded || !latest)
-            throw std::runtime_error("H.264 decoder unavailable");
+        if (!packet || !decoded || !latest) throw std::bad_alloc();
         worker = std::thread([this] {
             try {
                 decode();
@@ -248,7 +250,6 @@ public:
         av_frame_free(&latest);
         av_frame_free(&decoded);
         av_packet_free(&packet);
-        avcodec_free_context(&decoder);
     }
 };
 
@@ -497,8 +498,10 @@ void writeClipboard(const char *text) {
     SDL_SetClipboardText(text);
 }
 
-void view(const char *title, bool dynamic, int control, std::optional<int> paste,
+void view(const char *title, bool windowMode, bool vm, int control, std::optional<int> paste,
           std::optional<unsigned> fleet, unsigned sshRoles, sf::PasteMode pasteMode, int viewerFd) {
+    const bool dynamic = windowMode || vm;
+    const sf::HevcOffer hevc(fleet || vm);
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "linear");
     std::unique_ptr<SDL_Window, decltype(&SDL_DestroyWindow)> window(
         SDL_CreateWindow(title, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 1280, 720,
@@ -518,10 +521,10 @@ void view(const char *title, bool dynamic, int control, std::optional<int> paste
         check(SDL_GetRendererOutputSize(renderer.get(), &w, &h) == 0);
         w = std::clamp(w, 320, 8192);
         h = std::clamp(h, 240, 8192);
-        uint8_t hello[]{6, uint8_t(w >> 8), uint8_t(w), uint8_t(h >> 8), uint8_t(h)};
+        uint8_t hello[]{uint8_t(hevc.codec ? 7 : 6), uint8_t(w >> 8), uint8_t(w), uint8_t(h >> 8), uint8_t(h)};
         reply(hello, sizeof hello);
     }
-    auto stream = std::make_unique<Stream>(dynamic, fleet);
+    auto stream = std::make_unique<Stream>(dynamic, hevc, fleet);
     stream->start();
     sf::Input input(paste.value_or(-1), [] { return sf::Clipboard::Text(SDL_GetClipboardText(), SDL_free); },
                     fleet, sshRoles, pasteMode, writeClipboard);
@@ -645,7 +648,7 @@ void view(const char *title, bool dynamic, int control, std::optional<int> paste
             }
             if (!reattach(control)) continue;
             reconnecting = false;
-            stream = std::make_unique<Stream>(dynamic);
+            stream = std::make_unique<Stream>(dynamic, hevc);
             stream->start();
         }
         Feedback report;
@@ -713,6 +716,10 @@ void view(const char *title, bool dynamic, int control, std::optional<int> paste
 } // namespace
 
 int main(int argc, char **argv) {
+    if (argc == 2 && !std::strcmp(argv[1], "--probe-hevc")) {
+        av_log_set_level(AV_LOG_QUIET);
+        return sf::HevcOffer(true, true).codec ? 0 : 1;
+    }
     std::optional<unsigned> fleet;
     unsigned sshRoles = 3;
     sf::PasteMode pasteMode = sf::PasteMode::Standard;
@@ -748,7 +755,7 @@ int main(int argc, char **argv) {
         if (fleetMode) fleet = argv[3][0] - '0';
         else sshRoles = argv[3][0] - '0';
     } else if (argc != 2 && !(argc == 3 && sshVM)) {
-        std::fputs("Usage: screenferry-view TITLE [--window MASK | --dynamic [MASK] | --fleet MASK [--dynamic | --window]]\n", stderr);
+        std::fputs("Usage: screenferry-view --probe-hevc | TITLE [--window MASK | --dynamic [MASK] | --fleet MASK [--dynamic | --window]]\n", stderr);
         return 2;
     }
     std::signal(SIGPIPE, SIG_IGN);
@@ -791,7 +798,7 @@ int main(int argc, char **argv) {
         SDL_SetHintWithPriority(SDL_HINT_VIDEO_ALLOW_SCREENSAVER, "1", SDL_HINT_OVERRIDE);
         check(SDL_Init(SDL_INIT_VIDEO) == 0);
         SDL_EnableScreenSaver();
-        view(argv[1], window || vm || fleetWindow, control, paste, fleet, sshRoles, pasteMode, viewerFd);
+        view(argv[1], window || fleetWindow, vm, control, paste, fleet, sshRoles, pasteMode, viewerFd);
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
         SDL_Quit();

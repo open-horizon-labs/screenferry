@@ -9,36 +9,99 @@ namespace Screenferry;
 
 // A raw 1920x1200 frame is 3.5 MB over guest SSH. Encode an independent
 // Brotli block of XOR changes; reset the predictor whenever geometry changes.
-// The two buffers trade places so we never copy a full frame into history.
+// Keep the last sent NV12 picture and an all-zero XOR scratch buffer. An
+// edit to one line of text need only touch its own pairs of scanlines.
 internal sealed class WindowDelta
 {
-    private byte[] current = [], previous = [], packet = [];
+    private byte[] bgra = [], previous = [], delta = [], packet = [];
     private int width, height;
+
+    private unsafe (int Top, int Bottom) ChangedRows(WindowNv12 mode, byte* source, int pitch, bool reset)
+    {
+        // Bilinear sampling crosses source rows. Even when the output size
+        // stays the same, never reuse direct-row history across that boundary.
+        if (mode.Resample)
+        {
+            bgra = [];
+            return (0, mode.Height);
+        }
+
+        int stride = mode.Width * 4, bytes = stride * mode.Height;
+        int top = 0, bottom = mode.Height;
+        ReadOnlySpan<byte> Row(int y) => new(source + (nint)y * pitch, stride);
+        bool Same(int y) => Row(y).SequenceEqual(bgra.AsSpan(y * stride, stride));
+
+        if (bgra.Length < bytes) bgra = GC.AllocateUninitializedArray<byte>(bytes);
+        else if (!reset)
+        {
+            while (top < bottom && Same(top)) top++;
+            if (top == bottom) return (0, 0);
+            while (bottom > top + 1 && Same(bottom - 1)) bottom--;
+            // Chroma covers both rows, including an unchanged neighbour.
+            top &= ~1;
+            bottom = (bottom + 1) & ~1;
+        }
+        for (int y = top; y < bottom; y++) Row(y).CopyTo(bgra.AsSpan(y * stride, stride));
+        return (top, bottom);
+    }
+
+    private static void XorAndRemember(Span<byte> history, Span<byte> update)
+    {
+        var old = MemoryMarshal.Cast<byte, Vector<byte>>(history);
+        var next = MemoryMarshal.Cast<byte, Vector<byte>>(update);
+        for (int i = 0; i < next.Length; i++)
+        {
+            var value = next[i];
+            next[i] = old[i] ^ value;
+            old[i] = value;
+        }
+        for (int i = next.Length * Vector<byte>.Count; i < update.Length; i++)
+        {
+            byte value = update[i];
+            update[i] ^= history[i];
+            history[i] = value;
+        }
+    }
 
     public unsafe ReadOnlyMemory<byte> Frame(WindowNv12 mode, byte* source, int pitch)
     {
         const int header = 12;
         int bytes = mode.Bytes;
-        if (current.Length < bytes)
+        bool reset = width != mode.Width || height != mode.Height;
+        var (top, bottom) = ChangedRows(mode, source, pitch, reset);
+        if (top == bottom) return default;
+        if (previous.Length < bytes)
         {
-            current = GC.AllocateUninitializedArray<byte>(bytes);
             previous = GC.AllocateUninitializedArray<byte>(bytes);
+            delta = new byte[bytes];
             packet = GC.AllocateUninitializedArray<byte>(header + BrotliEncoder.GetMaxCompressedLength(bytes));
         }
-        fixed (byte* dest = current) mode.Convert(source, pitch, dest, fullRange: true);
-        ReadOnlySpan<byte> data = current.AsSpan(0, bytes);
-        if (width == mode.Width && height == mode.Height)
+
+        var data = (reset ? previous : delta).AsSpan(0, bytes);
+        // Convert directly from the tight rows we just saved rather than
+        // reading the mapped GPU surface twice.
+        fixed (byte* cached = bgra)
+        fixed (byte* dest = data)
+            mode.ConvertRows(mode.Resample ? source : cached, mode.Resample ? pitch : mode.Width * 4,
+                dest, true, top, bottom);
+        int offset = top * mode.Width, length = (bottom - top) * mode.Width;
+        int chroma = mode.Width * mode.Height + offset / 2;
+        var y = data.Slice(offset, length);
+        var uv = data.Slice(chroma, length / 2);
+        if (!reset)
         {
-            var delta = previous.AsSpan(0, bytes);
-            var dst = MemoryMarshal.Cast<byte, Vector<byte>>(delta);
-            var src = MemoryMarshal.Cast<byte, Vector<byte>>(data);
-            for (int i = 0; i < dst.Length; i++) dst[i] ^= src[i];
-            for (int i = dst.Length * Vector<byte>.Count; i < bytes; i++) delta[i] ^= data[i];
-            data = delta;
+            XorAndRemember(previous.AsSpan(offset, length), y);
+            XorAndRemember(previous.AsSpan(chroma, length / 2), uv);
+            // Alpha-only changes and differences lost to rounding are idle.
+            if (!y.ContainsAnyExcept((byte)0) && !uv.ContainsAnyExcept((byte)0)) return default;
         }
         if (!BrotliEncoder.TryCompress(data, packet.AsSpan(header), out int size, quality: 1, window: 20))
             throw new InvalidDataException();
-        (previous, current) = (current, previous);
+        if (!reset)
+        {
+            y.Clear();
+            uv.Clear();
+        }
         width = mode.Width;
         height = mode.Height;
         "SFNB"u8.CopyTo(packet);
@@ -55,7 +118,7 @@ internal readonly unsafe struct WindowNv12
 {
     private const int MaxWidth = 4096, MaxHeight = 2304;
     private readonly int sourceWidth, sourceHeight;
-    private readonly bool resample;
+    public bool Resample { get; }
     public int Width { get; }
     public int Height { get; }
     public int Bytes => Width * Height * 3 / 2;
@@ -69,22 +132,26 @@ internal readonly unsafe struct WindowNv12
         Height = Math.Max(minimum, (int)(height * scale) & ~1);
         // Trim trailing odd pixels without blurring text. A window smaller
         // than the MFT minimum must be scaled, never read past its texture.
-        resample = scale < 1 || Width > width || Height > height;
+        Resample = scale < 1 || Width > width || Height > height;
     }
 
-    public void Convert(byte* source, int pitch, byte* yPlane, bool fullRange)
+    public void Convert(byte* source, int pitch, byte* yPlane, bool fullRange) =>
+        ConvertRows(source, pitch, yPlane, fullRange, 0, Height);
+
+    public void ConvertRows(byte* source, int pitch, byte* yPlane, bool fullRange, int top, int bottom)
     {
-        byte* uv = yPlane + Width * Height;
-        int dx = resample ? (sourceWidth << 16) / Width : 0;
-        int dy = resample ? (sourceHeight << 16) / Height : 0;
-        for (int y = 0, fy = 0; y < Height; y += 2, fy += 2 * dy)
+        byte* uv = yPlane + Width * Height + top * Width / 2;
+        yPlane += top * Width;
+        int dx = Resample ? (sourceWidth << 16) / Width : 0;
+        int dy = Resample ? (sourceHeight << 16) / Height : 0;
+        for (int y = top, fy = top * dy; y < bottom; y += 2, fy += 2 * dy)
         {
-            byte* row = resample ? source : source + (nint)y * pitch;
+            byte* row = Resample ? source : source + (nint)y * pitch;
             byte* next = row + pitch;
             for (int x = 0, fx = 0; x < Width; x += 2, fx += 2 * dx)
             {
                 int r = 0, g = 0, b = 0;
-                if (!resample)
+                if (!Resample)
                 {
                     int o = x * 4;
                     yPlane[x] = Pixel(row + o, fullRange, ref r, ref g, ref b);

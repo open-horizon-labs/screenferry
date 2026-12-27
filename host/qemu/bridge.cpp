@@ -100,6 +100,7 @@ GDBusConnection *register_listener(GDBusConnection *conn, const char *path) {
 struct Client {
     int control, input = -1, output = -1;
     unsigned head = 0, physical = 0;
+    bool hevc = false;
     std::string label;
 
     explicit Client(int fd) : control(fd) {}
@@ -135,10 +136,11 @@ struct Client {
             if (c->cmsg_len >= CMSG_LEN(sizeof(int))) memcpy(&input, CMSG_DATA(c), sizeof(int));
             if (c->cmsg_len == CMSG_LEN(2 * sizeof(int))) memcpy(&output, CMSG_DATA(c) + sizeof(int), sizeof(int));
         }
-        if (n < 3 || (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) || request[0] > 1 ||
+        if (n < 3 || (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) || (request[0] & 0x7e) ||
             request[1] > 1 || input < 0 || output < 0)
             throw std::runtime_error("Invalid VM display request");
-        head = request[0];
+        head = request[0] & 1;
+        hevc = request[0] & 0x80;
         physical = request[1];
         label.assign(reinterpret_cast<char *>(request + 2), n - 2);
         if (!g_unix_set_fd_nonblocking(output, true, nullptr))
@@ -188,7 +190,7 @@ public:
 
 private:
     void encode() {
-        sf::QemuEncoder encoder(client->output, done);
+        sf::QemuEncoder encoder(client->output, done, client->hevc);
         std::vector<uint32_t> pixels;
         for (;;) {
             std::unique_lock guard(lock);

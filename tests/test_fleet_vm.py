@@ -1,5 +1,6 @@
 import asyncio
 import io
+import os
 from pathlib import Path
 import struct
 import sys
@@ -11,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'host'))
 import fleet_vm as vm
 import receiver
+import test_hevc
 
 
 KEY = '1234567890abcdef'
@@ -180,15 +182,15 @@ while True:
 
         self.enterContext(patch.object(asyncio, 'create_subprocess_exec', substitute))
 
-    async def start(self, roles=(), *, head=0, target='windows', presented=None):
+    async def start(self, roles=(), *, head=0, target='windows', presented=None, offer=6, selected=b'DCS6'):
         remote = receiver.vm_command('guest-user@fleet', 'win-1', head)
         self.task = asyncio.create_task(vm.serve_vm(SERIAL, remote, lambda: self.valid,
                                                    target=target, input_roles=roles, extra_input=self.extra.get,
                                                    presented=presented))
         self.addAsyncCleanup(self.cleanup)
         self.reader, self.writer = await asyncio.wait_for(self.connected, 2)
-        self.writer.write(HELLO)
-        await self.expect(b'DCS6' + struct.pack('>HHB', 320, 240, 100))
+        self.writer.write(bytes([offer]) + HELLO[1:])
+        await self.expect(selected + struct.pack('>HHB', 320, 240, 100))
         self.writer.write(b'Y')
 
     async def cleanup(self):
@@ -333,7 +335,7 @@ while True:
         data = packet(SMALL)
         source.feed_data(data[:1])
         asyncio.get_running_loop().call_soon(source.feed_data, data[1:])
-        await asyncio.wait_for(vm._frame(source, sink, lambda: True, (320, 240), first=True), 1)
+        await asyncio.wait_for(vm._frame(source, sink, lambda: True, (320, 240), hevc=False, first=True), 1)
         self.assertEqual(sink.getvalue(), data)
 
     async def test_silent_receiver_is_distinct_from_an_unchanged_picture(self):
@@ -398,6 +400,36 @@ while True:
         with self.assertRaisesRegex(ValueError, 'Unsupported VM display size'):
             await asyncio.wait_for(self.task, 2)
         self.assertEqual(await self.reader.read(), b'')
+
+    async def test_hevc_offer_to_older_vm_stays_avc(self):
+        self.enterContext(patch.dict(os.environ, SCREENFERRY_ENCODER='private', SCREENFERRY_HEVC_VM='other'))
+        await self.start(offer=7)
+        self.assertEqual(self.command[-1], '.local/bin/screenferry-serve-vm win-1 0')
+        await self.expect(packet(SMALL))
+
+    async def test_hevc_resize_worker_loss_then_avc_and_no_repeat_switch(self):
+        self.enterContext(patch.dict(os.environ, SCREENFERRY_ENCODER='private', SCREENFERRY_HEVC_VM='guest-user@fleet'))
+        switch = packet(b'', 0x5346430100)
+        self.output = (struct.pack('>HHff', 320, 240, -1, 1) + packet(test_hevc.SMALL)
+                       + packet(test_hevc.CROPPED) + packet(test_hevc.DELTA)
+                       + switch + packet(SMALL) + switch + packet(SMALL))
+        await self.start(head=1, offer=7, selected=b'DCS7')
+        self.assertEqual(self.command[-1], '.local/bin/screenferry-serve-vm win-1 1 --hevc')
+        await self.expect(packet(test_hevc.SMALL))
+        self.writer.write(b'R')
+        await self.expect(packet(b'', 0x5346460100))
+        await self.expect(struct.pack('>IHHHH', 0, 126, 70, 126, 70))
+        await self.expect(packet(test_hevc.CROPPED) + packet(test_hevc.DELTA))
+        await self.expect(switch + struct.pack('>IHHHH', 0, 320, 240, 320, 240) + packet(SMALL))
+        with self.assertRaisesRegex(ValueError, 'Invalid VM video record'):
+            await asyncio.wait_for(self.task, 2)
+        self.assertEqual(await self.reader.read(), b'')
+
+    async def test_worker_loss_cannot_inject_an_avc_delta(self):
+        source = asyncio.StreamReader()
+        source.feed_data(packet(b'', 0x5346430100) + packet(b'\0\0\1\x41\x80'))
+        with self.assertRaisesRegex(ValueError, 'keyframe'):
+            await vm._frame(source, None, lambda: True, (320, 240), True)
 
     async def test_reserved_app_packet_cannot_be_injected_as_video(self):
         self.output += packet(b'{}', 6)

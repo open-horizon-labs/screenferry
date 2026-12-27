@@ -10,7 +10,8 @@ namespace Screenferry;
 internal sealed unsafe class WindowCapture : IDisposable
 {
     private const int Bgra8 = 87, Buffers = 2;
-    private nint device, context, winrtDevice, pool, session, staging;
+    private readonly WindowTarget target;
+    private nint device, context, winrtDevice, item, pool, session, staging;
     private Size size;
     private WindowEncoder? encoder;
     private WindowDelta? delta;
@@ -19,8 +20,9 @@ internal sealed unsafe class WindowCapture : IDisposable
 
     public WindowCapture(WindowTarget target)
     {
+        this.target = target;
         Check(RoInitialize(1)); // RO_INIT_MULTITHREADED
-        nint item = 0, factory = 0, options = 0;
+        nint factory = 0;
         bool started = false;
         try
         {
@@ -28,13 +30,35 @@ internal sealed unsafe class WindowCapture : IDisposable
             Guid iid = new("79c3f95b-31f7-4ec2-a464-632ef5d30760");
             // IGraphicsCaptureItemInterop.CreateForWindow, not CreateForMonitor.
             target.Validate();
-            Check(((delegate* unmanaged[Stdcall]<nint, nint, Guid*, nint*, int>)Method(factory, 3))(factory, target.Handle, &iid, &item));
+            nint selected;
+            Check(((delegate* unmanaged[Stdcall]<nint, nint, Guid*, nint*, int>)Method(factory, 3))(factory, target.Handle, &iid, &selected));
+            item = selected;
             Release(ref factory);
             Size initial;
             Check(((delegate* unmanaged[Stdcall]<nint, Size*, int>)Method(item, 7))(item, &initial));
             size = initial.Validate();
 
-            CreatePool();
+            CreateDevice();
+            StartSession();
+            started = true;
+        }
+        finally
+        {
+            Release(ref factory);
+            if (!started) Dispose();
+        }
+    }
+
+    private void StartSession()
+    {
+        nint factory = 0, options = 0;
+        try
+        {
+            factory = Factory("Direct3D11CaptureFramePool", new("589b103f-6bbc-5df5-a991-02e28b3b66d5"));
+            nint frames;
+            Check(((delegate* unmanaged[Stdcall]<nint, nint, int, int, Size, nint*, int>)Method(factory, 6))(
+                factory, winrtDevice, Bgra8, Buffers, size, &frames)); // CreateFreeThreaded
+            pool = frames;
             nint capture;
             Check(((delegate* unmanaged[Stdcall]<nint, nint, nint*, int>)Method(pool, 10))(pool, item, &capture));
             session = capture;
@@ -43,16 +67,11 @@ internal sealed unsafe class WindowCapture : IDisposable
             // Keep the OS capture indicator and default exclusion of secondary windows.
             target.Validate();
             Check(((delegate* unmanaged[Stdcall]<nint, int>)Method(session, 6))(session)); // StartCapture
-            started = true;
         }
-        finally
-        {
-            Release(ref options); Release(ref factory); Release(ref item);
-            if (!started) Dispose();
-        }
+        finally { Release(ref options); Release(ref factory); }
     }
 
-    private void CreatePool()
+    private void CreateDevice()
     {
         // A VirtIO guest may expose only D3D11 WARP. It is still the same
         // window capture, with software staging instead of a hardware GPU.
@@ -60,25 +79,23 @@ internal sealed unsafe class WindowCapture : IDisposable
         if (D3D11CreateDevice(0, hardware, 0, bgraSupport, 0, 0, 7, out device, 0, out context) < 0)
             Check(D3D11CreateDevice(0, warp, 0, bgraSupport, 0, 0, 7, out device, 0, out context));
         nint dxgi = Query(device, new("54ec77fa-1377-44e6-8c32-88fd5f44c84c"));
-        nint factory = 0;
-        try
-        {
-            Check(CreateDirect3D11DeviceFromDXGIDevice(dxgi, out winrtDevice));
-            factory = Factory("Direct3D11CaptureFramePool", new("589b103f-6bbc-5df5-a991-02e28b3b66d5"));
-            nint frames;
-            Check(((delegate* unmanaged[Stdcall]<nint, nint, int, int, Size, nint*, int>)Method(factory, 6))(
-                factory, winrtDevice, Bgra8, Buffers, size, &frames)); // CreateFreeThreaded
-            pool = frames;
-        }
-        finally { Release(ref factory); Release(ref dxgi); }
+        try { Check(CreateDirect3D11DeviceFromDXGIDevice(dxgi, out winrtDevice)); }
+        finally { Release(ref dxgi); }
     }
 
-    public void Dispose()
+    private void StopSession()
     {
         Close(ref session);
         Close(ref pool);
         encoder?.Dispose();
+        encoder = null;
         Release(ref staging);
+    }
+
+    public void Dispose()
+    {
+        StopSession();
+        Release(ref item);
         Release(ref winrtDevice);
         Release(ref context);
         Release(ref device);
@@ -99,7 +116,7 @@ internal sealed unsafe class WindowCapture : IDisposable
 
     public void Encode(Action<ReadOnlySpan<byte>> emit)
     {
-        if (!Poll(latest: false)) return;
+        if (!Poll()) return;
         encoder ??= new WindowEncoder(size.Width, size.Height);
         var mapped = Map();
         try { encoder.Encode(mapped.Data, mapped.Pitch, emit); }
@@ -108,7 +125,7 @@ internal sealed unsafe class WindowCapture : IDisposable
 
     public ReadOnlyMemory<byte> ReadNv12()
     {
-        if (!Poll(latest: true)) return default;
+        if (!Poll()) return default;
         var video = new WindowNv12(size.Width, size.Height);
         var mapped = Map();
         try { return (delta ??= new WindowDelta()).Frame(video, mapped.Data, mapped.Pitch); }
@@ -122,42 +139,33 @@ internal sealed unsafe class WindowCapture : IDisposable
         return frame;
     }
 
-    private bool Poll(bool latest)
+    private bool Poll()
     {
         nint frame = NextFrame();
         if (frame == 0) return false;
         Size current;
         try
         {
-            // A raw write can take longer than a frame interval. Prefer the
-            // newest frame in the two-buffer pool before copying to staging.
-            if (latest)
+            // After a slow write, drop old surfaces before encoding. Once
+            // encoded, neither an SFNB delta nor an H.264 frame can be dropped.
+            nint newer = NextFrame();
+            if (newer != 0)
             {
-                nint newer = NextFrame();
-                if (newer != 0)
-                {
-                    Close(ref frame);
-                    frame = newer;
-                }
+                Close(ref frame);
+                frame = newer;
             }
             Check(((delegate* unmanaged[Stdcall]<nint, Size*, int>)Method(frame, 8))(frame, &current));
             current.Validate();
-            if (current.Equals(size)) Copy(frame);
+            if (current.Equals(size)) return TryCopy(frame);
         }
         finally { Close(ref frame); }
-        if (!current.Equals(size))
-        {
-            // WGC can report the new ContentSize in an old, clipped texture.
-            // Drop it and all outstanding pool frames before resizing.
-            Release(ref staging);
-            encoder?.Dispose();
-            encoder = null;
-            size = current;
-            Check(((delegate* unmanaged[Stdcall]<nint, nint, int, int, Size, int>)Method(pool, 6))(
-                pool, winrtDevice, Bgra8, Buffers, size));
-            return false;
-        }
-        return true;
+        // Recreate can leave WARP with only a clipped, old-size surface
+        // until the app repaints. Request a fresh first frame from the
+        // same capture item, even when the resized window is now static.
+        StopSession();
+        size = current;
+        StartSession();
+        return false;
     }
 
     private Mapping Map()
@@ -176,7 +184,7 @@ internal sealed unsafe class WindowCapture : IDisposable
     private void Unmap() =>
         ((delegate* unmanaged[Stdcall]<nint, nint, int, void>)Method(context, 15))(context, staging, 0);
 
-    private void Copy(nint frame)
+    private bool TryCopy(nint frame)
     {
         nint surface = 0, access = 0, texture = 0;
         try
@@ -187,8 +195,9 @@ internal sealed unsafe class WindowCapture : IDisposable
             Check(((delegate* unmanaged[Stdcall]<nint, Guid*, nint*, int>)Method(access, 3))(access, &iid, &texture));
             Texture desc;
             ((delegate* unmanaged[Stdcall]<nint, Texture*, void>)Method(texture, 10))(texture, &desc);
-            if (desc.Width != size.Width || desc.Height != size.Height || desc.Format != Bgra8 || desc.Count != 1)
-                throw new InvalidDataException();
+            if (desc.Format != Bgra8 || desc.Count != 1) throw new InvalidDataException();
+            // Never map a stale texture or advance the predictor with it.
+            if (desc.Width != size.Width || desc.Height != size.Height) return false;
             if (staging == 0)
             {
                 desc.Usage = 3; // D3D11_USAGE_STAGING
@@ -199,6 +208,7 @@ internal sealed unsafe class WindowCapture : IDisposable
                 staging = copy;
             }
             ((delegate* unmanaged[Stdcall]<nint, nint, nint, void>)Method(context, 47))(context, staging, texture);
+            return true;
         }
         finally { Release(ref texture); Release(ref access); Release(ref surface); }
     }

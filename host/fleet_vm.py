@@ -3,6 +3,7 @@
 import asyncio
 from collections import Counter
 from contextlib import suppress
+import os
 import re
 import socket
 import struct
@@ -17,6 +18,7 @@ _IDR = re.compile(rb'\x00\x00\x01[\x25\x45\x65]')
 _RECORD = struct.Struct('>BHHH')
 _REPORT = struct.Struct('>BIH')
 _FEEDBACK_OFFER = _PACKET.pack(0, 0x5346460100)
+_AVC_FALLBACK = _PACKET.pack(0, 0x5346430100)
 _STALL = 8
 _FRAME_TIMEOUT = 10
 _RELEASE = _RECORD.pack(4, 0, 0, 0)
@@ -109,7 +111,16 @@ async def _drain(writer, destination):
         raise TimeoutError(f'VM {destination} stopped accepting data') from exc
 
 
-async def _frame(source, tablet, valid, mode, first=False):
+async def _greeting(peer, target):
+    async with asyncio.timeout(15):
+        version, w, h = struct.unpack('>BHH', await peer.readexactly(5))
+    if ((version != 6 and not (version == 7 and target == 'windows'))
+            or not (320 <= w <= 16384 and 240 <= h <= 16384)):
+        raise ValueError('Invalid display greeting')
+    return version == 7
+
+
+async def _frame(source, tablet, valid, mode, hevc, first=False):
     while True:
         try:
             async with asyncio.timeout(2):
@@ -128,22 +139,37 @@ async def _frame(source, tablet, valid, mode, first=False):
         async with asyncio.timeout(_FRAME_TIMEOUT):
             if len(header) < _PACKET.size:
                 header += await source.readexactly(_PACKET.size - len(header))
+            # Don't forward a switch until the replacement IDR is validated.
+            # The sender may only downgrade once and cannot inject a control
+            # record or carry HEVC references over into the AVC decoder.
+            downgrade = hevc and not first and header == _AVC_FALLBACK
+            if downgrade:
+                hevc = False
+                header = await source.readexactly(_PACKET.size)
             size, pts = _PACKET.unpack(header)
             if not 0 < size <= 8 * 1024 * 1024 or pts <= 10 or pts >> 48:
                 raise ValueError('Invalid VM video record')
             frame = await source.readexactly(size)
     except TimeoutError as exc:
         raise TimeoutError('VM console stalled partway through a video frame') from exc
-    current = _mode(frame)
+    if hevc:
+        from hevc import mode as hevc_mode
+        current = hevc_mode(frame)
+    else:
+        current = _mode(frame)
+    if downgrade and not current:
+        raise ValueError('Expected AVC keyframe on codec fallback')
     if first and current != mode:
         raise ValueError('VM header does not match first keyframe')
     _check(valid)
+    if downgrade:
+        tablet.write(_AVC_FALLBACK)
     if current and current != mode:
         mode = current
         tablet.write(struct.pack('>IHHHH', 0, *mode, *mode))
     tablet.write(header)
     tablet.write(frame)
-    return mode, pts
+    return mode, pts, hevc
 
 
 class _Input:
@@ -270,18 +296,19 @@ async def _race(*jobs):
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
-async def _session(peer, tablet, source, sink, valid, allowed, extra_input, adaptive, presented):
+async def _session(peer, tablet, source, sink, valid, allowed, extra_input, adaptive, presented, *, allow_hevc=False):
     async with asyncio.timeout(18):
         w, h, fx, fy = struct.unpack('>HHff', await source.readexactly(12))
         mode = _size(w, h)
-        if fx != 1 or fy != 1:
+        hevc = allow_hevc and fx == -1
+        if (fx != 1 and not hevc) or fy != 1:
             raise ValueError('Expected the flat VM display')
         _check(valid)
-        tablet.write(struct.pack('>4sHHB', b'DCS6', w, h, 100))
+        tablet.write(struct.pack('>4sHHB', b'DCS7' if hevc else b'DCS6', w, h, 100))
         await tablet.drain()
         if await peer.readexactly(1) != b'Y':
             raise ValueError('iPad cannot decode this VM display')
-        await _frame(source, tablet, valid, mode, first=True)
+        await _frame(source, tablet, valid, mode, hevc, first=True)
         await tablet.drain()
         if await peer.readexactly(1) != b'R':
             raise ValueError('iPad did not present the VM display')
@@ -300,9 +327,9 @@ async def _session(peer, tablet, source, sink, valid, allowed, extra_input, adap
     sequence = 1  # The initial keyframe has already been presented.
 
     async def video(size):
-        nonlocal sequence
+        nonlocal sequence, hevc
         while True:
-            size, pts = await _frame(source, tablet, valid, size)
+            size, pts, hevc = await _frame(source, tablet, valid, size, hevc)
             sequence = (sequence + 1) & 0xffffffff
             if flow:
                 now = clock()
@@ -413,10 +440,17 @@ async def serve_vm(serial, remote, valid, *, target, input_roles=(), extra_input
             await asyncio.sleep(0.25)
 
     try:
-        async with asyncio.timeout(15):
-            version, w, h = struct.unpack('>BHH', await peer.readexactly(5))
-            if version != 6 or not (320 <= w <= 16384 and 240 <= h <= 16384):
-                raise ValueError('Expected an iPad DCS6 greeting')
+        offer = await _greeting(peer, target)
+        hevc = False
+        if offer and os.getenv('SCREENFERRY_ENCODER'):
+            # Only upgrade the configured, updated hypervisor. Legacy SSH
+            # dispatchers may reject any extension of the fixed command.
+            if remote[0] == 'ssh' and os.getenv('SCREENFERRY_HEVC_VM') == remote[-2]:
+                remote = [*remote[:-1], remote[-1] + ' --hevc']
+                hevc = True
+            elif remote[-1] == 'mirror-0':
+                remote = [*remote, '--hevc']
+                hevc = True
         _check(valid)
         # Use the Linux receiver's duplex socket arrangement. Unlike a paused
         # subprocess stdout pipe, it cannot deadlock wait() at high water.
@@ -433,7 +467,7 @@ async def serve_vm(serial, remote, valid, *, target, input_roles=(), extra_input
             # The Mac display server uses the same framing but does not
             # support QEMU rate controls on its input channel.
             await _race(watch(proc), _session(peer, tablet, source, sink, valid, allowed,
-                                              extra_input, target == 'windows', presented))
+                                              extra_input, target == 'windows', presented, allow_hevc=hevc))
         finally:
             if not sink.is_closing():
                 sink.write(_RELEASE)

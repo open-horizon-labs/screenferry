@@ -27,11 +27,13 @@ bool read_exact(uint8_t *data, size_t size, bool boundary = false) {
 }
 }
 
-int main() {
+int main(int argc, char **argv) {
+    const bool hevc = argc == 2 && !std::strcmp(argv[1], "--hevc");
+    if (argc != 1 && !hevc) return 1;
     std::signal(SIGPIPE, SIG_IGN);
     try {
         const std::atomic<bool> stopping{false};
-        sf::Nv12Stream stream(STDOUT_FILENO, stopping, 30);
+        sf::Nv12Stream stream(STDOUT_FILENO, stopping, 30, hevc);
         std::unique_ptr<uint8_t[]> pixels, delta, block;
         size_t capacity = 0, block_capacity = 0;
         int width = 0, height = 0;

@@ -74,9 +74,11 @@ struct Mode {
     int width, height, fps;
     uint32_t kbps;
     AVColorSpace matrix;
+    bool hevc;
 
     bool operator!=(const Mode& m) const {
-        return width != m.width || height != m.height || fps != m.fps || kbps != m.kbps || matrix != m.matrix;
+        return width != m.width || height != m.height || fps != m.fps ||
+               kbps != m.kbps || matrix != m.matrix || hevc != m.hevc;
     }
 };
 
@@ -84,13 +86,13 @@ Mode parse(const uint8_t *header) {
     const int width = AV_RB16(header + 4), height = AV_RB16(header + 6);
     const uint32_t kbps = AV_RB32(header + 8);
     const int fps = header[12], matrix = header[13];
-    if (memcmp(header, "SFV1", 4) || AV_RB16(header + 14) ||
+    if (memcmp(header, "SFV1", 4) || header[14] > 1 || header[15] ||
         width < 2 || width > 4096 || height < 2 || height > 4096 ||
         ((width | height) & 1) || width * height > 4096 * 2304 ||
         kbps < 10000 || kbps > 40000 || (fps != 30 && fps != 60) ||
         (matrix != AVCOL_SPC_BT709 && matrix != AVCOL_SPC_SMPTE170M))
         throw std::runtime_error("invalid SFV1 request");
-    return {width, height, fps, kbps, static_cast<AVColorSpace>(matrix)};
+    return {width, height, fps, kbps, static_cast<AVColorSpace>(matrix), header[14] == 1};
 }
 
 // Check the actual in-band headers, not just the driver-supplied key flag.
@@ -108,6 +110,58 @@ bool independent(const AVPacket *packet) {
         }
     }
     return false;
+}
+
+// Accept VPS/SPS/PPS followed by IDR_W_RADL or IDR_N_LP, or a bare TRAIL
+// picture. Don't pass a driver-inserted AUD or leading SEI off as a slice.
+bool hevc_picture(const AVPacket *packet, bool key) {
+    int expected = key ? 32 : 35;
+    int zeros = 0;
+    for (int i = 0; i + 3 < packet->size; ++i) {
+        const uint8_t byte = packet->data[i];
+        if (!byte) { ++zeros; continue; }
+        if (byte == 1 && zeros >= 2) {
+            const uint8_t *nal = packet->data + i + 1;
+            if ((nal[0] & 0x81) || (nal[1] & 0xf8) || !(nal[1] & 7)) return false;
+            const int type = nal[0] >> 1;
+            if (expected == 35)
+                return (nal[2] & 0x80) && (key ? type == 19 || type == 20 : type <= 1);
+            if (type != expected++) return false;
+            i += 2;
+        } else if (expected == (key ? 32 : 35)) {
+            return false;
+        }
+        zeros = 0;
+    }
+    return false;
+}
+
+// Drivers need not use the same coding-block alignment. FFmpeg 6's
+// hevc_metadata takes absolute crop offsets, not the desired display size.
+// Read the actual coded dimensions once per encoder open, without decoding.
+void hevc_crop(AVBSFContext *metadata, const AVPacket *packet, const Mode& m) {
+    AVCodecParserContext *parser = av_parser_init(AV_CODEC_ID_HEVC);
+    if (!parser) throw std::runtime_error("HEVC parser unavailable");
+    AVCodecContext *context = avcodec_alloc_context3(nullptr);
+    if (!context) {
+        av_parser_close(parser);
+        throw std::bad_alloc();
+    }
+    context->codec_id = AV_CODEC_ID_HEVC;
+    parser->flags |= PARSER_FLAG_COMPLETE_FRAMES;
+    uint8_t *data;
+    int size;
+    const int rc = av_parser_parse2(parser, context, &data, &size, packet->data, packet->size,
+                                    packet->pts, packet->dts, packet->pos);
+    const int right = parser->coded_width - m.width;
+    const int bottom = parser->coded_height - m.height;
+    av_parser_close(parser);
+    avcodec_free_context(&context);
+    check(rc, "parse HEVC keyframe");
+    if (right < 0 || bottom < 0 || ((right | bottom) & 1))
+        throw std::runtime_error("invalid HEVC coded size");
+    check(av_opt_set_int(metadata->priv_data, "crop_right", right, 0), "HEVC right crop");
+    check(av_opt_set_int(metadata->priv_data, "crop_bottom", bottom, 0), "HEVC bottom crop");
 }
 
 class Worker {
@@ -138,8 +192,9 @@ class Worker {
         // picture, so reopening cannot strand a frame or require a flush packet.
         av_bsf_free(&metadata);
         avcodec_free_context(&codec);
-        const auto *encoder = avcodec_find_encoder_by_name("h264_vaapi");
-        if (!encoder) throw std::runtime_error("h264_vaapi unavailable");
+        const char *name = m.hevc ? "hevc_vaapi" : "h264_vaapi";
+        const auto *encoder = avcodec_find_encoder_by_name(name);
+        if (!encoder) throw std::runtime_error(std::string(name) + " unavailable");
         codec = avcodec_alloc_context3(encoder);
         if (!codec) throw std::bad_alloc();
         codec->hw_frames_ctx = av_hwframe_ctx_alloc(device);
@@ -167,24 +222,32 @@ class Worker {
         check(av_opt_set(codec->priv_data, "rc_mode", "VBR", 0), "VBR rate control");
         check(av_opt_set_int(codec->priv_data, "async_depth", 1, 0), "async depth");
         check(av_opt_set_int(codec->priv_data, "idr_interval", 0, 0), "IDR interval");
-        // DCS6 requires P access units to start with a slice, not timing SEI.
+        // P access units must start with a slice, not timing SEI or AUD.
         check(av_opt_set_int(codec->priv_data, "sei", 0, 0), "disable leading SEI");
-        check(avcodec_open2(codec, encoder, nullptr), "open h264_vaapi");
+        if (m.hevc) {
+            check(av_opt_set(codec->priv_data, "profile", "main", 0), "HEVC Main profile");
+            check(av_opt_set_int(codec->priv_data, "aud", 0, 0), "disable HEVC AUD");
+        }
+        check(avcodec_open2(codec, encoder, nullptr), name);
+        mode = m;
+        sequence = 0;
+    }
 
+    void init_metadata() {
         // Drivers can generate their own SPS instead of using FFmpeg's packed
         // headers. Stamp the VUI on keyframes without touching the picture data.
-        const auto *filter = av_bsf_get_by_name("h264_metadata");
-        if (!filter) throw std::runtime_error("h264_metadata unavailable");
-        check(av_bsf_alloc(filter, &metadata), "allocate H.264 metadata filter");
-        check(avcodec_parameters_from_context(metadata->par_in, codec), "H.264 parameters");
+        const char *name = mode.hevc ? "hevc_metadata" : "h264_metadata";
+        const auto *filter = av_bsf_get_by_name(name);
+        if (!filter) throw std::runtime_error(std::string(name) + " unavailable");
+        check(av_bsf_alloc(filter, &metadata), "allocate metadata filter");
+        check(avcodec_parameters_from_context(metadata->par_in, codec), "video parameters");
         metadata->time_base_in = codec->time_base;
         check(av_opt_set_int(metadata->priv_data, "video_full_range_flag", 1, 0), "full range");
         check(av_opt_set_int(metadata->priv_data, "colour_primaries", codec->color_primaries, 0), "primaries");
         check(av_opt_set_int(metadata->priv_data, "transfer_characteristics", codec->color_trc, 0), "transfer");
-        check(av_opt_set_int(metadata->priv_data, "matrix_coefficients", m.matrix, 0), "matrix");
-        check(av_bsf_init(metadata), "initialize H.264 metadata filter");
-        mode = m;
-        sequence = 0;
+        check(av_opt_set_int(metadata->priv_data, "matrix_coefficients", mode.matrix, 0), "matrix");
+        if (mode.hevc) hevc_crop(metadata, packet, mode);
+        check(av_bsf_init(metadata), name);
     }
 
     void encode() {
@@ -200,12 +263,16 @@ class Worker {
         check(avcodec_receive_packet(codec, packet), "receive low-delay picture");
         if (packet->pts != sequence || packet->size <= 0 || packet->size > max_packet)
             throw std::runtime_error("invalid or reordered VAAPI picture");
-        if (idr || (packet->flags & AV_PKT_FLAG_KEY)) {
+        const bool key = idr || (packet->flags & AV_PKT_FLAG_KEY);
+        if (key) {
+            if (!metadata) init_metadata();
             check(av_bsf_send_packet(metadata, packet), "submit keyframe");
             check(av_bsf_receive_packet(metadata, packet), "receive keyframe");
-            if (packet->size > max_packet || !independent(packet))
-                throw std::runtime_error("missing or invalid Annex B SPS/PPS/IDR");
+            if (packet->size > max_packet || (!mode.hevc && !independent(packet)))
+                throw std::runtime_error("invalid Annex B keyframe");
         }
+        if (mode.hevc && !hevc_picture(packet, key))
+            throw std::runtime_error("invalid HEVC parameter sets or first slice");
         reply(packet);
         av_packet_unref(packet);
         ++sequence;

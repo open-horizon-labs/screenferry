@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_fleet_tailnet as tailnet
+import test_hevc
 from test_fleet_vm import HEADER, HELLO, SMALL, packet, record
 from fleet_apps import guest_command, parse_windows
 from fleet_config import Config
@@ -91,7 +92,8 @@ class ApplicationTests(unittest.IsolatedAsyncioTestCase):
         spawn = asyncio.create_subprocess_exec
 
         async def guest(*command, **options):
-            if len(command) == 1:
+            if command[0] == Path(sys.executable):
+                self.filter_args = command[1:]
                 # Simulate the isolated encoder: only framed guest video is
                 # forwarded, never the raw marker on the SSH side.
                 code = ('import os, sys\n'
@@ -162,6 +164,25 @@ class ApplicationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await asyncio.wait_for(reader.read(), 2), b'')
             self.assertIsNotNone(self.children['windows-guest-ssh', WIN + ' --list-windows'].returncode)
         self.assertFalse(self.service.roles.snapshot())
+
+    async def test_hevc_offer_uses_actual_filter_codec_and_respects_legacy_viewer(self):
+        self.enterContext(patch.dict(os.environ, SCREENFERRY_ENCODER='sfenc0:10.1.1.2:1234',
+                                     SCREENFERRY_NV12_GUEST='windows-guest-ssh'))
+        self.enterContext(patch('fleet_apps._FILTER', Path(sys.executable)))
+        for offer, selected in [(7, True), (7, False), (6, False)]:
+            encoded = packet(test_hevc.SMALL if selected else SMALL)
+            source = b'SFNB' + struct.pack('>HHff', 320, 240, -1 if selected else 1, 1) + encoded
+            self.code = f'import sys;sys.stdout.buffer.write({source!r});sys.stdout.flush();sys.stdin.read()'
+            view, peer = await self.send(PREFIX + f'windows {A} 0')
+            peer.write(bytes([offer]) + HELLO[1:])
+            await self.expect(view, (b'DCS7' if selected else b'DCS6') + struct.pack('>HHB', 320, 240, 100))
+            self.assertEqual(self.filter_args, ('--hevc',) if offer == 7 else ())
+            peer.write(b'Y')
+            await self.expect(view, encoded)
+            peer.write(b'R')
+            peer.close()
+            await asyncio.wait_for(self.children['encoder'].wait(), 2)
+            await asyncio.wait_for(self.children['windows-guest-ssh', f'{WIN} --window-nv12 {A} 0'].wait(), 2)
 
     async def test_only_pinned_local_windows_guest_uses_filter_and_releases_input_on_filter_exit(self):
         self.enterContext(patch.dict(os.environ, SCREENFERRY_ENCODER='sfenc0:10.1.1.2:1234',

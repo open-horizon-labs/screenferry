@@ -51,8 +51,8 @@ class Nv12Stream {
     void open_software();
 
 public:
-    Nv12Stream(int fd, const std::atomic<bool>& stop, int fps)
-        : output_fd(fd), stopping(stop), fps(fps) {}
+    Nv12Stream(int fd, const std::atomic<bool>& stop, int fps, bool hevc = false)
+        : output_fd(fd), stopping(stop), fps(fps), offload(hevc) {}
     ~Nv12Stream() { if (codec) x264_encoder_close(codec); }
 
     void frame(int w, int h, uint8_t *y, int y_stride, uint8_t *uv, int uv_stride, int kbps);
@@ -70,7 +70,8 @@ class QemuEncoder {
     void convert(const Image& image);
 
 public:
-    QemuEncoder(int fd, const std::atomic<bool> &stopping) : stream(fd, stopping, 60) {}
+    QemuEncoder(int fd, const std::atomic<bool> &stopping, bool hevc = false)
+        : stream(fd, stopping, 60, hevc) {}
     QemuEncoder(const QemuEncoder&) = delete;
     QemuEncoder& operator=(const QemuEncoder&) = delete;
     ~QemuEncoder() { close(); }

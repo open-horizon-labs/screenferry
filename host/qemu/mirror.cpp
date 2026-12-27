@@ -69,12 +69,12 @@ sf::Image image(GMappedFile *file) {
     return {width, height, width * 3, DRM_FORMAT_BGR888, reinterpret_cast<const uint8_t *>(data.data())};
 }
 
-void serve(int sync) {
+void serve(int sync, bool hevc) {
     struct statfs fs{};
     if (statfs(".", &fs) || fs.f_type != TMPFS_MAGIC)
         throw std::runtime_error("VM mirror requires a tmpfs runtime directory");
     std::atomic<bool> stopping{false};
-    sf::QemuEncoder encoder(STDOUT_FILENO, stopping);
+    sf::QemuEncoder encoder(STDOUT_FILENO, stopping, hevc);
     sf::QemuRate rate;
     sf::QemuFlight flight;
     g_autoptr(GMappedFile) previous = nullptr;
@@ -124,13 +124,14 @@ void serve(int sync) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 2 || prctl(PR_SET_PDEATHSIG, SIGTERM)) return 1;
+    const bool hevc = argc == 3 && !std::strcmp(argv[2], "--hevc");
+    if ((argc != 2 && !hevc) || prctl(PR_SET_PDEATHSIG, SIGTERM)) return 1;
     int sync;
     auto end = argv[1] + strlen(argv[1]);
     auto parsed = std::from_chars(argv[1], end, sync);
     if (parsed.ec != std::errc() || parsed.ptr != end || sync < 3) return 1;
     try {
-        serve(sync);
+        serve(sync, hevc);
         return 0;
     } catch (const std::exception& e) {
         fprintf(stderr, "Screenferry: %s\n", e.what());
