@@ -671,3 +671,68 @@ def exercise():
                             expected = [] if before == 'scan' else [('scan', 'pipewire-0')]
                             assert control.calls == [*expected, 'close'], (kind, before, control.calls)
                     panel.destroy()
+
+        # When standalone Mediaferry is already live for the workspace, Receive
+        # surfaces its active devices and re-presents that window instead of
+        # opening a duplicate picker whose role scan returns empty.
+        import socket as _socket
+        from fleet_media_window import control_socket_path, live_status_file
+        ext_events = []
+        sock_path = control_socket_path()
+        sock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        sock_path.unlink(missing_ok=True)
+        ext_sock = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+        ext_sock.bind(str(sock_path))
+        ext_sock.listen(4)
+        ext_sock.settimeout(0.2)
+        ext_stop = threading.Event()
+
+        def ext_serve():
+            while not ext_stop.is_set():
+                try:
+                    conn, _ = ext_sock.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+                with conn:
+                    cmd = conn.recv(32).decode('ascii', errors='ignore').strip()
+                    ext_events.append(cmd)
+                    conn.sendall(b'OK\n')
+
+        ext_thread = threading.Thread(target=ext_serve, daemon=True)
+        ext_thread.start()
+        status_path = live_status_file()
+        status_path.write_text(json.dumps({
+            'pid': os.getpid(),
+            'phase': 'live',
+            'roles': ['mic', 'speaker', 'camera'],
+            'hidden': True,
+            'host': client.host,
+            'workspace': client.workspace,
+            'target': 'windows',
+            'devices': {'mic': 'Headset Mic', 'speaker': 'MacBook Speakers', 'camera': 'BlurCam (registered)'},
+        }))
+        try:
+            with patch('os.getpid', return_value=os.getpid() + 1):
+                panel = ReceivePanel()
+                panel.kind.set_active_id('fleet-windows')
+                panel.fleet_host.set_text(client.host)
+                panel.workspace.set_text(client.workspace)
+                panel.update_media()
+                assert panel.stop_media.get_visible()
+                assert 'Live · Headset Mic' == panel.device_states['mic'].get_text()
+                assert 'Live · MacBook Speakers' == panel.device_states['speaker'].get_text()
+                assert 'Live · BlurCam (registered)' == panel.device_states['camera'].get_text()
+                panel.media.clicked()
+                assert panel.media_window is None
+                assert ext_events == ['SHOW']
+                panel.stop_media.clicked()
+                assert ext_events == ['SHOW', 'STOP']
+                panel.destroy()
+        finally:
+            ext_stop.set()
+            ext_sock.close()
+            ext_thread.join(timeout=1)
+            sock_path.unlink(missing_ok=True)
+            status_path.unlink(missing_ok=True)

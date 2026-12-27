@@ -1,5 +1,6 @@
 """The Linux launcher's Receive tab. Its state is independent of tablet scans."""
 
+import os
 import subprocess
 import threading
 import time
@@ -122,7 +123,7 @@ class ReceivePanel(Gtk.Box):
         self.device_title = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END)
         heading.pack_start(self.device_title, True, True, 0)
         self.stop_media = Gtk.Button.new_with_mnemonic('_Stop sharing')
-        self.stop_media.connect('clicked', lambda *_: self.media_window.action.clicked())
+        self.stop_media.connect('clicked', self._stop_media)
         heading.add(self.stop_media)
         self.devices.add(heading)
         self.device_buttons = {}
@@ -580,24 +581,54 @@ class ReceivePanel(Gtk.Box):
                     self.workspace.get_text().strip() != client.workspace):
                 window.destroy()
 
+    def _external_media(self):
+        from fleet_media_window import read_live_status
+        status = read_live_status()
+        if not status or status['pid'] == os.getpid():
+            return None
+        return status
+
+    def _stop_media(self, *_):
+        if self.media_window:
+            self.media_window.action.clicked()
+            return
+        from fleet_media_window import send_instance_command
+        if send_instance_command('STOP'):
+            GLib.timeout_add(150, self._refresh_media_later)
+
+    def _refresh_media_later(self):
+        if not self.in_destruction():
+            self.update_media()
+        return False
+
     def update_media(self, *_):
         window = self.media_window
-        visible = bool(window or (self.fleet and not self.application))
+        external = None if window else self._external_media()
+        visible = bool(window or external or (self.fleet and not self.application))
         self.media.set_visible(visible)
-        self.stop_media.set_visible(bool(window and window.phase in ('connecting', 'live')))
+        self.stop_media.set_visible(bool((window and window.phase in ('connecting', 'live')) or external))
         client = window.client if window else None
-        target = client.target if client else self.fleet_target
+        if client:
+            target = client.target
+            where = f'{client.workspace} on {client.host}'
+        elif external and external['workspace'] and external['host']:
+            target = external['target'] or self.fleet_target
+            where = f'{external["workspace"]} on {external["host"]}'
+        else:
+            target = self.fleet_target
+            where = 'Mediaferry · Local devices'
         system = 'Windows' if target == 'windows' else 'Linux'
-        where = f'{client.workspace} on {client.host}' if client else 'Mediaferry · Local devices'
         self.device_title.set_markup(f'<b>{GLib.markup_escape_text(where)}</b>')
         self.device_title.set_tooltip_text(where)
         selected = window.selected() if window and window.devices else {}
+        ext_roles = set(external['roles']) if external else set()
+        ext_devices = external['devices'] if external else {}
         labels = {'mic': f'Microphone to {system}…', 'speaker': f'{system} sound here…',
                   'camera': f'Camera to {system}…'}
         for role, button in self.device_buttons.items():
             state = self.device_states[role]
             button.set_label(labels[role])
-            button.set_sensitive(bool(window or self.has_destination()))
+            button.set_sensitive(bool(window or external or self.has_destination()))
             if role == 'camera':
                 button.set_tooltip_text('The host must configure a camera route to this Windows VM.'
                                         if target == 'windows' else 'Choose a camera for this Linux workspace.')
@@ -606,6 +637,10 @@ class ReceivePanel(Gtk.Box):
             if role in selected:
                 phase = {'idle': 'Selected', 'connecting': 'Connecting', 'live': 'Live', 'stopping': 'Stopping'}
                 text = f'{phase[window.phase]} · {selected[role]["label"]}'
+            elif role in ext_roles:
+                phase = 'Connecting' if external['phase'] == 'connecting' else 'Live'
+                device = ext_devices.get(role) or 'Active'
+                text = f'{phase} · {device}'
             elif window and window.phase == 'scanning':
                 text = 'Checking…'
             elif window and window.devices is not None and not window.devices.get(role):
@@ -631,6 +666,10 @@ class ReceivePanel(Gtk.Box):
             self.media_window.present_window()
             self.media_window.focus_role(role)
             return
+        if self._external_media():
+            from fleet_media_window import send_instance_command
+            if send_instance_command('SHOW'):
+                return
         if not self._media_destination():
             return
         from fleet_client import Tailnet

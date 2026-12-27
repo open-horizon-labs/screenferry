@@ -86,6 +86,7 @@ def read_live_status():
         'devices': devices,
         'workspace': str(data.get('workspace') or ''),
         'host': str(data.get('host') or ''),
+        'target': str(data.get('target') or ''),
         'hidden': bool(data.get('hidden')),
     }
 
