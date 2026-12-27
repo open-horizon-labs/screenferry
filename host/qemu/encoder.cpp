@@ -1,6 +1,7 @@
 #include "encoder.hpp"
 #include <algorithm>
 #include <cerrno>
+#include <cstring>
 #include <drm_fourcc.h>
 #include <stdexcept>
 #include <poll.h>
@@ -33,11 +34,19 @@ void limit_rate(x264_param_t& params, int kbps) {
 }
 }
 
+bool EncoderOptions::parse(int count, char **args) {
+    hevc = count && !std::strcmp(args[0], "--hevc");
+    low_bandwidth = count > hevc && !std::strcmp(args[hevc], "--low-bandwidth");
+    return count == hevc + low_bandwidth;
+}
+
 bool QemuRate::record(const uint8_t *seven) {
     if (seven[0] != 24) return false;
     const uint32_t bps = AV_RB32(seven + 1);
-    if (!AV_RB16(seven + 5) && bps >= 10000000 && bps <= ceiling_kbps * 1000)
-        requested.store(bps / 1000, std::memory_order_relaxed);
+    // Feedback always expresses the relay's 10–40 Mbps range. Preserve its
+    // backoff and recovery fractions within this attachment's own ceiling.
+    if (!AV_RB16(seven + 5) && bps >= 10000000 && bps <= 40000000)
+        requested.store(int64_t(bps) * ceiling_kbps(fps) / 40000000, std::memory_order_relaxed);
     return true;
 }
 
@@ -47,14 +56,14 @@ void QemuFlight::presented(uint32_t sequence, int64_t now) {
     const uint32_t behind = sent - sequence;
     if (behind >= starts.size() || behind >= sent - shown) return;
     shown = sequence;
-    // Include both the SSH hop and the viewer, at the source's 60 Hz.
+    // Include both the SSH hop and the viewer, at the encoder's cadence.
     // Growing queues must not inflate their own allowance.
     best = std::min(best, now - starts[(sequence - 1) % starts.size()]);
-    window = 1 + (best * 60 + 999999) / 1000000;
+    window = 1 + (best * fps + 999999) / 1000000;
 }
 
 int64_t QemuFlight::delay(int64_t now) const {
-    if (!window || sent - shown < window) return 0;
+    if (!window || sent - shown < window) return std::max<int64_t>(0, next - now);
     // Permit a fresh picture after a dropped presentation, even on a
     // desktop with only one more update pending.
     return std::max<int64_t>(0, 200000 - (now - starts[(sent - 1) % starts.size()]));
@@ -124,9 +133,11 @@ void QemuEncoder::open(const Image& image, int encoded_width, int encoded_height
     fourcc = image.fourcc;
 }
 
-void Nv12Stream::open_software() {
+void Nv12Stream::open_software(int fps) {
     x264_param_t params;
-    if (x264_param_default_preset(&params, "ultrafast", "zerolatency") < 0)
+    // Spend the extra time between pictures on compression, not a higher CRF.
+    const char *preset = fps == low_fps ? "veryfast" : "ultrafast";
+    if (x264_param_default_preset(&params, preset, "zerolatency") < 0)
         throw std::runtime_error("Cannot configure low-latency x264");
     params.i_log_level = X264_LOG_ERROR;
     params.i_width = width;
@@ -137,12 +148,14 @@ void Nv12Stream::open_software() {
     params.i_fps_num = fps;
     params.i_fps_den = 1;
     params.i_keyint_max = 30;
+    // Keep ultrafast's fixed IDR cadence on abrupt window changes too.
+    if (fps == low_fps) params.i_scenecut_threshold = 0;
     params.b_repeat_headers = 1;
     params.b_annexb = 1;
     params.rc.i_rc_method = X264_RC_CRF;
     params.rc.f_rf_constant = 18;
     // Let x264 choose a level that also supports recovery after a resize.
-    applied_kbps = QemuRate::ceiling_kbps;
+    applied_kbps = ceiling_kbps(fps);
     limit_rate(params, applied_kbps);
     codec = x264_encoder_open(&params);
     if (!codec)
@@ -175,11 +188,10 @@ void QemuEncoder::frame(const Image& image, const QemuRate& rate) {
     if (!nv12 || image.width != width || image.height != height || image.fourcc != fourcc)
         open(image, w, h);
     convert(image);
-    stream.frame(w, h, nv12->data[0], nv12->linesize[0], nv12->data[1], nv12->linesize[1],
-                 rate.kbps());
+    stream.frame(w, h, nv12->data[0], nv12->linesize[0], nv12->data[1], nv12->linesize[1], rate);
 }
 
-void Nv12Stream::frame(int w, int h, uint8_t *y, int y_stride, uint8_t *uv, int uv_stride, int kbps) {
+void Nv12Stream::frame(int w, int h, uint8_t *y, int y_stride, uint8_t *uv, int uv_stride, const QemuRate& rate) {
     if (stopping) return;
     const bool first = !width;
     if (width != w || height != h) {
@@ -197,13 +209,14 @@ void Nv12Stream::frame(int w, int h, uint8_t *y, int y_stride, uint8_t *uv, int 
     picture.img.i_stride[1] = uv_stride;
 
     const bool was_hevc = offload.hevc();
-    int size = offload.encode(w, h, kbps, fps, picture.img);
+    const int kbps = rate.kbps();
+    int size = offload.encode(w, h, kbps, rate.fps, picture.img);
     const uint8_t *payload = offload.data();
     if (!size) {
         if (stopping) return;
         // Lazy open means a failed hardware request always re-encodes this
         // very frame as the first IDR of a fresh software stream.
-        if (!codec) open_software();
+        if (!codec) open_software(rate.fps);
         if (kbps != applied_kbps) {
             x264_param_t params;
             x264_encoder_parameters(codec, &params);

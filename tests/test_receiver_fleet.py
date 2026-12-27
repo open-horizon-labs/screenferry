@@ -58,6 +58,27 @@ def video_frame(env, color, tag=12345):
 
 
 class FleetTests(unittest.TestCase):
+    def test_low_bandwidth_never_opens_a_normal_stream_to_a_legacy_host(self):
+        data, peer = socket.socketpair()
+        with data, peer, self.assertRaisesRegex(RuntimeError, 'Low bandwidth'):
+            receiver._fleet_view(None, data, [], threading.Event(), None, windows=True, low_bandwidth=True)
+
+    @unittest.skipUnless(receiver.VIEWER.is_file(), 'Needs host/build-receiver')
+    def test_low_bandwidth_preserves_codec_choice_and_clipboard_options(self):
+        for mode, version in [('off', 0x86), ('software', 0x87)]:
+            with self.subTest(mode=mode):
+                env = dict(os.environ, SDL_VIDEODRIVER='dummy', SCREENFERRY_HEVC=mode)
+                peer, child = socket.socketpair()
+                command = [receiver.VIEWER, 'Test', '--fleet', '1', '--window',
+                           '--clipferry-paste=terminal', '--low-bandwidth']
+                with peer, child, subprocess.Popen(command, stdin=child, stdout=child, env=env,
+                                                    stderr=subprocess.PIPE) as view:
+                    child.close()
+                    peer.settimeout(4)
+                    self.assertEqual(peer.recv(5)[0], version)
+                    peer.close()
+                    view.wait(timeout=4)
+
     @unittest.skipUnless(receiver.VIEWER.is_file() and shutil.which('ffmpeg'), 'Needs host/build-receiver and ffmpeg')
     def test_negotiated_hevc_presents_then_recovers_on_avc_keyframe(self):
         from test_hevc import SMALL
@@ -488,6 +509,59 @@ def exercise_viewer(viewer, stream, allowed, target, resize):
         assert 'error' in call('click', **stale)
 
 
+def exercise_low_bandwidth(panel, pump):
+    assert not panel.low_bandwidth.get_visible()
+    panel.kind.set_active_id('windows')
+    assert panel.low_bandwidth.get_visible() and not panel.low_bandwidth.get_active()
+    panel.low_bandwidth.set_active(True)
+    panel.host.set_text('fleet')
+    panel.domain.set_text('vm')
+    with patch.object(receiver, 'connect') as connect:
+        panel.action.clicked()
+        eventually(lambda: panel.cancel is None, pump)
+        assert connect.call_args.kwargs['low_bandwidth']
+        panel.action.clicked()
+        eventually(lambda: panel.cancel is None, pump)
+        assert not connect.call_args.kwargs['low_bandwidth']
+
+    panel.kind.set_active_id('fleet-windows')
+    panel.fleet_host.set_text(HOST)
+    panel.workspace.set_text('desk')
+    panel.low_bandwidth.set_active(True)
+    panel.use.set_active_id('mouse')
+    assert not panel.low_bandwidth.get_visible()
+    panel.use.set_active_id('display')
+    assert panel.low_bandwidth.get_visible() and not panel.low_bandwidth.get_active()
+    panel.low_bandwidth.set_active(True)
+    with patch.object(receiver, 'connect_fleet') as connect:
+        panel.action.clicked()
+        eventually(lambda: panel.cancel is None, pump)
+        assert connect.call_args.kwargs['low_bandwidth'] and connect.call_args.kwargs['reconnect']
+
+    panel.kind.set_active_id('windows-app')
+    panel.fleet_host.set_text(HOST)
+    panel.workspace.set_text('desk')
+    assert panel.low_bandwidth.get_visible() and not panel.low_bandwidth.get_active()
+    panel.low_bandwidth.set_active(True)
+    with patch.object(receiver, 'app_windows', return_value=[dict(id='1' * 32, app='Editor', title='')]), \
+            patch.object(receiver, 'connect_app') as connect:
+        panel.action.clicked()
+        eventually(lambda: panel.app_row.get_visible(), pump)
+        for expected in (True, False):
+            panel.app_list.set_active(1)
+            panel.action.clicked()
+            eventually(lambda: not panel.app_views, pump)
+            assert connect.call_args.kwargs['low_bandwidth'] is expected
+
+    panel.low_bandwidth.set_active(True)
+    panel.direct.set_active(True)
+    assert not panel.low_bandwidth.get_visible() and not panel.low_bandwidth.get_active()
+    panel.direct.set_active(False)
+    for kind in ('macos-app', 'macos', 'fleet', 'linux'):
+        panel.kind.set_active_id(kind)
+        assert not panel.low_bandwidth.get_visible()
+
+
 def exercise():
     # Run in a child so GTK cannot reuse an existing GDK connection.
     if os.environ['XDG_RUNTIME_DIR'] != os.environ['HOME'] or os.environ['WLR_BACKENDS'] != 'headless':
@@ -616,6 +690,11 @@ def exercise():
                     assert not control.recv(1)
 
     window = Gtk.Window(title='Screenferry', default_width=480, resizable=False)
+    panel = ReceivePanel()
+    window.add(panel)
+    exercise_low_bandwidth(panel, pump)
+    # Discovery starts with empty fields, not the preceding manual address.
+    panel.destroy()
     panel = ReceivePanel()
     window.add(panel)
     window.show_all()

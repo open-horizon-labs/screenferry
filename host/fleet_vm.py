@@ -111,13 +111,21 @@ async def _drain(writer, destination):
         raise TimeoutError(f'VM {destination} stopped accepting data') from exc
 
 
-async def _greeting(peer, target):
+async def _greeting(peer, target, *, eligible):
+    """HEVC is an offer; a bandwidth limit is mandatory if requested."""
     async with asyncio.timeout(15):
         version, w, h = struct.unpack('>BHH', await peer.readexactly(5))
-    if ((version != 6 and not (version == 7 and target == 'windows'))
+    if ((version != 6 and not (target == 'windows' and version in (7, 0x86, 0x87)))
             or not (320 <= w <= 16384 and 240 <= h <= 16384)):
         raise ValueError('Invalid display greeting')
-    return version == 7
+    flags = []
+    if version in (7, 0x87) and eligible and os.getenv('SCREENFERRY_ENCODER'):
+        flags.append('--hevc')
+    if version & 0x80:
+        if not eligible:
+            raise ValueError('Low bandwidth is unavailable for this Windows stream')
+        flags.append('--low-bandwidth')
+    return flags
 
 
 async def _frame(source, tablet, valid, mode, hevc, first=False):
@@ -440,17 +448,12 @@ async def serve_vm(serial, remote, valid, *, target, input_roles=(), extra_input
             await asyncio.sleep(0.25)
 
     try:
-        offer = await _greeting(peer, target)
-        hevc = False
-        if offer and os.getenv('SCREENFERRY_ENCODER'):
-            # Only upgrade the configured, updated hypervisor. Legacy SSH
-            # dispatchers may reject any extension of the fixed command.
-            if remote[0] == 'ssh' and os.getenv('SCREENFERRY_HEVC_VM') == remote[-2]:
-                remote = [*remote[:-1], remote[-1] + ' --hevc']
-                hevc = True
-            elif remote[-1] == 'mirror-0':
-                remote = [*remote, '--hevc']
-                hevc = True
+        # Legacy SSH dispatchers may reject any extension of the fixed command.
+        ssh = remote[0] == 'ssh'
+        eligible = os.getenv('SCREENFERRY_HEVC_VM') == remote[-2] if ssh else remote[-1] == 'mirror-0'
+        flags = await _greeting(peer, target, eligible=eligible)
+        if flags:
+            remote = [*remote[:-1], ' '.join([remote[-1], *flags])] if ssh else [*remote, *flags]
         _check(valid)
         # Use the Linux receiver's duplex socket arrangement. Unlike a paused
         # subprocess stdout pipe, it cannot deadlock wait() at high water.
@@ -467,7 +470,7 @@ async def serve_vm(serial, remote, valid, *, target, input_roles=(), extra_input
             # The Mac display server uses the same framing but does not
             # support QEMU rate controls on its input channel.
             await _race(watch(proc), _session(peer, tablet, source, sink, valid, allowed,
-                                              extra_input, target == 'windows', presented, allow_hevc=hevc))
+                                              extra_input, target == 'windows', presented, allow_hevc='--hevc' in flags))
         finally:
             if not sink.is_closing():
                 sink.write(_RELEASE)

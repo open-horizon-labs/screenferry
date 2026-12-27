@@ -86,7 +86,8 @@ async def serve(reader, writer, target, alias, args, valid):
         command = guest_command(target, alias, args, nv12=offload)
     except ValueError:
         raise PermissionError from None
-    hevc = bool(args and await fleet_vm._greeting(reader, target) and offload)
+    if args:
+        flags = await fleet_vm._greeting(reader, target, eligible=offload)
 
     async def disconnected():
         # A peer can leave while the guest is still starting or not drawing.
@@ -107,7 +108,6 @@ async def serve(reader, writer, target, alias, args, valid):
                 # the viewer or buffer them in the asyncio event loop.
                 raw, capture = socket.socketpair()
                 with raw, capture:
-                    flags = ['--hevc'] if hevc else []
                     encoder = await asyncio.create_subprocess_exec(_FILTER, *flags, stdin=raw, stdout=child)
                     proc = await asyncio.create_subprocess_exec(*command, stdin=child, stdout=capture,
                                                                 stderr=asyncio.subprocess.DEVNULL)
@@ -118,7 +118,7 @@ async def serve(reader, writer, target, alias, args, valid):
             # SFI2 still requires explicit selection within the requested mask.
             # No external input, QEMU feedback or display presentation callback.
             job = fleet_vm._session(reader, writer, source, sink, valid, int(args[1]),
-                                    extra_input=None, adaptive=False, presented=None, allow_hevc=hevc)
+                                    extra_input=None, adaptive=False, presented=None, allow_hevc='--hevc' in flags)
         else:
             sink.write_eof()
             job = _list(source, proc, writer, valid)
