@@ -1,14 +1,27 @@
 # <img src="assets/screenferry.svg" width="56" align="center" alt=""> Screenferry
 
-Use a tablet as a second monitor, place Hyprland windows around you in Apple Vision Pro, or control a remote desktop from a Linux laptop. Tablet and Vision Pro sharing targets **Hyprland on Apple silicon Macs** over USB or local Wi-Fi.
+Keep your apps on the computer that runs them. Use Screenferry to choose where you see them, how you control them and which devices handle the call. Share one window, a whole desktop or the console of a physical computer through **KVMferry**.
 
-[Tablet as a monitor](#tablet-as-a-monitor) · [Spatial Workspace on Vision Pro](#spatial-workspace-on-vision-pro) · [Receive on Linux](#receive-on-linux) · [Setup](#setup)
+For example, put a Windows VM’s desktop on an iPad, use a Surface Duo as the touchpad and join the call from Windows using an iPhone’s camera, microphone and speaker. Closing the iPad viewer leaves the phone’s audio connected.
 
-![Screenferry’s workspace between Chrome and a Linux terminal, captured on Apple Vision Pro](assets/spatial-workspace.png)
+![Screenferry routes: a Duo and iPhone provide input to a Windows VM displayed on iPad; Windows and Mac windows open on Linux, and Hyprland windows on Vision Pro; a NanoKVM carries a physical computer’s video to Linux and returns keyboard and mouse input.](assets/device-routes.svg)
+
+Follow the arrows to see what each device sends. Choose only the connections you need. The [three-device example](#private-fleet-workspaces) uses a Windows VM set up for camera and audio. The iPad shows the whole desktop. To see just the WorkSpaces window, open it on a Linux receiver.
+
+## What do you want to do?
+
+- **Bring one app here.** [Open a Windows or Mac window](#open-just-one-application-window) beside local apps on Linux, or [place Linux windows around you](#spatial-workspace-on-vision-pro) on Vision Pro.
+- **Add a screen.** [Extend or mirror a Linux desktop](#tablet-as-a-monitor) on Android or iPad. Away from home, [connect to a private workspace](#private-fleet-workspaces) over Tailscale.
+- **Reach a physical computer.** [KVMferry](#reach-a-physical-computer-with-kvmferry) lets you see its HDMI output and send USB keyboard and mouse input through a NanoKVM or NanoKVM Go. Install nothing on the computer you control.
+- **Watch an agent work.** [Follow a Windows or Mac app](#watch-an-agent) on Linux, take control when needed, then hand it back.
+- **Leave the screen where it is.** [Share devices with Mediaferry or transfer an item with Clipferry](#without-a-shared-screen). You can also [control an existing screen](#receive-on-linux) without receiving video.
+- **Work over a phone hotspot.** [Low bandwidth](#work-over-a-phone-hotspot) trades motion for lower video traffic while keeping text at its original resolution.
+
+[Set up Screenferry](#setup) · [Receive on Linux](#receive-on-linux) · [Connect an agent](#give-an-agent-its-own-connection)
 
 ## Tablet as a monitor
 
-Keep your editor on the laptop and move the browser to an Android tablet or iPad. You can use more than one tablet.
+Keep your editor on the laptop and move the browser to an Android tablet or iPad. You can use more than one tablet. For local sharing with tablets and Vision Pro, use **Hyprland on an Apple silicon Mac** over USB or local Wi-Fi.
 
 After [setup](#setup), select the tablet in **Screenferry** on Linux. You can also start from a paired iPad or choose **Send apps** or **Extend desktop** beside your computer’s name on Android. Approve app access on Linux when prompted.
 
@@ -35,11 +48,13 @@ Tap to click, drag with two fingers to scroll, or use the laptop’s keyboard an
 
 Place up to eight Linux windows alongside native visionOS apps. Widen a browser window in space and the page reflows on Linux. You don’t need to open the whole desktop.
 
+![Screenferry’s workspace between Chrome and a Linux terminal, captured on Apple Vision Pro](assets/spatial-workspace.png)
+
 ![A native visionOS calculator between a Linux browser and terminal, captured on Apple Vision Pro](assets/linux-and-visionos.png)
 
 Prefer one big screen? Choose **Open Desktop**. On any window, **Curve → Auto** keeps small windows flat and curves wider ones as you resize.
 
-To use a fleet computer, open a Linux workspace link from wm³ or choose **Spatial Workspace via Tailscale**. Check the computer and workspace, then choose **Connect without Input** or **Connect with Input** for pinch and trackpad control. A link never connects on its own or replaces an open session. Windows links don’t open a spatial desktop.
+To use a remote Linux computer, choose **Spatial Workspace via Tailscale**. Check the computer and workspace, then choose **Connect without Input** or **Connect with Input** for pinch and trackpad control. A workspace link never connects on its own or replaces an open session. Windows links don’t open a spatial desktop.
 
 The fleet window picker shows only windows on your spatial display’s active workspaces. Disconnecting a tablet leaves its apps running without bringing them into the headset.
 
@@ -78,7 +93,11 @@ With two or more Linux windows visible, press **Super+P** and choose **Arrangeme
 
 `host/install-launcher` installs three Linux app entries. **Screenferry** handles displays, windows and focused keyboard and pointer input. The other two tools work even when Screenferry is closed. None starts sharing when you open it.
 
-**Mediaferry** — Choose a Linux workspace or Windows VM, find it on Tether or enter its MagicDNS name and workspace, then scan devices. Send a microphone or camera, play the remote sound here, or combine them. Audio negotiates Opus VoIP with raw PCM fallback; camera encoding enforces host-native resolutions and pauses capture automatically when nothing on the remote host is reading the camera. Saved device selections per workspace restore on the next scan. Click **Hide** (or close the window while live) to keep sharing running in the background; reopen or stop from the Screenferry tray menu (which lists each active service and device) or `mediaferry.py --show`/`--stop`. Closing a viewer doesn’t stop the call. BlurCam is a camera provider; registration alone doesn’t share it. Call recording is a separate choice.
+**Mediaferry** — Choose a Linux workspace or Windows VM, enter the host’s MagicDNS name and workspace ID, then scan devices. For a [physical computer](#reach-a-physical-computer-with-kvmferry), enable USB media on the KVM first. Send a microphone or camera, play the remote sound here, or combine them. Closing a viewer doesn’t stop the call.
+
+Click **Hide** (or close the window while live) to keep sharing in the background. Reopen or stop sharing from the Screenferry tray menu or `mediaferry.py --show`/`--stop`. The next scan restores saved device choices for that workspace.
+
+Workspace audio negotiates Opus VoIP with raw PCM fallback. Camera encoding uses host-native resolutions and pauses capture when nothing on the remote host is reading the camera. Registering BlurCam doesn’t share it. Call recording is a separate choice.
 
 **Clipferry** — Transfer one item on demand. No screen or keyboard grant is needed for standalone transfers; only the viewer’s keyboard shortcuts require keyboard access.
 
@@ -99,7 +118,7 @@ The time limits apply to the transfer, not clipboard contents after acceptance. 
 
 ## Receive on Linux
 
-Open **Screenferry → Receive** on the laptop. Under **Session**, select **Linux fleet workspace over Tailscale** or **Windows fleet VM over Tailscale**. Receive runs **Find on Tether** automatically and renews live suggestions silently before they expire; select a suggestion, then choose how to use this computer:
+Open **Screenferry → Receive** on the laptop. Under **Session**, select **Linux fleet workspace over Tailscale** or **Windows fleet VM over Tailscale**. Enter the host’s full MagicDNS name and workspace ID, or select a suggested destination. Choose how to use this computer:
 
 - **Display on this computer** opens a viewer. Keyboard, mouse, and Clipferry (`Ctrl+Shift+V` paste + `Ctrl+C`/`Ctrl+Shift+C`/`Ctrl+X` copy sync) default on when supported by the selected target; uncheck any you don’t want. Plain `Ctrl+V` stays native to Windows unless you opt in. An open viewer does not inhibit your local screensaver or display sleep.
 - **Keyboard for an existing screen** opens no video. Choose a screen, then **Start sending keys**. Switching windows stops sharing and releases held keys. For Linux, leave keyboard sharing off on the destination display and focus the app there first. A spatial workspace isn’t a keyboard destination.
@@ -111,11 +130,11 @@ Under **Local devices**, choose where sound and video go. **Microphone to Window
 
 For Windows clipboard shortcuts, keep **Keyboard** and **Clipferry: send text to Windows** enabled. Choose the paste shortcut mode in Receive (`Ctrl+Shift+V` standard Windows paste, `Ctrl+Shift+V` keeping Shift for browser terminals, `Ctrl+Alt+V` load-only keeping `Ctrl+V` and `Ctrl+Shift+V` native, or `Ctrl+V` from this computer). **Ctrl+C**, **Ctrl+Shift+C**, and **Ctrl+X** inside the focused Windows viewer sync copied Windows text back to your Linux clipboard. **Check paste** tests the configured guest without copying text. The fleet mapping in `~/.config/screenferry/clipboard.toml` uses the exact MagicDNS host and workspace, for example `["machine.tailnet.ts.net"]` with `"desk" = "my-windows-guest"` on the next line. The alias must reach that same Windows guest. A suggestion never supplies a clipboard route.
 
-If a Tether suggestion expires before you start sharing, choose it again or enter the destination manually. An open viewer keeps its destination, and an active call keeps its own **Stop sharing** control.
+If a suggestion expires before you start sharing, choose it again or enter the destination manually. An open viewer keeps its destination, and an active call keeps its own **Stop sharing** control.
 
 ### Open just one application window
 
-In **Receive → Session**, choose **Windows application window** or **macOS application window**. Select a fleet destination with **Find on Tether**, or check **Connect directly to the guest over SSH** and enter the signed-in guest’s SSH alias. Choose **Find windows**, pick a window, then **Open window**. Repeat for another app. Each viewer has its own **Disconnect** button. Neither takes a display away from an existing viewer.
+In **Receive → Session**, choose **Windows application window** or **macOS application window**. Enter the fleet host’s MagicDNS name and workspace ID, or check **Connect directly to the guest over SSH** and enter the signed-in guest’s SSH alias. Choose **Find windows**, pick a window, then **Open window**. Repeat for another app. Each viewer has its own **Disconnect** button. Neither takes a display away from an existing viewer.
 
 Already viewing a desktop? Reopen **Screenferry → Receive → Open an app window**. The desktop stays connected. For a Windows VM over SSH, enter the guest’s own SSH alias. Each app starts view-only, even if you control the desktop. Disconnecting the desktop leaves the apps open.
 
@@ -135,11 +154,25 @@ macos = "mac-guest"
 
 From the terminal, `python3 host/receiver.py --fleet --target windows HOST WORKSPACE --list-windows` lists windows. Replace `--list-windows` with `--window ID` to open one. For direct SSH, omit `--fleet` and `WORKSPACE` and supply the guest as `HOST`.
 
-**Watch an agent** on a Windows or Mac fleet app starts with no clipboard, keyboard or mouse access. Choose it after picking the window, or use `--show ID` instead of `--window ID`. Press **F8** in the viewer and wait for **You have control** before typing. **F9** releases input and lets the agent continue. Losing focus disarms input but doesn't return control. If you disconnect while in control, the agent stays paused: reopen the same window from the same device and press F8 or F9. An older host cannot grant this mode; Screenferry won't silently switch to ordinary sharing.
+A hidden **fleet** viewer keeps its selected display or app. It stops drawing and reporting pictures as shown, but still receives video and checks for disconnects. Returning shows the latest picture on the same connection. Close the viewer to stop the stream entirely.
+
+### Watch an agent
+
+Use this when an [agent connected through Screenferry](#give-an-agent-its-own-connection) is working in a Windows or Mac app. You need a fleet connection, not direct SSH. The handoff applies to that guest’s Screenferry controls, not other ways of accessing the computer.
+
+1. **Watch.** In Linux **Receive**, pick the app window and select **Watch an agent**, or use `--show ID` instead of `--window ID`. The viewer starts without clipboard, keyboard or mouse access. An older host won’t silently switch to ordinary sharing.
+2. **Take control.** Press **F8** in the viewer. Wait for **You have control** before typing. Screenferry pauses the agent’s input.
+3. **Hand back.** Press **F9** to release input and let the agent continue. Switching focus disarms your input but doesn’t hand back control.
+
+If you disconnect while in control, the agent stays paused. Reopen the same window from the same device and press **F8** to resume control or **F9** to hand it back.
 
 If the guest window itself closed, use the original command with `--continue-show ID` in place of `--show ID` on the device that took control. This releases a disconnected pause without opening another window.
 
-A hidden **fleet** viewer keeps its selected display or app. It stops drawing and reporting pictures as shown, but still receives video and checks for disconnects. Returning shows the latest picture on the same connection. Close the viewer to stop the stream entirely.
+### Work over a phone hotspot
+
+On Linux, select **Low bandwidth** in **Receive** before opening a Windows VM desktop (fleet or SSH) or a Windows app through a fleet host. Screenferry keeps the original pixel dimensions, prefers hardware HEVC and limits video to 15 fps and 4 Mb/s instead of 40 Mb/s. The same limits apply to H.264 fallback. Direct SSH app windows don’t use this mode.
+
+This is a video encoder budget, not a cap on your data plan. Keyframes can burst, and audio and camera traffic are separate. With a compatible VM bridge and a fleet viewer that reports frame delivery, each desktop screen can also lower its bitrate when frames arrive late and raise it again when the link clears.
 
 ### Receive a full desktop over SSH
 
@@ -153,12 +186,16 @@ Click the viewer to control it. **F11** toggles full screen. Minimize it to paus
 
 For a receiver-only laptop, use GTK 3, PyGObject and OpenSSH. Run `host/build-receiver` with SDL2 and FFmpeg development libraries. Include the Wayland client development library for automatic workspace pausing. Launch `host/control` from the checkout.
 
+### Reach a physical computer with KVMferry
+
+Use a physical computer even when its operating system can’t run a remote desktop service. Connect its HDMI output and a USB data port to a **NanoKVM** or **NanoKVM Go**. KVMferry runs on the appliance. It sends the computer’s video to your Linux viewer and sends keystrokes and mouse movements back as USB input.
+
+After setup, open **Screenferry → Receive → Session → Physical computers** on Linux. Select the **NanoKVM’s** Tailscale name, not the attached computer’s, then choose **Connect**. Keyboard and mouse start on when USB is ready. Uncheck either to disable it, or both to just watch.
+
 <details>
-<summary>Receive a physical computer through a stock NanoKVM or NanoKVM Go</summary>
+<summary>Install KVMferry on a stock NanoKVM or NanoKVM Go</summary>
 
-Use the NanoKVM's Tailscale node name, not the attached computer's. Both models need Tailscale SSH as root and **H.264 Direct**. Close other video modes first: the appliance has one active encoder mode, shared with the web interface. The attached computer needs no software.
-
-On Linux, open **Screenferry → Receive → Session → Physical computers**. Select the NanoKVM by its Tailscale name and choose **Connect**. Keyboard and mouse start on when USB is ready. Uncheck either to disable it, or both to just watch. The picker automatically checks Tether and the local tailnet. **Find on Tether** refreshes the list immediately. No Tether installation on the appliance is required.
+Both models need Tailscale SSH as root and **H.264 Direct**. Close other video modes first: the appliance has one active encoder mode, shared with the web interface.
 
 On the Linux receiver install Rust via rustup and run `host/build-receiver`. Build for your board:
 
@@ -191,6 +228,8 @@ Choose a role under **Receive → Physical computers**, or choose **Physical com
 Before uninstalling or downgrading, stop sharing and disconnect USB. On the Go run `/usr/local/bin/kvm-go-media disable` on the appliance. On the original remove `/etc/init.d/S99kvmferry` and reboot the appliance; its stock kernel may leave USB disconnected after a live camera unbind. An upgrade saves `/usr/local/bin/kvmferry.previous`. Restore that executable to roll back, or remove both binaries and `/var/lib/kvmferry/session` to uninstall. If installed, remove `/usr/local/bin/kvm-gadget`, `/usr/local/bin/kvm-go-media`, `/etc/systemd/system/kvmferry-usb.service` and `/usr/local/lib/kvmferry/usb_f_uvc.ko`.
 
 </details>
+
+### Set up a desktop host
 
 <details>
 <summary>Set up a macOS guest</summary>
@@ -231,9 +270,9 @@ For Windows app sharing, update the signed-in broker and SSH relay together, ins
 
 **Automatic H.265 (HEVC).** Build the Linux viewer with `host/build-receiver` and libva development headers. `build/screenferry-view --probe-hevc` succeeds when the viewer can offer hardware HEVC decoding. Updated fleet hosts and Linux viewers negotiate HEVC for Windows apps and desktops. Set `SCREENFERRY_HEVC_VM` in the fleet service to the exact updated hypervisor SSH alias for desktop sharing. A restricted SSH dispatcher must allow the existing VM command with a trailing `--hevc` and, for direct VM viewers, `.local/bin/screenferry-serve-vm --codecs`. Reconnect after updating both ends. Older viewers, incompatible hardware and direct SSH app windows use H.264. Set `SCREENFERRY_HEVC=off` on the viewer to force H.264.
 
-**On a phone hotspot**, select **Low bandwidth** in Receive before opening a Windows desktop or a fleet Windows app. It keeps the original pixel dimensions and prefers hardware HEVC, but limits motion to 15 fps and sets a 4 Mb/s video ceiling instead of 40 Mb/s. The same limits apply to H.264 fallback. This is a video encoder budget, not a whole-connection data cap: keyframes can burst, and audio and camera are separate. Direct SSH app windows don't use the fleet encoder. For direct VM connections, allow `--codecs --low-bandwidth` and the VM command with a final `--low-bandwidth` (with or without `--hevc`) in the SSH dispatcher.
+For [Low bandwidth](#work-over-a-phone-hotspot) on direct VM connections, allow `--codecs --low-bandwidth` and the VM command with a final `--low-bandwidth` (with or without `--hevc`) in the SSH dispatcher.
 
-With the updated bridge and a fleet viewer that reports frame delivery, each screen adjusts its own video bitrate. Delayed or missing presentations reduce the rate without downscaling text. The rate recovers as the link clears. The host sends video in paced chunks so input can get through during a large frame, and keeps only the newest pending desktop update. If a viewer stops answering a sent video probe for eight seconds, the host releases its screen and held input. Reconnect to claim a free screen. An idle desktop with a responsive viewer stays connected.
+The host sends video in paced chunks so input can get through during a large frame, and keeps only the newest pending desktop update. If a viewer stops answering a sent video probe for eight seconds, the host releases its screen and held input. Reconnect to claim a free screen. An idle desktop with a responsive viewer stays connected.
 
 **Paste from Linux:** Install the Windows broker below and set up a key-only SSH alias for the signed-in Windows user. In `~/.config/screenferry/clipboard.toml`, map the exact hypervisor SSH name and VM domain to that guest alias:
 
@@ -256,22 +295,22 @@ Use an iPad and an Android tablet as two different screens for one Linux session
 
 Replacing a disconnected screen? On Android or Linux, choose **Resume a disconnected workspace** before opening the Linux display (Linux CLI: `--fleet --resume`). On a Screenferry-managed seat, an empty replacement can take over the apps of one disconnected flat screen. If there are several candidates, or your new display already has work on it, nothing moves. The apps stay on the same computer. This choice lasts one connection and doesn’t enable input or media.
 
-If wm³ sees the fleet, you can open Screenferry without typing a destination:
+To try the Windows desktop example above, use the same full MagicDNS host (such as `machine.tailnet.ts.net`) and workspace ID on each device. Choose **Windows** on each. Start with a running VM and a [configured fleet host](#set-up-a-fleet-workspace).
 
-- **iPad:** in wm³, choose **Settings → Tether → Live workspaces**, then Linux or Windows. Input starts unchecked. Check the connection before extending the display.
-- **iPhone:** in wm³, choose **Settings → Tether → Live workspaces**, then Linux or Windows. Review the destination in Screenferry. Tap **Check media** for Linux or **Check audio** for Windows. To use only a touchpad or keyboard, tap **Control a screen** instead.
-- **Android:** in wm³, choose **Settings → Workspaces**, then Linux or Windows. Choose **Control another screen** to use the phone or tablet as a touchpad or keyboard without receiving video. For a call without a display, choose **Media only** for Linux or **Check audio** for Windows.
-  If Android replaces the Tailscale tunnel during a Windows **view-only** session, Screenferry tries once to reopen that display while the app is in focus. Choose **Cancel** to stop. Sessions with keyboard or pointer access require a manual reconnect.
-- **Linux:** in Screenferry, choose **Receive**, select a fleet session and use **Find on Tether**. Expired suggestions disappear without closing an open screen.
+1. **iPad:** Open **Private displays → Connect via Tailscale**. Leave input unchecked and connect to a regular Windows display. A watch-only mirror can’t accept input from another device.
+2. **Android:** On the Surface Duo or another Android device, choose **Control another screen → Use as touchpad** and select the iPad’s screen. You can use a connected hardware keyboard instead.
+3. **iPhone:** Open **Media → Connect via Tailscale → Check audio**. Select the available microphone, speaker or front camera and join. Leave Screenferry in the foreground. The VM needs a configured route for each device. If you run a second remote desktop inside Windows, that app controls whether the devices reach the inner session.
 
-To enter a destination yourself, use **Connect via Tailscale** on iPad or iPhone, **Connect over Tailscale** on Android, or **Receive** on Linux. Enter the computer’s full MagicDNS name, such as `machine.tailnet.ts.net`, and the workspace name. No pairing file or second login.
+On Linux, use **Receive**. On Android, choose **Connect over Tailscale** for a display or **Share media** for a call. If Android replaces the Tailscale tunnel during a Windows **view-only** session, Screenferry tries once to reopen that display while the app is in focus. Choose **Cancel** to stop. Sessions with keyboard or pointer access require a manual reconnect.
 
 Choose **Media** on iPhone or **Share media** on Android without adding a display. The picker checks the selected workspace before asking for device access. Linux offers configured, unclaimed roles. If the private PipeWire graph is offline, audio and PipeWire cameras disappear. An independent loopback camera can still be available. Missing camera output or required BlurCam files hide the camera. Check again after restoring them. The host verifies the device and starts processing only when you join. Windows offers the available audio directions wired to that guest and a camera only if the host has configured one. All choices start off. Opening a link or checking availability doesn’t start Windows or join a call. Leaving Screenferry stops sharing.
 
 Checking doesn’t reserve a device. If another phone takes the microphone first, check again and choose another role. If the listener doesn’t support availability checks, update it before using these pickers.
 
+### Set up a fleet workspace
+
 <details>
-<summary>Set up a fleet workspace</summary>
+<summary>Configure the Linux listener and workspace</summary>
 
 Use a dedicated Linux account, not the laptop's desktop. The host needs Python 3.11+, the Linux build below, kernel Tailscale with `tailscale0`, and HTTPS certificates enabled on the tailnet. Allow the service account to request its own certificate through `tailscaled` (`TS_PERMIT_CERT_UID`). **Every tailnet device that can reach the listener can request the configured roles.** Screenferry checks membership with the local daemon, including during a connection. An IP address alone is not enough.
 
@@ -310,15 +349,13 @@ python3 host/receiver.py --fleet machine.tailnet.ts.net desk
 
 `status` checks the named Linux or Windows listener, lists available media roles and counts screens accepting each input. It doesn't claim a display, wake Windows or open devices. `[]` or `0` means none available. `null` means the check failed (exit 2). See `checkErrors` for each failed role: `denied` means the host explicitly declined the check, including requests it doesn't support; `no_reply` means it closed without answering; `invalid_reply` means it returned unexpected data. A refusal alone doesn't tell you which permission or host version is responsible. A failed identity check exits 1. These are separate snapshots, not reservations. `probe` tests the display connection itself; `READY` doesn't mean media is available.
 
-Set `tether = true` above the host’s TOML sections to advertise from a Tether machine. If the host itself doesn't run Tether, run `python3 host/fleet_tether.py observe machine.tailnet.ts.net desk` on a Tether peer instead. `python3 host/fleet_tether.py list` shows current offers. Discovery doesn't start a viewer.
-
-**Tether unavailable** means the lookup failed, not that your workspace is offline. Retry **Find on Tether** or enter the MagicDNS host and workspace ID directly. An empty result means Tether answered but had no matching suggestions.
+If discovery returns no suggestions or reports an error, enter the MagicDNS host and workspace ID directly. A failed lookup doesn’t mean the workspace is offline.
 
 Open the keyboard picker directly with `python3 host/fleet_client.py machine.tailnet.ts.net desk keyboard` (or add `--target windows` before `keyboard`). If a screen reconnects, select it again.
 
 On iPhone, open **Connect via Tailscale**, enter the computer and workspace, choose Linux or Windows, then tap **Control a screen**. You can also open it from your call without hanging up. Choose **Use as touchpad** or **Use a keyboard** (a hardware keyboard must be connected), then tap a screen ID. Slide to move, tap to click, hold to drag or use two fingers to scroll or right-click. **Stop** releases input without leaving the call. Switching apps stops both. To reconnect, select the screen again.
 
-On an Android phone or tablet, choose **Control another screen**. If you didn’t come from wm³, enter the computer and workspace, then pick Linux or Windows. Choose **Use as touchpad** or a connected hardware keyboard, then select a screen to start. To check an Android display’s screen ID, press Back on that display. Slide one finger to move, tap to click, hold to drag, or use two fingers to scroll or right-click. During a call, you can still mute or stop media from the control panel. **Stop control** leaves media running. Switching apps stops control and media without disconnecting the remote display.
+On an Android phone or tablet, choose **Control another screen**. Enter the computer and workspace, then pick Linux or Windows. Choose **Use as touchpad** or a connected hardware keyboard, then select a screen to start. To check an Android display’s screen ID, press Back on that display. Slide one finger to move, tap to click, hold to drag, or use two fingers to scroll or right-click. During a call, you can still mute or stop media from the control panel. **Stop control** leaves media running. Switching apps stops control and media without disconnecting the remote display.
 
 To use a dedicated mouse or trackpad from a Linux computer, run `python3 host/fleet_client.py machine.tailnet.ts.net desk pointer --role mouse --device /dev/input/eventN --display DISPLAY_DEVICE_ID`. Use `--role trackpad` for an indirect touchpad. On the display device, use `id` instead of `pointer …` to get its ID, or use `--display self` when the display is on the same computer. Only the named input device is captured, exclusively.
 
