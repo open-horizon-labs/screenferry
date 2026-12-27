@@ -601,7 +601,7 @@ def exercise():
     panel.domain.set_text('another')
     assert panel.mouse.get_active() and not panel.keyboard.get_active()
 
-    # Physical input belongs to one selected device and one connection only.
+    # USB readiness sets defaults; discovery refreshes respect explicit opt-outs.
     # Discovery must not borrow the Windows clipboard or open a viewer.
     attached, detached = 'kvm-abcd.example.ts.net', 'kvm-1234.example.ts.net'
     with patch('kvm_tether.offers', return_value=[(attached, True), (detached, False)]) as kvms, \
@@ -615,8 +615,11 @@ def exercise():
         assert len(panel.kvm_list.get_children()) == 2
         panel.kvm_list.select_row(panel.kvm_list.get_row_at_index(0))
         assert panel.keyboard.is_sensitive() and panel.mouse.is_sensitive()
-        panel.keyboard.set_active(True)
-        panel.mouse.set_active(True)
+        assert panel.keyboard.get_active() and panel.mouse.get_active()
+        panel.action.clicked()
+        eventually(lambda: connect.called and panel.cancel is None and panel.kvm_search.get_sensitive(), pump)
+        assert connect.call_args.args[:3] == (attached, True, True)
+        connect.reset_mock()
         panel.kvm_list.select_row(panel.kvm_list.get_row_at_index(1))
         assert not panel.keyboard.get_active() and not panel.mouse.get_active()
         assert not panel.keyboard.is_sensitive() and not panel.mouse.is_sensitive()
@@ -626,22 +629,34 @@ def exercise():
         eventually(lambda: connect.called and panel.cancel is None and panel.kvm_search.get_sensitive(), pump)
         assert connect.call_args.args[:3] == (detached, False, False)
         panel.kvm_list.select_row(panel.kvm_list.get_row_at_index(0))
-        panel.mouse.set_active(True)
+        panel.keyboard.set_active(False)
+        kvms.return_value = [(attached, True)]
+        panel.kvm_search.clicked()
+        eventually(lambda: panel.kvm_search.get_sensitive(), pump)
+        assert not panel.keyboard.get_active() and panel.mouse.get_active()
         panel.action.clicked()
         eventually(lambda: connect.call_count == 2 and panel.cancel is None and panel.kvm_search.get_sensitive(), pump)
         assert connect.call_args.args[:3] == (attached, False, True)
-        assert not panel.mouse.get_active()
+        assert not panel.keyboard.get_active() and panel.mouse.get_active()
+        panel.mouse.set_active(False)
+        panel.action.clicked()
+        eventually(lambda: connect.call_count == 3 and panel.cancel is None and panel.kvm_search.get_sensitive(), pump)
+        assert connect.call_args.args[:3] == (attached, False, False)
         panel.keyboard.set_active(True)
         kvms.return_value = [(attached, False)]
         panel.kvm_search.clicked()
         eventually(lambda: panel.kvm_search.get_sensitive(), pump)
         assert not panel.keyboard.get_active() and not panel.keyboard.is_sensitive()
+        kvms.return_value = [(attached, True)]
+        panel.kvm_search.clicked()
+        eventually(lambda: panel.kvm_search.get_sensitive(), pump)
+        assert panel.keyboard.get_active() and panel.mouse.get_active()
         # A click after suspend must not reuse the old offer or input state.
         panel._kvm_deadline = 0
         kvms.return_value = []
         panel.action.clicked()
         eventually(lambda: panel.kvm_search.get_sensitive(), pump)
-        assert not panel.action.get_sensitive() and connect.call_count == 2
+        assert not panel.action.get_sensitive() and connect.call_count == 3
         assert 'No physical computers' in panel.status.get_text()
         kvms.return_value = None
         panel.kvm_search.clicked()

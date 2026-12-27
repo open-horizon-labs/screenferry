@@ -640,6 +640,7 @@ def main(argv=None):
                         help='Ask to resume a disconnected workspace if this Linux fleet display is empty')
     parser.add_argument('--keyboard', action='store_true', help='Share this keyboard with the focused viewer')
     parser.add_argument('--mouse', action='store_true', help='Share the pointer with the focused viewer')
+    parser.add_argument('--view-only', action='store_true', help='Disable both keyboard and mouse for --kvm')
     parser.add_argument('--reconnect', action='store_true',
                         help='Reattach an interrupted Windows fleet display without renewing its permissions')
     parser.add_argument('--clipferry-ctrl-v', action='store_true',
@@ -647,7 +648,7 @@ def main(argv=None):
     parser.add_argument('--clipferry-paste', choices=PASTE_MODES,
                         help='Enable mapped Windows clipboard paste with the selected shortcut mode')
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument('--kvm', action='store_true', help='View a NanoKVM over Tailscale SSH (view only unless input is selected)')
+    mode.add_argument('--kvm', action='store_true', help='Control a NanoKVM over Tailscale SSH (both inputs by default when USB is ready)')
     mode.add_argument('--fleet', action='store_true', help='Receive a fleet display over Tailscale (view only unless input is selected)')
     mode.add_argument('--head', choices=('0', '1'), help='VM display (default: 0)')
     mode.add_argument('--desktop', action='store_true', help='View the named desktop display instead of a VM')
@@ -656,9 +657,11 @@ def main(argv=None):
     args = parser.parse_args(argv)
     fleet_target = args.fleet_target or 'linux'
     app = args.list_windows or args.window is not None
+    if args.view_only and (not args.kvm or args.keyboard or args.mouse):
+        parser.error('--view-only requires --kvm without --keyboard or --mouse')
     if args.kvm:
         if app or args.target is not None or args.fleet_target:
-            parser.error('--kvm takes only a host and optional --keyboard and --mouse')
+            parser.error('--kvm takes a host and optional --keyboard, --mouse or --view-only')
         if not _kvm_host(args.host):
             parser.error('--kvm requires a Tailscale node name or FQDN without a username')
     elif app:
@@ -701,6 +704,9 @@ def main(argv=None):
     previous = signal.signal(signal.SIGTERM, lambda *_: cancel.set())
     try:
         if args.kvm:
+            if not (args.view_only or args.keyboard or args.mouse):
+                from kvm_tether import usb_ready
+                args.keyboard = args.mouse = usb_ready(args.host)
             connect_kvm(args.host, args.keyboard, args.mouse, cancel, ready)
         elif args.list_windows:
             print(json.dumps(app_windows(args.host, args.target, fleet_target), ensure_ascii=False))

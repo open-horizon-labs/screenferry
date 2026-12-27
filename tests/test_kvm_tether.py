@@ -61,6 +61,14 @@ class KvmTetherTests(unittest.TestCase):
                 out.write(reply)
             yield SimpleNamespace(stdout=stream, wait=lambda timeout: 0)
 
+    def test_explicit_host_distinguishes_missing_usb_from_failed_probe(self):
+        self.replies = {GO: VERSION + b'configured\n', ORIGINAL: VERSION + b'unavailable\n'}
+        self.assertTrue(kvm.usb_ready(GO))
+        self.assertFalse(kvm.usb_ready(ORIGINAL))
+        self.replies[GO] = OSError()
+        with self.assertRaisesRegex(RuntimeError, 'Tailscale SSH'):
+            kvm.usb_ready(GO)
+
     def test_picker_rechecks_both_inputs_without_a_publisher_or_tether(self):
         self.local.return_value = status(peer(GO.upper()), peer(ORIGINAL))
         self.replies = {GO: VERSION + b'configured\n', ORIGINAL: VERSION + b'unavailable\n'}

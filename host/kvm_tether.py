@@ -98,6 +98,14 @@ def _check(name, usb):
     return None
 
 
+def usb_ready(name):
+    """Check an explicitly requested KVM without opening its video or HID session."""
+    ready = _check(name, usb=True)
+    if ready is None:
+        raise RuntimeError('Cannot check KVMferry USB status. Check Tailscale SSH or use --view-only.')
+    return ready
+
+
 def _checks(names, *, usb, quitting=None):
     if not names:
         return {}

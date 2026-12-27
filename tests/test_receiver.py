@@ -253,7 +253,8 @@ class ReceiverTests(unittest.TestCase):
         conflicts = [['guest'], ['--target', 'linux'], ['--list-windows'], ['--window', '123'],
                      ['--head', '0'], ['--desktop'], ['--fleet'], ['--resume'], ['--reconnect'],
                      ['--copy-clipboard'], ['--check-clipboard'], ['--keyboard', '--clipferry-ctrl-v'],
-                     ['--keyboard', '--clipferry-paste', 'standard']]
+                     ['--keyboard', '--clipferry-paste', 'standard'],
+                     ['--view-only', '--keyboard'], ['--view-only', '--mouse']]
         with patch.object(receiver.sp, 'Popen') as spawn, patch('sys.stderr'):
             for args in [[host] for host in invalid] + [['kvm-dbda', *flags] for flags in conflicts]:
                 with self.subTest(args=args), self.assertRaises(SystemExit) as error:
@@ -273,7 +274,9 @@ assert os.read(0, 1) == b'I'
 os.write(1, b'A')
 signal.pause()
 ''', kvm=True)
-        for flags, mask, inputs in (([], '0', 'view only'), (['--keyboard'], '1', 'keyboard'),
+        usb_ready = self.enterContext(patch('kvm_tether.usb_ready', side_effect=[True, False]))
+        for flags, mask, inputs in (([], '3', 'keyboard + mouse'), ([], '0', 'view only'),
+                                    (['--view-only'], '0', 'view only'), (['--keyboard'], '1', 'keyboard'),
                                     (['--mouse'], '2', 'mouse'), (['--keyboard', '--mouse'], '3', 'keyboard + mouse')):
             host = 'kvm-dbda' if not flags else 'kvm-dbda.tailnet.ts.net'
             with self.subTest(flags=flags), patch('builtins.print') as status, \
@@ -284,17 +287,18 @@ signal.pause()
                 self.assertEqual(local.args[0][2:], ['--dynamic', mask])
                 self.assertIn(inputs, local.args[0][1])
                 status.assert_called_once_with(f'Connected to KVM ({inputs}) on {host}. F11 toggles full screen.', flush=True)
+        self.assertEqual(usb_ready.call_count, 2)
 
     def test_kvm_transport_cannot_announce_ready_or_hide_its_error(self):
         self._children('signal.pause()', "sys.exit('READY\\nKVM busy')", kvm=True)
         with patch('builtins.print') as status, self.assertRaisesRegex(SystemExit, 'KVM busy'):
-            receiver.main(['--kvm', 'kvm-dbda'])
+            receiver.main(['--kvm', 'kvm-dbda', '--view-only'])
         status.assert_not_called()
 
     def test_kvm_interrupt_reaps_both_ends(self):
         self._children("os.write(2, b'READY\\n'); signal.pause()", 'signal.pause()', kvm=True)
         with patch('builtins.print', side_effect=KeyboardInterrupt), self.assertRaises(SystemExit) as error:
-            receiver.main(['--kvm', 'kvm-dbda'])
+            receiver.main(['--kvm', 'kvm-dbda', '--view-only'])
         self.assertEqual(error.exception.code, 130)
 
     def _children(self, viewer, video, master=None, *, kvm=False):

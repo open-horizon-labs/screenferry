@@ -145,7 +145,7 @@ For a receiver-only laptop, use GTK 3, PyGObject and OpenSSH. Run `host/build-re
 
 Use the NanoKVM's Tailscale node name, not the attached computer's. Both models need Tailscale SSH as root and **H.264 Direct**. Close other video modes first: the appliance has one active encoder mode, shared with the web interface. The attached computer needs no software.
 
-On Linux, open **Screenferry → Receive → Session → Physical computers**. Select the NanoKVM by its Tailscale name and choose **Connect**. The picker automatically checks Tether and the local tailnet. **Find on Tether** refreshes the list immediately. Keyboard and mouse start off and are available only when the NanoKVM reports USB ready. No Tether installation on the appliance is required.
+On Linux, open **Screenferry → Receive → Session → Physical computers**. Select the NanoKVM by its Tailscale name and choose **Connect**. Keyboard and mouse start on when USB is ready. Uncheck either to disable it, or both to just watch. The picker automatically checks Tether and the local tailnet. **Find on Tether** refreshes the list immediately. No Tether installation on the appliance is required.
 
 On the Linux receiver install Rust via rustup and run `host/build-receiver`. Build for your board:
 
@@ -165,7 +165,7 @@ python3 host/receiver.py --kvm NODE
 
 `host/kvm-login` uses the existing NanoKVM web login. For a 1Password Login, use `op item get ITEM --format=json --reveal | host/kvm-login NODE --op-stdin` instead. It saves only a root-readable vendor session on the device. Repeat when the session expires or is revoked. A two-factor login challenge is not supported. No new Screenferry enrollment, network listener, firmware flash or change to the vendor services is needed.
 
-The viewer starts **view only**. Add `--keyboard`, `--mouse` or both for control. Select absolute mouse mode and check that `status` reports USB `configured` before sharing input. On the original, `status` reports encoder settings, not HDMI signal detection. To check the first picture without opening a viewer, run `tailscale ssh root@NODE /usr/local/bin/kvmferry probe`. Close the viewer to stop the on-demand host.
+`--kvm` defaults to keyboard and mouse when USB is configured, otherwise video only. Use `--view-only` to disable input or `--keyboard` or `--mouse` to request just one. Select absolute mouse mode on the NanoKVM. On the original, `status` reports encoder settings, not HDMI signal detection. To check the first picture without opening a viewer, run `tailscale ssh root@NODE /usr/local/bin/kvmferry probe`. Close the viewer to stop the on-demand host.
 
 An upgrade saves the previous executable as `/usr/local/bin/kvmferry.previous`. To roll back, move it over `/usr/local/bin/kvmferry` on the device. To uninstall, remove those two files and `/var/lib/kvmferry/session`.
 

@@ -199,7 +199,7 @@ class ReceivePanel(Gtk.Box):
         self.search.connect('clicked', self.discover)
         self.offers.connect('changed', self.choose)
         self.kvm_search.connect('clicked', self.discover)
-        self.kvm_list.connect('row-selected', self._select_kvm)
+        self._kvm_selection = self.kvm_list.connect('row-selected', self._select_kvm)
         for entry in (self.fleet_host, self.workspace):
             entry.connect('changed', self.destination_changed)
             entry.connect('activate', self.submit)
@@ -391,32 +391,38 @@ class ReceivePanel(Gtk.Box):
 
     def _select_kvm(self, *_):
         if self.kvm and not self.cancel:
-            # An input grant never travels to a different physical machine.
-            self.keyboard.set_active(False)
-            self.mouse.set_active(False)
+            selected = self.kvm_list.get_selected_row()
+            enabled = bool(selected and selected.usb)
+            self.keyboard.set_active(enabled)
+            self.mouse.set_active(enabled)
             self.reset()
 
     def _show_kvms(self, devices):
         if devices == self._kvms:
             return
         selected = self.kvm_list.get_selected_row()
-        previous = selected.host if selected else None
-        for row in self.kvm_list.get_children():
-            row.destroy()
-        self._kvms = devices
-        for host, usb in devices:
-            row = Gtk.ListBoxRow()
-            row.host, row.usb = host, usb
-            row.set_tooltip_text(host)
-            line = Gtk.Box(spacing=12, margin=8)
-            line.add(Gtk.Label(label=host.split('.')[0], xalign=0, hexpand=True,
-                               ellipsize=Pango.EllipsizeMode.END))
-            line.add(Gtk.Label(label='USB ready' if usb else 'View only · USB not ready'))
-            row.add(line)
-            self.kvm_list.add(row)
-            row.show_all()
-            if host == previous or (not previous and len(devices) == 1):
-                self.kvm_list.select_row(row)
+        previous = (selected.host, selected.usb) if selected else None
+        # Rebuilding a list is not a new selection. Preserve an explicit
+        # keyboard/mouse opt-out when another appliance comes or goes.
+        with self.kvm_list.handler_block(self._kvm_selection):
+            for row in self.kvm_list.get_children():
+                row.destroy()
+            self._kvms = devices
+            for host, usb in devices:
+                row = Gtk.ListBoxRow()
+                row.host, row.usb = host, usb
+                row.set_tooltip_text(host)
+                line = Gtk.Box(spacing=12, margin=8)
+                line.add(Gtk.Label(label=host.split('.')[0], xalign=0, hexpand=True,
+                                   ellipsize=Pango.EllipsizeMode.END))
+                line.add(Gtk.Label(label='USB ready' if usb else 'View only · USB not ready'))
+                row.add(line)
+                self.kvm_list.add(row)
+                row.show_all()
+                if (previous and host == previous[0]) or (not previous and len(devices) == 1):
+                    self.kvm_list.select_row(row)
+        if previous not in devices:
+            self._select_kvm()
 
     def _discover_kvms(self):
         import kvm_tether
@@ -654,7 +660,7 @@ class ReceivePanel(Gtk.Box):
             if not self._kvms:
                 self.status.set_text('No physical computers found. Check KVMferry and Tailscale SSH.')
             elif not selected:
-                self.status.set_text('Choose a physical computer. Connections start view only.')
+                self.status.set_text('Choose a computer. Keyboard and mouse are on by default when USB is ready.')
             elif not selected.usb:
                 self.status.set_text('View only. Connect the NanoKVM’s USB cable to the computer to enable input.')
             elif self.keyboard.get_active() or self.mouse.get_active():
@@ -1132,7 +1138,7 @@ class ReceivePanel(Gtk.Box):
                 self.action.set_label('_Connect')
             else:
                 if kvm:
-                    self._select_kvm()
+                    self.reset()
                     self.discover()
                 elif error and not windows:
                     self.reset()
