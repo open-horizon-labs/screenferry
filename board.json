@@ -19,6 +19,16 @@
       "sender": "board-check",
       "createdAt": "2026-12-27T06:58:19.824Z",
       "expiresAt": "2026-12-27T07:03:16.583Z"
+    },
+    {
+      "id": "9b5eb3a3b2f6491d97abd055f63ad3b2",
+      "fromStep": "linux-desktops-low-bandwidth-and-aut-6ee268",
+      "toStep": "macos-and-tart-desktops-low-bandwidt-313303",
+      "replyTo": null,
+      "text": "On-demand delivery check for #8 and #9. No action needed.",
+      "sender": "board-check",
+      "createdAt": "2026-12-27T07:01:56.445Z",
+      "expiresAt": "2026-12-27T07:06:56.445Z"
     }
   ]
 }
