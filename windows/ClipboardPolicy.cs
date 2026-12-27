@@ -1,4 +1,5 @@
 using System;
+using System.Buffers.Binary;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -9,7 +10,84 @@ internal static class ClipboardPolicy
 {
     // Distinct from every request mode and the write acknowledgement (0/1).
     internal const byte Ready = (byte)'r', Locked = (byte)'l', Busy = (byte)'b', Empty = (byte)'e', TooLarge = (byte)'t';
+    internal const byte Declined = (byte)'d';
+    internal const int MaxPngBytes = 32 << 20;
     private static readonly UTF8Encoding Utf8 = new(false, true);
+    private static readonly uint[] CrcTable = CreateCrcTable();
+
+    internal static bool PngSize(int length) => length is > 0 and <= MaxPngBytes;
+
+    private static uint[] CreateCrcTable()
+    {
+        var table = new uint[256];
+        for (uint i = 0; i < table.Length; i++)
+        {
+            uint crc = i;
+            for (int bit = 0; bit < 8; bit++)
+                crc = (crc >> 1) ^ ((crc & 1) == 0 ? 0u : 0xedb88320u);
+            table[i] = crc;
+        }
+        return table;
+    }
+
+    // Return the length through IEND. The caller decides whether native allocator padding is allowed.
+    internal static int PngLength(ReadOnlySpan<byte> data)
+    {
+        if (!PngSize(data.Length) || data.Length < 8 ||
+            BinaryPrimitives.ReadUInt64BigEndian(data) != 0x89504e470d0a1a0aUL)
+            return 0;
+        bool image = false;
+        for (int offset = 8; offset <= data.Length - 12;)
+        {
+            uint size = BinaryPrimitives.ReadUInt32BigEndian(data[offset..]);
+            if (size > data.Length - offset - 12) return 0;
+            int end = offset + 8 + (int)size;
+            var chunk = data[(offset + 4)..end];
+            uint crc = uint.MaxValue;
+            foreach (byte value in chunk)
+                crc = CrcTable[(crc ^ value) & 0xff] ^ (crc >> 8);
+            if (~crc != BinaryPrimitives.ReadUInt32BigEndian(data[end..])) return 0;
+            var type = chunk[..4];
+            if (offset == 8)
+            {
+                if (!type.SequenceEqual("IHDR"u8) || size != 13 ||
+                    BinaryPrimitives.ReadInt32BigEndian(chunk[4..]) <= 0 ||
+                    BinaryPrimitives.ReadInt32BigEndian(chunk[8..]) <= 0)
+                    return 0;
+            }
+            else if (type.SequenceEqual("IHDR"u8)) return 0;
+            else if (type.SequenceEqual("IDAT"u8) && size != 0) image = true;
+            else if (type.SequenceEqual("IEND"u8)) return size == 0 && image ? end + 4 : 0;
+            offset = end + 4;
+        }
+        return 0;
+    }
+
+    internal static (byte, uint) Consent(Action requireInteractive, Func<uint> sequence, Func<bool> approve)
+    {
+        try
+        {
+            requireInteractive();
+            uint before = sequence();
+            if (!approve()) return (Declined, 0);
+            requireInteractive();
+            return before == sequence() ? (Ready, before) : (Busy, 0);
+        }
+        catch (UnauthorizedAccessException) { return (Locked, 0); }
+    }
+
+    internal static (byte, byte[]?) ReadPng(Action requireInteractive, Func<uint> sequence, Func<(byte, byte[]?)> read)
+    {
+        try
+        {
+            requireInteractive();
+            uint before = sequence();
+            var result = read();
+            requireInteractive();
+            return before == sequence() ? result : (Busy, null);
+        }
+        catch (UnauthorizedAccessException) { return (Locked, null); }
+    }
 
     internal static byte Check(Action requireInteractive, Func<bool> open, Func<bool> close)
     {
@@ -78,17 +156,19 @@ internal static class ClipboardPolicy
         return 1;
     }
 
-    internal static bool Write(Action requireInteractive, Func<uint> sequence, Action set, Func<bool> hasUnicode)
+    internal static bool Write(Action requireInteractive, Func<uint> sequence, Action set, Func<bool> hasFormat,
+        uint? consentSequence = null)
     {
         try
         {
             requireInteractive();
             uint before = sequence();
+            if (consentSequence.HasValue && consentSequence.Value != before) return false;
             set();
             requireInteractive();
-            // A previously copied Unicode string must not turn a no-op into success.
+            // An existing clipboard item must not turn a no-op into success.
             uint after = sequence();
-            return after != 0 && after != before && hasUnicode() && sequence() == after;
+            return after != 0 && after != before && hasFormat() && sequence() == after;
         }
         catch (UnauthorizedAccessException) { return false; }
         catch (ExternalException) { return false; } // OLE clipboard unavailable.

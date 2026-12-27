@@ -12,7 +12,7 @@ using Microsoft.Win32.SafeHandles;
 
 namespace Screenferry;
 
-internal static class Program
+internal static partial class Program
 {
     private static readonly UTF8Encoding Utf8 = new(false, true);
     private const string Unavailable = "{\"error\":\"Windows desktop broker unavailable\"}";
@@ -28,9 +28,10 @@ internal static class Program
     {
         bool windows = args is ["--list-windows"] ||
             args is ["--window" or "--window-nv12", var id, var mask] && WindowStream.Valid(id, mask);
-        if (!windows && args is not ([] or ["--broker"] or ["--clipboard"] or ["--clipboard-check"] or ["--clipboard-read"]))
+        if (!windows && args is not ([] or ["--broker"] or ["--clipboard"] or ["--clipboard-check"] or
+                ["--clipboard-read"] or ["--clipboard-png"] or ["--clipboard-png-read"]))
         {
-            Console.Error.WriteLine("Usage: screenferry-accessibility [--broker | --clipboard | --clipboard-check | --clipboard-read | --list-windows | --window ID MASK | --window-nv12 ID MASK]");
+            Console.Error.WriteLine("Usage: screenferry-accessibility [--broker | --clipboard | --clipboard-check | --clipboard-read | --clipboard-png | --clipboard-png-read | --list-windows | --window ID MASK | --window-nv12 ID MASK]");
             return 2;
         }
         try
@@ -44,6 +45,8 @@ internal static class Program
                 return SendClipboard(name, user, args[0] == "--clipboard-check").GetAwaiter().GetResult();
             else if (args is ["--clipboard-read"])
                 return ReadClipboard(name, user).GetAwaiter().GetResult();
+            else if (args is ["--clipboard-png"] or ["--clipboard-png-read"])
+                return RelayClipboardPng(name, user, args[0] == "--clipboard-png-read").GetAwaiter().GetResult();
             else if (windows)
             {
                 using var pipe = new NamedPipeClientStream(".", name, PipeDirection.InOut, PipeOptions.Asynchronous,
@@ -215,6 +218,12 @@ internal static class Program
                 return;
             case ClipboardReadMode:
                 SendClipboardText(connection).GetAwaiter().GetResult();
+                return;
+            case ClipboardPngMode:
+                ReceiveClipboardPng(connection).GetAwaiter().GetResult();
+                return;
+            case ClipboardPngReadMode:
+                SendClipboardPng(connection).GetAwaiter().GetResult();
                 return;
             case AccessibilityMode:
                 break;

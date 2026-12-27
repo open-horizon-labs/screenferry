@@ -3,6 +3,7 @@
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess as sp
 import sys
 import tempfile
@@ -75,6 +76,65 @@ class ReadTests(unittest.TestCase):
         for error in (OSError(), sp.TimeoutExpired('ssh', 10)):
             with self.subTest(error=error), mapped(), patch.object(windows.sp, 'run', side_effect=error):
                 self.assertEqual(windows.read_clipboard(ROUTE), (b'u', None))
+
+
+class PngTests(unittest.TestCase):
+    def relay(self, script, option):
+        def command(alias, *args):
+            self.assertEqual(alias, 'guest')
+            self.assertEqual(args, ('screenferry-accessibility', option))
+            return [sys.executable, '-B', '-c', script]
+
+        return patch.object(windows, 'ssh', side_effect=command)
+
+    def test_png_write_waits_for_consent_and_preserves_bytes(self):
+        from test_clipferry_transfer import PNG
+
+        for status in (b'r', b'd'):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as directory:
+                received = Path(directory) / 'received'
+                script = (
+                    'import sys; stream=sys.stdin.buffer; out=sys.stdout.buffer; '
+                    f'assert stream.read(4) == {struct.pack("<I", len(PNG))!r}; '
+                    f'out.write({status!r}); out.flush(); '
+                    f'from pathlib import Path; Path({str(received)!r}).write_bytes(stream.read()); '
+                    f'out.write({status!r})')
+
+                with mapped(), self.relay(script, '--clipboard-png'), patch.object(windows.binary, 'read_png', return_value=PNG):
+                    if status == b'r':
+                        self.assertIn('Copied one PNG', windows.send_png(ROUTE))
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, 'declined'):
+                            windows.send_png(ROUTE)
+                # A declined sender may be killed before its read sees EOF, but cannot receive bytes.
+                if status == b'r' or received.exists():
+                    self.assertEqual(received.read_bytes(), PNG if status == b'r' else b'')
+
+    def test_png_read_requires_full_success_before_touching_local_clipboard(self):
+        from test_clipferry_transfer import PNG
+
+        header = b'r' + struct.pack('<I', len(PNG))
+        for reply, code in ((header + PNG, 0), (header + PNG[:-1], 0), (header + PNG + b'!', 0),
+                            (header + PNG, 1), (b'l', 1)):
+            with self.subTest(code=code, size=len(reply)), mapped(), \
+                 self.relay(f'import sys; sys.stdout.buffer.write({reply!r}); sys.exit({code})',
+                            '--clipboard-png-read'), patch.object(windows.binary, 'write_png') as local:
+                if reply == header + PNG and code == 0:
+                    windows.receive_png(ROUTE)
+                    local.assert_called_once_with(PNG)
+                else:
+                    with self.assertRaises(RuntimeError):
+                        windows.receive_png(ROUTE)
+                    local.assert_not_called()
+
+    def test_png_does_not_follow_a_revoked_or_remapped_guest(self):
+        for action in (windows.send_png, windows.receive_png):
+            with self.subTest(action=action), mapped('other'), patch.object(windows, 'ssh') as ssh, \
+                 patch.object(windows.binary, 'read_png') as local:
+                with self.assertRaisesRegex(RuntimeError, 'not mapped'):
+                    action(ROUTE)
+                ssh.assert_not_called()
+                local.assert_not_called()
 
 
 class WindowTests(unittest.TestCase):

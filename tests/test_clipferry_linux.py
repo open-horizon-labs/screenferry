@@ -56,7 +56,9 @@ class Clipferry(unittest.TestCase):
         if sp.call(['/usr/bin/python3', '-c', "import gi; gi.require_version('Gtk','3.0')"]):
             self.skipTest('Needs GTK 3')
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        env = dict(HOME=str(root), XDG_RUNTIME_DIR=str(root), LANG='C.UTF-8', PATH='/usr/bin',
+        tools = [str(Path(shutil.which(x)).parent) for x in ('sway', 'swaymsg', 'wtype', 'wl-copy', 'wl-paste')]
+        env = dict(HOME=str(root), XDG_RUNTIME_DIR=str(root), LANG='C.UTF-8',
+                   PATH=':'.join(dict.fromkeys(['/usr/bin', *tools])),
                    WLR_BACKENDS='headless', WLR_RENDERER='pixman', GDK_BACKEND='wayland',
                    GSETTINGS_BACKEND='memory', NO_AT_BRIDGE='1', XDG_SESSION_TYPE='wayland',
                    DBUS_SESSION_BUS_ADDRESS=f'unix:path={root}/none',

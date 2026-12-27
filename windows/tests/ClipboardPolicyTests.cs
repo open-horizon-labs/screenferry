@@ -46,6 +46,29 @@ internal static class ClipboardPolicyTests
         check(!Write(() => sequence++, () => false), "Missing Unicode text acknowledged");
         check(!Write(() => sequence++, () => { sequence++; return true; }), "Replacement acknowledged");
         check(Write(() => sequence++, () => true), "Fresh Unicode text rejected");
+        check(!ClipboardPolicy.Write(Active, () => sequence, () => Unexpected(), Unexpected, sequence - 1),
+            "Stale PNG consent replaced a changed clipboard");
+        check(ClipboardPolicy.Consent(Locked, () => sequence, Unexpected).Item1 == ClipboardPolicy.Locked,
+            "A locked desktop showed a PNG approval");
+        check(ClipboardPolicy.Consent(Active, () => sequence, () => false).Item1 == ClipboardPolicy.Declined,
+            "A declined PNG offer was acknowledged");
+        check(ClipboardPolicy.Consent(Active, () => sequence, () => { sequence++; return true; }).Item1 ==
+            ClipboardPolicy.Busy, "PNG approval applied to a changed clipboard");
+        check(ClipboardPolicy.Consent(Active, () => sequence, () => true) == (ClipboardPolicy.Ready, sequence),
+            "A stable, accepted PNG offer was rejected");
+
+        var png = Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAEHRFWHRUZXN0AHByZXNlcnZlIG1l4FSQdAAAAA1JREFUeJxjEDKY0AAAAn0BU291GY0AAAAASUVORK5CYII=");
+        // Check all cuts, including a good signature with truncated image or end chunks.
+        check(ClipboardPolicy.PngLength(png) == png.Length, "Valid clipboard PNG was rejected");
+        for (int i = 0; i < png.Length; i++)
+            check(ClipboardPolicy.PngLength(png.AsSpan(0, i)) == 0, "Truncated PNG was accepted");
+        var corrupt = (byte[])png.Clone();
+        corrupt[44] ^= 1;
+        check(ClipboardPolicy.PngLength(corrupt) == 0, "Corrupt PNG chunk was accepted");
+        check(ClipboardPolicy.ReadPng(Active, () => sequence++, () => (ClipboardPolicy.Ready, png)) ==
+            (ClipboardPolicy.Busy, null), "A PNG whose clipboard changed was returned");
+        check(ClipboardPolicy.ReadPng(Active, () => sequence, () => (ClipboardPolicy.Ready, png)) ==
+            (ClipboardPolicy.Ready, png), "PNG clipboard bytes were altered");
 
         const int limit = 1 << 20;
         static string? NoText() => throw new InvalidOperationException("Unexpected clipboard access");

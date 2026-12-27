@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Transfer one text item. Only an explicit KVM typing request sends keys."""
+"""Transfer one clipboard item or file. Only an explicit KVM typing request sends keys."""
 
 import os
 import shutil
@@ -8,13 +8,18 @@ import sys
 import threading
 
 import clipferry_linux as linux
+import clipferry_transfer as binary
 
-# The remote SSH command only bridges into an already waiting local window.
-if __name__ == '__main__' and sys.argv[1:] == ['--deliver']:
-    try:
-        sys.exit(linux.deliver())
-    except (OSError, ValueError, RuntimeError, KeyError, IndexError):
-        sys.exit(1)
+# An SSH relay can only bridge into an existing one-shot inbox, never touch the clipboard.
+if __name__ == '__main__' and len(sys.argv) > 1:
+    if sys.argv[1:] in (['--deliver'], ['--deliver-item']):
+        try:
+            deliver = linux.deliver if sys.argv[1] == '--deliver' else binary.deliver
+            sys.exit(deliver())
+        except (OSError, ValueError, RuntimeError, KeyError, IndexError):
+            sys.exit(1)
+    if not (len(sys.argv) == 3 and sys.argv[1] == '--kvm'):
+        sys.exit(binary.cli(sys.argv[1:]))
 
 import gi
 
@@ -29,12 +34,23 @@ from remote_shell import validate_host
 
 
 KVM_MODES = {'kvm': 'put', 'from-kvm': 'get', 'type-kvm': 'type', 'type-staged': 'type-staged'}
+LINUX_SEND = {'linux', 'send-image', 'send-file'}
+LINUX_RECEIVE = {'receive', 'receive-image', 'receive-file'}
+FILE_MODES = {'send-file', 'receive-file'}
+WINDOWS_RECEIVE = {'from-windows', 'from-windows-png'}
+WINDOWS_MODES = WINDOWS_RECEIVE | {'windows', 'windows-png'}
 DESCRIPTIONS = {
     'windows': 'Send text to the selected Windows clipboard now. Paste in Windows with Ctrl+V. No keys are sent.',
     'from-windows': 'Read the selected Windows clipboard once and copy its text here. No keys are sent.',
-    'linux': 'On the other Linux computer, choose Receive in Clipferry first. It has 60 seconds to accept.',
+    'windows-png': 'Send one PNG to a mapped Windows guest. Accept the offer on that desktop before its clipboard changes.',
+    'from-windows-png': 'Copy one PNG from the selected Windows guest to this Wayland clipboard. No keys are sent.',
+    'linux': 'On the other Linux computer, choose Receive text in Clipferry first. It has 60 seconds to accept.',
     'flux': 'Offer text to a paired iPhone. Flux keeps sharing history and may queue it for 15 minutes. Tap Copy there to accept.',
     'receive': 'Wait up to 60 seconds for one Linux sender over SSH. Review the source before replacing this clipboard.',
+    'send-image': 'On the other Linux computer, choose Receive PNG first. Send the PNG on this Wayland clipboard as-is (up to 32 MiB).',
+    'receive-image': 'Wait up to 60 seconds for one PNG over SSH. Review the source before replacing this Wayland clipboard.',
+    'send-file': 'Choose one file (up to 1 GiB). On the receiving Linux computer, choose Receive file first.',
+    'receive-file': 'Choose a new filename. Wait up to 60 seconds for one Linux sender over SSH. Existing files are never replaced.',
     'kvm': 'Replace the KVM’s temporary text for 60 seconds (up to 64 KiB). This does not type or change the attached computer’s clipboard.',
     'from-kvm': 'Move staged text from the KVM to this clipboard. This cannot read the attached computer’s clipboard.',
     'type-kvm': 'Type this clipboard into the focused field on the attached computer. ' + kvm.TYPE_HINT,
@@ -130,9 +146,12 @@ class ClipWindow(Gtk.Window):
         box.add(self.setup)
         self.mode = Gtk.ComboBoxText()
         self.mode.get_accessible().set_name('Transfer direction')
-        for key, label in [('windows', 'Send to Windows'), ('from-windows', 'Receive from Windows'),
-                           ('linux', 'Send to Linux over SSH'), ('flux', 'Send to iPhone with Flux'),
-                           ('receive', 'Receive here from Linux'),
+        for key, label in [('windows', 'Send text to Windows'), ('from-windows', 'Receive text from Windows'),
+                           ('windows-png', 'Send PNG to Windows'), ('from-windows-png', 'Receive PNG from Windows'),
+                           ('linux', 'Send text to Linux'), ('receive', 'Receive text from Linux'),
+                           ('send-image', 'Send PNG to Linux'), ('receive-image', 'Receive PNG from Linux'),
+                           ('send-file', 'Send file to Linux'), ('receive-file', 'Receive file from Linux'),
+                           ('flux', 'Send to iPhone with Flux'),
                            ('kvm', 'Stage text on a KVM'), ('from-kvm', 'Receive staged text from a KVM'),
                            ('type-kvm', 'Type this clipboard via KVM'),
                            ('type-staged', 'Type staged text via KVM')]:
@@ -143,6 +162,12 @@ class ClipWindow(Gtk.Window):
         self.host = Gtk.Entry(placeholder_text='SSH host or user@host')
         self.host.get_accessible().set_name('Receiving Linux computer')
         self.setup.add(self.host)
+        self.file_path = None
+        self.file = Gtk.Button()
+        self.file.connect('clicked', self.choose_file)
+        self.setup.add(self.file)
+        self.file_label = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.MIDDLE)
+        self.setup.add(self.file_label)
         self.row = Gtk.Box(spacing=8)
         self.setup.add(self.row)
         self.destination = Gtk.ComboBoxText(hexpand=True)
@@ -168,7 +193,22 @@ class ClipWindow(Gtk.Window):
         box.show_all()
         self.host.set_no_show_all(True)
         self.row.set_no_show_all(True)
+        self.file.set_no_show_all(True)
+        self.file_label.set_no_show_all(True)
         self.mode.set_active_id('kvm' if kvm_host is not None else 'windows')
+
+    def choose_file(self, *_):
+        save = self.mode.get_active_id() == 'receive-file'
+        chooser = Gtk.FileChooserNative.new(
+            'Choose where to save the file' if save else 'Choose one file to send',
+            self, Gtk.FileChooserAction.SAVE if save else Gtk.FileChooserAction.OPEN, '_Choose', '_Cancel')
+        chooser.set_local_only(True)
+        if self.file_path:
+            chooser.set_filename(self.file_path)
+        if chooser.run() == Gtk.ResponseType.ACCEPT:
+            self.file_path = chooser.get_filename()
+            self.changed()
+        chooser.destroy()
 
     def reset(self, *_):
         mode = self.mode.get_active_id()
@@ -178,13 +218,20 @@ class ClipWindow(Gtk.Window):
         self.destination.remove_all()
         kvm_mode = mode in KVM_MODES
         self.destination.append_text('Choose a KVM' if kvm_mode else 'Choose a destination')
-        self.destination.get_accessible().set_name('KVM' if kvm_mode else 'Send text to')
+        self.destination.get_accessible().set_name('KVM' if kvm_mode else 'Transfer device')
         self.destination.set_active(0)
-        windows_mode = mode in ('windows', 'from-windows')
+        windows_mode = mode in WINDOWS_MODES
         self.row.set_visible(windows_mode or kvm_mode or mode == 'flux')
-        self.host.set_visible(mode == 'linux')
+        self.host.set_visible(mode in LINUX_SEND)
+        self.file_path = None
+        self.file.set_visible(mode in FILE_MODES)
+        self.file_label.hide()
+        self.file.set_label('Choose where to save…' if mode == 'receive-file' else 'Choose a file…')
         self.action.set_label({
             'receive': '_Wait for text', 'from-windows': '_Receive clipboard text once',
+            'send-image': '_Send PNG once', 'receive-image': '_Wait for PNG',
+            'windows-png': '_Send PNG once', 'from-windows-png': '_Receive clipboard PNG once',
+            'send-file': '_Send file once', 'receive-file': '_Wait for file',
             'kvm': '_Stage this clipboard once', 'from-kvm': '_Copy staged text here',
             'type-kvm': '_Type this clipboard…', 'type-staged': '_Type staged text…',
         }.get(mode, '_Send clipboard text once'))
@@ -206,8 +253,8 @@ class ClipWindow(Gtk.Window):
                         return
                 self.status.set_text('Choose a KVM. No text read yet.')
                 return
-            ready = ('Only the selected guest is read.' if mode == 'from-windows' else
-                     'Only the selected device gets this text.')
+            ready = ('Only the selected guest is read.' if mode in WINDOWS_RECEIVE else
+                     'Only the selected device receives this item.')
             self.status.set_text(ready if items else message)
 
         def load():
@@ -235,17 +282,27 @@ class ClipWindow(Gtk.Window):
         mode = self.mode.get_active_id()
         index = self.destination.get_active()
         valid = False
-        if mode == 'receive':
-            self.status.set_text('Not listening. Nothing will be copied without approval.')
-            valid = True
-        elif mode == 'linux':
+        if mode in FILE_MODES:
+            self.file_label.set_text(self.file_path or '')
+            self.file_label.set_tooltip_text(self.file_path)
+            self.file_label.set_visible(bool(self.file_path))
+        if mode in LINUX_RECEIVE:
+            valid = mode != 'receive-file' or bool(self.file_path)
+            self.status.set_text('Not listening. Nothing will be copied without approval.' if valid else
+                                 'Choose the new file’s name and folder.')
+        elif mode in LINUX_SEND:
             try:
                 validate_host(self.host.get_text().strip())
                 valid = True
             except ValueError:
                 pass
-            self.status.set_text('Send once over an existing trusted SSH connection.' if valid else
-                                 'Enter the receiving computer’s SSH host.')
+            if not valid:
+                self.status.set_text('Enter the receiving computer’s SSH host.')
+            elif mode == 'send-file' and not self.file_path:
+                valid = False
+                self.status.set_text('Choose one local file to send.')
+            else:
+                self.status.set_text('Send once over an existing trusted SSH connection.')
         elif index > 0 and mode in KVM_MODES:
             self.kvm_host, ready = self.items[index - 1][0]
             typing = KVM_MODES[mode] in kvm.TYPING
@@ -256,7 +313,7 @@ class ClipWindow(Gtk.Window):
                 prefix = 'USB keyboard: ' if typing else 'From: ' if mode == 'from-kvm' else 'To: '
                 self.status.set_text(prefix + self.kvm_host)
         elif index > 0:
-            self.status.set_text(('From: ' if mode == 'from-windows' else 'To: ') + self.items[index - 1][1])
+            self.status.set_text(('From: ' if mode in WINDOWS_RECEIVE else 'To: ') + self.items[index - 1][1])
             valid = True
         else:
             self.status.set_text('Choose one destination. No text read yet.')
@@ -272,10 +329,12 @@ class ClipWindow(Gtk.Window):
     def close_listener(self, *_):
         self.request = None
         if self.listener is not None:
+            if isinstance(self.listener, binary.Inbox):
+                self.listener.cancel()
             self.listener.close()
             self.listener = None
 
-    def approve(self, source, size, deadline):
+    def approve(self, source, size, deadline, *, item='text item', path=None):
         result = threading.Event()
         accepted = False
 
@@ -285,10 +344,11 @@ class ClipWindow(Gtk.Window):
                 result.set()
                 return
             prompt = Gtk.MessageDialog(transient_for=self, modal=True, destroy_with_parent=True,
-                                       text='Replace this clipboard?')
-            prompt.format_secondary_text(f'One text item ({size:,} bytes) from SSH source {source}.')
+                                       text='Save one file?' if path else 'Replace this clipboard?')
+            details = f'One {item} ({size:,} bytes) from SSH source {source}.'
+            prompt.format_secondary_text(f'{details}\nSave to: {path}' if path else details)
             prompt.add_button('_Decline', Gtk.ResponseType.CANCEL)
-            prompt.add_button('_Copy here', Gtk.ResponseType.ACCEPT)
+            prompt.add_button('_Save file' if path else '_Copy here', Gtk.ResponseType.ACCEPT)
             prompt.set_default_response(Gtk.ResponseType.CANCEL)
             timeout = GLib.timeout_add(max(1, int(1000 * (deadline - linux.now()))),
                                        prompt.response, Gtk.ResponseType.CANCEL)
@@ -301,19 +361,19 @@ class ClipWindow(Gtk.Window):
         GLib.idle_add(ask)
         return result.wait(max(0, deadline - linux.now())) and accepted
 
-    def run_task(self, task):
+    def run_task(self, task, *, finish_before_exit=False):
         def run():
             try:
                 message = task()
             except TimeoutError:
                 message = 'Transfer expired. No retry scheduled.'
-            except (ValueError, RuntimeError) as exc:
+            except (ValueError, RuntimeError, FileExistsError) as exc:
                 message = str(exc)
             except (OSError, subprocess.SubprocessError):
                 message = 'Transfer not confirmed. Check both computers before retrying.'
             GLib.idle_add(self.finish, message)
 
-        threading.Thread(target=run, daemon=True).start()
+        threading.Thread(target=run, daemon=not finish_before_exit).start()
 
     def confirm_typing(self, host, staged):
         source = 'staged text' if staged else 'this clipboard'
@@ -335,19 +395,45 @@ class ClipWindow(Gtk.Window):
         self.setup.set_sensitive(False)
         self.action.set_sensitive(False)
         mode = self.mode.get_active_id()
-        if mode == 'receive':
+        if mode in LINUX_RECEIVE:
             try:
-                self.listener = linux.Inbox()
+                self.listener = linux.Inbox() if mode == 'receive' else binary.Inbox()
             except (RuntimeError, OSError) as exc:
                 self.finish(str(exc))
                 return
-            deadline = linux.now() + linux.LIFETIME
-            self.status.set_text('Waiting for one offer for 60 seconds. Close to stop.')
             listener = self.listener
-            self.run_task(lambda: linux.receive(listener, deadline, self.approve))
+            path = self.file_path
+
+            def ready():
+                GLib.idle_add(self.status.set_text, 'Waiting for one offer for 60 seconds. Close to stop.')
+
+            if mode == 'receive-file':
+                self.status.set_text('Checking the destination…')
+                self.run_task(lambda: binary.receive_file(path, lambda source, size, deadline:
+                    self.approve(source, size, deadline, item='file', path=path),
+                    ready=ready, listener=listener), finish_before_exit=True)
+            elif mode == 'receive-image':
+                self.run_task(lambda: binary.receive_image(lambda source, size, deadline:
+                    self.approve(source, size, deadline, item='PNG image'), ready=ready, listener=listener))
+            else:
+                ready()
+                deadline = linux.now() + linux.LIFETIME
+                self.run_task(lambda: linux.receive(listener, deadline, self.approve))
             return
-        target = (self.host.get_text().strip() if mode == 'linux' else
+        target = (self.host.get_text().strip() if mode in LINUX_SEND else
                   self.items[self.destination.get_active() - 1][0])
+        if mode == 'send-file':
+            path = self.file_path
+            self.status.set_text('Sending one file after receiver approval…')
+            self.run_task(lambda: binary.send_file(target, path))
+            return
+        if mode in ('send-image', 'windows-png', 'from-windows-png'):
+            action = {'send-image': binary.send_image, 'windows-png': windows.send_png,
+                      'from-windows-png': windows.receive_png}[mode]
+            self.status.set_text('Reading the selected clipboard once…' if mode == 'from-windows-png' else
+                                 'Sending one PNG after receiver approval…')
+            self.run_task(lambda: action(target))
+            return
         if mode == 'from-kvm':
             self.status.set_text('Retrieving staged text…')
             self.run_task(lambda: receive_from_kvm(target))
@@ -392,8 +478,6 @@ class ClipWindow(Gtk.Window):
 
 
 if __name__ == '__main__':
-    if len(sys.argv) != 1 and not (len(sys.argv) == 3 and sys.argv[1] == '--kvm'):
-        sys.exit('Usage: clipferry [--kvm HOST]')
     GLib.set_prgname('clipferry')
     window = ClipWindow(kvm_host=sys.argv[2] if len(sys.argv) == 3 else None)
     window.connect('destroy', Gtk.main_quit)
