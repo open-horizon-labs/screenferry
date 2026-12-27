@@ -729,6 +729,13 @@ def exercise():
                 assert ext_events == ['SHOW']
                 panel.stop_media.clicked()
                 assert ext_events == ['SHOW', 'STOP']
+                # Closing an idle MediaWindow in another process must never
+                # clobber an active external Mediaferry's live status file.
+                other = MediaWindow(client, Controller(), available=lambda: True)
+                other.destroy()
+                kept = read_live_status()
+                assert kept is not None and kept['roles'] == ['mic', 'speaker', 'camera']
+                assert kept['devices']['camera'] == 'BlurCam (registered)'
                 panel.destroy()
         finally:
             ext_stop.set()

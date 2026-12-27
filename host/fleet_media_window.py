@@ -50,6 +50,10 @@ def _write_json(path, payload):
 
 
 def _write_live_status(phase, *, client=None, roles=(), devices=None, hidden=False):
+    if phase not in ('connecting', 'live'):
+        existing = read_live_status()
+        if existing and existing['pid'] != os.getpid():
+            return
     payload = {'pid': os.getpid(), 'phase': phase, 'roles': list(roles), 'hidden': bool(hidden)}
     if client is not None and phase in ('connecting', 'live'):
         payload.update(host=client.host, workspace=client.workspace, target=client.target)
