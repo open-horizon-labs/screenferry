@@ -9,12 +9,13 @@ namespace Screenferry;
 // size), so a resize always starts a new SPS/PPS/IDR, never a dependent frame.
 internal sealed unsafe class WindowEncoder : IDisposable
 {
-    private const int Fps = 30, NeedMoreInput = unchecked((int)0xc00d6d72);
+    private const int Fps = 30, MaxWidth = 4096, MaxHeight = 2304, NeedMoreInput = unchecked((int)0xc00d6d72);
     private const long Duration = 10_000_000 / Fps;
     private nint transform, outputSample, outputBuffer;
     private long time;
     private bool first = true;
     private readonly int sourceWidth, sourceHeight;
+    private readonly bool downscale;
     public int Width { get; }
     public int Height { get; }
 
@@ -22,9 +23,21 @@ internal sealed unsafe class WindowEncoder : IDisposable
     {
         sourceWidth = width;
         sourceHeight = height;
-        double scale = Math.Min(1, Math.Min(1920.0 / width, 1080.0 / height));
-        Width = Math.Max(64, (int)(width * scale) & ~1);
-        Height = Math.Max(64, (int)(height * scale) & ~1);
+        if (width <= MaxWidth && height <= MaxHeight)
+        {
+            // Keep exact 1:1 native pixels (trimming at most 1 trailing odd pixel)
+            // instead of resampling crisp UI/terminal text.
+            Width = Math.Max(64, width & ~1);
+            Height = Math.Max(64, height & ~1);
+            downscale = false;
+        }
+        else
+        {
+            double scale = Math.Min((double)MaxWidth / width, (double)MaxHeight / height);
+            Width = Math.Max(64, (int)(width * scale) & ~1);
+            Height = Math.Max(64, (int)(height * scale) & ~1);
+            downscale = true;
+        }
         Check(MFStartup(0x20070, 0));
         try
         {
@@ -34,8 +47,10 @@ internal sealed unsafe class WindowEncoder : IDisposable
             Check(((delegate* unmanaged[Stdcall]<nint, nint*, int>)Method(transform, 8))(transform, &attributes));
             try { Set32(attributes, new("9c27891a-ed7a-40e1-88e8-b22727a024ee"), 1); } // MF_LOW_LATENCY
             finally { Release(ref attributes); }
-            MediaType(output: true);
-            MediaType(output: false);
+            ConfigureQuality(100);
+            int profile = SetOutputProfile();
+            if (profile < 77) ConfigureQuality(profile);
+            MediaType(output: false, profile: profile);
             OutputInfo info;
             Check(((delegate* unmanaged[Stdcall]<nint, int, OutputInfo*, int>)Method(transform, 7))(transform, 0, &info));
             if (info.Size is <= 0 or > 8 * 1024 * 1024) throw new InvalidDataException();
@@ -64,7 +79,17 @@ internal sealed unsafe class WindowEncoder : IDisposable
     private static void SetGuid(nint obj, Guid key, Guid value) =>
         Check(((delegate* unmanaged[Stdcall]<nint, Guid*, Guid*, int>)Method(obj, 24))(obj, &key, &value));
 
-    private void MediaType(bool output)
+    private int SetOutputProfile()
+    {
+        foreach (int profile in new[] { 100, 77, 66 }) // High, Main, Baseline
+        {
+            if (TryMediaType(output: true, profile: profile) >= 0) return profile;
+        }
+        MediaType(output: true, profile: 66);
+        return 66;
+    }
+
+    private int TryMediaType(bool output, int profile)
     {
         Check(MFCreateMediaType(out var type));
         try
@@ -76,15 +101,57 @@ internal sealed unsafe class WindowEncoder : IDisposable
             SetPair(type, new("1652c33d-d6b2-4012-b834-72030849a37d"), Width, Height);
             SetPair(type, new("c459a2e8-3d2c-4e44-b132-fee5156c7bb0"), Fps, 1);
             SetPair(type, new("c6376a1e-8d0a-4027-be45-6d9a0ad39bb6"), 1, 1);
+            // Windows' inbox H.264 MFT omits SPS VUI color flags, so receiver.cpp selects
+            // limited-range BT.601 by default. Match limited-range BT.601 on both sides.
+            Set32(type, new("3e23d450-2c75-4d25-a00e-b91670d12327"), 2); // MF_MT_YUV_MATRIX = BT601
+            Set32(type, new("c21b8ee5-b956-4071-8daf-325edf5cab11"), 2); // MF_MT_VIDEO_NOMINAL_RANGE = 16_235
             if (output)
             {
-                Set32(type, new("20332624-fb0d-4d9e-bd0d-cbf6786c102e"), Math.Max(512000, Width * Height * 4));
-                Set32(type, new("ad76a80b-2d5c-4e0b-b375-64e520137036"), 66); // baseline
+                int avgBitrate = (int)Math.Clamp((long)Width * Height * 12, 4_000_000L, 40_000_000L);
+                Set32(type, new("20332624-fb0d-4d9e-bd0d-cbf6786c102e"), avgBitrate);
+                Set32(type, new("ad76a80b-2d5c-4e0b-b375-64e520137036"), profile);
             }
             // IMFTransform.SetOutputType must precede SetInputType.
-            Check(((delegate* unmanaged[Stdcall]<nint, int, nint, int, int>)Method(transform, output ? 16 : 15))(transform, 0, type, 0));
+            return ((delegate* unmanaged[Stdcall]<nint, int, nint, int, int>)Method(transform, output ? 16 : 15))(transform, 0, type, 0);
         }
         finally { Release(ref type); }
+    }
+
+    private void MediaType(bool output, int profile) => Check(TryMediaType(output, profile));
+
+    private void ConfigureQuality(int profile)
+    {
+        Guid codecApiIid = new("901db4c7-31ce-41a2-85dc-8fa0bf41b8da");
+        nint api = 0;
+        if (((delegate* unmanaged[Stdcall]<nint, Guid*, nint*, int>)Method(transform, 0))(transform, &codecApiIid, &api) < 0 || api == 0)
+            return;
+        try
+        {
+            // Prefer Quality rate control (CRF-like, crisp static/scrolling text); fall back to PeakConstrainedVBR.
+            Guid rateControl = new("1c0608e9-370c-4710-8a58-cb6181c42423");
+            if (SetCodecU32(api, rateControl, 3) < 0)
+                SetCodecU32(api, rateControl, 2);
+            SetCodecU32(api, new("fcbf57a3-7ea5-4b0c-9644-69b40c39c391"), 90); // AVEncCommonQuality
+            SetCodecU32(api, new("98332df8-03cd-476b-89fa-3f9e442dec9f"), 50); // AVEncCommonQualityVsSpeed
+            SetCodecU32(api, new("9651eae4-39b9-4ebf-85ef-d7f444ec7465"),
+                (uint)Math.Clamp((long)Width * Height * 20, 8_000_000L, 60_000_000L)); // AVEncCommonMaxBitRate
+            SetCodecU32(api, new("95f31b26-95a4-41aa-9303-246a7fc6eef1"), 60); // AVEncMPVGOPSize
+            if (profile >= 77)
+                SetCodecBool(api, new("ee6cad62-d305-4248-a50e-e1b255f7caf8"), true); // AVEncH264CABACEnable
+        }
+        finally { Release(ref api); }
+    }
+
+    private static int SetCodecU32(nint api, Guid key, uint value)
+    {
+        var v = new Variant { Vt = 19, UInt = value }; // VT_UI4
+        return ((delegate* unmanaged[Stdcall]<nint, Guid*, Variant*, int>)Method(api, 9))(api, &key, &v);
+    }
+
+    private static int SetCodecBool(nint api, Guid key, bool value)
+    {
+        var v = new Variant { Vt = 11, Bool = value ? (short)-1 : (short)0 }; // VT_BOOL
+        return ((delegate* unmanaged[Stdcall]<nint, Guid*, Variant*, int>)Method(api, 9))(api, &key, &v);
     }
 
     private static void Sample(int size, out nint sample, out nint buffer)
@@ -159,7 +226,7 @@ internal sealed unsafe class WindowEncoder : IDisposable
             {
                 if (kind switch
                     {
-                        7 => previous != 0 || i + 4 >= end || data[i + 4] != 66,
+                        7 => previous != 0 || i + 4 >= end || data[i + 4] is not (66 or 77 or 100),
                         8 => previous != 7,
                         5 => previous is not (8 or 5),
                         _ => first || previous is not (0 or 1)
@@ -176,24 +243,42 @@ internal sealed unsafe class WindowEncoder : IDisposable
         return data[..written];
     }
 
-    // Top-down BGRA to limited-range BT.601, 2x2 box-filtered chroma. Never
-    // sample the undefined padding outside a WGC frame's ContentSize.
+    // Top-down BGRA to limited-range BT.601, 2x2 box-filtered chroma. Exact 1:1
+    // native pixels whenever the window fits within 4096x2304; bilinear only if >4K.
     private void ConvertNV12(byte* source, int pitch, byte* yPlane)
     {
         byte* uv = yPlane + Width * Height;
-        int dx = (sourceWidth << 16) / Width;
-        for (int y = 0; y < Height; y += 2)
+        if (!downscale)
         {
-            byte* row = source + y * sourceHeight / Height * pitch;
-            byte* next = source + (y + 1) * sourceHeight / Height * pitch;
+            for (int y = 0; y < Height; y += 2)
+            {
+                byte* row = source + y * pitch;
+                byte* next = row + pitch;
+                for (int x = 0; x < Width; x += 2)
+                {
+                    int o = x * 4, r = 0, g = 0, blue = 0;
+                    yPlane[x] = Luma(row + o, ref r, ref g, ref blue);
+                    yPlane[x + 1] = Luma(row + o + 4, ref r, ref g, ref blue);
+                    yPlane[Width + x] = Luma(next + o, ref r, ref g, ref blue);
+                    yPlane[Width + x + 1] = Luma(next + o + 4, ref r, ref g, ref blue);
+                    *uv++ = (byte)(128 + ((-38 * r - 74 * g + 112 * blue + 512) >> 10));
+                    *uv++ = (byte)(128 + ((112 * r - 94 * g - 18 * blue + 512) >> 10));
+                }
+                yPlane += 2 * Width;
+            }
+            return;
+        }
+        int dx = (sourceWidth << 16) / Width;
+        int dy = (sourceHeight << 16) / Height;
+        for (int y = 0, fy = 0; y < Height; y += 2, fy += 2 * dy)
+        {
             for (int x = 0, fx = 0; x < Width; x += 2, fx += 2 * dx)
             {
-                int a = (fx >> 16) * 4, b = ((fx + dx) >> 16) * 4;
                 int r = 0, g = 0, blue = 0;
-                yPlane[x] = Luma(row + a, ref r, ref g, ref blue);
-                yPlane[x + 1] = Luma(row + b, ref r, ref g, ref blue);
-                yPlane[Width + x] = Luma(next + a, ref r, ref g, ref blue);
-                yPlane[Width + x + 1] = Luma(next + b, ref r, ref g, ref blue);
+                yPlane[x] = SampleBilinear(source, pitch, fx, fy, ref r, ref g, ref blue);
+                yPlane[x + 1] = SampleBilinear(source, pitch, fx + dx, fy, ref r, ref g, ref blue);
+                yPlane[Width + x] = SampleBilinear(source, pitch, fx, fy + dy, ref r, ref g, ref blue);
+                yPlane[Width + x + 1] = SampleBilinear(source, pitch, fx + dx, fy + dy, ref r, ref g, ref blue);
                 *uv++ = (byte)(128 + ((-38 * r - 74 * g + 112 * blue + 512) >> 10));
                 *uv++ = (byte)(128 + ((112 * r - 94 * g - 18 * blue + 512) >> 10));
             }
@@ -201,10 +286,33 @@ internal sealed unsafe class WindowEncoder : IDisposable
         }
     }
 
+    private byte SampleBilinear(byte* source, int pitch, int fx, int fy, ref int r, ref int g, ref int b)
+    {
+        int x0 = Math.Min(fx >> 16, sourceWidth - 1), y0 = Math.Min(fy >> 16, sourceHeight - 1);
+        int x1 = Math.Min(x0 + 1, sourceWidth - 1), y1 = Math.Min(y0 + 1, sourceHeight - 1);
+        int wx = (fx >> 8) & 255, wy = (fy >> 8) & 255;
+        int iw00 = (256 - wx) * (256 - wy), iw10 = wx * (256 - wy), iw01 = (256 - wx) * wy, iw11 = wx * wy;
+        byte* p00 = source + y0 * pitch + x0 * 4, p10 = source + y0 * pitch + x1 * 4;
+        byte* p01 = source + y1 * pitch + x0 * 4, p11 = source + y1 * pitch + x1 * 4;
+        int bl = (p00[0] * iw00 + p10[0] * iw10 + p01[0] * iw01 + p11[0] * iw11 + 32768) >> 16;
+        int gr = (p00[1] * iw00 + p10[1] * iw10 + p01[1] * iw01 + p11[1] * iw11 + 32768) >> 16;
+        int rd = (p00[2] * iw00 + p10[2] * iw10 + p01[2] * iw01 + p11[2] * iw11 + 32768) >> 16;
+        r += rd; g += gr; b += bl;
+        return (byte)(16 + ((66 * rd + 129 * gr + 25 * bl + 128) >> 8));
+    }
+
     private static byte Luma(byte* p, ref int r, ref int g, ref int b)
     {
         r += p[2]; g += p[1]; b += p[0];
         return (byte)(16 + ((66 * p[2] + 129 * p[1] + 25 * p[0] + 128) >> 8));
+    }
+
+    [StructLayout(LayoutKind.Explicit, Size = 24)]
+    private struct Variant
+    {
+        [FieldOffset(0)] public ushort Vt;
+        [FieldOffset(8)] public uint UInt;
+        [FieldOffset(8)] public short Bool;
     }
 
     private struct OutputInfo { public int Flags, Size, Alignment; }

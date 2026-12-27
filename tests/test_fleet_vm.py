@@ -39,6 +39,21 @@ class DisplayModeTests(unittest.TestCase):
             with self.subTest(nal=invalid), self.assertRaises(ValueError):
                 vm._mode(parameters + invalid)
 
+    def test_high_and_main_profile_sps(self):
+        # High profile (0x64) 1920x1200 and Main profile (0x4d) 1280x800 SPS/PPS + IDR.
+        import subprocess
+        for profile, size in (('high', (1920, 1200)), ('main', (1280, 800))):
+            raw = subprocess.check_output([
+                'ffmpeg', '-loglevel', 'error', '-f', 'lavfi',
+                '-i', f'color=c=black:s={size[0]}x{size[1]}:r=30',
+                '-frames:v', '1', '-c:v', 'libx264', '-profile:v', profile,
+                '-pix_fmt', 'yuv420p', '-f', 'h264', '-',
+            ])
+            # Strip trailing AUD/SEI before SPS if present.
+            sps = raw.index(b'\x00\x00\x00\x01\x67')
+            with self.subTest(profile=profile):
+                self.assertEqual(vm._mode(raw[sps:]), size)
+
 
 class VMInputTests(unittest.TestCase):
     def setUp(self):

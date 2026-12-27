@@ -34,7 +34,7 @@ def _size(w, h):
 
 
 def _mode(frame):
-    """Read the progressive baseline SPS before forwarding a changed picture.
+    """Read the progressive Baseline/Main/High SPS before forwarding a changed picture.
     VideoToolbox and x264 use different, equally valid NAL reference priorities."""
     start = 4 if frame.startswith(b'\0\0\0\1') else 3
     if not frame.startswith(b'\0\0\1', start - 3) or len(frame) <= start:
@@ -42,10 +42,11 @@ def _mode(frame):
     if frame[start] & 0x9f == 1:
         return None
     end = frame.find(b'\0\0\1', start + 1, start + 128)
-    if (frame[start] not in (0x27, 0x47, 0x67) or end < start + 5 or frame[start + 1] != 0x42 or
+    profile = frame[start + 1] if end >= start + 5 else 0
+    if (frame[start] not in (0x27, 0x47, 0x67) or end < start + 5 or profile not in (0x42, 0x4d, 0x64) or
             end + 3 >= len(frame) or frame[end + 3] not in (0x28, 0x48, 0x68) or
             not _IDR.search(frame, end + 4)):
-        raise ValueError('Expected a baseline SPS/PPS and keyframe')
+        raise ValueError('Expected a baseline/main/high SPS/PPS and keyframe')
     rbsp = frame[start + 4:end].replace(b'\0\0\3', b'\0\0')
     bits = (b >> i & 1 for b in rbsp for i in range(7, -1, -1))
 
@@ -60,8 +61,26 @@ def _mode(frame):
             n = n * 2 + next(bits)
         return n - 1
 
+    def se():  # signed Exp-Golomb
+        v = ue()
+        return (v + 1) // 2 if v & 1 else -(v // 2)
+
     try:
         ue()  # parameter set id
+        if profile == 0x64:  # High profile header extensions (H.264 Table 7-1)
+            if ue() != 1:  # chroma_format_idc == 4:2:0 only
+                raise ValueError('Unsupported VM chroma format')
+            ue()  # bit_depth_luma_minus8
+            ue()  # bit_depth_chroma_minus8
+            next(bits)  # qpprime_y_zero_transform_bypass_flag
+            if next(bits):  # seq_scaling_matrix_present_flag
+                for idx in range(8):
+                    if next(bits):  # seq_scaling_list_present_flag[idx]
+                        last_scale = next_scale = 8
+                        for _ in range(16 if idx < 6 else 64):
+                            if next_scale != 0:
+                                next_scale = (last_scale + se() + 256) % 256
+                            last_scale = last_scale if next_scale == 0 else next_scale
         ue()  # log2_max_frame_num_minus4
         order = ue()
         if order == 0:
