@@ -617,6 +617,15 @@ def _kvm_host(host):
             and all(re.fullmatch(label, part) for part in host.split('.')))
 
 
+def connect_kvm(host, keyboard, mouse, cancel, ready):
+    if not _kvm_host(host):
+        raise ValueError('Expected a Tailscale node name without a username.')
+    mask = str(int(keyboard) | (int(mouse) << 1))
+    remote = ['tailscale', 'ssh', 'root@' + host, '/usr/local/bin/kvmferry serve ' + mask]
+    title = f'KVM on {host} — Screenferry — {_inputs(keyboard, mouse)}'
+    _ssh_view(remote, [str(VIEWER), title, '--dynamic', mask], cancel, ready, multiplex=False)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument('host', help='Tailscale node name or FQDN for --kvm, full MagicDNS name for --fleet, '
@@ -692,10 +701,7 @@ def main(argv=None):
     previous = signal.signal(signal.SIGTERM, lambda *_: cancel.set())
     try:
         if args.kvm:
-            mask = str(int(args.keyboard) | (int(args.mouse) << 1))
-            remote = ['tailscale', 'ssh', 'root@' + args.host, '/usr/local/bin/kvmferry serve ' + mask]
-            title = f'KVM on {args.host} — Screenferry — {_inputs(args.keyboard, args.mouse)}'
-            _ssh_view(remote, [str(VIEWER), title, '--dynamic', mask], cancel, ready, multiplex=False)
+            connect_kvm(args.host, args.keyboard, args.mouse, cancel, ready)
         elif args.list_windows:
             print(json.dumps(app_windows(args.host, args.target, fleet_target), ensure_ascii=False))
         elif app:

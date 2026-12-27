@@ -373,6 +373,7 @@ def serve(tray, quitting):
 
 
 if __name__ == "__main__":
+    import kvm_tether
     from tray import GLib, Gtk, Tray
 
     quitting = threading.Event()
@@ -446,6 +447,8 @@ if __name__ == "__main__":
     tray = Tray(change, resize, display_status, only_screen, only, trusted_display)
     worker = threading.Thread(target=serve, args=(tray, quitting), daemon=True)
     worker.start()
+    observer = threading.Thread(target=kvm_tether.observe, args=(quitting,), daemon=True)
+    observer.start()
 
     def shutdown(*_):
         quitting.set()
@@ -453,5 +456,9 @@ if __name__ == "__main__":
         return False
 
     GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, shutdown)
-    Gtk.main()
-    worker.join(8)
+    try:
+        Gtk.main()
+    finally:
+        quitting.set()
+        worker.join(8)
+        observer.join(6)

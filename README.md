@@ -145,6 +145,8 @@ For a receiver-only laptop, use GTK 3, PyGObject and OpenSSH. Run `host/build-re
 
 Use the NanoKVM's Tailscale node name, not the attached computer's. Both models need Tailscale SSH as root and **H.264 Direct**. Close other video modes first: the appliance has one active encoder mode, shared with the web interface. The attached computer needs no software.
 
+On Linux, open **Screenferry → Receive → Session → Physical computers**. Select the NanoKVM by its Tailscale name and choose **Connect**. The picker automatically checks Tether and the local tailnet. **Find on Tether** refreshes the list immediately. Keyboard and mouse start off and are available only when the NanoKVM reports USB ready. No Tether installation on the appliance is required.
+
 On the Linux receiver install Rust via rustup and run `host/build-receiver`. Build for your board:
 
 | Stock firmware | Rust target (`rustup target add TARGET`) | Build command |

@@ -26,6 +26,7 @@ class ReceivePanel(Gtk.Box):
             self.kind.append('linux', 'Linux desktop over SSH')
             self.kind.append('fleet', 'Linux fleet workspace over Tailscale')
             self.kind.append('fleet-windows', 'Windows fleet VM over Tailscale')
+            self.kind.append('kvm', 'Physical computers')
             self.kind.append('windows', 'Windows VM over SSH')
             self.kind.append('macos', 'macOS desktop')
         self.kind.append('windows-app', 'Windows application window')
@@ -35,6 +36,20 @@ class ReceivePanel(Gtk.Box):
         self.domain = Gtk.Entry(placeholder_text='VM domain name')
         self.output = Gtk.ComboBoxText()
         self.field('_Session', self.kind)
+        self.physical = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.kvm_list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE)
+        self.kvm_list.get_accessible().set_name('Physical computers')
+        self.kvm_list.get_style_context().add_class('frame')
+        self.kvm_search = Gtk.Button.new_with_mnemonic('Find on _Tether')
+        self.kvm_search.set_halign(Gtk.Align.END)
+        self.physical.add(self.kvm_list)
+        self.physical.add(self.kvm_search)
+        self.physical.show_all()
+        self.physical.set_no_show_all(True)
+        self.settings.add(self.physical)
+        self._kvms = []
+        self._kvm_refresh = None
+        self._kvm_deadline = 0
         self.direct = Gtk.CheckButton.new_with_mnemonic('Connect directly to the guest over SS_H')
         self.direct.set_no_show_all(True)
         self.settings.add(self.direct)
@@ -183,6 +198,8 @@ class ReceivePanel(Gtk.Box):
         self.use.connect('changed', self.use_changed)
         self.search.connect('clicked', self.discover)
         self.offers.connect('changed', self.choose)
+        self.kvm_search.connect('clicked', self.discover)
+        self.kvm_list.connect('row-selected', self._select_kvm)
         for entry in (self.fleet_host, self.workspace):
             entry.connect('changed', self.destination_changed)
             entry.connect('activate', self.submit)
@@ -207,6 +224,10 @@ class ReceivePanel(Gtk.Box):
         group.show_all()
         (parent if parent is not None else self.settings).add(group)
         return group
+
+    @property
+    def kvm(self):
+        return self.kind.get_active_id() == 'kvm'
 
     @property
     def windows(self):
@@ -238,10 +259,15 @@ class ReceivePanel(Gtk.Box):
         self._request = self._renew_request = None
         self._renewed = None
         self.search.set_sensitive(True)
+        self.kvm_search.set_sensitive(True)
+        if self._kvm_refresh:
+            GLib.source_remove(self._kvm_refresh)
+            self._kvm_refresh = None
 
     def session_changed(self, sender):
         self._cancel_discovery()
         if sender is self.kind:
+            self._show_kvms([])
             self.host.set_text('')
         self.guest_aliases.remove_all()
         self.guest.set_text('')
@@ -363,9 +389,71 @@ class ReceivePanel(Gtk.Box):
                 self.status.set_text('Suggestions expired. Find them again or enter a destination.')
         return False
 
+    def _select_kvm(self, *_):
+        if self.kvm and not self.cancel:
+            # An input grant never travels to a different physical machine.
+            self.keyboard.set_active(False)
+            self.mouse.set_active(False)
+            self.reset()
+
+    def _show_kvms(self, devices):
+        if devices == self._kvms:
+            return
+        selected = self.kvm_list.get_selected_row()
+        previous = selected.host if selected else None
+        for row in self.kvm_list.get_children():
+            row.destroy()
+        self._kvms = devices
+        for host, usb in devices:
+            row = Gtk.ListBoxRow()
+            row.host, row.usb = host, usb
+            row.set_tooltip_text(host)
+            line = Gtk.Box(spacing=12, margin=8)
+            line.add(Gtk.Label(label=host.split('.')[0], xalign=0, hexpand=True,
+                               ellipsize=Pango.EllipsizeMode.END))
+            line.add(Gtk.Label(label='USB ready' if usb else 'View only · USB not ready'))
+            row.add(line)
+            self.kvm_list.add(row)
+            row.show_all()
+            if host == previous or (not previous and len(devices) == 1):
+                self.kvm_list.select_row(row)
+
+    def _discover_kvms(self):
+        import kvm_tether
+        self._cancel_discovery()
+        self._request = request = object()
+        self.kvm_search.set_sensitive(False)
+        if not self._kvms:
+            self.status.set_text('Looking for physical computers on Tether…')
+
+        def refresh():
+            self._kvm_refresh = None
+            self.discover()
+
+        def finish(devices):
+            if self._request is not request or not self.get_mapped() or self.cancel:
+                return
+            self._request = None
+            self.kvm_search.set_sensitive(True)
+            self._kvm_deadline = time.clock_gettime(time.CLOCK_BOOTTIME) + 30
+            self._show_kvms(devices or [])
+            self.reset()
+            if devices is None:
+                self.status.set_text('Tailscale unavailable. Check the connection and try again.')
+            self._kvm_refresh = GLib.timeout_add_seconds(15, refresh)
+
+        def work():
+            GLib.idle_add(finish, kvm_tether.offers())
+
+        threading.Thread(target=work, daemon=True).start()
+
     def discover(self, sender=None):
-        if (not self.get_mapped() or not self.fleet or self.cancel
-                or self._request or self._renew_request):
+        if not self.get_mapped() or self.cancel or self._request or self._renew_request:
+            return
+        if self.kvm:
+            self._discover_kvms()
+            return
+        if not self.fleet:
             return
         self._request = request = object()
         self._renewed = None
@@ -540,14 +628,18 @@ class ReceivePanel(Gtk.Box):
         self.app_list.remove_all()
         self.direct.set_visible(self.application)
         self.use_row.set_visible(not self.application)
-        self.inputs.set_visible(self.windows or (self.fleet and not self.application and
-                                                 self.use.get_active_id() == 'display'))
-        self.input_direction.set_text('Send to ' + (receiver.APP_TARGETS[self.fleet_target] if self.application
-                                      else 'Windows' if self.windows or self.fleet_target == 'windows' else 'Linux'))
+        self.physical.set_visible(self.kvm)
+        self.inputs.set_visible(self.kvm or self.windows or (self.fleet and not self.application and
+                                                             self.use.get_active_id() == 'display'))
+        selected = self.kvm_list.get_selected_row()
+        self.inputs.set_sensitive(not self.kvm or bool(selected and selected.usb))
+        self.input_direction.set_text('Send input' if self.kvm else 'Send to ' + (
+            receiver.APP_TARGETS[self.fleet_target] if self.application else
+            'Windows' if self.windows or self.fleet_target == 'windows' else 'Linux'))
         self.update_clipboard()
         self.displays.hide()
         direct_windows = self.kind.get_active_id() == 'windows-app' and not self.fleet
-        self.ssh.set_visible(not self.fleet and not direct_windows)
+        self.ssh.set_visible(not self.fleet and not direct_windows and not self.kvm)
         self.guest_row.set_visible(direct_windows)
         self.host.set_placeholder_text('SSH account running the VM, not the Windows login'
                                        if self.windows else 'user@host or SSH alias')
@@ -555,6 +647,21 @@ class ReceivePanel(Gtk.Box):
         self.resume.set_visible(self.kind.get_active_id() == 'fleet' and self.use.get_active_id() == 'display')
         self.vm.set_visible(self.windows)
         self.update_media()
+        if self.kvm:
+            self.kvm_list.set_visible(bool(self._kvms))
+            self.action.set_label('_Connect')
+            self.action.set_sensitive(selected is not None)
+            if not self._kvms:
+                self.status.set_text('No physical computers found. Check KVMferry and Tailscale SSH.')
+            elif not selected:
+                self.status.set_text('Choose a physical computer. Connections start view only.')
+            elif not selected.usb:
+                self.status.set_text('View only. Connect the NanoKVM’s USB cable to the computer to enable input.')
+            elif self.keyboard.get_active() or self.mouse.get_active():
+                self.status.set_text('Input goes to the selected computer while the viewer has focus.')
+            else:
+                self.status.set_text('View only. Select Keyboard or Mouse to control the computer.')
+            return
         if self.application:
             self.action.set_sensitive(self.has_destination() if self.fleet else bool(self._app_host()))
             self.action.set_label('_Find windows')
@@ -920,9 +1027,8 @@ class ReceivePanel(Gtk.Box):
         threading.Thread(target=view).start()
 
     def shutdown(self, *_):
-        self.clip_request = self.blur_request = None
-        self._request = self._renew_request = self.app_request = None
-        self._renewed = None
+        self.clip_request = self.blur_request = self.app_request = None
+        self._cancel_discovery()
         for cancel in self.app_views:
             cancel.set()
         self.app_views.clear()
@@ -948,10 +1054,20 @@ class ReceivePanel(Gtk.Box):
         if self.application:
             self._application_action()
             return
-        windows, fleet = self.windows, self.fleet
-        keyboard = not (fleet or windows) or self.keyboard.get_active()
-        mouse = not (fleet or windows) or self.mouse.get_active()
-        if fleet:
+        windows, fleet, kvm = self.windows, self.fleet, self.kvm
+        keyboard = not (fleet or windows or kvm) or self.keyboard.get_active()
+        mouse = not (fleet or windows or kvm) or self.mouse.get_active()
+        if kvm:
+            selected = self.kvm_list.get_selected_row()
+            if not selected or time.clock_gettime(time.CLOCK_BOOTTIME) >= self._kvm_deadline:
+                self._show_kvms([])
+                self.discover()
+                return
+            self._cancel_discovery()
+            host = selected.host
+            keyboard, mouse = selected.usb and keyboard, selected.usb and mouse
+            target = label = 'physical computer'
+        elif fleet:
             if not self.current_destination():
                 return
             host = self.fleet_host.get_text().strip()
@@ -1015,7 +1131,10 @@ class ReceivePanel(Gtk.Box):
                 self.status.set_text('Your keyboard and pointer control the remote desktop while the viewer has focus.')
                 self.action.set_label('_Connect')
             else:
-                if error and not windows:
+                if kvm:
+                    self._select_kvm()
+                    self.discover()
+                elif error and not windows:
                     self.reset()
                 elif target:
                     self.action.set_label('_Connect')
@@ -1032,7 +1151,9 @@ class ReceivePanel(Gtk.Box):
         def work():
             error = names = None
             try:
-                if fleet:
+                if kvm:
+                    receiver.connect_kvm(host, keyboard, mouse, cancel, lambda: GLib.idle_add(connected))
+                elif fleet:
                     receiver.connect_fleet(host, target, keyboard, mouse, cancel, lambda: GLib.idle_add(connected),
                                            target=fleet_target, resume=resume, clipboard=clipboard,
                                            on_paste=on_paste, paste_mode=paste_mode,

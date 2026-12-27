@@ -600,6 +600,60 @@ def exercise():
     assert not panel.clipboard.get_active() and not panel.clip_check.is_sensitive()
     panel.domain.set_text('another')
     assert panel.mouse.get_active() and not panel.keyboard.get_active()
+
+    # Physical input belongs to one selected device and one connection only.
+    # Discovery must not borrow the Windows clipboard or open a viewer.
+    attached, detached = 'kvm-abcd.example.ts.net', 'kvm-1234.example.ts.net'
+    with patch('kvm_tether.offers', return_value=[(attached, True), (detached, False)]) as kvms, \
+            patch.object(receiver, 'connect_kvm') as connect:
+        panel.kind.set_active_id('kvm')
+        eventually(lambda: panel.kvm_search.get_sensitive(), pump)
+        assert panel.physical.get_mapped() and not panel.ssh.get_visible()
+        assert not panel.fleet_settings.get_visible() and not panel.clip_box.get_visible()
+        assert not panel.keyboard.get_active() and not panel.mouse.get_active()
+        assert not panel.action.get_sensitive()
+        assert len(panel.kvm_list.get_children()) == 2
+        panel.kvm_list.select_row(panel.kvm_list.get_row_at_index(0))
+        assert panel.keyboard.is_sensitive() and panel.mouse.is_sensitive()
+        panel.keyboard.set_active(True)
+        panel.mouse.set_active(True)
+        panel.kvm_list.select_row(panel.kvm_list.get_row_at_index(1))
+        assert not panel.keyboard.get_active() and not panel.mouse.get_active()
+        assert not panel.keyboard.is_sensitive() and not panel.mouse.is_sensitive()
+        assert panel.action.get_sensitive()
+        connect.assert_not_called()
+        panel.action.clicked()
+        eventually(lambda: connect.called and panel.cancel is None and panel.kvm_search.get_sensitive(), pump)
+        assert connect.call_args.args[:3] == (detached, False, False)
+        panel.kvm_list.select_row(panel.kvm_list.get_row_at_index(0))
+        panel.mouse.set_active(True)
+        panel.action.clicked()
+        eventually(lambda: connect.call_count == 2 and panel.cancel is None and panel.kvm_search.get_sensitive(), pump)
+        assert connect.call_args.args[:3] == (attached, False, True)
+        assert not panel.mouse.get_active()
+        panel.keyboard.set_active(True)
+        kvms.return_value = [(attached, False)]
+        panel.kvm_search.clicked()
+        eventually(lambda: panel.kvm_search.get_sensitive(), pump)
+        assert not panel.keyboard.get_active() and not panel.keyboard.is_sensitive()
+        # A click after suspend must not reuse the old offer or input state.
+        panel._kvm_deadline = 0
+        kvms.return_value = []
+        panel.action.clicked()
+        eventually(lambda: panel.kvm_search.get_sensitive(), pump)
+        assert not panel.action.get_sensitive() and connect.call_count == 2
+        assert 'No physical computers' in panel.status.get_text()
+        kvms.return_value = None
+        panel.kvm_search.clicked()
+        eventually(lambda: panel.kvm_search.get_sensitive(), pump)
+        assert 'Tailscale unavailable' in panel.status.get_text()
+        with patch.object(GLib, 'idle_add') as deferred:
+            panel.kvm_search.clicked()
+            done, _ = eventually(lambda: deferred.call_args).args
+            panel.kind.set_active_id('windows')
+            done([(attached, True)])
+        assert not panel.physical.get_visible() and panel.keyboard.is_sensitive()
+        assert panel.keyboard.get_active() and panel.mouse.get_active()
     with patch('fleet_endpoint.blurcam_registration', return_value=(False, 'Available')) as probe, \
             patch.object(fleet_tether, 'fleet_offers', return_value=[]) as find:
         window.hide()
