@@ -1,4 +1,5 @@
 #pragma once
+#include "video_rate.hpp"
 #include <algorithm>
 #include <arpa/inet.h>
 #include <cerrno>
@@ -309,7 +310,7 @@ public:
             if (!endpoint || !*endpoint) return 0;
             if (!connect_endpoint(endpoint)) return disable("invalid endpoint, bind or connection failure");
         }
-        if (!supported(w, h) || kbps < 10000 || kbps > 40000 || (fps != 30 && fps != 60))
+        if (!supported(w, h) || !supported_rate(fps, kbps))
             return disable("unsupported mode");
         uint8_t header[16] = {'S', 'F', 'V', '1'};
         AV_WB16(header + 4, w);

@@ -142,7 +142,7 @@ class ApplicationTests(unittest.IsolatedAsyncioTestCase):
         for suffix in ('linux', 'windows ', 'windows Title 1', f'windows {A}', f'windows {A} 01',
                        f'windows {A} 4', f'windows {A} 0 more', f'macos {A.upper()} 1'):
             await self.denied(PREFIX + suffix)
-        for greeting in ((5, 320, 240), (6, 319, 240), (6, 320, 16385)):
+        for greeting in ((5, 320, 240), (6, 319, 240), (6, 320, 16385), (0xc6, 320, 240), (0x87, 319, 240)):
             reader, writer = await self.send(PREFIX + f'windows {A} 0')
             writer.write(struct.pack('>BHH', *greeting))
             self.assertEqual(await asyncio.wait_for(reader.read(), 1), b'')
@@ -165,18 +165,31 @@ class ApplicationTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNotNone(self.children['windows-guest-ssh', WIN + ' --list-windows'].returncode)
         self.assertFalse(self.service.roles.snapshot())
 
+    async def test_low_never_opens_unpinned_or_non_windows_guest(self):
+        self.enterContext(patch.dict(os.environ, SCREENFERRY_ENCODER='private', SCREENFERRY_NV12_GUEST='other'))
+        self.enterContext(patch('fleet_apps._FILTER', Path(sys.executable)))
+        for target in ('windows', 'macos'):
+            for offer in (0x86, 0x87):
+                view, peer = await self.send(PREFIX + f'{target} {A} 0')
+                peer.write(bytes([offer]) + HELLO[1:])
+                self.assertEqual(await asyncio.wait_for(view.read(), 2), b'')
+        self.assertFalse(self.children)
+
     async def test_hevc_offer_uses_actual_filter_codec_and_respects_legacy_viewer(self):
         self.enterContext(patch.dict(os.environ, SCREENFERRY_ENCODER='sfenc0:10.1.1.2:1234',
                                      SCREENFERRY_NV12_GUEST='windows-guest-ssh'))
         self.enterContext(patch('fleet_apps._FILTER', Path(sys.executable)))
-        for offer, selected in [(7, True), (7, False), (6, False)]:
+        for offer, selected, flags in [
+                (7, True, ('--hevc',)), (7, False, ('--hevc',)),
+                (0x87, True, ('--hevc', '--low-bandwidth')), (0x87, False, ('--hevc', '--low-bandwidth')),
+                (0x86, False, ('--low-bandwidth',)), (6, False, ())]:
             encoded = packet(test_hevc.SMALL if selected else SMALL)
             source = b'SFNB' + struct.pack('>HHff', 320, 240, -1 if selected else 1, 1) + encoded
             self.code = f'import sys;sys.stdout.buffer.write({source!r});sys.stdout.flush();sys.stdin.read()'
             view, peer = await self.send(PREFIX + f'windows {A} 0')
             peer.write(bytes([offer]) + HELLO[1:])
             await self.expect(view, (b'DCS7' if selected else b'DCS6') + struct.pack('>HHB', 320, 240, 100))
-            self.assertEqual(self.filter_args, ('--hevc',) if offer == 7 else ())
+            self.assertEqual(self.filter_args, flags)
             peer.write(b'Y')
             await self.expect(view, encoded)
             peer.write(b'R')

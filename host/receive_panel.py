@@ -90,6 +90,12 @@ class ReceivePanel(Gtk.Box):
         self.app_list.get_cells()[0].set_property('ellipsize', Pango.EllipsizeMode.END)
         self.app_row = self.field('Application _window', self.app_list)
         self.app_row.set_no_show_all(True)
+        self.low_bandwidth = Gtk.CheckButton.new_with_mnemonic('Low _bandwidth')
+        self.low_bandwidth.set_tooltip_text(
+            'For this session only. Keeps text at native resolution, but motion may be less smooth. '
+            'Uses HEVC when available.')
+        self.low_bandwidth.set_no_show_all(True)
+        self.settings.add(self.low_bandwidth)
         self.settings.add(self.inputs)
         self.inputs.show_all()
         self.inputs.set_no_show_all(True)
@@ -268,6 +274,7 @@ class ReceivePanel(Gtk.Box):
         self.clipboard.set_active(paste)
         self.clip_paste.set_active_id('standard')
         self.resume.set_active(False)
+        self.low_bandwidth.set_active(False)
         self.reset()
 
     def destination_changed(self, *_):
@@ -553,6 +560,9 @@ class ReceivePanel(Gtk.Box):
                                        if self.windows else 'user@host or SSH alias')
         self.fleet_settings.set_visible(self.fleet)
         self.resume.set_visible(self.kind.get_active_id() == 'fleet' and self.use.get_active_id() == 'display')
+        self.low_bandwidth.set_visible(self.windows or (
+            self.fleet and self.fleet_target == 'windows' and
+            (self.application or self.use.get_active_id() == 'display')))
         self.vm.set_visible(self.windows)
         self.update_media()
         if self.application:
@@ -808,6 +818,11 @@ class ReceivePanel(Gtk.Box):
             return self.fleet_host.get_text().strip()
         return (self.guest if self.fleet_target == 'windows' else self.host).get_text().strip()
 
+    def _take_low_bandwidth(self):
+        selected = self.low_bandwidth.get_active()
+        self.low_bandwidth.set_active(False)
+        return selected
+
     def _application_action(self):
         if self.fleet and not self.current_destination():
             return
@@ -855,7 +870,7 @@ class ReceivePanel(Gtk.Box):
         clipboard = target == 'windows' and keyboard and self.clipboard.get_active()
         paste_mode = (self.clip_paste.get_active_id() or 'standard') if clipboard else None
         selection = (host, workspace, target, token, keyboard, self.mouse.get_active(),
-                     self.app_list.get_active_text(), clipboard, paste_mode)
+                     self.app_list.get_active_text(), clipboard, paste_mode, self._take_low_bandwidth())
         if self.open_app:
             self.open_app(*selection)
             self.get_toplevel().destroy()
@@ -865,7 +880,7 @@ class ReceivePanel(Gtk.Box):
         self._open_app(*selection)
 
     def _open_app(self, host, workspace, target, token, keyboard, mouse, label,
-                  clipboard=False, paste_mode=None):
+                  clipboard=False, paste_mode=None, low_bandwidth=False):
         cancel = threading.Event()
         row = Gtk.Box(spacing=8)
         state = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END, max_width_chars=38)
@@ -912,7 +927,8 @@ class ReceivePanel(Gtk.Box):
                 on_paste = (lambda s: GLib.idle_add(self.paste_state, s)) if clipboard and not self.cancel else None
                 receiver.connect_app(host, workspace, target, token, keyboard, mouse, cancel,
                                      lambda: GLib.idle_add(ready),
-                                     clipboard=clipboard, on_paste=on_paste, paste_mode=paste_mode)
+                                     clipboard=clipboard, on_paste=on_paste, paste_mode=paste_mode,
+                                     low_bandwidth=low_bandwidth)
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
                 error = str(exc)
             GLib.idle_add(finished, error)
@@ -968,6 +984,7 @@ class ReceivePanel(Gtk.Box):
             host = self.host.get_text().strip()
             target = self.domain.get_text().strip() if windows else self.output.get_active_text()
             label = receiver.fleet_label(target, keyboard, mouse, 'windows') if windows else target
+        low_bandwidth = self._take_low_bandwidth()
         clipboard = self.clip_box.get_visible() and self.clipboard.get_active()
         paste_mode = (self.clip_paste.get_active_id() or 'standard') if clipboard else None
         self.clip_request = None
@@ -1036,11 +1053,11 @@ class ReceivePanel(Gtk.Box):
                     receiver.connect_fleet(host, target, keyboard, mouse, cancel, lambda: GLib.idle_add(connected),
                                            target=fleet_target, resume=resume, clipboard=clipboard,
                                            on_paste=on_paste, paste_mode=paste_mode,
-                                           reconnect=(fleet_target == 'windows'))
+                                           reconnect=(fleet_target == 'windows'), low_bandwidth=low_bandwidth)
                 elif target:
                     receiver.connect(host, target, windows, cancel, lambda: GLib.idle_add(connected),
                                      keyboard=keyboard, mouse=mouse, clipboard=clipboard,
-                                     on_paste=on_paste, paste_mode=paste_mode)
+                                     on_paste=on_paste, paste_mode=paste_mode, low_bandwidth=low_bandwidth)
                 else:
                     names = receiver.displays(host)
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:

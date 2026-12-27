@@ -182,14 +182,19 @@ while True:
 
         self.enterContext(patch.object(asyncio, 'create_subprocess_exec', substitute))
 
-    async def start(self, roles=(), *, head=0, target='windows', presented=None, offer=6, selected=b'DCS6'):
-        remote = receiver.vm_command('guest-user@fleet', 'win-1', head)
+    async def start(self, roles=(), *, head=0, target='windows', presented=None, offer=6, selected=b'DCS6',
+                    remote=None):
+        if remote is None:
+            remote = receiver.vm_command('guest-user@fleet', 'win-1', head)
         self.task = asyncio.create_task(vm.serve_vm(SERIAL, remote, lambda: self.valid,
                                                    target=target, input_roles=roles, extra_input=self.extra.get,
                                                    presented=presented))
         self.addAsyncCleanup(self.cleanup)
         self.reader, self.writer = await asyncio.wait_for(self.connected, 2)
         self.writer.write(bytes([offer]) + HELLO[1:])
+        if selected is None:
+            await asyncio.wait_for(self.task, 2)
+            self.fail('Rejected greeting should terminate the session')
         await self.expect(selected + struct.pack('>HHB', 320, 240, 100))
         self.writer.write(b'Y')
 
@@ -405,6 +410,34 @@ while True:
         self.enterContext(patch.dict(os.environ, SCREENFERRY_ENCODER='private', SCREENFERRY_HEVC_VM='other'))
         await self.start(offer=7)
         self.assertEqual(self.command[-1], '.local/bin/screenferry-serve-vm win-1 0')
+        await self.expect(packet(SMALL))
+
+    async def test_low_requires_updated_hypervisor_even_if_hevc_is_optional(self):
+        self.enterContext(patch.dict(os.environ, SCREENFERRY_ENCODER='private', SCREENFERRY_HEVC_VM='other'))
+        with self.assertRaisesRegex(ValueError, 'Low bandwidth'):
+            await self.start(offer=0x87, selected=None)
+        self.assertIsNone(self.process)
+
+    async def test_low_hevc_offer_keeps_limit_and_feedback_on_avc_fallback(self):
+        self.enterContext(patch.dict(os.environ, SCREENFERRY_ENCODER='private', SCREENFERRY_HEVC_VM='guest-user@fleet'))
+        await self.start(offer=0x87, head=1)
+        self.assertEqual(self.command[-1], '.local/bin/screenferry-serve-vm win-1 1 --hevc --low-bandwidth')
+        await self.expect(packet(SMALL))
+        self.writer.write(b'R')
+        await self.expect(packet(b'', 0x5346460100))
+
+    async def test_low_keeps_software_avc_limit_without_worker(self):
+        self.enterContext(patch.dict(os.environ, SCREENFERRY_ENCODER='', SCREENFERRY_HEVC_VM='guest-user@fleet'))
+        await self.start(offer=0x87)
+        self.assertEqual(self.command[-1], '.local/bin/screenferry-serve-vm win-1 0 --low-bandwidth')
+        await self.expect(packet(SMALL))
+
+    async def test_low_local_mirror_uses_separate_arguments_without_mutating_shared_command(self):
+        self.enterContext(patch.dict(os.environ, SCREENFERRY_ENCODER='private'))
+        remote = ['serve-vm', 'guest', 'mirror-0']
+        await self.start(offer=0x86, remote=remote)
+        self.assertEqual(self.command, ('serve-vm', 'guest', 'mirror-0', '--low-bandwidth'))
+        self.assertEqual(remote, ['serve-vm', 'guest', 'mirror-0'])
         await self.expect(packet(SMALL))
 
     async def test_hevc_resize_worker_loss_then_avc_and_no_repeat_switch(self):

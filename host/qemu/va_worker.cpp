@@ -1,4 +1,5 @@
 // One blocking, connected systemd socket per stream. Only SFV1 replies go to stdout.
+#include "video_rate.hpp"
 #include <cerrno>
 #include <csignal>
 #include <cstdint>
@@ -89,7 +90,7 @@ Mode parse(const uint8_t *header) {
     if (memcmp(header, "SFV1", 4) || header[14] > 1 || header[15] ||
         width < 2 || width > 4096 || height < 2 || height > 4096 ||
         ((width | height) & 1) || width * height > 4096 * 2304 ||
-        kbps < 10000 || kbps > 40000 || (fps != 30 && fps != 60) ||
+        !sf::supported_rate(fps, kbps) ||
         (matrix != AVCOL_SPC_BT709 && matrix != AVCOL_SPC_SMPTE170M))
         throw std::runtime_error("invalid SFV1 request");
     return {width, height, fps, kbps, static_cast<AVColorSpace>(matrix), header[14] == 1};

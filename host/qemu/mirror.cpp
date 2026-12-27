@@ -69,14 +69,15 @@ sf::Image image(GMappedFile *file) {
     return {width, height, width * 3, DRM_FORMAT_BGR888, reinterpret_cast<const uint8_t *>(data.data())};
 }
 
-void serve(int sync, bool hevc) {
+void serve(int sync, const sf::EncoderOptions& options) {
     struct statfs fs{};
     if (statfs(".", &fs) || fs.f_type != TMPFS_MAGIC)
         throw std::runtime_error("VM mirror requires a tmpfs runtime directory");
     std::atomic<bool> stopping{false};
-    sf::QemuEncoder encoder(STDOUT_FILENO, stopping, hevc);
-    sf::QemuRate rate;
-    sf::QemuFlight flight;
+    sf::QemuEncoder encoder(STDOUT_FILENO, stopping, options.hevc);
+    sf::QemuRate rate(options.low_bandwidth);
+    sf::QemuFlight flight(rate.fps);
+    const int interval = options.low_bandwidth ? sf::low_interval_us : 41667;
     g_autoptr(GMappedFile) previous = nullptr;
     sf::Image last{};
     uint8_t record[7];
@@ -116,22 +117,22 @@ void serve(int sync, bool hevc) {
         } else {
             idle = std::min(6, idle + 1);
         }
-        // At most 24 Hz in motion, 4 Hz at rest. No catch-up burst after
-        // a blocked encode/write, and no queued frames awaiting feedback.
-        next = start + std::min(250000, 41667 << std::max(0, idle - 3));
+        // At most 24 Hz (15 on low bandwidth) in motion, 4 Hz at rest.
+        // No catch-up burst after a blocked encode/write.
+        next = start + std::min(250000, interval << std::max(0, idle - 3));
     }
 }
 }
 
 int main(int argc, char **argv) {
-    const bool hevc = argc == 3 && !std::strcmp(argv[2], "--hevc");
-    if ((argc != 2 && !hevc) || prctl(PR_SET_PDEATHSIG, SIGTERM)) return 1;
+    sf::EncoderOptions options;
+    if (argc < 2 || !options.parse(argc - 2, argv + 2) || prctl(PR_SET_PDEATHSIG, SIGTERM)) return 1;
     int sync;
     auto end = argv[1] + strlen(argv[1]);
     auto parsed = std::from_chars(argv[1], end, sync);
     if (parsed.ec != std::errc() || parsed.ptr != end || sync < 3) return 1;
     try {
-        serve(sync, hevc);
+        serve(sync, options);
         return 0;
     } catch (const std::exception& e) {
         fprintf(stderr, "Screenferry: %s\n", e.what());

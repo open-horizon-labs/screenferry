@@ -230,6 +230,16 @@ class ReceiverTests(unittest.TestCase):
                     self.assertEqual(receiver._ssh_hevc(remote), expected)
                     self.assertEqual(run.call_args.args[0], [*remote[:-1], '.local/bin/screenferry-serve-vm --codecs'])
 
+    def test_low_bandwidth_requires_explicit_server_support_even_without_hevc(self):
+        remote = receiver.vm_command('user@fleet', 'win-1', 1)
+        with patch.dict(os.environ, SCREENFERRY_HEVC='off'):
+            with patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, b'AVC HEVC\n')):
+                with self.assertRaisesRegex(RuntimeError, 'Low bandwidth'):
+                    receiver._ssh_hevc(remote, True)
+            with patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, b'AVC LOW\n')) as run:
+                self.assertIsNone(receiver._ssh_hevc(remote, True))
+                self.assertEqual(run.call_args.args[0][-1], '.local/bin/screenferry-serve-vm --codecs --low-bandwidth')
+
     def test_cli_selects_vm_head_on_the_duplex_connection(self):
         for args, head in (([], '0'), (['--head', '0'], '0'), (['--head', '1'], '1')):
             with self.subTest(args=args), patch.object(receiver, '_supervise') as session, \

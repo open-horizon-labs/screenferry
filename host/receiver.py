@@ -175,20 +175,33 @@ def _hevc_mode():
     return mode if mode in ('auto', 'software') else None
 
 
-def _ssh_hevc(remote):
+_LOW_UNAVAILABLE = 'This host does not support Low bandwidth. Update the host or turn off Low bandwidth.'
+
+
+def _ssh_hevc(remote, low_bandwidth=False):
     # Probe over the already authenticated master, before claiming a head.
-    # A legacy server or restrictive forced command simply declines.
+    # A missing codec can fall back to AVC. A missing data limit cannot.
     mode = _hevc_mode()
     if mode:
         try:
             if sp.run([VIEWER, '--probe-hevc'], stdin=sp.DEVNULL, stdout=sp.DEVNULL,
-                      stderr=sp.DEVNULL, timeout=3).returncode == 0:
-                probe = sp.run([*remote[:-1], '.local/bin/screenferry-serve-vm --codecs'],
-                               stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.DEVNULL, timeout=3)
-                if not probe.returncode and probe.stdout == b'AVC HEVC\n':
+                      stderr=sp.DEVNULL, timeout=3).returncode:
+                mode = None
+        except (OSError, sp.TimeoutExpired):
+            mode = None
+    if mode or low_bandwidth:
+        command = '.local/bin/screenferry-serve-vm --codecs' + (' --low-bandwidth' if low_bandwidth else '')
+        try:
+            probe = sp.run([*remote[:-1], command], stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.DEVNULL, timeout=3)
+            if not probe.returncode:
+                if probe.stdout == (b'AVC HEVC LOW\n' if low_bandwidth else b'AVC HEVC\n'):
                     return mode
+                if low_bandwidth and probe.stdout == b'AVC LOW\n':
+                    return None
         except (OSError, sp.TimeoutExpired):
             pass
+    if low_bandwidth:
+        raise RuntimeError(_LOW_UNAVAILABLE)
     return None
 
 
@@ -204,7 +217,8 @@ def _paste_events(previous, data, callback):
                 callback(line[6:].decode('ascii', errors='replace'))
 
 
-def _supervise(remote, local, path, cancel, ready, selector, control, child, paste=None, on_paste=None):
+def _supervise(remote, local, path, cancel, ready, selector, control, child, paste=None, on_paste=None,
+               *, low_bandwidth=False):
     # Replace -S none only for this viewer. A foreground, non-persistent
     # master can be reaped even if cancelled during authentication.
     remote[remote.index('-S') + 1] = str(path)
@@ -265,9 +279,11 @@ def _supervise(remote, local, path, cancel, ready, selector, control, child, pas
         while not cancel.is_set():
             if view is None and path.is_socket():
                 if '--dynamic' in local:
-                    hevc = _ssh_hevc(remote)
+                    hevc = _ssh_hevc(remote, low_bandwidth)
                     if hevc:
                         remote[-1] += ' --hevc'
+                    if low_bandwidth:
+                        remote[-1] += ' --low-bandwidth'
                 attach()
             for key, _ in selector.select(0.15 if view else 0.05):
                 process = key.data
@@ -364,16 +380,18 @@ def _viewer_clipboard(command, host, target, ctrl_v, on_paste, *, direct_alias=F
 
 
 def connect(host, target, windows, cancel, ready, *, head=0, keyboard=True, mouse=True,
-            clipboard=True, on_paste=None, ctrl_v=False, paste_mode=None):
+            clipboard=True, on_paste=None, ctrl_v=False, paste_mode=None, low_bandwidth=False):
+    if low_bandwidth and not windows:
+        raise ValueError('Low bandwidth requires a Windows VM.')
     if windows and clipboard and not keyboard:
         raise ValueError('Windows clipboard sharing requires the keyboard for this display.')
     remote, local = commands(host, target, windows, head=head, keyboard=keyboard, mouse=mouse)
     paste = (_viewer_clipboard(local, host, target, ctrl_v, on_paste, paste_mode=paste_mode)
              if windows and clipboard else None)
-    _ssh_view(remote, local, cancel, ready, paste, on_paste)
+    _ssh_view(remote, local, cancel, ready, paste, on_paste, low_bandwidth=low_bandwidth)
 
 
-def _ssh_view(remote, local, cancel, ready, paste=None, on_paste=None):
+def _ssh_view(remote, local, cancel, ready, paste=None, on_paste=None, *, low_bandwidth=False):
     if not os.access(VIEWER, os.X_OK):
         raise RuntimeError('Run host/build-receiver on this laptop to receive a desktop.')
     if cancel.is_set():
@@ -383,7 +401,8 @@ def _ssh_view(remote, local, cancel, ready, paste=None, on_paste=None):
             selectors.DefaultSelector() as selector:
         control, child = socket.socketpair(type=socket.SOCK_SEQPACKET)
         with control, child:
-            _supervise(remote, local, Path(directory) / 'ssh', cancel, ready, selector, control, child, paste, on_paste)
+            _supervise(remote, local, Path(directory) / 'ssh', cancel, ready, selector, control, child, paste, on_paste,
+                       low_bandwidth=low_bandwidth)
 
 
 FLEET_TARGETS = {'linux': 'Linux workspace', 'windows': 'Windows VM'}
@@ -422,7 +441,9 @@ def app_windows(host, workspace, target):
 
 
 def connect_app(host, workspace, target, token, keyboard, mouse, cancel, ready, *,
-                clipboard=False, on_paste=None, ctrl_v=False, paste_mode=None):
+                clipboard=False, on_paste=None, ctrl_v=False, paste_mode=None, low_bandwidth=False):
+    if low_bandwidth and (target != 'windows' or workspace is None):
+        raise ValueError('Low bandwidth requires a Windows app via a fleet host.')
     if target not in APP_TARGETS or not re.fullmatch('[a-f0-9]{32}', token):
         raise ValueError('Choose a Windows or macOS window from the list.')
     if clipboard and (target != 'windows' or not keyboard):
@@ -450,7 +471,8 @@ def connect_app(host, workspace, target, token, keyboard, mouse, cancel, ready, 
             paste = (_viewer_clipboard(view_command, host, workspace, ctrl_v, on_paste,
                                        paste_mode=paste_mode)
                      if clipboard else None)
-            _fleet_view(None, data, view_command, cancel, ready, paste, on_paste, windows=target == 'windows')
+            _fleet_view(None, data, view_command, cancel, ready, paste, on_paste, windows=target == 'windows',
+                        low_bandwidth=low_bandwidth)
 
 
 def app_label(label, host, keyboard, mouse):
@@ -472,7 +494,7 @@ _DISPLAY_UNAVAILABLE = b'ERROR Display unavailable. Check the fleet host.\n'
 
 
 def _fleet_view(control, data, command, cancel, ready, paste=None, on_paste=None, *, retry_display=False,
-                viewer=None, windows=False):
+                viewer=None, windows=False, low_bandwidth=False):
     # Keep both TLS sockets in one thread. SSL reads can consume multiple
     # records; pending() must be drained even when the TCP socket goes idle.
     # Each application has a dedicated connection, no desktop CONTROL lease.
@@ -486,10 +508,16 @@ def _fleet_view(control, data, command, cancel, ready, paste=None, on_paste=None
     video, child = socket.socketpair()
     with video, selectors.DefaultSelector() as selector:
         with child, _viewer_channel(paste, viewer=viewer) as options:
-            if windows and isinstance(data, ssl.SSLSocket) and ssl.HAS_ALPN:
-                from fleet_tailnet import DISPLAY_ALPN
+            if windows:
+                from fleet_tailnet import DISPLAY_ALPN, LOW_DISPLAY_ALPN
+                protocol = data.selected_alpn_protocol() if ssl.HAS_ALPN and isinstance(data, ssl.SSLSocket) else None
+                if low_bandwidth:
+                    if protocol != LOW_DISPLAY_ALPN:
+                        raise RuntimeError(_LOW_UNAVAILABLE)
+                    # A pre-upgrade viewer must not start a normal-rate session.
+                    command = [*command, '--low-bandwidth']
                 mode = _hevc_mode()
-                if mode and data.selected_alpn_protocol() == DISPLAY_ALPN:
+                if mode and protocol in (DISPLAY_ALPN, LOW_DISPLAY_ALPN):
                     options['env']['SCREENFERRY_HEVC'] = mode
             view = sp.Popen(command, stdin=child, stdout=sp.PIPE, stderr=sp.PIPE, bufsize=0, **options)
         try:
@@ -560,13 +588,15 @@ def _fleet_view(control, data, command, cancel, ready, paste=None, on_paste=None
 
 
 def connect_fleet(host, workspace, keyboard, mouse, cancel, ready, *, target='linux', resume=False,
-                  clipboard=False, on_paste=None, ctrl_v=False, paste_mode=None, reconnect=False):
+                  clipboard=False, on_paste=None, ctrl_v=False, paste_mode=None, reconnect=False, low_bandwidth=False):
     # fleet_config imports this module for the SSH VM command.
     from fleet_client import Tailnet
     from ipad_input import role_mask
 
     if target not in FLEET_TARGETS:
         raise ValueError('Choose Linux or Windows for the fleet display.')
+    if low_bandwidth and target != 'windows':
+        raise ValueError('Low bandwidth requires a Windows VM.')
     if resume and target != 'linux':
         raise ValueError('Only a Linux fleet display can resume a workspace.')
     if clipboard and (target != 'windows' or not keyboard):
@@ -625,7 +655,7 @@ def connect_fleet(host, workspace, keyboard, mouse, cancel, ready, *, target='li
                                  if clipboard else None)
                         _fleet_view(control, data, view_command, cancel, presented_frame if reconnect else ready,
                                     paste, on_paste, retry_display=reconnect, viewer=(client, ticket),
-                                    windows=target == 'windows')
+                                    windows=target == 'windows', low_bandwidth=low_bandwidth)
                 return  # The owner closed the viewer; never open it again.
             except FleetDisplayLost as exc:
                 if not reconnect or not presented or cancel.is_set():

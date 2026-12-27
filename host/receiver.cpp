@@ -499,7 +499,7 @@ void writeClipboard(const char *text) {
 }
 
 void view(const char *title, bool windowMode, bool vm, int control, std::optional<int> paste,
-          std::optional<unsigned> fleet, unsigned sshRoles, sf::PasteMode pasteMode, int viewerFd) {
+          std::optional<unsigned> fleet, unsigned sshRoles, sf::PasteMode pasteMode, int viewerFd, bool lowBandwidth) {
     const bool dynamic = windowMode || vm;
     const sf::HevcOffer hevc(fleet || vm);
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "linear");
@@ -521,7 +521,9 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
         check(SDL_GetRendererOutputSize(renderer.get(), &w, &h) == 0);
         w = std::clamp(w, 320, 8192);
         h = std::clamp(h, 240, 8192);
-        uint8_t hello[]{uint8_t(hevc.codec ? 7 : 6), uint8_t(w >> 8), uint8_t(w), uint8_t(h >> 8), uint8_t(h)};
+        uint8_t version = hevc.codec ? 7 : 6;
+        if (lowBandwidth) version |= 0x80;
+        uint8_t hello[]{version, uint8_t(w >> 8), uint8_t(w), uint8_t(h >> 8), uint8_t(h)};
         reply(hello, sizeof hello);
     }
     auto stream = std::make_unique<Stream>(dynamic, hevc, fleet);
@@ -724,6 +726,8 @@ int main(int argc, char **argv) {
     unsigned sshRoles = 3;
     sf::PasteMode pasteMode = sf::PasteMode::Standard;
     bool hasPasteFlag = false;
+    const bool lowBandwidth = argc >= 6 && !std::strcmp(argv[argc - 1], "--low-bandwidth");
+    if (lowBandwidth) --argc;
     if (argc >= 4) {
         const char *flag = argv[argc - 1];
         if (!std::strcmp(flag, "--clipferry-ctrl-v") || !std::strcmp(flag, "--clipferry-paste=ctrl-v")) {
@@ -750,12 +754,13 @@ int main(int argc, char **argv) {
     const bool fleetWindow = argc == 5 && !std::strcmp(argv[4], "--window");
     const bool vm = sshVM || fleetVM;
     const bool fleetMode = (argc == 4 || fleetWindow || fleetVM) && !std::strcmp(argv[2], "--fleet");
+    if (lowBandwidth && !(fleetMode && (fleetVM || fleetWindow))) return 2;
     if ((window || (sshVM && argc == 4) || fleetMode) &&
         std::strlen(argv[3]) == 1 && argv[3][0] >= '0' && argv[3][0] <= '3') {
         if (fleetMode) fleet = argv[3][0] - '0';
         else sshRoles = argv[3][0] - '0';
     } else if (argc != 2 && !(argc == 3 && sshVM)) {
-        std::fputs("Usage: screenferry-view --probe-hevc | TITLE [--window MASK | --dynamic [MASK] | --fleet MASK [--dynamic | --window]]\n", stderr);
+        std::fputs("Usage: screenferry-view --probe-hevc | TITLE [--window MASK | --dynamic [MASK] | --fleet MASK [--dynamic | --window] [--low-bandwidth]]\n", stderr);
         return 2;
     }
     std::signal(SIGPIPE, SIG_IGN);
@@ -798,7 +803,7 @@ int main(int argc, char **argv) {
         SDL_SetHintWithPriority(SDL_HINT_VIDEO_ALLOW_SCREENSAVER, "1", SDL_HINT_OVERRIDE);
         check(SDL_Init(SDL_INIT_VIDEO) == 0);
         SDL_EnableScreenSaver();
-        view(argv[1], window || fleetWindow, vm, control, paste, fleet, sshRoles, pasteMode, viewerFd);
+        view(argv[1], window || fleetWindow, vm, control, paste, fleet, sshRoles, pasteMode, viewerFd, lowBandwidth);
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
         SDL_Quit();

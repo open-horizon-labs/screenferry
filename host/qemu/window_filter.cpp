@@ -5,16 +5,20 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <poll.h>
 #include <stdexcept>
 #include <unistd.h>
 extern "C" {
 #include <libavutil/intreadwrite.h>
+#include <libavutil/time.h>
 }
 
 namespace {
 // Only EOF on a frame boundary is a normal end of the guest session.
-bool read_exact(uint8_t *data, size_t size, bool boundary = false) {
+template<class Wait>
+bool read_exact(uint8_t *data, size_t size, Wait& wait, bool boundary = false) {
     while (size) {
+        wait();
         ssize_t n = read(STDIN_FILENO, data, size);
         if (n < 0 && errno == EINTR) continue;
         if (!n && boundary) return false;
@@ -28,17 +32,37 @@ bool read_exact(uint8_t *data, size_t size, bool boundary = false) {
 }
 
 int main(int argc, char **argv) {
-    const bool hevc = argc == 2 && !std::strcmp(argv[1], "--hevc");
-    if (argc != 1 && !hevc) return 1;
+    sf::EncoderOptions options;
+    if (!options.parse(argc - 1, argv + 1)) return 1;
     std::signal(SIGPIPE, SIG_IGN);
     try {
         const std::atomic<bool> stopping{false};
-        sf::Nv12Stream stream(STDOUT_FILENO, stopping, 30, hevc);
+        sf::Nv12Stream stream(STDOUT_FILENO, stopping, options.hevc);
+        const sf::QemuRate rate(options.low_bandwidth, 30);
         std::unique_ptr<uint8_t[]> pixels, delta, block;
         size_t capacity = 0, block_capacity = 0;
         int width = 0, height = 0;
+        // Apply every SFNB delta, but only encode the latest complete image.
+        // An idle or partially transmitted next frame must not strand it.
+        int64_t next = 0;
+        bool pending = false;
+        auto emit = [&] {
+            if (options.low_bandwidth) next = av_gettime_relative() + sf::low_interval_us;
+            stream.frame(width, height, pixels.get(), width, pixels.get() + width * height, width, rate);
+            pending = false;
+        };
+        auto wait = [&](bool eof = false) {
+            while (pending) {
+                const auto remaining = next - av_gettime_relative();
+                if (remaining <= 0) return emit();
+                pollfd input{STDIN_FILENO, POLLIN, 0};
+                int n = poll(&input, eof ? 0 : 1, (remaining + 999) / 1000);
+                if (n > 0) return;
+                if (n < 0 && errno != EINTR) throw std::runtime_error("Cannot poll SFNB input");
+            }
+        };
         uint8_t header[12];
-        while (read_exact(header, sizeof header, true)) {
+        while (read_exact(header, sizeof header, wait, true)) {
             const int w = AV_RB16(header + 4), h = AV_RB16(header + 6);
             if (std::memcmp(header, "SFNB", 4) || !sf::Offload::supported(w, h) || h > 2304)
                 throw std::runtime_error("Invalid SFNB header");
@@ -46,16 +70,16 @@ int main(int argc, char **argv) {
             const size_t compressed = AV_RB32(header + 8);
             if (!compressed || compressed > bytes + 65536)
                 throw std::runtime_error("Invalid SFNB length");
+            if (compressed > block_capacity) {
+                block_capacity = bytes + 65536;
+                block.reset(new uint8_t[block_capacity]);
+            }
+            read_exact(block.get(), compressed, wait);
             if (bytes > capacity) {
                 pixels.reset(new uint8_t[bytes]);
                 delta.reset(new uint8_t[bytes]);
                 capacity = bytes;
             }
-            if (compressed > block_capacity) {
-                block_capacity = bytes + 65536;
-                block.reset(new uint8_t[block_capacity]);
-            }
-            read_exact(block.get(), compressed);
             const bool reset = width != w || height != h;
             size_t decoded = bytes;
             if (BrotliDecoderDecompress(compressed, block.get(), &decoded, reset ? pixels.get() : delta.get())
@@ -65,8 +89,10 @@ int main(int argc, char **argv) {
                 for (size_t i = 0; i < bytes; ++i) pixels[i] ^= delta[i];
             width = w;
             height = h;
-            stream.frame(w, h, pixels.get(), w, pixels.get() + luma, w, sf::QemuRate::ceiling_kbps);
+            if (options.low_bandwidth) pending = true;
+            else emit();
         }
+        wait(true);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "Window filter: %s\n", e.what());
         return 1;

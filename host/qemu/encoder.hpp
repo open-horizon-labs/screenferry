@@ -9,28 +9,41 @@ struct AVFrame;
 struct SwsContext;
 
 namespace sf {
+struct EncoderOptions {
+    bool hevc = false, low_bandwidth = false;
+    bool parse(int count, char **args);
+};
+
 // One mailbox per attachment. The control thread never waits for the encoder.
 class QemuRate {
 public:
-    static constexpr int ceiling_kbps = 40000;
+    const int fps;
+    explicit QemuRate(bool low_bandwidth = false, int normal_fps = 60)
+        : fps(low_bandwidth ? low_fps : normal_fps), requested(ceiling_kbps(fps)) {}
     // Consume rate records (including malformed ones), not guest input.
     bool record(const uint8_t *seven);
     int kbps() const { return requested.load(std::memory_order_relaxed); }
 
 private:
-    std::atomic<int> requested{ceiling_kbps};
+    std::atomic<int> requested;
 };
 
-// Per attachment, under the snapshot lock. No pacing until the relay
-// confirms an actual presentation. Times are local monotonic microseconds.
+// Per attachment, under the snapshot lock. The low-bandwidth cadence
+// applies even before the first render ACK. Times are monotonic microseconds.
 class QemuFlight {
+    const int fps;
+    int64_t next = 0;
     std::array<int64_t, 128> starts{};
     uint32_t sent = 0, shown = 0;
     int64_t best = 500000;
     unsigned window = 0;
 
 public:
-    void start(int64_t now) { starts[sent++ % starts.size()] = now; }
+    explicit QemuFlight(int fps = 60) : fps(fps) {}
+    void start(int64_t now) {
+        starts[sent++ % starts.size()] = now;
+        if (fps == low_fps) next = now + low_interval_us;
+    }
     void presented(uint32_t sequence, int64_t now);
     int64_t delay(int64_t now) const;
 };
@@ -40,7 +53,6 @@ public:
 class Nv12Stream {
     int output_fd;
     const std::atomic<bool> &stopping;
-    int fps;
     Offload offload;
     int width = 0, height = 0;
     x264_t *codec = nullptr;
@@ -48,14 +60,14 @@ class Nv12Stream {
     int applied_kbps = 0;
 
     void send_bytes(const uint8_t *data, size_t size);
-    void open_software();
+    void open_software(int fps);
 
 public:
-    Nv12Stream(int fd, const std::atomic<bool>& stop, int fps, bool hevc = false)
-        : output_fd(fd), stopping(stop), fps(fps), offload(hevc) {}
+    Nv12Stream(int fd, const std::atomic<bool>& stop, bool hevc)
+        : output_fd(fd), stopping(stop), offload(hevc) {}
     ~Nv12Stream() { if (codec) x264_encoder_close(codec); }
 
-    void frame(int w, int h, uint8_t *y, int y_stride, uint8_t *uv, int uv_stride, int kbps);
+    void frame(int w, int h, uint8_t *y, int y_stride, uint8_t *uv, int uv_stride, const QemuRate& rate);
 };
 
 class QemuEncoder {
@@ -71,7 +83,7 @@ class QemuEncoder {
 
 public:
     QemuEncoder(int fd, const std::atomic<bool> &stopping, bool hevc = false)
-        : stream(fd, stopping, 60, hevc) {}
+        : stream(fd, stopping, hevc) {}
     QemuEncoder(const QemuEncoder&) = delete;
     QemuEncoder& operator=(const QemuEncoder&) = delete;
     ~QemuEncoder() { close(); }

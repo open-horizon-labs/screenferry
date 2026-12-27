@@ -100,7 +100,7 @@ GDBusConnection *register_listener(GDBusConnection *conn, const char *path) {
 struct Client {
     int control, input = -1, output = -1;
     unsigned head = 0, physical = 0;
-    bool hevc = false;
+    bool hevc = false, low_bandwidth = false;
     std::string label;
 
     explicit Client(int fd) : control(fd) {}
@@ -136,11 +136,12 @@ struct Client {
             if (c->cmsg_len >= CMSG_LEN(sizeof(int))) memcpy(&input, CMSG_DATA(c), sizeof(int));
             if (c->cmsg_len == CMSG_LEN(2 * sizeof(int))) memcpy(&output, CMSG_DATA(c) + sizeof(int), sizeof(int));
         }
-        if (n < 3 || (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) || (request[0] & 0x7e) ||
+        if (n < 3 || (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) || (request[0] & 0x3e) ||
             request[1] > 1 || input < 0 || output < 0)
             throw std::runtime_error("Invalid VM display request");
         head = request[0] & 1;
         hevc = request[0] & 0x80;
+        low_bandwidth = request[0] & 0x40;
         physical = request[1];
         label.assign(reinterpret_cast<char *>(request + 2), n - 2);
         if (!g_unix_set_fd_nonblocking(output, true, nullptr))
@@ -153,7 +154,7 @@ class Stream {
     std::atomic<bool> done{false};
     sf::QemuInput device;
     sf::QemuRate rate;
-    sf::QemuFlight flight;
+    sf::QemuFlight flight{rate.fps};
     std::unique_ptr<Client> client;
     uint8_t record[7];
     size_t used = 0;
@@ -168,6 +169,10 @@ class Stream {
     std::atomic<bool> release_requested{false};
 
 public:
+    int snapshot_interval() const {
+        return rate.fps == sf::low_fps ? sf::low_interval_us : G_USEC_PER_SEC / 60;
+    }
+
     void present(const sf::Image& frame) {
         geometry = (uint64_t(frame.width) << 32) | uint32_t(frame.height);
         if (!frame.pixels) {
@@ -246,7 +251,7 @@ private:
 
 public:
     Stream(GDBusConnection *conn, sf::QemuSeat& seat, const std::string& path, std::unique_ptr<Client> request)
-        : device(conn, seat, path.c_str()), client(std::move(request)) {
+        : device(conn, seat, path.c_str()), rate(request->low_bandwidth), client(std::move(request)) {
         writer = std::thread([this] {
             try { encode(); }
             catch (const std::exception& e) {
@@ -310,7 +315,7 @@ class Head {
 
     void flush() {
         refresh = 0;
-        next_frame = g_get_monotonic_time() + G_USEC_PER_SEC / 60;
+        next_frame = g_get_monotonic_time() + stream->snapshot_interval();
         try {
             scanout.flush();
         } catch (const std::exception& e) {
@@ -386,6 +391,7 @@ public:
         std::lock_guard guard(lock);
         if (refresh) g_source_remove(refresh);
         refresh = 0;
+        next_frame = 0;
         old = std::move(stream);
     }
 

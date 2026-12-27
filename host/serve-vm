@@ -59,7 +59,7 @@ def runtime():
     return root
 
 
-def mirror(guest, hevc):
+def mirror(guest, hevc, low_bandwidth):
     import json
     import select
     import signal
@@ -91,6 +91,8 @@ def mirror(guest, hevc):
         command_line = [MIRROR, str(child.fileno())]
         if hevc:
             command_line.append('--hevc')
+        if low_bandwidth:
+            command_line.append('--low-bandwidth')
         with parent, child, subprocess.Popen(command_line, cwd=directory,
                                               pass_fds=(child.fileno(),)) as encoder:
             child.close()
@@ -117,7 +119,7 @@ def mirror(guest, hevc):
                 encoder.terminate()
 
 
-def broker(guest, channel, index, label, physical, head, input_fd=0, *, hevc=False):
+def broker(guest, channel, index, label, physical, head, input_fd=0, *, hevc=False, low_bandwidth=False):
     # A second openGraphicsFD succeeds but displaces the first QEMU peer.
     # Serialize creation and attachment against idle shutdown, not streaming.
     root = runtime()
@@ -146,7 +148,8 @@ def broker(guest, channel, index, label, physical, head, input_fd=0, *, hevc=Fal
                 channel.connect(address)
         # SSH remains the data path. The broker watches this separate control
         # socket for launcher death even when the passed pipes stay open.
-        request = bytes((head | (0x80 if hevc else 0), physical)) + label.encode()
+        flags = (0x80 if hevc else 0) | (0x40 if low_bandwidth else 0)
+        request = bytes((head | flags, physical)) + label.encode()
         socket.send_fds(channel, [request], [input_fd, 1])
         channel.settimeout(12)
         status = channel.recv(1024)
@@ -157,7 +160,7 @@ def broker(guest, channel, index, label, physical, head, input_fd=0, *, hevc=Fal
         os.close(lock)
 
 
-def attach(name, head, hevc=False):
+def attach(name, head, hevc=False, low_bandwidth=False):
     if not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}', name):
         raise ValueError('Expected a VM domain name.')
     if not os.access(MIRROR if head == 'mirror-0' else BRIDGE, os.X_OK):
@@ -174,11 +177,12 @@ def attach(name, head, hevc=False):
                 if not guest.isActive():
                     raise RuntimeError(f'{name} is not running.')
                 if head == 'mirror-0':
-                    return mirror(guest, hevc)
+                    return mirror(guest, hevc, low_bandwidth)
                 from vm_pointer import input_route
                 index, label, physical = display_target(guest.XMLDesc(0), head)
                 route = resources.enter_context(input_route(runtime(), guest.UUIDString(), head, label))
-                broker(guest, channel, index, label, physical, head, route[1].fileno() if route else 0, hevc=hevc)
+                broker(guest, channel, index, label, physical, head, route[1].fileno() if route else 0,
+                       hevc=hevc, low_bandwidth=low_bandwidth)
                 if route:
                     route[1].close()
         except libvirt.libvirtError as exc:
@@ -189,14 +193,20 @@ def attach(name, head, hevc=False):
 
 
 if __name__ == '__main__':
-    if sys.argv[1:] == ['--codecs']:
-        print('AVC HEVC' if os.getenv('SCREENFERRY_ENCODER') else 'AVC')
+    args = sys.argv[1:]
+    low = args[-1:] == ['--low-bandwidth']
+    if low:
+        args.pop()
+    if args == ['--codecs']:
+        codecs = 'AVC HEVC' if os.getenv('SCREENFERRY_ENCODER') else 'AVC'
+        print(codecs + (' LOW' if low else ''))
         sys.exit(0)
-    hevc = len(sys.argv) == 4 and sys.argv[3] == '--hevc'
-    if (len(sys.argv) not in (2, 3) and not hevc) or (len(sys.argv) >= 3 and sys.argv[2] not in ('0', '1', 'mirror-0')):
-        sys.exit('Usage: screenferry-serve-vm DOMAIN [0|1|mirror-0 [--hevc]] | --codecs')
+    hevc = len(args) == 3 and args[2] == '--hevc'
+    if not ((len(args) == 1 and not low) or
+            ((len(args) == 2 or hevc) and args[1] in ('0', '1', 'mirror-0'))):
+        sys.exit('Usage: screenferry-serve-vm DOMAIN [0|1|mirror-0 [--hevc] [--low-bandwidth]] | --codecs [--low-bandwidth]')
     try:
-        mode = sys.argv[2] if len(sys.argv) >= 3 else '0'
-        attach(sys.argv[1], mode if mode == 'mirror-0' else int(mode), hevc)
+        mode = args[1] if len(args) >= 2 else '0'
+        attach(args[0], mode if mode == 'mirror-0' else int(mode), hevc, low)
     except (OSError, RuntimeError, ValueError, ET.ParseError) as exc:
         sys.exit(f'Screenferry: {exc}')
