@@ -224,7 +224,9 @@ class ReceivePanel(Gtk.Box):
         return 'windows' if self.kind.get_active_id() == 'fleet-windows' else 'linux'
 
     def _input_changed(self, *_):
-        if not self.application:
+        if self.application:
+            self.update_clipboard()
+        else:
             self.reset()
 
     def _cancel_discovery(self, *_):
@@ -409,8 +411,10 @@ class ReceivePanel(Gtk.Box):
 
     def update_clipboard(self, *_):
         self.clip_request = None
-        supported = self.windows or (self.kind.get_active_id() == 'fleet-windows'
-                                     and self.use.get_active_id() == 'display')
+        windows_app = self.kind.get_active_id() == 'windows-app' and bool(self.app_list.get_active_id())
+        supported = (self.windows or windows_app
+                     or (self.kind.get_active_id() == 'fleet-windows'
+                         and self.use.get_active_id() == 'display'))
         self.clip_box.set_visible(supported)
         enabled = supported and self.keyboard.get_active()
         self.clipboard.set_sensitive(enabled)
@@ -420,8 +424,12 @@ class ReceivePanel(Gtk.Box):
         self.clip_ctrl_v.set_sensitive(selected)
         if not selected:
             self.clip_ctrl_v.set_active(False)
-        configured = self.has_destination() if self.fleet else bool(
-            self.host.get_text().strip() and self.domain.get_text().strip())
+        if self.fleet:
+            configured = self.has_destination()
+        elif windows_app:
+            configured = bool(self.guest.get_text().strip())
+        else:
+            configured = bool(self.host.get_text().strip() and self.domain.get_text().strip())
         self.clip_check.set_sensitive(selected and configured)
         if not enabled:
             self.clip_status.set_text('Off. Select Keyboard to enable paste.')
@@ -451,8 +459,12 @@ class ReceivePanel(Gtk.Box):
             return
         if self.fleet and not self.current_destination():
             return
-        host, vm = ((self.fleet_host, self.workspace) if self.fleet else (self.host, self.domain))
-        destination = host.get_text().strip(), vm.get_text().strip()
+        direct_app = self.kind.get_active_id() == 'windows-app' and not self.fleet
+        if direct_app:
+            destination = (self.guest.get_text().strip(), None)
+        else:
+            host, vm = ((self.fleet_host, self.workspace) if self.fleet else (self.host, self.domain))
+            destination = host.get_text().strip(), vm.get_text().strip()
         self.clip_request = token = object()
         self.clip_check.set_sensitive(False)
         self.paste_state('checking')
@@ -465,7 +477,10 @@ class ReceivePanel(Gtk.Box):
 
         def check():
             try:
-                route = clipferry_windows.clipboard_guest(*destination)
+                if direct_app:
+                    route = next((r for r in clipferry_windows.routes() if r.alias == destination[0]), None)
+                else:
+                    route = clipferry_windows.clipboard_guest(*destination)
                 state = {b'r': 'ready', b'l': 'locked', b'b': 'busy'}.get(
                     clipferry_windows.clipboard_status(route), 'unavailable') if route else 'unmapped'
             except (OSError, ValueError):
@@ -765,6 +780,9 @@ class ReceivePanel(Gtk.Box):
         self.mouse.set_active(selected)
         self.keyboard.set_active(selected)
         self.inputs.set_visible(selected)
+        self.clipboard.set_active(selected and self.fleet_target == 'windows')
+        self.clip_ctrl_v.set_active(False)
+        self.update_clipboard()
         self.action.set_label('_Open window' if selected else '_Find windows')
         if selected:
             self.status.set_text('Keyboard and mouse enabled for this window. Uncheck either for view only.')
@@ -817,8 +835,11 @@ class ReceivePanel(Gtk.Box):
             threading.Thread(target=lookup, daemon=True).start()
             return
 
-        selection = (host, workspace, target, token, self.keyboard.get_active(), self.mouse.get_active(),
-                     self.app_list.get_active_text())
+        keyboard = self.keyboard.get_active()
+        clipboard = target == 'windows' and keyboard and self.clipboard.get_active()
+        ctrl_v = clipboard and self.clip_ctrl_v.get_active()
+        selection = (host, workspace, target, token, keyboard, self.mouse.get_active(),
+                     self.app_list.get_active_text(), clipboard, ctrl_v)
         if self.open_app:
             self.open_app(*selection)
             self.get_toplevel().destroy()
@@ -827,7 +848,8 @@ class ReceivePanel(Gtk.Box):
         self.status.set_text('Choose another window or find windows again to refresh.')
         self._open_app(*selection)
 
-    def _open_app(self, host, workspace, target, token, keyboard, mouse, label):
+    def _open_app(self, host, workspace, target, token, keyboard, mouse, label,
+                  clipboard=False, ctrl_v=False):
         cancel = threading.Event()
         row = Gtk.Box(spacing=8)
         state = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END, max_width_chars=38)
@@ -871,8 +893,10 @@ class ReceivePanel(Gtk.Box):
         def view():
             error = None
             try:
+                on_paste = (lambda s: GLib.idle_add(self.paste_state, s)) if clipboard and not self.cancel else None
                 receiver.connect_app(host, workspace, target, token, keyboard, mouse, cancel,
-                                     lambda: GLib.idle_add(ready))
+                                     lambda: GLib.idle_add(ready),
+                                     clipboard=clipboard, on_paste=on_paste, ctrl_v=ctrl_v)
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
                 error = str(exc)
             GLib.idle_add(finished, error)

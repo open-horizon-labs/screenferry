@@ -730,11 +730,12 @@ int main(int argc, char **argv) {
         // Check the capability before SDL can reuse a stale descriptor for
         // its own display connection. Never write clipboard data to control.
         const int control = fleet ? -1 : inheritedSocket("SCREENFERRY_CONTROL_FD");
-        // Only a full VM display. Windows and macOS apps also resize but
-        // their --window mode never inherits the clipboard capability.
+        // VM displays and Windows application windows with keyboard input may
+        // inherit an explicit Clipferry channel; macOS windows never pass one.
+        const bool canPaste = vm || window || fleetWindow;
         std::optional<int> paste;
-        if (vm && (fleet.value_or(sshRoles) & sf::input::keyboard) &&
-            (!fleet || std::getenv("SCREENFERRY_PASTE_FD"))) {
+        if (canPaste && (fleet.value_or(sshRoles) & sf::input::keyboard) &&
+            ((vm && !fleet) || std::getenv("SCREENFERRY_PASTE_FD"))) {
             int fd = inheritedSocket("SCREENFERRY_PASTE_FD", false);
             int type;
             sockaddr_storage peer{};
@@ -745,8 +746,8 @@ int main(int argc, char **argv) {
                 fd = -1;
             paste = fd;
         }
-        if (ctrlV && (!vm || !(fleet.value_or(sshRoles) & sf::input::keyboard)))
-            throw std::runtime_error("Ctrl+V sharing requires keyboard permission on a Windows display");
+        if (ctrlV && (!canPaste || !(fleet.value_or(sshRoles) & sf::input::keyboard)))
+            throw std::runtime_error("Ctrl+V sharing requires keyboard permission on a Windows display or window");
         int viewerFd = fleet && !fleetWindow ? inheritedSocket("SCREENFERRY_VIEWER_FD", false) : -1;
         if (viewerFd >= 0) {
             sockaddr_storage peer{};

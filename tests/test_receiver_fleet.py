@@ -213,6 +213,10 @@ class FleetTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'requires the keyboard'):
                     receiver.connect('fleet', 'vm', True, threading.Event(), None,
                                      keyboard=False, mouse=mouse, clipboard=True)
+            for target, keyboard in [('macos', False), ('macos', True), ('windows', False)]:
+                with self.assertRaisesRegex(ValueError, 'requires the keyboard'):
+                    receiver.connect_app(HOST, 'desk', target, 'a' * 32, keyboard, True,
+                                         threading.Event(), None, clipboard=True)
             guest.assert_not_called()
 
     def test_killed_window_viewer_requires_a_fresh_window_choice(self):
@@ -977,9 +981,13 @@ def exercise():
             listing.result(timeout=5)
             picker.app_list.set_active(1)
             assert picker.keyboard.get_active() and picker.mouse.get_active()
+            assert picker.clip_box.get_visible() and picker.clipboard.get_active() and not picker.clip_ctrl_v.get_active()
             painted = threading.Event()
             app = executor.submit(app_stream, 'windows', token, 3, painted)
-            picker.action.clicked()
+            with patch.object(clipferry_windows, 'clipboard_status', return_value=b'r') as app_probe:
+                picker.action.clicked()
+                eventually(lambda: app_probe.call_count >= 1 or app.done(), pump)
+                assert app_probe.call_count >= 1
             eventually(lambda: painted.is_set() or app.done(), pump)
             assert painted.is_set() and not app.done() and not panel.app_picker
             assert panel.viewing and panel.keyboard.get_active() and panel.mouse.get_active()

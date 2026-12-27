@@ -303,13 +303,16 @@ def _supervise(remote, local, path, cancel, ready, selector, control, child, pas
             _stop(process)
 
 
-def _viewer_clipboard(command, host, target, ctrl_v, on_paste):
+def _viewer_clipboard(command, host, target, ctrl_v, on_paste, *, direct_alias=False):
     # Keep the requested shortcut even if the mapping is missing. Falling
     # through to native Ctrl+V could paste unrelated text from Windows.
     if ctrl_v:
         command.append('--clipferry-ctrl-v')
     try:
-        route = clipferry_windows.clipboard_guest(host, target)
+        if direct_alias:
+            route = next((r for r in clipferry_windows.routes() if r.alias == host), None)
+        else:
+            route = clipferry_windows.clipboard_guest(host, target)
     except (OSError, ValueError):
         route = None
     if route is None and on_paste:
@@ -374,9 +377,12 @@ def app_windows(host, workspace, target):
     return Tailnet(host, workspace, target).app_windows()
 
 
-def connect_app(host, workspace, target, token, keyboard, mouse, cancel, ready):
+def connect_app(host, workspace, target, token, keyboard, mouse, cancel, ready, *,
+                clipboard=False, on_paste=None, ctrl_v=False):
     if target not in APP_TARGETS or not re.fullmatch('[a-f0-9]{32}', token):
         raise ValueError('Choose a Windows or macOS window from the list.')
+    if clipboard and (target != 'windows' or not keyboard):
+        raise ValueError('Windows clipboard sharing requires the keyboard for this window.')
     if not os.access(VIEWER, os.X_OK):
         raise RuntimeError('Run host/build-receiver to receive application windows.')
     if cancel.is_set():
@@ -388,11 +394,16 @@ def connect_app(host, workspace, target, token, keyboard, mouse, cancel, ready):
     if workspace is None:
         from fleet_apps import guest_command
         remote = guest_command(target, host, [token, mask])
-        _ssh_view(remote, [*command, '--window', mask], cancel, ready)
+        view_command = [*command, '--window', mask]
+        paste = _viewer_clipboard(view_command, host, None, ctrl_v, on_paste,
+                                  direct_alias=True) if clipboard else None
+        _ssh_view(remote, view_command, cancel, ready, paste, on_paste)
     else:
         from fleet_client import Tailnet
+        view_command = [*command, '--fleet', mask, '--window']
         with Tailnet(host, workspace, target).channel('APPS1', token, mask) as data:
-            _fleet_view(None, data, [*command, '--fleet', mask, '--window'], cancel, ready)
+            paste = _viewer_clipboard(view_command, host, workspace, ctrl_v, on_paste) if clipboard else None
+            _fleet_view(None, data, view_command, cancel, ready, paste, on_paste)
 
 
 def app_label(label, host, keyboard, mouse):
@@ -607,8 +618,10 @@ def main(argv=None):
         parser.error('--target, --keyboard and --mouse require --fleet or a window command')
     if args.resume and (not args.fleet or fleet_target != 'linux'):
         parser.error('--resume requires a Linux --fleet display')
-    if (args.reconnect or args.clipferry_ctrl_v) and (app or not args.fleet or fleet_target != 'windows'):
-        parser.error('--reconnect and --clipferry-ctrl-v require a Windows --fleet display')
+    if args.reconnect and (app or not args.fleet or fleet_target != 'windows'):
+        parser.error('--reconnect requires a Windows --fleet display')
+    if args.clipferry_ctrl_v and ((not app and not args.fleet) or fleet_target != 'windows'):
+        parser.error('--clipferry-ctrl-v requires a Windows --fleet display or Windows window')
     if args.clipferry_ctrl_v and not args.keyboard:
         parser.error('--clipferry-ctrl-v requires --keyboard')
     head = int(args.head or 0)
@@ -628,7 +641,8 @@ def main(argv=None):
         if args.list_windows:
             print(json.dumps(app_windows(args.host, args.target, fleet_target), ensure_ascii=False))
         elif app:
-            connect_app(args.host, args.target, fleet_target, args.window, args.keyboard, args.mouse, cancel, ready)
+            connect_app(args.host, args.target, fleet_target, args.window, args.keyboard, args.mouse, cancel, ready,
+                        clipboard=args.clipferry_ctrl_v, ctrl_v=args.clipferry_ctrl_v)
         elif args.fleet:
             connect_fleet(args.host, args.target, args.keyboard, args.mouse, cancel, ready,
                           target=fleet_target, resume=args.resume, reconnect=args.reconnect,
