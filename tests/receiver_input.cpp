@@ -196,7 +196,7 @@ int main() {
     for (auto fleet : {std::optional<unsigned>{}, std::optional<unsigned>{0}, std::optional<unsigned>{2}}) {
         int pair[2];
         assert(!socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, pair));
-        sf::Input denied(pair[0], readSample, fleet, 2, true);
+        sf::Input denied(pair[0], readSample, fleet, 2, sf::PasteMode::CtrlV);
         denied.videoAttached(true);
         denied.focus(true);
         if (fleet && *fleet) expect({19, 0, 0, 0, 0, 0, 2});
@@ -433,7 +433,7 @@ int main() {
     // the guest or read any clipboard. With host Ctrl+V enabled, Ctrl+Shift+V
     // still sends native Windows Ctrl+V without reading the local clipboard.
     {
-        sf::Input unmapped(-1, readSample, {}, 1, true);
+        sf::Input unmapped(-1, readSample, {}, 1, sf::PasteMode::CtrlV);
         unmapped.videoAttached(true);
         unmapped.focus(true);
         v(unmapped, KMOD_LCTRL);
@@ -456,7 +456,7 @@ int main() {
     {
         int p[2];
         assert(!socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, p));
-        sf::Input ordinary(p[0], readSample, {}, 1, true);
+        sf::Input ordinary(p[0], readSample, {}, 1, sf::PasteMode::CtrlV);
         ordinary.focus(true);
         for (auto marker : {"first", "second"}) {
             sample = marker;
@@ -565,7 +565,7 @@ int main() {
     {
         int p[2];
         assert(!socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, p));
-        sf::Input copy(p[0], readSample, {}, 1, false, writeSample, clock);
+        sf::Input copy(p[0], readSample, {}, 1, sf::PasteMode::Standard, writeSample, clock);
         auto idle = [&] {
             tick += 1s;
             assert(copy.pollPaste(true) == Result::Idle && !copy.pasting());
@@ -580,11 +580,28 @@ int main() {
         idle();
         copy.focus(true);
         press(copy, SDL_SCANCODE_A, KEY_A);
-        press(copy, SDL_SCANCODE_C, KEY_C, chord);
+        press(copy, SDL_SCANCODE_X, KEY_X, chord);
         press(copy, SDL_SCANCODE_X, KEY_X, KMOD_LCTRL | KMOD_LALT);
+        press(copy, SDL_SCANCODE_C, KEY_C, KMOD_LCTRL | KMOD_LALT);
         press(copy, SDL_SCANCODE_C, KEY_C, 0);
         idle();
         assert(reads == before && !writes);
+        // Ctrl+Shift+C (browser terminals / Claude) also syncs Windows -> Linux.
+        {
+            unsigned prior = writes;
+            press(copy, SDL_SCANCODE_C, KEY_C, chord);
+            pull(copy, p[1]);
+            std::string value = "terminal copy";
+            std::string frame = "<";
+            uint32_t len = htonl(value.size());
+            frame.append(reinterpret_cast<char *>(&len), 4).append(value);
+            assert(write(p[1], frame.data(), frame.size()) == ssize_t(frame.size()));
+            assert(copy.pollPaste(true) == Result::Idle);
+            assert(copy.pasteState() == State::Ready && writes == prior + 1 && sample == value);
+            sample = "existing Linux text";
+            writes = 0;
+            idle();
+        }
         press(copy, SDL_SCANCODE_C, KEY_C);
         nativePaste();  // Before the pull, don't overwrite a fresh Windows copy.
         assert(reads == before);
@@ -666,7 +683,7 @@ int main() {
                        "?"sv, "!"sv, "<\0\0\0\2x"sv}) {
         int p[2];
         assert(!socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, p));
-        sf::Input copy(p[0], readSample, {}, 1, false, writeSample, clock);
+        sf::Input copy(p[0], readSample, {}, 1, sf::PasteMode::Standard, writeSample, clock);
         ready(copy, p[1]);
         copy.focus(true);
         unsigned prior = writes;
@@ -687,7 +704,7 @@ int main() {
     {
         int p[2];
         assert(!socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, p));
-        sf::Input copy(p[0], readSample, {}, 1, false, writeSample, clock);
+        sf::Input copy(p[0], readSample, {}, 1, sf::PasteMode::Standard, writeSample, clock);
         ready(copy, p[1]);
         copy.focus(true);
         press(copy, SDL_SCANCODE_C, KEY_C);
@@ -799,5 +816,92 @@ int main() {
     assert(fleet.pasteState() == State::Locked);
     quiet();
     close(pair[1]);
+
+    // Terminal paste mode: Ctrl+V stays native to Windows (e.g. images in
+    // browser Claude); Ctrl+Shift+V pushes Linux text and preserves Shift.
+    {
+        int p[2];
+        assert(!socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, p));
+        sf::Input term(p[0], readSample, {}, 1, sf::PasteMode::Terminal, writeSample, clock);
+        ready(term, p[1]);
+        term.focus(true);
+        sample = "term-text";
+        auto prior = reads;
+        // Plain Ctrl+V passes straight through untouched.
+        v(term, KMOD_LCTRL);
+        expectKey(KEY_V, true);
+        expectKey(KEY_V, false);
+        assert(reads == prior);
+        quiet();
+        // Ctrl+Shift+V while modifiers stay held: does not release Shift.
+        key(term, SDL_SCANCODE_LCTRL, true);
+        key(term, SDL_SCANCODE_LSHIFT, true);
+        expectKey(KEY_LEFTCTRL, true);
+        expectKey(KEY_LEFTSHIFT, true);
+        v(term, KMOD_LCTRL | KMOD_LSHIFT);
+        assert(term.pollPaste(true) == Result::Idle && reads == prior + 1);
+        uint32_t length = 0;
+        assert(read(p[1], &length, 4) == 4 && ntohl(length) == sample.size());
+        char buf[16];
+        assert(read(p[1], buf, sample.size()) == ssize_t(sample.size()));
+        assert(write(p[1], "+", 1) == 1);
+        assert(term.pollPaste(true) == Result::Sent);
+        expectKey(KEY_V, true);
+        expectKey(KEY_V, false);
+        key(term, SDL_SCANCODE_LSHIFT, false);
+        key(term, SDL_SCANCODE_LCTRL, false);
+        expectKey(KEY_LEFTSHIFT, false);
+        expectKey(KEY_LEFTCTRL, false);
+        quiet();
+        // Ctrl+Shift+V when user releases Ctrl+Shift during SSH: synthesizes Ctrl+Shift+V.
+        v(term, KMOD_LCTRL | KMOD_LSHIFT);
+        assert(term.pollPaste(true) == Result::Idle && reads == prior + 2);
+        assert(read(p[1], &length, 4) == 4 && ntohl(length) == sample.size());
+        assert(read(p[1], buf, sample.size()) == ssize_t(sample.size()));
+        assert(write(p[1], "+", 1) == 1);
+        assert(term.pollPaste(true) == Result::Sent);
+        expectKey(KEY_LEFTSHIFT, true);
+        expectKey(KEY_LEFTCTRL, true);
+        expectKey(KEY_V, true);
+        expectKey(KEY_V, false);
+        expectKey(KEY_LEFTCTRL, false);
+        expectKey(KEY_LEFTSHIFT, false);
+        quiet();
+        term.focus(false);
+        expect({4, 0, 0, 0, 0, 0, 0});
+        close(p[1]);
+    }
+
+    // Ctrl+Alt+V mode: both Ctrl+V and Ctrl+Shift+V stay 100% native to Windows;
+    // Ctrl+Alt+V loads Linux text into Windows clipboard without sending keys.
+    {
+        int p[2];
+        assert(!socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, p));
+        sf::Input alt(p[0], readSample, {}, 1, sf::PasteMode::CtrlAltV, writeSample, clock);
+        ready(alt, p[1]);
+        alt.focus(true);
+        sample = "alt-text";
+        auto prior = reads;
+        for (int mod : {int(KMOD_LCTRL), int(KMOD_LCTRL | KMOD_LSHIFT)}) {
+            v(alt, mod);
+            expectKey(KEY_V, true);
+            expectKey(KEY_V, false);
+        }
+        assert(reads == prior);
+        quiet();
+        v(alt, KMOD_LCTRL | KMOD_LALT);
+        assert(alt.pollPaste(true) == Result::Idle && reads == prior + 1);
+        uint32_t length = 0;
+        assert(read(p[1], &length, 4) == 4 && ntohl(length) == sample.size());
+        char buf[16];
+        assert(read(p[1], buf, sample.size()) == ssize_t(sample.size()));
+        assert(write(p[1], "+", 1) == 1);
+        assert(alt.pollPaste(true) == Result::Copied);
+        quiet();
+        alt.focus(false);
+        expect({4, 0, 0, 0, 0, 0, 0});
+        close(p[1]);
+    }
+
     close(channel[0]);
 }

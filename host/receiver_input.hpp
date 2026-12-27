@@ -71,6 +71,7 @@ inline uint16_t evdev(SDL_Scancode key) {
 
 enum class PasteResult { Idle, Sent, Copied, NoText, TooLarge, Failed, Disconnected };
 enum class PasteState { Inactive, Checking, Ready, Locked, Busy, Unavailable, Failed, Disconnected };
+enum class PasteMode { Standard, Terminal, CtrlV, CtrlAltV };
 
 // One outstanding request. Keep SDL's allocation only until the socket has
 // accepted it. Neither a full send buffer nor waiting for SSH stalls input.
@@ -306,7 +307,7 @@ class Input {
     bool focused = false;
     const std::optional<unsigned> fleet; // No value = SSH. Zero = display only.
     const unsigned allowed;
-    const bool ctrlV;
+    const PasteMode pasteMode;
     std::bitset<SDL_NUM_SCANCODES> keys;
     unsigned buttons = 0;
     double scroll_x = 0, scroll_y = 0;
@@ -317,17 +318,26 @@ class Input {
         SDL_SCANCODE_LCTRL, SDL_SCANCODE_RCTRL, SDL_SCANCODE_LSHIFT, SDL_SCANCODE_RSHIFT
     };
 
-    void sendNativePaste() const {
+    void sendNativePaste(bool withShift = false) const {
         // Preserve modifiers the user is still holding for their next key.
         bool ctrl = keys[SDL_SCANCODE_LCTRL] || keys[SDL_SCANCODE_RCTRL];
-        for (auto shift : {SDL_SCANCODE_LSHIFT, SDL_SCANCODE_RSHIFT})
-            if (keys[shift]) sendKey(shift, false);
+        bool shift = keys[SDL_SCANCODE_LSHIFT] || keys[SDL_SCANCODE_RSHIFT];
+        if (!withShift) {
+            for (auto key : {SDL_SCANCODE_LSHIFT, SDL_SCANCODE_RSHIFT})
+                if (keys[key]) sendKey(key, false);
+        } else if (!shift) {
+            sendKey(SDL_SCANCODE_LSHIFT, true);
+        }
         if (!ctrl) sendKey(SDL_SCANCODE_LCTRL, true);
         sendKey(SDL_SCANCODE_V, true);
         sendKey(SDL_SCANCODE_V, false);
         if (!ctrl) sendKey(SDL_SCANCODE_LCTRL, false);
-        for (auto shift : {SDL_SCANCODE_LSHIFT, SDL_SCANCODE_RSHIFT})
-            if (keys[shift]) sendKey(shift, true);
+        if (!withShift) {
+            for (auto key : {SDL_SCANCODE_LSHIFT, SDL_SCANCODE_RSHIFT})
+                if (keys[key]) sendKey(key, true);
+        } else if (!shift) {
+            sendKey(SDL_SCANCODE_LSHIFT, false);
+        }
     }
 
     bool shortcut(const SDL_KeyboardEvent& e) {
@@ -338,25 +348,34 @@ class Input {
             return true;
         }
         auto mod = e.keysym.mod;
-        if (key == SDL_SCANCODE_V && down && !e.repeat && !keys[key] &&
-            (mod & KMOD_CTRL) && !(mod & (KMOD_ALT | KMOD_GUI | KMOD_MODE))) {
-            if (ctrlV && (mod & KMOD_SHIFT)) {
-                localV = true;
-                sameTarget = false;
-                if (allowed & input::keyboard) sendNativePaste();
-                return true;
-            }
-            if (ctrlV || (mod & KMOD_SHIFT)) {
-                localV = true;
-                if (clipboard.inFlight()) {
+        if (key == SDL_SCANCODE_V && down && !e.repeat && !keys[key] && (mod & KMOD_CTRL) &&
+            !(mod & (KMOD_GUI | KMOD_MODE))) {
+            if (pasteMode == PasteMode::CtrlAltV) {
+                if ((mod & KMOD_ALT) && !(mod & KMOD_SHIFT)) {
+                    localV = true;
                     sameTarget = false;
-                } else {
-                    auto other = keys;
-                    for (auto modifier : modifiers) other.reset(modifier);
-                    sameTarget = !buttons && other.none();
-                    clipboard.begin();
+                    if (!clipboard.inFlight()) clipboard.begin();
+                    return true;
                 }
-                return true;
+            } else if (!(mod & KMOD_ALT)) {
+                if (pasteMode == PasteMode::CtrlV && (mod & KMOD_SHIFT)) {
+                    localV = true;
+                    sameTarget = false;
+                    if (allowed & input::keyboard) sendNativePaste();
+                    return true;
+                }
+                if (pasteMode == PasteMode::CtrlV || (mod & KMOD_SHIFT)) {
+                    localV = true;
+                    if (clipboard.inFlight()) {
+                        sameTarget = false;
+                    } else {
+                        auto other = keys;
+                        for (auto modifier : modifiers) other.reset(modifier);
+                        sameTarget = !buttons && other.none();
+                        clipboard.begin();
+                    }
+                    return true;
+                }
             }
         }
         // Only releasing the original chord is safe while waiting for SSH.
@@ -397,8 +416,9 @@ public:
 
     explicit Input(int socket = -1, Clipboard::Reader reader = nullptr,
                    std::optional<unsigned> roles = {}, unsigned sshRoles = input::keyboard | input::mouse,
-                   bool hostCtrlV = false, Clipboard::Writer writer = nullptr, Clipboard::Clock clock = Clipboard::bootTime)
-        : fleet(roles), allowed(roles.value_or(sshRoles)), ctrlV(hostCtrlV),
+                   PasteMode mode = PasteMode::Standard, Clipboard::Writer writer = nullptr,
+                   Clipboard::Clock clock = Clipboard::bootTime)
+        : fleet(roles), allowed(roles.value_or(sshRoles)), pasteMode(mode),
           clipboard(socket, (allowed & input::keyboard) ? reader : nullptr, writer, clock) {}
 
     bool pasting() const { return clipboard.pending(); }
@@ -416,7 +436,7 @@ public:
         if (result != PasteResult::Copied || !focused || !sameTarget ||
             !(allowed & input::keyboard) || pasteState() != PasteState::Ready) return result;
 
-        sendNativePaste();
+        sendNativePaste(pasteMode == PasteMode::Terminal);
         return PasteResult::Sent;
     }
 
@@ -463,7 +483,7 @@ public:
     bool handle(const SDL_Event& e, SDL_Rect view) {
         if (!focused) return false;
         if (e.type == SDL_KEYDOWN || e.type == SDL_KEYUP) {
-            if ((clipboard.enabled() || ctrlV) && shortcut(e.key)) return false;
+            if ((clipboard.enabled() || pasteMode != PasteMode::Standard) && shortcut(e.key)) return false;
             auto key = e.key.keysym.scancode;
             bool down = e.type == SDL_KEYDOWN;
             if (key == SDL_SCANCODE_F11) return down && !e.key.repeat;
@@ -471,8 +491,8 @@ public:
                 keys[key] != down && sendKey(key, down)) {
                 keys[key] = down;
                 auto mod = e.key.keysym.mod;
-                if (down && (key == SDL_SCANCODE_C || key == SDL_SCANCODE_X) && (mod & KMOD_CTRL) &&
-                    !(mod & (KMOD_SHIFT | KMOD_ALT | KMOD_GUI | KMOD_MODE)))
+                if (down && (mod & KMOD_CTRL) && !(mod & (KMOD_ALT | KMOD_GUI | KMOD_MODE)) &&
+                    (key == SDL_SCANCODE_C || (key == SDL_SCANCODE_X && !(mod & KMOD_SHIFT))))
                     clipboard.armRead();
             }
             return false;

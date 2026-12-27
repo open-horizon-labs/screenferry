@@ -594,7 +594,7 @@ def exercise():
     panel.domain.set_text('vm')
     assert panel.inputs.get_visible() and panel.input_direction.get_text() == 'Send to Windows'
     assert panel.keyboard.get_active() and panel.mouse.get_active()
-    assert panel.clipboard.get_active() and not panel.clip_ctrl_v.get_active()
+    assert panel.clipboard.get_active() and panel.clip_paste.get_active_id() == 'standard'
     assert panel.clip_check.is_sensitive()
     panel.keyboard.set_active(False)
     assert not panel.clipboard.get_active() and not panel.clip_check.is_sensitive()
@@ -609,9 +609,9 @@ def exercise():
         eventually(lambda: panel.search.get_sensitive(), pump)
         find.assert_called_once_with('windows')
         assert panel.keyboard.get_active() and panel.mouse.get_active()
-        assert panel.clipboard.get_active() and not panel.clip_ctrl_v.get_active()
+        assert panel.clipboard.get_active() and panel.clip_paste.get_active_id() == 'standard'
         panel.keyboard.set_active(False)
-        assert not panel.clipboard.get_active() and not panel.clip_ctrl_v.get_active()
+        assert not panel.clipboard.get_active() and panel.clip_paste.get_active_id() == 'standard'
         assert panel.devices.get_mapped() and panel.blurcam.get_mapped() and panel.blur_settings.get_mapped()
         eventually(lambda: panel.blur_state.get_text() == 'Available', pump)
         probe.assert_called_once_with(register=False)
@@ -764,15 +764,17 @@ def exercise():
                 assert media.client.target == target
             if target == 'windows':
                 assert panel.clip_box.get_visible() and panel.clipboard.get_active() == bool(mask)
-                assert not panel.clip_ctrl_v.get_active()
+                assert panel.clip_paste.get_active_id() == 'standard'
                 assert panel.clipboard.is_sensitive() == bool(mask)
                 if mask:
                     panel.keyboard.set_active(False)
                     assert not panel.clipboard.get_active() and not panel.clip_check.is_sensitive()
-                    assert not panel.clip_ctrl_v.get_active() and not panel.clip_ctrl_v.is_sensitive()
+                    assert panel.clip_paste.get_active_id() == 'standard' and not panel.clip_paste.is_sensitive()
                     panel.keyboard.set_active(True)
                     panel.clipboard.set_active(True)
-                    panel.clip_ctrl_v.set_active(True)
+                    panel.clip_paste.set_active_id('terminal')
+                    assert 'keeps Shift' in panel.clip_status.get_text()
+                    panel.clip_paste.set_active_id('ctrl-v')
             else:
                 assert not panel.clip_box.get_visible()
             status_metric.clear()
@@ -828,7 +830,7 @@ def exercise():
             pump()
             assert 'Ready' not in panel.clip_status.get_text()
             panel.workspace.set_text('desk')
-            assert panel.clipboard.get_active() and not panel.clip_ctrl_v.get_active()
+            assert panel.clipboard.get_active() and panel.clip_paste.get_active_id() == 'standard'
             panel.clip_check.clicked()
             eventually(lambda: 'Ready. Ctrl+Shift+V' in panel.clip_status.get_text(), pump)
             probe.return_value = b'l'
@@ -845,7 +847,7 @@ def exercise():
                 assert status_metric.is_set(), 'Keyboard stopped when clipboard was locked'
                 panel.action.clicked()
                 eventually(lambda: panel.cancel is None, pump)
-                assert panel.clipboard.get_active() and not panel.clip_ctrl_v.get_active()
+                assert panel.clipboard.get_active() and panel.clip_paste.get_active_id() == 'standard'
             finally:
                 server.result(timeout=6)
 
@@ -981,7 +983,7 @@ def exercise():
             listing.result(timeout=5)
             picker.app_list.set_active(1)
             assert picker.keyboard.get_active() and picker.mouse.get_active()
-            assert picker.clip_box.get_visible() and picker.clipboard.get_active() and not picker.clip_ctrl_v.get_active()
+            assert picker.clip_box.get_visible() and picker.clipboard.get_active() and picker.clip_paste.get_active_id() == 'standard'
             painted = threading.Event()
             app = executor.submit(app_stream, 'windows', token, 3, painted)
             with patch.object(clipferry_windows, 'clipboard_status', return_value=b'r') as app_probe:
@@ -1058,5 +1060,5 @@ def exercise():
             assert panel.fleet_host.get_text() == HOST and panel.workspace.get_text() == 'desk'
             assert 'Host dropped.' in panel.status.get_text()
             assert panel.keyboard.get_active() and panel.mouse.get_active()
-            assert cf.call_args.kwargs['clipboard'] and not cf.call_args.kwargs['ctrl_v']
+            assert cf.call_args.kwargs['clipboard'] and cf.call_args.kwargs['paste_mode'] == 'standard'
         window.destroy()

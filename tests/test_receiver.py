@@ -55,11 +55,17 @@ class ReceiverTests(unittest.TestCase):
                 self.assertEqual(events, ['unmapped'])
                 self.assertIn('--clipferry-ctrl-v', viewer.call_args.args[1])
                 self.assertIsNone(viewer.call_args.args[4])
+                receiver.connect('box', 'one', True, threading.Event(), None, clipboard=True,
+                                 paste_mode='terminal', on_paste=events.append)
+                self.assertIn('--clipferry-paste=terminal', viewer.call_args.args[1])
+                receiver.connect('box', 'one', True, threading.Event(), None, clipboard=True,
+                                 paste_mode='ctrl-alt-v', on_paste=events.append)
+                self.assertIn('--clipferry-paste=ctrl-alt-v', viewer.call_args.args[1])
                 receiver.connect('box', 'one', True, threading.Event(), None, clipboard=False,
                                  ctrl_v=True, on_paste=events.append)
                 self.assertNotIn('--clipferry-ctrl-v', viewer.call_args.args[1])
                 self.assertIsNone(viewer.call_args.args[4])
-                self.assertEqual(events, ['unmapped'])
+                self.assertEqual(events, ['unmapped', 'unmapped', 'unmapped'])
 
     def test_paste_requires_successful_ack_and_keeps_unicode_off_argv(self):
         data = '£\n漢字 " ; $(exit)'.encode()

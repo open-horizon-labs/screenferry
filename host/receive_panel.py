@@ -94,9 +94,14 @@ class ReceivePanel(Gtk.Box):
         self.inputs.show_all()
         self.inputs.set_no_show_all(True)
         self.clipboard = Gtk.CheckButton.new_with_mnemonic('Clipferry: send _text to Windows')
-        self.clipboard.set_tooltip_text('Ctrl+Shift+V sends this computer’s clipboard text once.')
-        self.clip_ctrl_v = Gtk.CheckButton.new_with_label('Use Ctrl+V for text from this computer')
-        self.clip_ctrl_v.set_tooltip_text('Ctrl+Shift+V still uses the Windows clipboard.')
+        self.clipboard.set_tooltip_text('Send this computer’s clipboard text to Windows and sync Ctrl+C / Ctrl+Shift+C / Ctrl+X back.')
+        self.clip_paste = Gtk.ComboBoxText()
+        self.clip_paste.append('standard', 'Ctrl+Shift+V pastes (standard Windows)')
+        self.clip_paste.append('terminal', 'Ctrl+Shift+V keeps Shift (browser terminals / Claude)')
+        self.clip_paste.append('ctrl-alt-v', 'Ctrl+Alt+V loads clipboard (Ctrl+V & Ctrl+Shift+V native)')
+        self.clip_paste.append('ctrl-v', 'Ctrl+V pastes from this computer (Ctrl+Shift+V stays in Windows)')
+        self.clip_paste.set_active_id('standard')
+        self.clip_paste.set_tooltip_text('Choose how this computer’s clipboard shortcut interacts with Windows Ctrl+V and Ctrl+Shift+V.')
         self.clip_check = Gtk.Button.new_with_mnemonic('Chec_k paste')
         self.clip_status = Gtk.Label(xalign=0, wrap=True, max_width_chars=48)
         self.clip_request = None
@@ -105,13 +110,13 @@ class ReceivePanel(Gtk.Box):
         clip_actions.pack_start(self.clipboard, True, True, 0)
         clip_actions.add(self.clip_check)
         self.clip_box.add(clip_actions)
-        self.clip_box.add(self.clip_ctrl_v)
+        self.clip_box.add(self.clip_paste)
         self.clip_box.add(self.clip_status)
         self.settings.add(self.clip_box)
         self.clip_box.show_all()
         self.clip_box.set_no_show_all(True)
         self.clipboard.connect('toggled', self.update_clipboard)
-        self.clip_ctrl_v.connect('toggled', self.update_clipboard)
+        self.clip_paste.connect('changed', self.update_clipboard)
         self.clip_check.connect('clicked', self.check_clipboard)
         self.app_request = None
         self.app_views = {}
@@ -261,7 +266,7 @@ class ReceivePanel(Gtk.Box):
         # The viewer checks the exact guest mapping off the GTK thread.
         paste = display and (self.windows or self.fleet_target == 'windows')
         self.clipboard.set_active(paste)
-        self.clip_ctrl_v.set_active(False)
+        self.clip_paste.set_active_id('standard')
         self.resume.set_active(False)
         self.reset()
 
@@ -421,9 +426,9 @@ class ReceivePanel(Gtk.Box):
         if not enabled:
             self.clipboard.set_active(False)
         selected = enabled and self.clipboard.get_active()
-        self.clip_ctrl_v.set_sensitive(selected)
+        self.clip_paste.set_sensitive(selected)
         if not selected:
-            self.clip_ctrl_v.set_active(False)
+            self.clip_paste.set_active_id('standard')
         if self.fleet:
             configured = self.has_destination()
         elif windows_app:
@@ -431,6 +436,7 @@ class ReceivePanel(Gtk.Box):
         else:
             configured = bool(self.host.get_text().strip() and self.domain.get_text().strip())
         self.clip_check.set_sensitive(selected and configured)
+        mode = self.clip_paste.get_active_id() or 'standard'
         if not enabled:
             self.clip_status.set_text('Off. Select Keyboard to enable paste.')
         elif not selected:
@@ -438,15 +444,25 @@ class ReceivePanel(Gtk.Box):
         elif not configured:
             self.clip_status.set_text('Enter a destination to check paste.')
         else:
-            shortcut = 'Ctrl+V' if self.clip_ctrl_v.get_active() else 'Ctrl+Shift+V'
-            self.clip_status.set_text(f'{shortcut} sends text once. Connecting checks paste without copying.')
+            hint = {
+                'standard': 'Ctrl+Shift+V sends text and pastes (Ctrl+V). Ctrl+V stays in Windows.',
+                'terminal': 'Ctrl+Shift+V sends text and keeps Shift for browser terminals. Ctrl+V stays in Windows.',
+                'ctrl-alt-v': 'Ctrl+Alt+V loads Windows clipboard. Both Ctrl+V and Ctrl+Shift+V stay in Windows.',
+                'ctrl-v': 'Ctrl+V sends text once. Ctrl+Shift+V stays in Windows.',
+            }[mode]
+            self.clip_status.set_text(f'{hint} Connecting checks paste without copying.')
 
     def paste_state(self, state):
+        mode = self.clip_paste.get_active_id() or 'standard'
+        ready_text = {
+            'standard': 'Ready. Ctrl+Shift+V sends text once. Ctrl+V stays in Windows.',
+            'terminal': 'Ready. Ctrl+Shift+V sends text and keeps Shift. Ctrl+V stays in Windows.',
+            'ctrl-alt-v': 'Ready. Ctrl+Alt+V loads clipboard. Ctrl+V and Ctrl+Shift+V stay in Windows.',
+            'ctrl-v': 'Ready. Ctrl+V pastes from this computer. Ctrl+Shift+V stays in Windows.',
+        }[mode]
         self.clip_status.set_text({
             'checking': 'Checking Windows paste…',
-            'ready': ('Ready. Ctrl+V pastes from this computer. Ctrl+Shift+V stays in Windows.'
-                      if self.clip_ctrl_v.get_active() else
-                      'Ready. Ctrl+Shift+V sends text once. Ctrl+V stays in Windows.'),
+            'ready': ready_text,
             'locked': clipferry_windows.DESKTOP_HINT + ' Then check paste again.',
             'busy': 'Windows clipboard busy. Try again.',
             'unmapped': 'No guest mapped for this destination in screenferry/clipboard.toml.',
@@ -781,7 +797,7 @@ class ReceivePanel(Gtk.Box):
         self.keyboard.set_active(selected)
         self.inputs.set_visible(selected)
         self.clipboard.set_active(selected and self.fleet_target == 'windows')
-        self.clip_ctrl_v.set_active(False)
+        self.clip_paste.set_active_id('standard')
         self.update_clipboard()
         self.action.set_label('_Open window' if selected else '_Find windows')
         if selected:
@@ -837,9 +853,9 @@ class ReceivePanel(Gtk.Box):
 
         keyboard = self.keyboard.get_active()
         clipboard = target == 'windows' and keyboard and self.clipboard.get_active()
-        ctrl_v = clipboard and self.clip_ctrl_v.get_active()
+        paste_mode = (self.clip_paste.get_active_id() or 'standard') if clipboard else None
         selection = (host, workspace, target, token, keyboard, self.mouse.get_active(),
-                     self.app_list.get_active_text(), clipboard, ctrl_v)
+                     self.app_list.get_active_text(), clipboard, paste_mode)
         if self.open_app:
             self.open_app(*selection)
             self.get_toplevel().destroy()
@@ -849,7 +865,7 @@ class ReceivePanel(Gtk.Box):
         self._open_app(*selection)
 
     def _open_app(self, host, workspace, target, token, keyboard, mouse, label,
-                  clipboard=False, ctrl_v=False):
+                  clipboard=False, paste_mode=None):
         cancel = threading.Event()
         row = Gtk.Box(spacing=8)
         state = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END, max_width_chars=38)
@@ -896,7 +912,7 @@ class ReceivePanel(Gtk.Box):
                 on_paste = (lambda s: GLib.idle_add(self.paste_state, s)) if clipboard and not self.cancel else None
                 receiver.connect_app(host, workspace, target, token, keyboard, mouse, cancel,
                                      lambda: GLib.idle_add(ready),
-                                     clipboard=clipboard, on_paste=on_paste, ctrl_v=ctrl_v)
+                                     clipboard=clipboard, on_paste=on_paste, paste_mode=paste_mode)
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
                 error = str(exc)
             GLib.idle_add(finished, error)
@@ -953,7 +969,7 @@ class ReceivePanel(Gtk.Box):
             target = self.domain.get_text().strip() if windows else self.output.get_active_text()
             label = receiver.fleet_label(target, keyboard, mouse, 'windows') if windows else target
         clipboard = self.clip_box.get_visible() and self.clipboard.get_active()
-        ctrl_v = clipboard and self.clip_ctrl_v.get_active()
+        paste_mode = (self.clip_paste.get_active_id() or 'standard') if clipboard else None
         self.clip_request = None
         if clipboard:
             self.paste_state('checking')
@@ -1019,12 +1035,12 @@ class ReceivePanel(Gtk.Box):
                 if fleet:
                     receiver.connect_fleet(host, target, keyboard, mouse, cancel, lambda: GLib.idle_add(connected),
                                            target=fleet_target, resume=resume, clipboard=clipboard,
-                                           on_paste=on_paste, ctrl_v=ctrl_v,
+                                           on_paste=on_paste, paste_mode=paste_mode,
                                            reconnect=(fleet_target == 'windows'))
                 elif target:
                     receiver.connect(host, target, windows, cancel, lambda: GLib.idle_add(connected),
                                      keyboard=keyboard, mouse=mouse, clipboard=clipboard,
-                                     on_paste=on_paste, ctrl_v=ctrl_v)
+                                     on_paste=on_paste, paste_mode=paste_mode)
                 else:
                     names = receiver.displays(host)
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:

@@ -395,24 +395,32 @@ struct PasteStatus {
     const char *message;
 };
 
-PasteStatus pasteStatus(sf::PasteState state) {
+PasteStatus pasteStatus(sf::PasteState state, sf::PasteMode mode) {
     switch (state) {
         case sf::PasteState::Checking: return {"checking", "Checking Windows paste…"};
-        case sf::PasteState::Ready: return {"ready", "Windows paste ready. Press Ctrl+Shift+V to paste."};
-        case sf::PasteState::Locked: return {"locked", "Dismiss the screen saver or unlock Windows. Ctrl+Shift+V to recheck paste."};
-        case sf::PasteState::Busy: return {"busy", "Windows clipboard busy. Ctrl+Shift+V to recheck."};
-        case sf::PasteState::Unavailable: return {"unavailable", "Paste unavailable. Check guest SSH and broker, then Ctrl+Shift+V to recheck."};
-        case sf::PasteState::Failed: return {"unavailable", "Could not copy to Windows. Ctrl+Shift+V to recheck paste."};
+        case sf::PasteState::Ready:
+            if (mode == sf::PasteMode::CtrlV)
+                return {"ready", "Windows paste ready. Press Ctrl+V to paste from this computer."};
+            if (mode == sf::PasteMode::CtrlAltV)
+                return {"ready", "Windows paste ready. Press Ctrl+Alt+V to load clipboard."};
+            return {"ready", "Windows paste ready. Press Ctrl+Shift+V to paste."};
+        case sf::PasteState::Locked: return {"locked", "Dismiss the screen saver or unlock Windows, then retry paste to recheck."};
+        case sf::PasteState::Busy: return {"busy", "Windows clipboard busy. Retry paste to recheck."};
+        case sf::PasteState::Unavailable: return {"unavailable", "Paste unavailable. Check guest SSH and broker, then retry paste to recheck."};
+        case sf::PasteState::Failed: return {"unavailable", "Could not copy to Windows. Retry paste to recheck."};
         case sf::PasteState::Disconnected: return {"disconnected", "Paste channel closed. Reconnect to Windows."};
         case sf::PasteState::Inactive: return {"paused", nullptr};
     }
     return {"unavailable", nullptr};
 }
 
-const char *pasteNotice(sf::PasteResult result, bool ctrlV) {
+const char *pasteNotice(sf::PasteResult result, sf::PasteMode mode) {
     switch (result) {
-        case sf::PasteResult::Copied: return ctrlV ? "Copied to Windows. Choose a field and press Ctrl+Shift+V."
-                                                  : "Copied to Windows. Choose a field and press Ctrl+V.";
+        case sf::PasteResult::Copied:
+            if (mode == sf::PasteMode::CtrlAltV) return "Copied to Windows. Press Ctrl+V or Ctrl+Shift+V.";
+            if (mode == sf::PasteMode::CtrlV || mode == sf::PasteMode::Terminal)
+                return "Copied to Windows. Choose a field and press Ctrl+Shift+V.";
+            return "Copied to Windows. Choose a field and press Ctrl+V.";
         case sf::PasteResult::NoText: return "Copy some text on this laptop first.";
         case sf::PasteResult::TooLarge: return "Copy less text. The paste limit is 1 MiB.";
         default: return nullptr;
@@ -490,7 +498,7 @@ void writeClipboard(const char *text) {
 }
 
 void view(const char *title, bool dynamic, int control, std::optional<int> paste,
-          std::optional<unsigned> fleet, unsigned sshRoles, bool ctrlV, int viewerFd) {
+          std::optional<unsigned> fleet, unsigned sshRoles, sf::PasteMode pasteMode, int viewerFd) {
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "linear");
     std::unique_ptr<SDL_Window, decltype(&SDL_DestroyWindow)> window(
         SDL_CreateWindow(title, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 1280, 720,
@@ -516,7 +524,7 @@ void view(const char *title, bool dynamic, int control, std::optional<int> paste
     auto stream = std::make_unique<Stream>(dynamic, fleet);
     stream->start();
     sf::Input input(paste.value_or(-1), [] { return sf::Clipboard::Text(SDL_GetClipboardText(), SDL_free); },
-                    fleet, sshRoles, ctrlV, writeClipboard);
+                    fleet, sshRoles, pasteMode, writeClipboard);
     auto setStatus = [&](const char *message) {
         SDL_SetWindowTitle(window.get(), message ? (std::string(title) + " — " + message).c_str() : title);
     };
@@ -529,16 +537,14 @@ void view(const char *title, bool dynamic, int control, std::optional<int> paste
     bool minimized = false, fleetHidden = false;
     auto showPaste = [&](sf::PasteResult result = sf::PasteResult::Idle) {
         auto state = input.pasteState();
-        if (state != shown) std::fprintf(stderr, "PASTE %s\n", pasteStatus(state).code);
-        if (const char *message = pasteNotice(result, ctrlV)) {
+        if (state != shown) std::fprintf(stderr, "PASTE %s\n", pasteStatus(state, pasteMode).code);
+        if (const char *message = pasteNotice(result, pasteMode)) {
             setStatus(message);
             if (SDL_GetTicks64() >= noticeUntil) notify(message);
             noticeUntil = SDL_GetTicks64() + 6000;
         } else if (state != shown ||
                    (noticeUntil && (result == sf::PasteResult::Sent || SDL_GetTicks64() >= noticeUntil))) {
-            const char *message = ctrlV && state == sf::PasteState::Ready
-                ? "Windows paste ready. Ctrl+V pastes from this computer. Ctrl+Shift+V stays in Windows."
-                : pasteStatus(state).message;
+            const char *message = pasteStatus(state, pasteMode).message;
             setStatus(message);
             noticeUntil = 0;
             // Keep repeated failures and routine resumes in the title only.
@@ -649,8 +655,10 @@ void view(const char *title, bool dynamic, int control, std::optional<int> paste
             if (!ready) {
                 ready = true;
                 if (announced) setStatus(nullptr);
-                if (ctrlV && paste.value_or(-1) < 0)
-                    setStatus("Ctrl+V unavailable. Check the Clipferry mapping and reconnect.");
+                if (pasteMode != sf::PasteMode::Standard && paste.value_or(-1) < 0)
+                    setStatus(pasteMode == sf::PasteMode::CtrlV
+                                  ? "Ctrl+V unavailable. Check the Clipferry mapping and reconnect."
+                                  : "Linux paste unavailable. Check the Clipferry mapping and reconnect.");
                 else if (paste && *paste < 0)
                     setStatus(std::getenv("SCREENFERRY_PASTE_FD") ? "Invalid paste channel. Reconnect to Windows."
                                                                  : "Linux paste off. Use Clipferry to send text once.");
@@ -707,8 +715,28 @@ void view(const char *title, bool dynamic, int control, std::optional<int> paste
 int main(int argc, char **argv) {
     std::optional<unsigned> fleet;
     unsigned sshRoles = 3;
-    const bool ctrlV = argc >= 5 && !std::strcmp(argv[argc - 1], "--clipferry-ctrl-v");
-    if (ctrlV) --argc;
+    sf::PasteMode pasteMode = sf::PasteMode::Standard;
+    bool hasPasteFlag = false;
+    if (argc >= 4) {
+        const char *flag = argv[argc - 1];
+        if (!std::strcmp(flag, "--clipferry-ctrl-v") || !std::strcmp(flag, "--clipferry-paste=ctrl-v")) {
+            pasteMode = sf::PasteMode::CtrlV;
+            hasPasteFlag = true;
+            --argc;
+        } else if (!std::strcmp(flag, "--clipferry-paste=terminal")) {
+            pasteMode = sf::PasteMode::Terminal;
+            hasPasteFlag = true;
+            --argc;
+        } else if (!std::strcmp(flag, "--clipferry-paste=ctrl-alt-v")) {
+            pasteMode = sf::PasteMode::CtrlAltV;
+            hasPasteFlag = true;
+            --argc;
+        } else if (!std::strcmp(flag, "--clipferry-paste=standard")) {
+            pasteMode = sf::PasteMode::Standard;
+            hasPasteFlag = true;
+            --argc;
+        }
+    }
     const bool window = argc == 4 && !std::strcmp(argv[2], "--window");
     const bool sshVM = (argc == 3 || argc == 4) && !std::strcmp(argv[2], "--dynamic");
     const bool fleetVM = argc == 5 && !std::strcmp(argv[4], "--dynamic");
@@ -746,8 +774,8 @@ int main(int argc, char **argv) {
                 fd = -1;
             paste = fd;
         }
-        if (ctrlV && (!canPaste || !(fleet.value_or(sshRoles) & sf::input::keyboard)))
-            throw std::runtime_error("Ctrl+V sharing requires keyboard permission on a Windows display or window");
+        if (hasPasteFlag && (!canPaste || !(fleet.value_or(sshRoles) & sf::input::keyboard)))
+            throw std::runtime_error("Clipboard paste shortcut requires keyboard permission on a Windows display or window");
         int viewerFd = fleet && !fleetWindow ? inheritedSocket("SCREENFERRY_VIEWER_FD", false) : -1;
         if (viewerFd >= 0) {
             sockaddr_storage peer{};
@@ -763,7 +791,7 @@ int main(int argc, char **argv) {
         SDL_SetHintWithPriority(SDL_HINT_VIDEO_ALLOW_SCREENSAVER, "1", SDL_HINT_OVERRIDE);
         check(SDL_Init(SDL_INIT_VIDEO) == 0);
         SDL_EnableScreenSaver();
-        view(argv[1], window || vm || fleetWindow, control, paste, fleet, sshRoles, ctrlV, viewerFd);
+        view(argv[1], window || vm || fleetWindow, control, paste, fleet, sshRoles, pasteMode, viewerFd);
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
         SDL_Quit();
