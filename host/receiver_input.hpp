@@ -317,6 +317,19 @@ class Input {
         SDL_SCANCODE_LCTRL, SDL_SCANCODE_RCTRL, SDL_SCANCODE_LSHIFT, SDL_SCANCODE_RSHIFT
     };
 
+    void sendNativePaste() const {
+        // Preserve modifiers the user is still holding for their next key.
+        bool ctrl = keys[SDL_SCANCODE_LCTRL] || keys[SDL_SCANCODE_RCTRL];
+        for (auto shift : {SDL_SCANCODE_LSHIFT, SDL_SCANCODE_RSHIFT})
+            if (keys[shift]) sendKey(shift, false);
+        if (!ctrl) sendKey(SDL_SCANCODE_LCTRL, true);
+        sendKey(SDL_SCANCODE_V, true);
+        sendKey(SDL_SCANCODE_V, false);
+        if (!ctrl) sendKey(SDL_SCANCODE_LCTRL, false);
+        for (auto shift : {SDL_SCANCODE_LSHIFT, SDL_SCANCODE_RSHIFT})
+            if (keys[shift]) sendKey(shift, true);
+    }
+
     bool shortcut(const SDL_KeyboardEvent& e) {
         auto key = e.keysym.scancode;
         bool down = e.type == SDL_KEYDOWN;
@@ -326,17 +339,25 @@ class Input {
         }
         auto mod = e.keysym.mod;
         if (key == SDL_SCANCODE_V && down && !e.repeat && !keys[key] &&
-            (mod & KMOD_CTRL) && (ctrlV || (mod & KMOD_SHIFT)) && !(mod & (KMOD_ALT | KMOD_GUI | KMOD_MODE))) {
-            localV = true;
-            if (clipboard.inFlight()) {
+            (mod & KMOD_CTRL) && !(mod & (KMOD_ALT | KMOD_GUI | KMOD_MODE))) {
+            if (ctrlV && (mod & KMOD_SHIFT)) {
+                localV = true;
                 sameTarget = false;
-            } else {
-                auto other = keys;
-                for (auto modifier : modifiers) other.reset(modifier);
-                sameTarget = !buttons && other.none();
-                clipboard.begin();
+                if (allowed & input::keyboard) sendNativePaste();
+                return true;
             }
-            return true;
+            if (ctrlV || (mod & KMOD_SHIFT)) {
+                localV = true;
+                if (clipboard.inFlight()) {
+                    sameTarget = false;
+                } else {
+                    auto other = keys;
+                    for (auto modifier : modifiers) other.reset(modifier);
+                    sameTarget = !buttons && other.none();
+                    clipboard.begin();
+                }
+                return true;
+            }
         }
         // Only releasing the original chord is safe while waiting for SSH.
         if (down || std::find(std::begin(modifiers), std::end(modifiers), key) == std::end(modifiers))
@@ -395,16 +416,7 @@ public:
         if (result != PasteResult::Copied || !focused || !sameTarget ||
             !(allowed & input::keyboard) || pasteState() != PasteState::Ready) return result;
 
-        // Preserve modifiers the user is still holding for their next key.
-        bool ctrl = keys[SDL_SCANCODE_LCTRL] || keys[SDL_SCANCODE_RCTRL];
-        for (auto shift : {SDL_SCANCODE_LSHIFT, SDL_SCANCODE_RSHIFT})
-            if (keys[shift]) sendKey(shift, false);
-        if (!ctrl) sendKey(SDL_SCANCODE_LCTRL, true);
-        sendKey(SDL_SCANCODE_V, true);
-        sendKey(SDL_SCANCODE_V, false);
-        if (!ctrl) sendKey(SDL_SCANCODE_LCTRL, false);
-        for (auto shift : {SDL_SCANCODE_LSHIFT, SDL_SCANCODE_RSHIFT})
-            if (keys[shift]) sendKey(shift, true);
+        sendNativePaste();
         return PasteResult::Sent;
     }
 

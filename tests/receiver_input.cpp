@@ -430,13 +430,20 @@ int main() {
     expect({4, 0, 0, 0, 0, 0, 0});
     quiet();
     // An explicit Linux paste with a missing mapping must not type V into
-    // the guest or read any clipboard. Other keyboard input still works.
+    // the guest or read any clipboard. With host Ctrl+V enabled, Ctrl+Shift+V
+    // still sends native Windows Ctrl+V without reading the local clipboard.
     {
         sf::Input unmapped(-1, readSample, {}, 1, true);
         unmapped.videoAttached(true);
         unmapped.focus(true);
         v(unmapped, KMOD_LCTRL);
+        assert(unmapped.pollPaste(true) == Result::Idle && reads == before);
+        quiet();
         v(unmapped);
+        expectKey(KEY_LEFTCTRL, true);
+        expectKey(KEY_V, true);
+        expectKey(KEY_V, false);
+        expectKey(KEY_LEFTCTRL, false);
         assert(unmapped.pollPaste(true) == Result::Idle && reads == before);
         quiet();
         v(unmapped, 0);
@@ -475,8 +482,50 @@ int main() {
             expectKey(KEY_V, true);
             expectKey(KEY_V, false);
             expectKey(KEY_LEFTCTRL, false);
+            // Ctrl+Shift+V stays in Windows: releases held Shift, sends Ctrl+V,
+            // restores Shift, and never reads the local clipboard or socket.
+            key(ordinary, SDL_SCANCODE_LCTRL, true);
+            key(ordinary, SDL_SCANCODE_RSHIFT, true);
+            expectKey(KEY_LEFTCTRL, true);
+            expectKey(KEY_RIGHTSHIFT, true);
+            key(ordinary, SDL_SCANCODE_V, true, KMOD_LCTRL | KMOD_RSHIFT);
+            key(ordinary, SDL_SCANCODE_V, true, KMOD_LCTRL | KMOD_RSHIFT, true);
+            key(ordinary, SDL_SCANCODE_V, false, KMOD_LCTRL | KMOD_RSHIFT);
+            expectKey(KEY_RIGHTSHIFT, false);
+            expectKey(KEY_V, true);
+            expectKey(KEY_V, false);
+            expectKey(KEY_RIGHTSHIFT, true);
+            key(ordinary, SDL_SCANCODE_RSHIFT, false);
+            key(ordinary, SDL_SCANCODE_LCTRL, false);
+            expectKey(KEY_RIGHTSHIFT, false);
+            expectKey(KEY_LEFTCTRL, false);
+            assert(reads == prior + 1 && ordinary.pollPaste(true) == Result::Idle);
+            assert(read(p[1], &length, 4) == -1 && errno == EAGAIN);
+            quiet();
             ordinary.videoAttached(false);
         }
+        // Pressing Ctrl+Shift+V while a Linux Ctrl+V transfer is in flight
+        // sends native Windows paste and cancels the late auto-paste.
+        ordinary.videoAttached(true);
+        assert(ordinary.pollPaste(true) == Result::Idle);
+        uint32_t length = 1;
+        assert(read(p[1], &length, 4) == 4 && !length);
+        assert(write(p[1], "r", 1) == 1);
+        assert(ordinary.pollPaste(true) == Result::Idle);
+        sample = "late";
+        v(ordinary, KMOD_LCTRL);
+        assert(ordinary.pollPaste(true) == Result::Idle);
+        assert(read(p[1], &length, 4) == 4 && ntohl(length) == sample.size());
+        char late[8];
+        assert(read(p[1], late, sizeof late) == ssize_t(sample.size()));
+        v(ordinary);
+        expectKey(KEY_LEFTCTRL, true);
+        expectKey(KEY_V, true);
+        expectKey(KEY_V, false);
+        expectKey(KEY_LEFTCTRL, false);
+        assert(write(p[1], "+", 1) == 1);
+        assert(ordinary.pollPaste(true) == Result::Copied);
+        quiet();
         ordinary.focus(false);
         expect({4, 0, 0, 0, 0, 0, 0});
         close(p[1]);

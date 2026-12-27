@@ -95,8 +95,8 @@ class ReceivePanel(Gtk.Box):
         self.inputs.set_no_show_all(True)
         self.clipboard = Gtk.CheckButton.new_with_mnemonic('Clipferry: send _text to Windows')
         self.clipboard.set_tooltip_text('Ctrl+Shift+V sends this computer’s clipboard text once.')
-        self.clip_ctrl_v = Gtk.CheckButton.new_with_label('Use Ctrl+V for text from this computer too')
-        self.clip_ctrl_v.set_tooltip_text('Shift+Insert still uses the Windows clipboard.')
+        self.clip_ctrl_v = Gtk.CheckButton.new_with_label('Use Ctrl+V for text from this computer')
+        self.clip_ctrl_v.set_tooltip_text('Ctrl+Shift+V still uses the Windows clipboard.')
         self.clip_check = Gtk.Button.new_with_mnemonic('Chec_k paste')
         self.clip_status = Gtk.Label(xalign=0, wrap=True, max_width_chars=48)
         self.clip_request = None
@@ -444,7 +444,7 @@ class ReceivePanel(Gtk.Box):
     def paste_state(self, state):
         self.clip_status.set_text({
             'checking': 'Checking Windows paste…',
-            'ready': ('Ready. Ctrl+V pastes from this computer. Shift+Insert stays in Windows.'
+            'ready': ('Ready. Ctrl+V pastes from this computer. Ctrl+Shift+V stays in Windows.'
                       if self.clip_ctrl_v.get_active() else
                       'Ready. Ctrl+Shift+V sends text once. Ctrl+V stays in Windows.'),
             'locked': clipferry_windows.DESKTOP_HINT + ' Then check paste again.',

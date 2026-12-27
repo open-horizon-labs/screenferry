@@ -411,7 +411,7 @@ PasteStatus pasteStatus(sf::PasteState state) {
 
 const char *pasteNotice(sf::PasteResult result, bool ctrlV) {
     switch (result) {
-        case sf::PasteResult::Copied: return ctrlV ? "Copied to Windows. Choose a field and press Shift+Insert."
+        case sf::PasteResult::Copied: return ctrlV ? "Copied to Windows. Choose a field and press Ctrl+Shift+V."
                                                   : "Copied to Windows. Choose a field and press Ctrl+V.";
         case sf::PasteResult::NoText: return "Copy some text on this laptop first.";
         case sf::PasteResult::TooLarge: return "Copy less text. The paste limit is 1 MiB.";
@@ -537,7 +537,7 @@ void view(const char *title, bool dynamic, int control, std::optional<int> paste
         } else if (state != shown ||
                    (noticeUntil && (result == sf::PasteResult::Sent || SDL_GetTicks64() >= noticeUntil))) {
             const char *message = ctrlV && state == sf::PasteState::Ready
-                ? "Windows paste ready. Ctrl+V pastes from this computer. Shift+Insert stays in Windows."
+                ? "Windows paste ready. Ctrl+V pastes from this computer. Ctrl+Shift+V stays in Windows."
                 : pasteStatus(state).message;
             setStatus(message);
             noticeUntil = 0;
