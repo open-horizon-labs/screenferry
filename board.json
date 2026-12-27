@@ -39,6 +39,16 @@
       "sender": "board-check",
       "createdAt": "2026-12-27T07:02:00.634Z",
       "expiresAt": "2026-12-27T07:06:56.445Z"
+    },
+    {
+      "id": "9e7658cef501478cb28143b117ad8638",
+      "fromStep": "read-native-linux-and-mac-desktops-o-2efa00",
+      "toStep": "linux-desktops-low-bandwidth-and-aut-6ee268",
+      "replyTo": null,
+      "text": "Origin-to-worker read check. No assignment change.",
+      "sender": "board-check",
+      "createdAt": "2026-12-27T07:02:14.642Z",
+      "expiresAt": "2026-12-27T07:06:14.642Z"
     }
   ]
 }
