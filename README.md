@@ -141,25 +141,29 @@ Click the viewer to control it. **F11** toggles full screen. Minimize it to paus
 For a receiver-only laptop, use GTK 3, PyGObject and OpenSSH. Run `host/build-receiver` with SDL2 and FFmpeg development libraries. Include the Wayland client development library for automatic workspace pausing. Launch `host/control` from the checkout.
 
 <details>
-<summary>Receive a physical computer through a stock NanoKVM Go</summary>
+<summary>Receive a physical computer through a stock NanoKVM or NanoKVM Go</summary>
 
-Use the NanoKVM's Tailscale node name, not the attached computer's. This requires Tailscale SSH access as root on the Go, stock HTTPS on port 443 and a working **H.264 Direct** stream. Close other video modes first: the appliance has one active encoder mode, shared with the web interface. The attached computer needs no software.
+Use the NanoKVM's Tailscale node name, not the attached computer's. Both models need Tailscale SSH as root and **H.264 Direct**. Close other video modes first: the appliance has one active encoder mode, shared with the web interface. The attached computer needs no software.
 
-On the Linux receiver install Rust via rustup, Clang and LLVM, then run:
+On the Linux receiver install Rust via rustup and run `host/build-receiver`. Build for your board:
+
+| Stock firmware | Rust target (`rustup target add TARGET`) | Build command |
+| --- | --- | --- |
+| Original NanoKVM (LicheeRV Nano, 2.5.4, local HTTP port 80) | `riscv64gc-unknown-linux-musl` | `host/build-kvmferry original` |
+| NanoKVM Go (local HTTPS port 443, requires Clang and LLVM to build) | `armv7-unknown-linux-musleabihf` | `host/build-kvmferry go` |
+
+The installer selects the matching binary. The original uses HTTP only on the device's loopback interface; the Go verifies its local certificate. Both carry the login and video between machines over Tailscale SSH.
 
 ```sh
-rustup target add armv7-unknown-linux-musleabihf
-host/build-receiver
-host/build-kvmferry
 host/install-kvmferry NODE
 host/kvm-login NODE
 tailscale ssh root@NODE /usr/local/bin/kvmferry status
 python3 host/receiver.py --kvm NODE
 ```
 
-`host/kvm-login` uses the existing NanoKVM web login. For a 1Password Login, use `op item get ITEM --format=json --reveal | host/kvm-login NODE --op-stdin` instead. It saves only a root-readable vendor session on the Go. Repeat when the session expires or is revoked. A two-factor login challenge is not supported. No new Screenferry enrollment, network listener, firmware flash or change to the vendor services is needed.
+`host/kvm-login` uses the existing NanoKVM web login. For a 1Password Login, use `op item get ITEM --format=json --reveal | host/kvm-login NODE --op-stdin` instead. It saves only a root-readable vendor session on the device. Repeat when the session expires or is revoked. A two-factor login challenge is not supported. No new Screenferry enrollment, network listener, firmware flash or change to the vendor services is needed.
 
-The viewer starts **view only**. Add `--keyboard`, `--mouse` or both for control. Select absolute mouse mode on the Go and check that `status` reports USB `configured` before sharing input. To check the first picture without opening a viewer, run `tailscale ssh root@NODE /usr/local/bin/kvmferry probe`. Close the viewer to stop the on-demand host.
+The viewer starts **view only**. Add `--keyboard`, `--mouse` or both for control. Select absolute mouse mode and check that `status` reports USB `configured` before sharing input. On the original, `status` reports encoder settings, not HDMI signal detection. To check the first picture without opening a viewer, run `tailscale ssh root@NODE /usr/local/bin/kvmferry probe`. Close the viewer to stop the on-demand host.
 
 An upgrade saves the previous executable as `/usr/local/bin/kvmferry.previous`. To roll back, move it over `/usr/local/bin/kvmferry` on the device. To uninstall, remove those two files and `/var/lib/kvmferry/session`.
 

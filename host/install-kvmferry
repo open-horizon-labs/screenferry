@@ -2,11 +2,20 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 [[ $# == 1 && $1 =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]] || { echo 'usage: host/install-kvmferry NODE' >&2; exit 2; }
-binary=build/kvmferry
+arch=$(tailscale ssh "root@$1" 'uname -m' </dev/null)
+case "$arch" in
+    armv7l) binary=build/kvmferry ;;
+    riscv64) binary=build/kvmferry-riscv64 ;;
+    *) echo "Unsupported NanoKVM architecture: $arch" >&2; exit 1 ;;
+esac
 hash=$(sha256sum "$binary" | cut -d' ' -f1)
 installer=$(cat <<'REMOTE'
 set -eu
-[ "$(uname -m)" = armv7l ] && [ -S /run/kvm/vin_video.sock ] && [ -f /etc/kvm/server.crt ] || { echo "Expected stock NanoKVM Go with HTTPS" >&2; exit 1; }
+case "$(uname -m)" in
+    armv7l) [ -S /run/kvm/vin_video.sock ] && [ -f /etc/kvm/server.crt ] || { echo "Expected stock NanoKVM Go with HTTPS" >&2; exit 1; } ;;
+    riscv64) [ -x /kvmapp/server/NanoKVM-Server ] && [ -d /kvmapp/kvm ] || { echo "Expected stock original NanoKVM" >&2; exit 1; } ;;
+    *) exit 1 ;;
+esac
 mkdir -p /usr/local/bin
 cd /usr/local/bin
 stage=$(mktemp .kvmferry.XXXXXXXX)

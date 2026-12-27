@@ -1,9 +1,21 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-target=armv7-unknown-linux-musleabihf
-export CC_armv7_unknown_linux_musleabihf=clang AR_armv7_unknown_linux_musleabihf=llvm-ar
-export CFLAGS_armv7_unknown_linux_musleabihf='-ffreestanding'
-export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_LINKER=rust-lld
+case "${1-go}" in
+    go)
+        target=armv7-unknown-linux-musleabihf
+        binary=build/kvmferry
+        export CC_armv7_unknown_linux_musleabihf=clang AR_armv7_unknown_linux_musleabihf=llvm-ar
+        export CFLAGS_armv7_unknown_linux_musleabihf='-ffreestanding'
+        export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_LINKER=rust-lld
+        ;;
+    original)
+        target=riscv64gc-unknown-linux-musl
+        binary=build/kvmferry-riscv64
+        export CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_MUSL_LINKER=rust-lld
+        export CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_MUSL_RUSTFLAGS='-C target-feature=+crt-static -C link-self-contained=yes'
+        ;;
+    *) echo 'usage: host/build-kvmferry [go|original]' >&2; exit 2 ;;
+esac
 cargo build --manifest-path rust/Cargo.toml --locked -p kvmferry --release --target "$target" --target-dir build/rust
-install -m 755 "build/rust/$target/release/kvmferry" build/kvmferry
+install -m 755 "build/rust/$target/release/kvmferry" "$binary"

@@ -10,21 +10,44 @@ import sys
 
 # Run on the device. The password travels via SSH stdin, never in argv or logs.
 LOGIN = '''
-import json, os, ssl, sys, tempfile, urllib.request
+import http.client, http.cookies, json, os, ssl, subprocess, sys, tempfile, urllib.parse
 from pathlib import Path
 
-ctx = ssl.create_default_context(cafile='/etc/kvm/server.crt')
-client = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=ctx))
-request = urllib.request.Request('https://localhost/api/auth/login', data=sys.stdin.buffer.read(16384),
-                                 headers={'Content-Type': 'application/json', 'Origin': 'https://localhost'})
-with client.open(request, timeout=10) as response:
+arch = os.uname().machine
+body = sys.stdin.buffer.read(16384)
+if arch == 'riscv64' and Path('/kvmapp/server/NanoKVM-Server').is_file():
+    # Match the original web client's CryptoJS wire format. The fixed public
+    # passphrase is not a security boundary. Only SSH carries this off-device.
+    auth = json.loads(body)
+    encoded = subprocess.run(
+        ['openssl', 'enc', '-aes-256-cbc', '-salt', '-md', 'md5', '-a', '-A',
+         '-pass', 'pass:nanokvm-sipeed-2024'],
+        input=auth['password'].encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
+    auth['password'] = urllib.parse.quote(encoded.stdout, safe='')
+    body = json.dumps(auth).encode()
+    client = http.client.HTTPConnection('127.0.0.1', timeout=10)
+    origin = 'http://localhost'
+elif arch == 'armv7l':
+    ctx = ssl.create_default_context(cafile='/etc/kvm/server.crt')
+    client = http.client.HTTPSConnection('localhost', context=ctx, timeout=10)
+    origin = 'https://localhost'
+else:
+    sys.exit('Unsupported NanoKVM firmware; no session saved.')
+client.request('POST', '/api/auth/login', body,
+               {'Host': 'localhost', 'Content-Type': 'application/json', 'Origin': origin})
+with client.getresponse() as response:
+    if response.status != 200:
+        sys.exit('NanoKVM login returned HTTP %s; no session saved.' % response.status)
     reply = json.load(response)
+    cookies = http.cookies.SimpleCookie(response.getheader('Set-Cookie', ''))
 if reply.get('code') != 0:
     sys.exit('NanoKVM web API rejected the login (code %s). No session saved.' % reply.get('code'))
 data = reply.get('data') or {}
 if data.get('requires2FA'):
     sys.exit('Vendor two-factor challenge required; no session saved.')
 token = data.get('token')
+if arch == 'riscv64' and 'nano-kvm-token' in cookies:
+    token = cookies['nano-kvm-token'].value
 if not token or token == 'disabled':
     sys.exit('NanoKVM login did not return an authenticated session.')
 path = Path('/var/lib/kvmferry')

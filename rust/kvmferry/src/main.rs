@@ -12,7 +12,7 @@ use std::os::fd::{AsFd, AsRawFd};
 use std::time::{Duration, Instant};
 use std::{env, thread};
 use tungstenite::Message;
-use vendor::{CONTROL, Socket, VIDEO, Vendor};
+use vendor::{CONTROL, ORIGINAL, Socket, VIDEO, Vendor, tcp};
 
 fn unpack(bytes: &[u8]) -> io::Result<(u64, &[u8])> {
     if bytes.len() <= 9 || bytes[0] > 1 {
@@ -36,7 +36,13 @@ fn next_frame<W: Write>(socket: &mut Socket, video: &mut Video<W>) -> io::Result
         match socket.read() {
             Ok(Message::Binary(data)) => {
                 let (pts, payload) = unpack(&data)?;
-                if video.push(pts, payload)? {
+                let forwarded = video.push(pts, payload)?;
+                if ORIGINAL {
+                    // Release a slot only after the writer consumes this frame.
+                    // Pre-IDR parameter sets also occupy slots in the vendor queue.
+                    socket.send(frame_ack(pts)).map_err(io::Error::other)?;
+                }
+                if forwarded {
                     return Ok(());
                 }
             }
@@ -73,8 +79,19 @@ fn next_frame<W: Write>(socket: &mut Socket, video: &mut Video<W>) -> io::Result
     }))
 }
 
+fn frame_ack(pts: u64) -> Message {
+    let mut ack = Vec::with_capacity(9);
+    ack.push(2);
+    ack.extend_from_slice(&pts.to_le_bytes());
+    Message::binary(ack)
+}
+
 fn input(socket: &mut Socket, mask: u8) -> io::Result<()> {
-    let mut keyboard_mouse = Hid::new(mask);
+    let mut keyboard_mouse = if ORIGINAL {
+        Hid::legacy(mask)
+    } else {
+        Hid::new(mask)
+    };
     let mut stdin = File::from(io::stdin().as_fd().try_clone_to_owned()?);
     let mut record = [0; 7];
     let mut offset = 0;
@@ -85,12 +102,11 @@ fn input(socket: &mut Socket, mask: u8) -> io::Result<()> {
             .map_err(io::Error::other)
     };
     let result = (|| loop {
-        let mut events =
-            [stdin.as_raw_fd(), socket.get_ref().sock.as_raw_fd()].map(|fd| libc::pollfd {
-                fd,
-                events: libc::POLLIN,
-                revents: 0,
-            });
+        let mut events = [stdin.as_raw_fd(), tcp(socket).as_raw_fd()].map(|fd| libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        });
         // SAFETY: both owned descriptors and the two-element array live through poll.
         if unsafe { libc::poll(events.as_mut_ptr(), events.len() as _, 1000) } < 0 {
             let e = io::Error::last_os_error();
@@ -135,9 +151,23 @@ fn usb_state() -> io::Result<String> {
 }
 
 fn video_status() -> io::Result<String> {
-    let read = |name: &str| {
-        fs::read_to_string(format!("/proc/lt7911_info/{name}")).map(|s| s.trim().to_owned())
+    let dir = if ORIGINAL {
+        "/kvmapp/kvm"
+    } else {
+        "/proc/lt7911_info"
     };
+    let read =
+        |name: &str| fs::read_to_string(format!("{dir}/{name}")).map(|s| s.trim().to_owned());
+    if ORIGINAL {
+        // These are encoder statistics, not proof of a live HDMI signal.
+        return Ok(format!(
+            "encoder {} {}x{} at {} fps",
+            read("type")?,
+            read("width")?,
+            read("height")?,
+            read("now_fps")?
+        ));
+    }
     let signal = read("status")?;
     let power = read("power")?;
     if signal == "disappear" {
@@ -168,7 +198,7 @@ fn serve(vendor: Vendor, mask: u8) -> io::Result<()> {
     let mut output = Video::new(File::from(io::stdout().as_fd().try_clone_to_owned()?));
     next_frame(&mut stream, &mut output)?;
     if let Some(mut socket) = control {
-        let video = stream.get_ref().sock.try_clone()?;
+        let video = tcp(&stream).try_clone()?;
         thread::Builder::new().name("input".into()).spawn(move || {
             if let Err(e) = input(&mut socket, mask) {
                 eprintln!("KVMferry input: {e}");
@@ -234,6 +264,7 @@ mod tests {
         let frame = [1, 8, 7, 6, 5, 4, 3, 2, 1, 0, 0, 0, 1, 0x65];
         let (time, body) = unpack(&frame).unwrap();
         assert_eq!(time, 0x0102030405060708);
+        assert_eq!(frame_ack(time).into_data()[..], [2, 8, 7, 6, 5, 4, 3, 2, 1]);
         assert_eq!(body.as_ptr(), frame[9..].as_ptr());
         for end in 0..=9 {
             assert!(unpack(&frame[..end]).is_err());
