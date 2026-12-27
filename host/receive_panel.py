@@ -762,12 +762,12 @@ class ReceivePanel(Gtk.Box):
         if not self.application:
             return
         selected = self.app_list.get_active_id() is not None
-        self.mouse.set_active(False)
-        self.keyboard.set_active(False)
+        self.mouse.set_active(selected)
+        self.keyboard.set_active(selected)
         self.inputs.set_visible(selected)
         self.action.set_label('_Open window' if selected else '_Find windows')
         if selected:
-            self.status.set_text('View only unless you share input. Input requires focus on the guest window.')
+            self.status.set_text('Keyboard and mouse enabled for this window. Uncheck either for view only.')
 
     def _app_host(self):
         if self.fleet:

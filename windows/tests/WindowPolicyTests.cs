@@ -28,6 +28,23 @@ Check(WindowPolicy.InClient(0, 0, 640, 480) && WindowPolicy.InClient(639, 479, 6
 Check(!WindowPolicy.InClient(40, -1, 640, 480), "Drag over caption");
 Check(!WindowPolicy.InClient(640, 20, 640, 480) && !WindowPolicy.InClient(10, 480, 640, 480), "Drag beyond client edge");
 
+Check(WindowPolicy.OwnsWindow(42, 10, 42), "Target PID window rejected");
+Check(!WindowPolicy.OwnsWindow(42, 10, 43), "Foreign PID window accepted");
+Check(!WindowPolicy.OwnsWindow(42, 0, 42), "Null HWND accepted");
+Check(WindowPolicy.TargetPoint(100, 50, 900, 550, 0, 0) == (100, 50), "Top-left window corner mis-mapped");
+Check(WindowPolicy.TargetPoint(100, 50, 900, 550, 65535, 65535) == (899, 549), "Bottom-right window corner mis-mapped");
+Check(WindowPolicy.NormalizeDesktop(-1280, -1280, 2560) == 12, "Virtual desktop left edge mis-normalized");
+Check(WindowPolicy.NormalizeDesktop(1279, -1280, 2560) == 65523, "Virtual desktop right edge mis-normalized");
+Check(!WindowPolicy.AllowPointer(0, 0, false, true), "Unfocused bare hover allowed");
+Check(!WindowPolicy.AllowPointer(0, 0, true, false), "Occluded hover allowed");
+Check(WindowPolicy.AllowPointer(0, 0, true, true), "Focused unoccluded hover blocked");
+Check(WindowPolicy.AllowPointer(0, 1, true, false), "Active drag across child edge blocked");
+Check(!WindowPolicy.AllowPointer(1, 0, true, false), "Click onto foreign occluding window allowed");
+Check(!WindowPolicy.AllowPointer(1, 0, false, true), "Click without foreground ownership allowed");
+Check(WindowPolicy.AllowPointer(1, 0, true, true), "Valid click blocked");
+Check(WindowPolicy.AllowPointer(2, 1, false, false), "Held button release blocked after focus loss");
+Check(!WindowPolicy.AllowPointer(2, 0, true, true), "Stray button release allowed");
+
 var shot = new ScreenshotTicket();
 var bounds = new System.Drawing.Rectangle(-800, 90, 640, 480);
 void Reject(string token, string window, int x, int y)

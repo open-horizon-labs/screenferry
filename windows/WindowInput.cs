@@ -3,32 +3,39 @@ using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Threading;
 
 namespace Screenferry;
 
-// Deliberately use addressed window messages, never global SendInput, cursor
-// warping, activation or attached input queues. Raw-input-only apps can ignore
-// these messages; that is not permission to redirect input to the foreground.
+// Target-verified foreground SendInput so modern apps (Chromium/Edge, WorkSpaces,
+// Horizon, Electron, WinUI3) receive real keyboard modifiers, clicks, drags, wheel,
+// and non-client tab/titlebar interactions while strictly refusing input whenever
+// foreground or hit-test ownership belongs to another process.
 internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable
 {
-    private readonly Dictionary<int, Key> held = new();
-    private readonly byte[] state = new byte[256];
-    private readonly char[] text = new char[8];
-    private readonly string marker = "Screenferry.Input." + Guid.NewGuid().ToString("N");
-    private nint clicked;
+    private const uint InputMouse = 0, InputKeyboard = 1;
+    private const uint KeyExtended = 0x0001, KeyUp = 0x0002, KeyScancode = 0x0008;
+    private const uint MouseMove = 0x0001, MouseLeftDown = 0x0002, MouseLeftUp = 0x0004;
+    private const uint MouseRightDown = 0x0008, MouseRightUp = 0x0010;
+    private const uint MouseWheel = 0x0800, MouseHWheel = 0x1000, MouseVirtualDesk = 0x4000, MouseAbsolute = 0x8000;
+    private const int SmXVirtualScreen = 76, SmYVirtualScreen = 77, SmCxVirtualScreen = 78, SmCyVirtualScreen = 79;
+    private static readonly int InputSize = Marshal.SizeOf<Input>();
+
+    private readonly Dictionary<int, int> held = new();
     private int buttons;
-    private Point last;
-    private readonly record struct Key(nint Window, int Virtual, int Scan);
 
     public void Consume(ReadOnlySpan<byte> record)
     {
-        int action = record[0];
-        int x = BinaryPrimitives.ReadUInt16BigEndian(record[1..]);
-        int y = BinaryPrimitives.ReadUInt16BigEndian(record[3..]);
-        int steps = BinaryPrimitives.ReadInt16BigEndian(record[5..]);
+        if (record.Length != 7) throw new InvalidDataException();
+        int action = record[0], x = BinaryPrimitives.ReadUInt16BigEndian(record[1..]),
+            y = BinaryPrimitives.ReadUInt16BigEndian(record[3..]),
+            steps = BinaryPrimitives.ReadInt16BigEndian(record[5..]);
         switch (action)
         {
-            case 4: Release(); break;
+            case 4:
+                if (x != 0 || y != 0 || steps != 0) throw new InvalidDataException();
+                Release();
+                break;
             case 17 or 18:
                 if ((mask & 1) != 0 && y == 0 && steps == 0) Keyboard(x, action == 17);
                 break;
@@ -41,81 +48,49 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable
 
     public void Release()
     {
-        foreach (int code in held.Keys) Keyboard(code, false);
-        if ((buttons & 1) != 0) Button(2, clicked, last);
-        if ((buttons & 2) != 0) Button(9, clicked, last);
+        foreach (int scan in new List<int>(held.Values)) SendKey(scan, false);
+        held.Clear();
+        if ((buttons & 1) != 0) { buttons &= ~1; SendMouse(MouseLeftUp, 0, 0, 0); }
+        if ((buttons & 2) != 0) { buttons &= ~2; SendMouse(MouseRightUp, 0, 0, 0); }
     }
 
-    public void Dispose()
+    public void Dispose() => Release();
+
+    private bool OwnsWindow(nint hwnd) =>
+        hwnd != 0 && GetWindowThreadProcessId(hwnd, out int pid) != 0
+        && WindowPolicy.OwnsWindow(target.Pid, hwnd, pid);
+
+    private bool EnsureForeground()
     {
-        try { Release(); }
+        target.Validate();
+        nint fg = GetForegroundWindow();
+        if (OwnsWindow(fg)) return true;
+        if (SetForegroundWindow(target.Handle) && OwnsWindow(GetForegroundWindow())) return true;
+        uint me = GetCurrentThreadId();
+        uint fgThread = fg != 0 ? GetWindowThreadProcessId(fg, out _) : 0;
+        bool attached = fgThread != 0 && fgThread != me && AttachThreadInput(me, fgThread, true);
+        try
+        {
+            BringWindowToTop(target.Handle);
+            SetForegroundWindow(target.Handle);
+        }
         finally
         {
-            // A failed send may have interrupted Release.
-            foreach (var key in held.Values)
-                if (key.Window != target.Handle) WindowTarget.RemoveProp(key.Window, marker);
-            if (clicked != 0 && clicked != target.Handle) WindowTarget.RemoveProp(clicked, marker);
+            if (attached) AttachThreadInput(me, fgThread, false);
         }
-    }
-
-    // A child can be destroyed and its HWND reused under the very same root.
-    // Never re-stamp a handle while a click, drag or held key still refers to it.
-    private bool Retained(nint hwnd)
-    {
-        if (clicked == hwnd) return true;
-        foreach (var key in held.Values)
-            if (key.Window == hwnd) return true;
-        return false;
-    }
-
-    private void Remember(nint hwnd)
-    {
-        if (hwnd == target.Handle || Retained(hwnd)) return;
-        target.Validate();
-        if (!Inside(hwnd) || !WindowTarget.SetProp(hwnd, marker, 1)) throw new UnauthorizedAccessException();
-    }
-
-    private void Forget(nint hwnd)
-    {
-        if (hwnd != 0 && hwnd != target.Handle && !Retained(hwnd)) WindowTarget.RemoveProp(hwnd, marker);
-    }
-
-    private bool Inside(nint hwnd) => hwnd != 0 && GetWindowThreadProcessId(hwnd, out int pid) != 0
-        && WindowPolicy.CanAddress(target.Handle, target.Pid, Desktop.GetAncestor(hwnd, 2), pid,
-            hwnd != target.Handle && Retained(hwnd) ? WindowTarget.GetProp(hwnd, marker) : null);
-
-    private void Send(nint hwnd, int message, int value, int detail)
-    {
-        target.Validate();
-        if (!Inside(hwnd)) throw new UnauthorizedAccessException();
-        SendAddressed(hwnd, message, value, detail);
-    }
-
-    internal static void SendAddressed(nint hwnd, int message, int value, int detail)
-    {
-        const int flags = 2 | 32; // SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT
-        if (SendMessageTimeout(hwnd, message, value, detail, flags, 150, out _) == 0)
-            throw new IOException("Selected control unavailable");
+        for (int i = 0; i < 10; i++)
+        {
+            if (OwnsWindow(GetForegroundWindow())) return true;
+            Thread.Sleep(5);
+        }
+        return OwnsWindow(GetForegroundWindow());
     }
 
     private void Keyboard(int code, bool down)
     {
         if (!down)
         {
-            if (!held.TryGetValue(code, out var previous)) return;
-            try
-            {
-                if (Inside(previous.Window)) Send(previous.Window, 0x101, previous.Virtual,
-                    unchecked((int)0xc0000001) | previous.Scan << 16);
-            }
-            finally
-            {
-                held.Remove(code);
-                Forget(previous.Window);
-            }
-            state[previous.Virtual] &= 1;
-            foreach (var other in held.Values)
-                if (other.Virtual == previous.Virtual) state[previous.Virtual] |= 128;
+            if (held.Remove(code, out int released)) SendKey(released, false);
             return;
         }
         // Linux evdev follows scan set 1 through F12; navigation and right
@@ -130,35 +105,14 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable
             _ => 0
         };
         if (scan == 0) return;
-        bool repeat = held.TryGetValue(code, out var key);
-        if (!repeat)
-        {
-            GuiThreadInfo info = new() { Size = Marshal.SizeOf<GuiThreadInfo>() };
-            nint window = GetGUIThreadInfo(target.ThreadId, ref info) && Inside(info.Focus) ? info.Focus :
-                clicked != 0 ? clicked : target.Handle;
-            if (!Inside(window)) return;
-            var layout = GetKeyboardLayout(GetWindowThreadProcessId(window, out _));
-            int vk = MapVirtualKeyEx(scan > 255 ? 0xe000 | (scan & 255) : scan, 1, layout);
-            if (vk is <= 0 or > 255) return;
-            Remember(window);
-            key = new Key(window, vk, scan);
-            held.Add(code, key);
-            if (vk == 20) state[vk] ^= 1;
-            state[vk] |= 128;
-        }
-        int detail = 1 | scan << 16 | (repeat ? 1 << 30 : 0);
-        Send(key.Window, 0x100, key.Virtual, detail); // WM_KEYDOWN
-        // SendMessage doesn't run TranslateMessage. Translate only this lease's
-        // modifiers without changing the user's dead-key or keyboard state.
-        int count = ToUnicodeEx(key.Virtual, scan & 255, state, text, text.Length, 4,
-            GetKeyboardLayout(GetWindowThreadProcessId(key.Window, out _)));
-        for (int i = 0; i < Math.Min(count, text.Length); i++) Send(key.Window, 0x102, text[i], detail);
+        if (!EnsureForeground()) return;
+        held[code] = scan;
+        SendKey(scan, true);
     }
 
     private void Pointer(int action, int x, int y, int steps)
     {
-        // Extended frame bounds are physical pixels. ScreenToClient must see
-        // the same coordinates even on a mixed DPI desktop.
+        // Extended frame bounds and virtual screen metrics must both be physical pixels.
         nint previous = SetThreadDpiAwarenessContext(-4); // PER_MONITOR_AWARE_V2
         if (previous == 0) throw new InvalidOperationException();
         try { RoutePointer(action, x, y, steps); }
@@ -167,86 +121,118 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable
 
     private void RoutePointer(int action, int x, int y, int steps)
     {
+        target.Validate();
         if (DwmGetWindowAttribute(target.Handle, 9, out var rect, Marshal.SizeOf<Rect>()) != 0
             || rect.Right <= rect.Left || rect.Bottom <= rect.Top) return;
-        var point = new Point
+        var (px, py) = WindowPolicy.TargetPoint(rect.Left, rect.Top, rect.Right, rect.Bottom, x, y);
+        bool fgOwned = action is 1 or 8 or 3 or 10 ? EnsureForeground() : OwnsWindow(GetForegroundWindow());
+        bool pointOwned = OwnsWindow(WindowFromPoint(new Point { X = px, Y = py }));
+        if (!WindowPolicy.AllowPointer(action, buttons, fgOwned, pointOwned)) return;
+
+        int vx = GetSystemMetrics(SmXVirtualScreen), vy = GetSystemMetrics(SmYVirtualScreen);
+        int vw = GetSystemMetrics(SmCxVirtualScreen), vh = GetSystemMetrics(SmCyVirtualScreen);
+        if (vw <= 0 || vh <= 0) return;
+        int nx = WindowPolicy.NormalizeDesktop(px, vx, vw);
+        int ny = WindowPolicy.NormalizeDesktop(py, vy, vh);
+
+        uint flags = MouseMove | MouseVirtualDesk | MouseAbsolute;
+        uint data = 0;
+        switch (action)
         {
-            X = rect.Left + (int)((x * (long)(rect.Right - rect.Left - 1) + 32767) / 65535),
-            Y = rect.Top + (int)((y * (long)(rect.Bottom - rect.Top - 1) + 32767) / 65535)
-        };
-        var screen = point;
-        // Never redirect a drag if its original control disappeared.
-        if (buttons != 0 && !Inside(clicked)) throw new UnauthorizedAccessException();
-        nint window = target.Handle;
-        for (int depth = 0; ; depth++)
-        {
-            point = screen;
-            if (depth > 32 || !Inside(window) || !ScreenToClient(window, ref point)) return;
-            // A drag may leave the child, but never the selected root's client area.
-            if (!GetClientRect(window, out var bounds)) return;
-            if (!WindowPolicy.InClient(point.X, point.Y, bounds.Right, bounds.Bottom))
-            {
-                if (buttons != 0 && action is 2 or 9) Button(action, clicked, last);
-                return;
-            }
-            if (buttons != 0)
-            {
-                window = clicked;
-                point = screen;
-                if (!Inside(window) || !ScreenToClient(window, ref point)) return;
+            case 0: break;
+            case 1:
+                if ((buttons & 1) != 0) return;
+                buttons |= 1;
+                flags |= MouseLeftDown;
                 break;
-            }
-            nint child = ChildWindowFromPointEx(window, point, 7); // skip invisible, disabled, transparent
-            if (child == 0 || child == window) break;
-            window = child;
+            case 2:
+                buttons &= ~1;
+                flags |= MouseLeftUp;
+                break;
+            case 8:
+                if ((buttons & 2) != 0) return;
+                buttons |= 2;
+                flags |= MouseRightDown;
+                break;
+            case 9:
+                buttons &= ~2;
+                flags |= MouseRightUp;
+                break;
+            case 3 or 10:
+                int delta = Math.Clamp(steps, -16, 16) * (action == 3 ? -120 : 120);
+                if (delta == 0) return;
+                flags |= action == 3 ? MouseWheel : MouseHWheel;
+                data = unchecked((uint)delta);
+                break;
+            default: return;
         }
-        last = point;
-        if (action == 0) Send(window, 0x200, Flags, point.Pack());
-        else if (action is 3 or 10)
-        {
-            int delta = Math.Clamp(steps, -273, 273) * (action == 3 ? -120 : 120);
-            if (delta != 0) Send(window, action == 3 ? 0x20a : 0x20e, Flags | delta << 16, screen.Pack());
-        }
-        else Button(action, window, point);
+        SendMouse(flags, nx, ny, data);
     }
 
-    private int Flags => buttons | (state[16] >= 128 ? 4 : 0) | (state[17] >= 128 ? 8 : 0);
-
-    private void Button(int action, nint window, Point point)
+    private static void SendKey(int scan, bool down)
     {
-        int bit = action is 1 or 2 ? 1 : 2;
-        bool down = action is 1 or 8;
-        if (((buttons & bit) != 0) == down) return;
-        if (down && clicked != window)
+        uint flags = KeyScancode | (scan > 0xff ? KeyExtended : 0u) | (down ? 0u : KeyUp);
+        var input = new Input
         {
-            Remember(window);
-            nint previous = clicked;
-            clicked = window;
-            Forget(previous);
-        }
-        buttons ^= bit;
-        Send(window, (bit == 1 ? 0x201 : 0x204) + (down ? 0 : 1), Flags, point.Pack());
+            Type = InputKeyboard,
+            Data = new InputUnion { Keyboard = new KeybdInput { Scan = (ushort)(scan & 0xff), Flags = flags } },
+        };
+        SendInput(1, ref input, InputSize);
     }
 
-    [StructLayout(LayoutKind.Sequential)]
-    internal struct Point
+    private static void SendMouse(uint flags, int dx, int dy, uint data)
+    {
+        var input = new Input
+        {
+            Type = InputMouse,
+            Data = new InputUnion { Mouse = new MouseInput { Dx = dx, Dy = dy, MouseData = data, Flags = flags } },
+        };
+        SendInput(1, ref input, InputSize);
+    }
+
+    internal static void SendAddressed(nint hwnd, int message, int value, int detail)
+    {
+        const int flags = 2 | 32; // SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT
+        if (SendMessageTimeout(hwnd, message, value, detail, flags, 150, out _) == 0)
+            throw new IOException("Selected control unavailable");
+    }
+
+    [StructLayout(LayoutKind.Sequential)] internal struct Point
     {
         public int X, Y;
-        // Mouse messages encode signed 16-bit coordinates, including screen coordinates for wheel events.
         public readonly int Pack() => X is >= short.MinValue and <= short.MaxValue && Y is >= short.MinValue and <= short.MaxValue
             ? (X & 65535) | Y << 16 : throw new InvalidDataException();
     }
-    [StructLayout(LayoutKind.Sequential)]
-    internal struct Rect { public int Left, Top, Right, Bottom; }
-    [StructLayout(LayoutKind.Sequential)]
-    private struct GuiThreadInfo { public int Size, Flags; public nint Active, Focus, Capture, Menu, Move, Caret; public Rect Bounds; }
+    [StructLayout(LayoutKind.Sequential)] internal struct Rect { public int Left, Top, Right, Bottom; }
+    [StructLayout(LayoutKind.Sequential)] private struct Input { public uint Type; public InputUnion Data; }
+    [StructLayout(LayoutKind.Explicit)] private struct InputUnion
+    {
+        [FieldOffset(0)] public MouseInput Mouse;
+        [FieldOffset(0)] public KeybdInput Keyboard;
+    }
+    [StructLayout(LayoutKind.Sequential)] private struct MouseInput
+    {
+        public int Dx, Dy;
+        public uint MouseData, Flags, Time;
+        public nuint ExtraInfo;
+    }
+    [StructLayout(LayoutKind.Sequential)] private struct KeybdInput
+    {
+        public ushort Vk, Scan;
+        public uint Flags, Time;
+        public nuint ExtraInfo;
+    }
+
+    [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
     [DllImport("user32.dll")] internal static extern uint GetWindowThreadProcessId(nint hwnd, out int pid);
-    [DllImport("user32.dll")] private static extern bool GetGUIThreadInfo(uint thread, ref GuiThreadInfo info);
-    [DllImport("user32.dll")] private static extern nint GetKeyboardLayout(uint thread);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int MapVirtualKeyEx(int code, int type, nint layout);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)] private static extern int ToUnicodeEx(int key, int scan, byte[] state, [Out] char[] text, int max, int flags, nint layout);
+    [DllImport("user32.dll")] private static extern nint GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern bool SetForegroundWindow(nint hwnd);
+    [DllImport("user32.dll")] private static extern bool BringWindowToTop(nint hwnd);
+    [DllImport("user32.dll")] private static extern bool AttachThreadInput(uint attach, uint attachTo, bool enable);
+    [DllImport("user32.dll")] private static extern nint WindowFromPoint(Point point);
+    [DllImport("user32.dll")] private static extern int GetSystemMetrics(int index);
+    [DllImport("user32.dll")] private static extern uint SendInput(uint count, ref Input input, int size);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern nint SendMessageTimeout(nint hwnd, int msg, nint wParam, nint lParam, int flags, int timeout, out nint result);
-    [DllImport("user32.dll")] private static extern nint ChildWindowFromPointEx(nint hwnd, Point point, int flags);
     [DllImport("user32.dll")] internal static extern nint SetThreadDpiAwarenessContext(nint awareness);
     [DllImport("user32.dll")] internal static extern bool ScreenToClient(nint hwnd, ref Point point);
     [DllImport("user32.dll")] internal static extern bool GetClientRect(nint hwnd, out Rect rect);

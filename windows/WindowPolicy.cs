@@ -45,4 +45,35 @@ internal static class WindowPolicy
 
     public static bool InClient(int x, int y, int width, int height) =>
         x >= 0 && y >= 0 && x < width && y < height;
+
+    // Accept the selected window or a same-PID owned popup/menu/dialog, never a foreign process.
+    public static bool OwnsWindow(int targetPid, nint hwnd, int hwndPid) =>
+        hwnd != 0 && targetPid > 0 && hwndPid == targetPid;
+
+    public static (int X, int Y) TargetPoint(int left, int top, int right, int bottom, int x, int y)
+    {
+        if (right <= left || bottom <= top || x is < 0 or > 65535 || y is < 0 or > 65535)
+            throw new ArgumentOutOfRangeException();
+        int px = left + (int)((x * (long)(right - left - 1) + 32767) / 65535);
+        int py = top + (int)((y * (long)(bottom - top - 1) + 32767) / 65535);
+        return (px, py);
+    }
+
+    public static int NormalizeDesktop(int pos, int origin, int span)
+    {
+        if (span <= 0) throw new ArgumentOutOfRangeException(nameof(span));
+        int offset = Math.Clamp(pos - origin, 0, span - 1);
+        return (int)(((2L * offset + 1) * 65536) / (2L * span));
+    }
+
+    // Bare hover never steals focus or touches another window; clicks and wheel
+    // require both foreground ownership and an unoccluded point on the target PID.
+    public static bool AllowPointer(int action, int buttons, bool foregroundOwned, bool pointOwned) => action switch
+    {
+        2 => (buttons & 1) != 0,
+        9 => (buttons & 2) != 0,
+        0 => foregroundOwned && (buttons != 0 || pointOwned),
+        1 or 8 or 3 or 10 => foregroundOwned && pointOwned,
+        _ => false,
+    };
 }
