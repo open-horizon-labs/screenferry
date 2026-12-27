@@ -7,6 +7,7 @@ using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using Microsoft.Win32.SafeHandles;
 
 namespace Screenferry;
@@ -83,8 +84,7 @@ internal static class WindowStream
             using var target = WindowTarget.Acquire(id);
             using var capture = new WindowCapture(target);
             target.Validate();
-            using var input = new WindowInput(target, mask[0] - '0');
-            Pump(pipe, target, input, capture, mode == Nv12Mode);
+            Pump(pipe, target, mask[0] - '0', capture, mode == Nv12Mode);
         }
         catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException or ArgumentException
             or InvalidOperationException or ExternalException or System.ComponentModel.Win32Exception or OperationCanceledException
@@ -95,9 +95,10 @@ internal static class WindowStream
         }
     }
 
-    private static void Pump(NamedPipeServerStream pipe, WindowTarget target, WindowInput input, WindowCapture capture, bool raw)
+    private static void Pump(NamedPipeServerStream pipe, WindowTarget target, int mask, WindowCapture capture, bool raw)
     {
-        using var timeout = new CancellationTokenSource();
+        using var timer = new FrameTimer();
+        using var end = new CancellationTokenSource();
         byte[] packet = Array.Empty<byte>();
         bool first = true;
         void WriteH264(ReadOnlySpan<byte> data)
@@ -121,44 +122,90 @@ internal static class WindowStream
         void Send(ReadOnlyMemory<byte> frame)
         {
             target.Validate();
-            timeout.CancelAfter(4000);
-            pipe.WriteAsync(frame, timeout.Token).AsTask().GetAwaiter().GetResult();
-            timeout.CancelAfter(Timeout.Infinite);
-            if (first) target.Presented();
-            first = false;
+            end.CancelAfter(4000);
+            pipe.WriteAsync(frame, end.Token).AsTask().GetAwaiter().GetResult();
+            end.CancelAfter(Timeout.Infinite);
+            if (first)
+            {
+                target.Presented();
+                Volatile.Write(ref first, false);
+            }
         }
 
         Action<ReadOnlySpan<byte>>? write = raw ? null : WriteH264;
-        Span<byte> record = stackalloc byte[7];
-        long deadline = Environment.TickCount64 + 12000, next = 0, check = 0;
-        while (PeekNamedPipe(pipe.SafePipeHandle, 0, 0, 0, out uint available, 0))
+        // One overlapped reader owns all held input, including cleanup on EOF.
+        // Neither a slow WARP map nor a backed-up video write delays releases.
+        var reader = Task.Run(async () =>
         {
-            for (int i = 0; i < 32 && available >= 7; i++, available -= 7)
+            using var input = new WindowInput(target, mask);
+            var record = new byte[7];
+            try
             {
-                pipe.ReadExactly(record);
-                if (!first) input.Consume(record);
+                while (await pipe.ReadAtLeastAsync(record, record.Length, false, end.Token) == record.Length)
+                {
+                    if (end.IsCancellationRequested) break;
+                    if (!Volatile.Read(ref first)) input.Consume(record);
+                }
             }
-            long now = Environment.TickCount64;
-            if (first && now >= deadline) throw new TimeoutException();
-            if (now >= check)
+            catch (OperationCanceledException) when (end.IsCancellationRequested) { }
+            finally { end.Cancel(); }
+        });
+        try
+        {
+            var cadence = new WindowCadence();
+            long deadline = Stopwatch.GetElapsedTime(0).Ticks + 12 * TimeSpan.TicksPerSecond;
+            long check = 0;
+            while (!end.IsCancellationRequested)
             {
-                target.Validate();
-                check = now + 100;
-            }
-            if (now >= next)
-            {
-                next = now + 33;
+                long now = Stopwatch.GetElapsedTime(0).Ticks;
+                if (first && now >= deadline) throw new TimeoutException();
+                if (now >= check)
+                {
+                    target.Validate();
+                    check = now + TimeSpan.TicksPerSecond / 10;
+                }
+                bool frame = true;
                 if (write != null) capture.Encode(write);
                 else
                 {
-                    var frame = capture.ReadNv12();
-                    if (!frame.IsEmpty) Send(frame);
+                    var data = capture.ReadNv12();
+                    frame = !data.IsEmpty;
+                    if (frame) Send(data);
                 }
+                long remaining = cadence.Remaining(now, Stopwatch.GetElapsedTime(0).Ticks, frame);
+                if (remaining > 0) timer.Sleep(remaining);
             }
-            if (available < 7 && (!raw || Environment.TickCount64 < next)) Thread.Sleep(5);
+        }
+        finally
+        {
+            end.Cancel();
+            reader.GetAwaiter().GetResult();
         }
     }
 
-    [DllImport("kernel32.dll")] private static extern bool PeekNamedPipe(SafePipeHandle pipe, nint buffer,
-        int size, nint read, out uint available, nint left);
+    // WGC requires a newer Windows build than high-resolution waitable timers.
+    // A per-stream one-shot avoids changing the system timer resolution.
+    private sealed class FrameTimer : WaitHandle
+    {
+        public FrameTimer()
+        {
+            const uint highResolution = 2, synchronizeAndModify = 0x100002;
+            SafeWaitHandle = CreateWaitableTimerExW(0, 0, highResolution, synchronizeAndModify);
+            if (SafeWaitHandle.IsInvalid) throw new System.ComponentModel.Win32Exception();
+        }
+
+        public void Sleep(long ticks)
+        {
+            long relative = -ticks; // relative due time, in 100 ns units
+            if (!SetWaitableTimer(SafeWaitHandle, ref relative, 0, 0, 0, false))
+                throw new System.ComponentModel.Win32Exception();
+            WaitOne();
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true, ExactSpelling = true)]
+        private static extern SafeWaitHandle CreateWaitableTimerExW(nint attributes, nint name, uint flags, uint access);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool SetWaitableTimer(SafeWaitHandle timer, ref long dueTime, int period,
+            nint callback, nint argument, bool resume);
+    }
 }

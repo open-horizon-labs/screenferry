@@ -130,7 +130,7 @@ def _stop(process):
 def _viewer_channel(paste, control=None, viewer=None):
     # Never let a stale environment variable give an unrelated viewer a capability.
     env = os.environ.copy()
-    for key in ('SCREENFERRY_CONTROL_FD', 'SCREENFERRY_PASTE_FD', 'SCREENFERRY_VIEWER_FD'):
+    for key in ('SCREENFERRY_CONTROL_FD', 'SCREENFERRY_PASTE_FD', 'SCREENFERRY_VIEWER_FD', 'SCREENFERRY_HEVC'):
         env.pop(key, None)
     fds = []
     if control is not None:
@@ -167,7 +167,29 @@ def _viewer_error(data):
     # The viewer multiplexes status events and diagnostics on stderr. A former
     # attachment's paste state is neither an error nor a promise for the next one.
     return b'\n'.join(line for line in data.splitlines()
-                      if line != b'READY' and not line.startswith(b'PASTE ')).decode(errors='replace').strip()
+                      if line != b'READY' and not line.startswith((b'PASTE ', b'HEVC decoder: '))).decode(errors='replace').strip()
+
+
+def _hevc_mode():
+    mode = os.getenv('SCREENFERRY_HEVC', 'auto')
+    return mode if mode in ('auto', 'software') else None
+
+
+def _ssh_hevc(remote):
+    # Probe over the already authenticated master, before claiming a head.
+    # A legacy server or restrictive forced command simply declines.
+    mode = _hevc_mode()
+    if mode:
+        try:
+            if sp.run([VIEWER, '--probe-hevc'], stdin=sp.DEVNULL, stdout=sp.DEVNULL,
+                      stderr=sp.DEVNULL, timeout=3).returncode == 0:
+                probe = sp.run([*remote[:-1], '.local/bin/screenferry-serve-vm --codecs'],
+                               stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.DEVNULL, timeout=3)
+                if not probe.returncode and probe.stdout == b'AVC HEVC\n':
+                    return mode
+        except (OSError, sp.TimeoutExpired):
+            pass
+    return None
 
 
 def _viewer_stopped(command):
@@ -192,6 +214,7 @@ def _supervise(remote, local, path, cancel, ready, selector, control, child, pas
     remote[1:1] = ['-oControlMaster=no', '-oProxyCommand=false']
     errors = {}
     view = link = None
+    hevc = None
 
     def launch(command, **kwargs):
         process = sp.Popen(command, stderr=sp.PIPE, **kwargs)
@@ -209,6 +232,8 @@ def _supervise(remote, local, path, cancel, ready, selector, control, child, pas
             link = launch(remote, stdin=a, stdout=a)
             if view is None:
                 with child, _viewer_channel(paste, child) as options:
+                    if hevc:
+                        options['env']['SCREENFERRY_HEVC'] = hevc
                     view = launch(local, stdin=b, stdout=b, **options)
                 selector.register(control, selectors.EVENT_READ)
             else:
@@ -239,6 +264,10 @@ def _supervise(remote, local, path, cancel, ready, selector, control, child, pas
         master = launch(master_command, stdin=sp.DEVNULL, stdout=sp.DEVNULL)
         while not cancel.is_set():
             if view is None and path.is_socket():
+                if '--dynamic' in local:
+                    hevc = _ssh_hevc(remote)
+                    if hevc:
+                        remote[-1] += ' --hevc'
                 attach()
             for key, _ in selector.select(0.15 if view else 0.05):
                 process = key.data
@@ -421,7 +450,7 @@ def connect_app(host, workspace, target, token, keyboard, mouse, cancel, ready, 
             paste = (_viewer_clipboard(view_command, host, workspace, ctrl_v, on_paste,
                                        paste_mode=paste_mode)
                      if clipboard else None)
-            _fleet_view(None, data, view_command, cancel, ready, paste, on_paste)
+            _fleet_view(None, data, view_command, cancel, ready, paste, on_paste, windows=target == 'windows')
 
 
 def app_label(label, host, keyboard, mouse):
@@ -442,7 +471,8 @@ class FleetDisplayLost(RuntimeError):
 _DISPLAY_UNAVAILABLE = b'ERROR Display unavailable. Check the fleet host.\n'
 
 
-def _fleet_view(control, data, command, cancel, ready, paste=None, on_paste=None, *, retry_display=False, viewer=None):
+def _fleet_view(control, data, command, cancel, ready, paste=None, on_paste=None, *, retry_display=False,
+                viewer=None, windows=False):
     # Keep both TLS sockets in one thread. SSL reads can consume multiple
     # records; pending() must be drained even when the TCP socket goes idle.
     # Each application has a dedicated connection, no desktop CONTROL lease.
@@ -456,6 +486,11 @@ def _fleet_view(control, data, command, cancel, ready, paste=None, on_paste=None
     video, child = socket.socketpair()
     with video, selectors.DefaultSelector() as selector:
         with child, _viewer_channel(paste, viewer=viewer) as options:
+            if windows and isinstance(data, ssl.SSLSocket) and ssl.HAS_ALPN:
+                from fleet_tailnet import DISPLAY_ALPN
+                mode = _hevc_mode()
+                if mode and data.selected_alpn_protocol() == DISPLAY_ALPN:
+                    options['env']['SCREENFERRY_HEVC'] = mode
             view = sp.Popen(command, stdin=child, stdout=sp.PIPE, stderr=sp.PIPE, bufsize=0, **options)
         try:
             video.settimeout(1)
@@ -589,7 +624,8 @@ def connect_fleet(host, workspace, keyboard, mouse, cancel, ready, *, target='li
                                                    paste_mode=paste_mode)
                                  if clipboard else None)
                         _fleet_view(control, data, view_command, cancel, presented_frame if reconnect else ready,
-                                    paste, on_paste, retry_display=reconnect, viewer=(client, ticket))
+                                    paste, on_paste, retry_display=reconnect, viewer=(client, ticket),
+                                    windows=target == 'windows')
                 return  # The owner closed the viewer; never open it again.
             except FleetDisplayLost as exc:
                 if not reconnect or not presented or cancel.is_set():

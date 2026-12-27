@@ -58,6 +58,35 @@ def video_frame(env, color, tag=12345):
 
 
 class FleetTests(unittest.TestCase):
+    @unittest.skipUnless(receiver.VIEWER.is_file() and shutil.which('ffmpeg'), 'Needs host/build-receiver and ffmpeg')
+    def test_negotiated_hevc_presents_then_recovers_on_avc_keyframe(self):
+        from test_hevc import SMALL
+        env = dict(os.environ, SDL_VIDEODRIVER='dummy', SCREENFERRY_HEVC='software')
+        frame = video_frame(env, 'blue', 2020)
+        peer, child = socket.socketpair()
+        with peer, child, subprocess.Popen([receiver.VIEWER, 'Test', '--fleet', '0', '--dynamic'],
+                                           env=env, stdin=child, stdout=child, stderr=subprocess.PIPE) as view:
+            child.close()
+            peer.settimeout(4)
+            try:
+                with peer.makefile('rb') as stream:
+                    self.assertEqual(stream.read(5)[0], 7)
+                    peer.sendall(struct.pack('>4sHHB', b'DCS7', 320, 240, 100))
+                    self.assertEqual(stream.read(1), b'Y')
+                    peer.sendall(struct.pack('>IQ', len(SMALL), 1234) + SMALL)
+                    self.assertEqual(stream.read(1), b'R')
+                    peer.sendall(struct.pack('>IQ', 0, 0x5346460100))
+                    self.assertEqual(stream.read(7)[0], 12)
+                    switch = struct.pack('>IQ', 0, 0x5346430100)
+                    peer.sendall(switch + struct.pack('>IHHHH', 0, 640, 360, 640, 360) + frame)
+                    self.assertEqual(stream.read(7)[:5], struct.pack('>BI', 13, 2020))
+                    peer.sendall(switch)
+                    self.assertNotEqual(view.wait(timeout=3), 0)
+                    self.assertIn(b'Unexpected display codec change', view.stderr.read())
+            finally:
+                if view.poll() is None:
+                    view.kill()
+
     def test_direct_window_query_rejects_extra_output_failed_guest_and_overflow(self):
         entry = dict(id='a' * 32, app='Notes', title='Work')
         reply = json.dumps([entry], separators=(',', ':')) + '\n'
@@ -272,7 +301,8 @@ class FleetTests(unittest.TestCase):
 
     @unittest.skipUnless(receiver.VIEWER.is_file(), 'Needs host/build-receiver')
     def test_unsupported_displays_declined_before_video_or_input(self):
-        for magic, width, height, percent in [(b'DCS9', 320, 240, 100), (b'DCS6', 65535, 65535, 100),
+        for magic, width, height, percent in [(b'DCS9', 320, 240, 100), (b'DCS7', 320, 240, 100),
+                                             (b'DCS6', 65535, 65535, 100),
                                              (b'DCS6', 320, 240, 0)]:
             with self.subTest(magic=magic, width=width, percent=percent):
                 result = subprocess.run([receiver.VIEWER, 'Test', '--fleet', '3'],

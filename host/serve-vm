@@ -59,7 +59,7 @@ def runtime():
     return root
 
 
-def mirror(guest):
+def mirror(guest, hevc):
     import json
     import select
     import signal
@@ -88,7 +88,10 @@ def mirror(guest):
         command = json.dumps({'execute': 'screendump', 'arguments': {
             'filename': str(Path(directory) / 'primary.ppm'), 'device': label, 'head': 0, 'format': 'ppm'}})
         parent, child = socket.socketpair()
-        with parent, child, subprocess.Popen([MIRROR, str(child.fileno())], cwd=directory,
+        command_line = [MIRROR, str(child.fileno())]
+        if hevc:
+            command_line.append('--hevc')
+        with parent, child, subprocess.Popen(command_line, cwd=directory,
                                               pass_fds=(child.fileno(),)) as encoder:
             child.close()
             # The helper owns the SSH descriptors. Watch for disconnect even
@@ -114,7 +117,7 @@ def mirror(guest):
                 encoder.terminate()
 
 
-def broker(guest, channel, index, label, physical, head, input_fd=0):
+def broker(guest, channel, index, label, physical, head, input_fd=0, *, hevc=False):
     # A second openGraphicsFD succeeds but displaces the first QEMU peer.
     # Serialize creation and attachment against idle shutdown, not streaming.
     root = runtime()
@@ -143,7 +146,8 @@ def broker(guest, channel, index, label, physical, head, input_fd=0):
                 channel.connect(address)
         # SSH remains the data path. The broker watches this separate control
         # socket for launcher death even when the passed pipes stay open.
-        socket.send_fds(channel, [bytes((head, physical)) + label.encode()], [input_fd, 1])
+        request = bytes((head | (0x80 if hevc else 0), physical)) + label.encode()
+        socket.send_fds(channel, [request], [input_fd, 1])
         channel.settimeout(12)
         status = channel.recv(1024)
         if status != b'OK':
@@ -153,7 +157,7 @@ def broker(guest, channel, index, label, physical, head, input_fd=0):
         os.close(lock)
 
 
-def attach(name, head):
+def attach(name, head, hevc=False):
     if not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}', name):
         raise ValueError('Expected a VM domain name.')
     if not os.access(MIRROR if head == 'mirror-0' else BRIDGE, os.X_OK):
@@ -170,11 +174,11 @@ def attach(name, head):
                 if not guest.isActive():
                     raise RuntimeError(f'{name} is not running.')
                 if head == 'mirror-0':
-                    return mirror(guest)
+                    return mirror(guest, hevc)
                 from vm_pointer import input_route
                 index, label, physical = display_target(guest.XMLDesc(0), head)
                 route = resources.enter_context(input_route(runtime(), guest.UUIDString(), head, label))
-                broker(guest, channel, index, label, physical, head, route[1].fileno() if route else 0)
+                broker(guest, channel, index, label, physical, head, route[1].fileno() if route else 0, hevc=hevc)
                 if route:
                     route[1].close()
         except libvirt.libvirtError as exc:
@@ -185,10 +189,14 @@ def attach(name, head):
 
 
 if __name__ == '__main__':
-    if len(sys.argv) not in (2, 3) or (len(sys.argv) == 3 and sys.argv[2] not in ('0', '1', 'mirror-0')):
-        sys.exit('Usage: screenferry-serve-vm DOMAIN [0|1|mirror-0]')
+    if sys.argv[1:] == ['--codecs']:
+        print('AVC HEVC' if os.getenv('SCREENFERRY_ENCODER') else 'AVC')
+        sys.exit(0)
+    hevc = len(sys.argv) == 4 and sys.argv[3] == '--hevc'
+    if (len(sys.argv) not in (2, 3) and not hevc) or (len(sys.argv) >= 3 and sys.argv[2] not in ('0', '1', 'mirror-0')):
+        sys.exit('Usage: screenferry-serve-vm DOMAIN [0|1|mirror-0 [--hevc]] | --codecs')
     try:
-        mode = sys.argv[2] if len(sys.argv) == 3 else '0'
-        attach(sys.argv[1], mode if mode == 'mirror-0' else int(mode))
+        mode = sys.argv[2] if len(sys.argv) >= 3 else '0'
+        attach(sys.argv[1], mode if mode == 'mirror-0' else int(mode), hevc)
     except (OSError, RuntimeError, ValueError, ET.ParseError) as exc:
         sys.exit(f'Screenferry: {exc}')

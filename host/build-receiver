@@ -4,6 +4,10 @@ cd "$(dirname "$0")/.."
 mkdir -p build
 deps=(sdl2 libavcodec libavutil libswscale)
 defines=()
+if pkg-config --exists libva; then
+    deps+=(libva)
+    defines+=(-DSF_VAAPI)
+fi
 if pkg-config --exists wayland-client; then
     deps+=(wayland-client)
     defines+=(-DSF_WAYLAND)

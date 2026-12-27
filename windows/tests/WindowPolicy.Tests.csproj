@@ -11,6 +11,6 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="WindowPolicyTests.cs;ClipboardPolicyTests.cs;WindowNv12Tests.cs" />
-    <Compile Include="../WindowPolicy.cs;../ClipboardPolicy.cs;../RequestLine.cs;../WindowNv12.cs" />
+    <Compile Include="../WindowPolicy.cs;../ClipboardPolicy.cs;../RequestLine.cs;../WindowNv12.cs;../WindowCadence.cs" />
   </ItemGroup>
 </Project>

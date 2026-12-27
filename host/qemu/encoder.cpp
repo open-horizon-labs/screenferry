@@ -196,6 +196,7 @@ void Nv12Stream::frame(int w, int h, uint8_t *y, int y_stride, uint8_t *uv, int 
     picture.img.i_stride[0] = y_stride;
     picture.img.i_stride[1] = uv_stride;
 
+    const bool was_hevc = offload.hevc();
     int size = offload.encode(w, h, kbps, fps, picture.img);
     const uint8_t *payload = offload.data();
     if (!size) {
@@ -222,14 +223,18 @@ void Nv12Stream::frame(int w, int h, uint8_t *y, int y_stride, uint8_t *uv, int 
         payload = nals[0].p_payload;
     }
 
-    // Only the first mode has a wire header. Later mode switches start at
-    // the new encoder's SPS/PPS and IDR, in the same packet stream.
+    // Advertise only the codec that produced the first validated picture.
+    // Mode changes stay in-band; only a live codec downgrade needs a marker.
     uint8_t header[12];
     if (first) {
         AV_WB16(header, w);
         AV_WB16(header + 2, h);
-        AV_WB32(header + 4, 0x3f800000); // fx = fy = 1.0f
+        AV_WB32(header + 4, offload.hevc() ? 0xbf800000u : 0x3f800000u); // fx = -1 for HEVC
         AV_WB32(header + 8, 0x3f800000);
+        send_bytes(header, sizeof header);
+    } else if (was_hevc && !offload.hevc()) {
+        AV_WB32(header, 0);
+        AV_WB64(header + 4, 0x5346430100ULL); // SFC1: H.264, followed by the x264 IDR
         send_bytes(header, sizeof header);
     }
     AV_WB32(header, size);

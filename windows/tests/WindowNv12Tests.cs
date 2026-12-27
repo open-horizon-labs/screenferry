@@ -7,6 +7,20 @@ internal static class WindowNv12Tests
 {
     public static unsafe void Run(Action<bool, string> check)
     {
+        var cadence = new WindowCadence();
+        const long ms = TimeSpan.TicksPerMillisecond, start = 1000 * ms;
+        check(cadence.Remaining(start, start + 144 * ms, true) == 0,
+            "A blocked write added a second delay before taking the latest frame");
+        long nextStart = start + 144 * ms;
+        long wait = cadence.Remaining(nextStart, nextStart + 12 * ms, true);
+        check(wait > 21 * ms && wait < 22 * ms,
+            "Catch-up burst or conversion time added to the frame interval");
+        long missed = nextStart + 12 * ms + wait;
+        long retry = cadence.Remaining(missed, missed, false);
+        long idle = cadence.Remaining(missed + start, missed + start, false);
+        check(retry > 0 && retry < 10 * ms && idle > retry && idle < 17 * ms,
+            "A duplicate update cost a full frame interval, spun, or kept fast polling while idle");
+
         // A 5x3 BGRA texture with one padding pixel per row. Neither the odd
         // edges nor the padding may be copied into the 4x2 result.
         uint* pixels = stackalloc uint[12];
@@ -30,6 +44,10 @@ internal static class WindowNv12Tests
         var first = Decode(encoder.Frame(mode, (byte*)pixels, 24), 4, 2);
         ReadOnlySpan<byte> expected = [255, 0, 76, 76, 0, 255, 76, 76, 128, 128, 85, 255];
         check(first.AsSpan().SequenceEqual(expected), "Wrong pitch, range, matrix or chroma order");
+        pixels[4] = pixels[5] = pixels[10] = pixels[11] = 0xffffffff;
+        check(encoder.Frame(mode, (byte*)pixels, 24).IsEmpty, "Odd edge or pitch padding produced a picture");
+        pixels[0] = 0x00ffffff;
+        check(encoder.Frame(mode, (byte*)pixels, 24).IsEmpty, "Invisible alpha change produced a picture");
         pixels[0] = 0xff000000;
         var delta = Decode(encoder.Frame(mode, (byte*)pixels, 24), 4, 2);
         check(delta[0] == 255 && !delta.AsSpan(1).ContainsAnyExcept((byte)0), "Wrong XOR after single-pixel edit");
@@ -38,6 +56,36 @@ internal static class WindowNv12Tests
         var next = Decode(encoder.Frame(new WindowNv12(2, 2), (byte*)pixels, 8), 2, 2);
         ReadOnlySpan<byte> resized = [29, 29, 29, 29, 255, 107];
         check(next.AsSpan().SequenceEqual(resized), "Resize leaked stale pixels or lost the next record header");
+
+        // Compare the wire predictor with a fresh full conversion. The odd
+        // offsets and 34-byte chroma rows exercise SIMD tails as well as the
+        // first and last row pairs. Never replay an old XOR on an idle row.
+        const int side = 34, stride = 36;
+        uint* surface = stackalloc uint[stride * side];
+        new Span<uint>(surface, stride * side).Fill(0xff000000);
+        var direct = new WindowNv12(side, side);
+        var picture = Decode(encoder.Frame(direct, (byte*)surface, stride * 4), side, side);
+        void Update(WindowNv12 geometry, uint* source, int pitch)
+        {
+            var xor = Decode(encoder.Frame(geometry, (byte*)source, pitch), side, side);
+            for (int i = 0; i < picture.Length; i++) picture[i] ^= xor[i];
+            byte* reference = stackalloc byte[geometry.Bytes];
+            geometry.Convert((byte*)source, pitch, reference, fullRange: true);
+            check(new ReadOnlySpan<byte>(reference, geometry.Bytes).SequenceEqual(picture),
+                "Partial conversion diverged from a full NV12 frame");
+            check(encoder.Frame(geometry, (byte*)source, pitch).IsEmpty, "Duplicate picture advanced the stream");
+        }
+
+        surface[(side - 1) * stride + side - 1] = 0xffff0000;
+        Update(direct, surface, stride * 4);
+        surface[0] = 0xff00ff00;
+        Update(direct, surface, stride * 4);
+        surface[9 * stride + 7] = 0xff404040;
+        surface[22 * stride + 4] = 0xff004499;
+        Update(direct, surface, stride * 4);
+        // Same wire geometry, but no valid direct-row history after resampling.
+        Update(new WindowNv12(2, 2, minimum: side), pixels, 8);
+        Update(direct, surface, stride * 4);
 
         // Guard the tiny source with white so accidental 64x64 reads become
         // visible even without an access violation. MFT black is 16, not 0.

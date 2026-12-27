@@ -14,6 +14,9 @@ import subprocess
 from devices import digest
 
 
+# Optional TLS advertisement, not a new admission path. An older fleet host
+# ignores ALPN, so viewers never have to risk a v7 greeting on a DCS6 lease.
+DISPLAY_ALPN = 'screenferry-dcs7'
 _INTERFACE = b'tailscale0'
 _SOCKET = '/var/run/tailscale/tailscaled.sock'
 _NETWORK = ipaddress.IPv4Network('100.64.0.0/10')
@@ -155,6 +158,8 @@ def connect(host, port):
     """Verify the selected fleet host before sending any request or payload."""
     name = hostname(host)
     context = ssl.create_default_context()
+    if ssl.HAS_ALPN:
+        context.set_alpn_protocols([DISPLAY_ALPN])
     with _socket() as sock:
         sock.settimeout(8)
         sock.connect((address(socket.gethostbyname(name)), port))
@@ -189,6 +194,8 @@ def certificate(config, identity):
     """Prepare TLS without a pairing leaf or a long-lived key in fleet state."""
     _, name = identity
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    if ssl.HAS_ALPN and os.getenv('SCREENFERRY_ENCODER'):
+        ctx.set_alpn_protocols([DISPLAY_ALPN])
     if 'cert_file' in config.settings:
         ctx.load_cert_chain(config.settings['cert_file'], config.settings['key_file'])
     else:
