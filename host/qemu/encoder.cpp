@@ -1,6 +1,7 @@
 #include "encoder.hpp"
 #include <algorithm>
 #include <cerrno>
+#include <cstdio>
 #include <cstring>
 #include <drm_fourcc.h>
 #include <stdexcept>
@@ -37,7 +38,8 @@ void limit_rate(x264_param_t& params, int kbps) {
 bool EncoderOptions::parse(int count, char **args) {
     hevc = count && !std::strcmp(args[0], "--hevc");
     low_bandwidth = count > hevc && !std::strcmp(args[hevc], "--low-bandwidth");
-    return count == hevc + low_bandwidth;
+    text_clarity = count == 1 && !std::strcmp(args[0], "--text-clarity");
+    return text_clarity || count == hevc + low_bandwidth;
 }
 
 bool QemuRate::record(const uint8_t *seven) {
@@ -74,7 +76,7 @@ int64_t QemuFlight::delay(int64_t now) const {
     return std::max<int64_t>(0, due - now);
 }
 
-void Nv12Stream::send_bytes(const uint8_t *data, size_t size) {
+void QemuEncoder::send_bytes(const uint8_t *data, size_t size) {
     while (size && !stopping) {
         ssize_t n = write(output_fd, data, size);
         if (n < 0 && errno == EINTR) continue;
@@ -93,12 +95,14 @@ void QemuEncoder::close() {
     sws_freeContext(sws); // Joins the slice workers before releasing their buffers.
     sws = nullptr;
     av_frame_free(&source);
-    av_frame_free(&nv12);
+    av_frame_free(&converted);
 }
 
 void QemuEncoder::open(const Image& image, int encoded_width, int encoded_height) {
     close();
     const auto format = source_format(image.fourcc);
+    const auto destination = text_clarity ? AV_PIX_FMT_YUV444P : AV_PIX_FMT_NV12;
+    const int flags = text_clarity ? SWS_BILINEAR | SWS_FULL_CHR_H_INP : SWS_BILINEAR;
     // sws_scale_frame uses libswscale's persistent slice pool. It aligns NV12
     // output strips to row pairs, while letting the bilinear chroma filter read
     // across strip boundaries. Independent cropped inputs would create seams.
@@ -112,12 +116,12 @@ void QemuEncoder::open(const Image& image, int encoded_width, int encoded_height
         || av_opt_set_int(sws, "src_format", format, 0) < 0
         || av_opt_set_int(sws, "dstw", encoded_width, 0) < 0
         || av_opt_set_int(sws, "dsth", encoded_height, 0) < 0
-        || av_opt_set_int(sws, "dst_format", AV_PIX_FMT_NV12, 0) < 0
-        || av_opt_set_int(sws, "sws_flags", SWS_BILINEAR, 0) < 0
+        || av_opt_set_int(sws, "dst_format", destination, 0) < 0
+        || av_opt_set_int(sws, "sws_flags", flags, 0) < 0
         || av_opt_set_int(sws, "threads", threads, 0) < 0
         || sws_init_context(sws, nullptr, nullptr) < 0
         || sws_setColorspaceDetails(sws, matrix, 1, matrix, 1, 0, 1<<16, 1<<16) < 0)
-        throw std::runtime_error("Cannot convert QEMU scanout to full-range NV12");
+        throw std::runtime_error("Cannot convert QEMU scanout to full-range YUV");
 
     if (threads > 1) {
         source = av_frame_alloc();
@@ -126,28 +130,29 @@ void QemuEncoder::open(const Image& image, int encoded_width, int encoded_height
         source->height = image.height;
         source->format = format;
     }
-    nv12 = av_frame_alloc();
-    if (!nv12) throw std::bad_alloc();
-    nv12->width = encoded_width;
-    nv12->height = encoded_height;
-    nv12->format = AV_PIX_FMT_NV12;
-    if (av_frame_get_buffer(nv12, 32) < 0) throw std::bad_alloc();
+    converted = av_frame_alloc();
+    if (!converted) throw std::bad_alloc();
+    converted->width = encoded_width;
+    converted->height = encoded_height;
+    converted->format = destination;
+    if (av_frame_get_buffer(converted, 32) < 0) throw std::bad_alloc();
 
-    width = image.width;
-    height = image.height;
+    source_width = image.width;
+    source_height = image.height;
     fourcc = image.fourcc;
 }
 
-void Nv12Stream::open_software(int fps) {
+static x264_t *open_software(int width, int height, int fps, bool text_clarity) {
     x264_param_t params;
     // Spend the extra time between pictures on compression, not a higher CRF.
     const char *preset = fps == low_fps ? "veryfast" : "ultrafast";
     if (x264_param_default_preset(&params, preset, "zerolatency") < 0)
-        throw std::runtime_error("Cannot configure low-latency x264");
+        return nullptr;
     params.i_log_level = X264_LOG_ERROR;
     params.i_width = width;
     params.i_height = height;
-    params.i_csp = X264_CSP_NV12;
+    params.i_csp = text_clarity ? X264_CSP_I444 : X264_CSP_NV12;
+    if (text_clarity) params.i_bitdepth = 8;
     params.vui.b_fullrange = 1;
     params.vui.i_colmatrix = AVCOL_SPC_SMPTE170M;
     params.i_fps_num = fps;
@@ -160,11 +165,16 @@ void Nv12Stream::open_software(int fps) {
     params.rc.i_rc_method = X264_RC_CRF;
     params.rc.f_rf_constant = 18;
     // Let x264 choose a level that also supports recovery after a resize.
-    applied_kbps = ceiling_kbps(fps);
-    limit_rate(params, applied_kbps);
-    codec = x264_encoder_open(&params);
-    if (!codec)
-        throw std::runtime_error("Cannot open H.264 encoder");
+    limit_rate(params, ceiling_kbps(fps));
+    return x264_encoder_open(&params);
+}
+
+int probe_text_clarity() {
+    auto *codec = open_software(64, 64, 60, true);
+    if (!codec) return 1;
+    x264_encoder_close(codec);
+    std::puts("AVC444");
+    return 0;
 }
 
 void QemuEncoder::convert(const Image& image) {
@@ -176,27 +186,37 @@ void QemuEncoder::convert(const Image& image) {
         source->buf[0] = av_buffer_create(source->data[0], size_t(image.stride) * image.height,
                                          [](void *, uint8_t *) {}, nullptr, AV_BUFFER_FLAG_READONLY);
         if (!source->buf[0]) throw std::bad_alloc();
-        const int result = sws_scale_frame(sws, nv12, source);
+        const int result = sws_scale_frame(sws, converted, source);
         av_buffer_unref(&source->buf[0]);
         if (result < 0) throw std::runtime_error("Incomplete QEMU scanout conversion");
     } else {
-        // Small frames and odd dimensions (resampling) stay single-threaded.
+        // Small frames and resampling stay single-threaded.
         const uint8_t *src[] = {image.pixels, nullptr, nullptr, nullptr};
         int stride[] = {image.stride, 0, 0, 0};
-        if (sws_scale(sws, src, stride, 0, image.height, nv12->data, nv12->linesize) != nv12->height)
+        if (sws_scale(sws, src, stride, 0, image.height, converted->data, converted->linesize) != converted->height)
             throw std::runtime_error("Incomplete QEMU scanout conversion");
     }
 }
 
 int QemuEncoder::frame(const Image& image, const QemuRate& rate) {
-    const int w = std::max(2, image.width & ~1), h = std::max(2, image.height & ~1);
-    if (!nv12 || image.width != width || image.height != height || image.fourcc != fourcc)
+    if (!converted || image.width != source_width || image.height != source_height || image.fourcc != fourcc) {
+        // The display protocol requires even dimensions, including for I444.
+        const int w = std::max(2, image.width & ~1);
+        const int h = std::max(2, image.height & ~1);
         open(image, w, h);
+    }
     convert(image);
-    return stream.frame(w, h, nv12->data[0], nv12->linesize[0], nv12->data[1], nv12->linesize[1], rate);
+    return encode(converted->width, converted->height, converted->data, converted->linesize, rate);
 }
 
-int Nv12Stream::frame(int w, int h, uint8_t *y, int y_stride, uint8_t *uv, int uv_stride, const QemuRate& rate) {
+int QemuEncoder::frame_nv12(int w, int h, uint8_t *pixels, const QemuRate& rate) {
+    if (text_clarity) throw std::runtime_error("Text clarity needs RGB capture");
+    uint8_t *planes[] = {pixels, pixels + w * h};
+    const int strides[] = {w, w};
+    return encode(w, h, planes, strides, rate);
+}
+
+int QemuEncoder::encode(int w, int h, uint8_t *const planes[], const int strides[], const QemuRate& rate) {
     if (stopping) return 0;
     const bool first = !width;
     if (width != w || height != h) {
@@ -205,28 +225,35 @@ int Nv12Stream::frame(int w, int h, uint8_t *y, int y_stride, uint8_t *uv, int u
         width = w;
         height = h;
         x264_picture_init(&picture);
-        picture.img.i_csp = X264_CSP_NV12;
-        picture.img.i_plane = 2;
+        picture.img.i_csp = text_clarity ? X264_CSP_I444 : X264_CSP_NV12;
+        picture.img.i_plane = text_clarity ? 3 : 2;
     }
-    picture.img.plane[0] = y;
-    picture.img.plane[1] = uv;
-    picture.img.i_stride[0] = y_stride;
-    picture.img.i_stride[1] = uv_stride;
+    for (int i = 0; i < picture.img.i_plane; ++i) {
+        picture.img.plane[i] = planes[i];
+        picture.img.i_stride[i] = strides[i];
+    }
 
     const bool was_hevc = offload.hevc();
     // Stay within SFV1's existing profiles, including on older hardware
     // workers. Below their floor, spend fewer pictures rather than shrinking
     // the desktop or forcing a codec fallback. x264 keeps its original clock.
     const int budget = rate.kbps();
-    const int worker_fps = budget <= ceiling_kbps(low_fps) ? low_fps : rate.fps;
-    const int worker_rate = std::max(budget, ceiling_kbps(worker_fps) / 4);
-    int size = offload.encode(w, h, worker_rate, worker_fps, picture.img);
+    int size = 0;
+    if (!text_clarity) {
+        const int worker_fps = budget <= ceiling_kbps(low_fps) ? low_fps : rate.fps;
+        const int worker_rate = std::max(budget, ceiling_kbps(worker_fps) / 4);
+        size = offload.encode(w, h, worker_rate, worker_fps, picture.img);
+    }
     const uint8_t *payload = offload.data();
     if (!size) {
         if (stopping) return 0;
         // Lazy open means a failed hardware request always re-encodes this
         // very frame as the first IDR of a fresh software stream.
-        if (!codec) open_software(rate.fps);
+        if (!codec) {
+            codec = open_software(w, h, rate.fps, text_clarity);
+            if (!codec) throw std::runtime_error("Cannot open H.264 encoder");
+            applied_kbps = ceiling_kbps(rate.fps);
+        }
         const int kbps = std::max(budget, 1000 * rate.fps / low_fps);
         if (kbps != applied_kbps) {
             x264_param_t params;

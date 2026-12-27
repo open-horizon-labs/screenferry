@@ -41,6 +41,21 @@ class DisplayModeTests(unittest.TestCase):
             with self.subTest(nal=invalid), self.assertRaises(ValueError):
                 vm._mode(parameters + invalid)
 
+    def test_only_negotiated_progressive_444_uses_single_pixel_crop_units(self):
+        import subprocess
+        for fmt in ('yuv444p', 'yuv422p'):
+            frame = subprocess.check_output([
+                'ffmpeg', '-loglevel', 'error', '-f', 'lavfi',
+                '-i', f'color=blue:size=322x246,format={fmt}',
+                '-frames:v', '1', '-c:v', 'libx264', '-f', 'h264', '-'])
+            with self.assertRaises(ValueError):
+                vm._mode(frame)
+            if fmt == 'yuv444p':
+                self.assertEqual(vm._mode(frame, allow_444=True), (322, 246))
+            else:
+                with self.assertRaises(ValueError):
+                    vm._mode(frame, allow_444=True)
+
     def test_high_and_main_profile_sps(self):
         # High profile (0x64) 1920x1200 and Main profile (0x4d) 1280x800 SPS/PPS + IDR.
         import subprocess
@@ -142,6 +157,23 @@ class VMInputTests(unittest.TestCase):
         for action in (5, 17, 18, 19, 20):
             with self.assertRaises(ValueError):
                 self.seat.pointer(record(action, 30, 0, 0), 3)
+
+
+class CodecProbeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_only_exact_successful_capabilities_count(self):
+        for output, code, valid in [(b'BGRA\r\n', 0, True), (b'BGRA\n', 1, False),
+                                    (b'BGRA', 0, False), (b'BGRA\nextra', 0, False),
+                                    (b'welcome\nBGRA\n', 0, False)]:
+            with self.subTest(output=output, code=code):
+                cmd = [sys.executable, '-c', f'import os;os.write(1,{output!r});exit({code})']
+                self.assertEqual(await vm._supports(cmd, b'BGRA'), valid)
+        self.assertFalse(await vm._supports(['/no/such/screenferry'], b'BGRA'))
+
+    async def test_probe_must_finish_before_attach(self):
+        timeout = asyncio.timeout
+        with patch.object(vm.asyncio, 'timeout', side_effect=lambda _: timeout(0.1)):
+            cmd = [sys.executable, '-c', 'import time;print("BGRA",flush=True);time.sleep(10)']
+            self.assertFalse(await vm._supports(cmd, b'BGRA'))
 
 
 class VMStreamTests(unittest.IsolatedAsyncioTestCase):
@@ -515,6 +547,27 @@ while True:
         with self.assertRaisesRegex(ValueError, 'Unsupported VM display size'):
             await asyncio.wait_for(self.task, 2)
         self.assertEqual(await self.reader.read(), b'')
+
+    async def test_text_clarity_probes_the_selected_hypervisor_before_attach(self):
+        with patch.object(vm, '_supports', return_value=True) as probe:
+            await self.start(offer=0x46, head=1)
+            args, expected = probe.await_args.args
+            self.assertEqual(args[-2:], ['guest-user@fleet', '.local/bin/screenferry-serve-vm --codecs --text-clarity'])
+            self.assertEqual(expected, b'AVC AVC444')
+            self.assertEqual(self.command[-1], '.local/bin/screenferry-serve-vm win-1 1 --text-clarity')
+            # A retained older bridge can still return AVC 4:2:0.
+            await self.expect(packet(SMALL))
+
+    async def test_text_clarity_on_an_old_vm_never_sends_a_new_attach_flag(self):
+        with patch.object(vm, '_supports', return_value=False):
+            await self.start(offer=0x46)
+            self.assertEqual(self.command[-1], '.local/bin/screenferry-serve-vm win-1 0')
+            await self.expect(packet(SMALL))
+
+    async def test_text_clarity_cannot_cancel_a_bandwidth_limit(self):
+        with self.assertRaisesRegex(ValueError, 'Invalid display greeting'):
+            await self.start(offer=0xc6, selected=None)
+        self.assertIsNone(self.process)
 
     async def test_hevc_offer_to_older_vm_stays_avc(self):
         self.enterContext(patch.dict(os.environ, SCREENFERRY_ENCODER='private', SCREENFERRY_HEVC_VM='other'))

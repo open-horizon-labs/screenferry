@@ -123,12 +123,18 @@ internal sealed unsafe class WindowCapture : IDisposable
         finally { Unmap(); }
     }
 
-    public ReadOnlyMemory<byte> ReadNv12()
+    public ReadOnlyMemory<byte> ReadDelta(bool bgra)
     {
         if (!Poll()) return default;
+        delta ??= new WindowDelta();
         var video = new WindowNv12(size.Width, size.Height);
         var mapped = Map();
-        try { return (delta ??= new WindowDelta()).Frame(video, mapped.Data, mapped.Pitch); }
+        try
+        {
+            return bgra
+                ? delta.BgraFrame(video, mapped.Data, mapped.Pitch)
+                : delta.Frame(video, mapped.Data, mapped.Pitch);
+        }
         finally { Unmap(); }
     }
 
@@ -147,7 +153,7 @@ internal sealed unsafe class WindowCapture : IDisposable
         try
         {
             // After a slow write, drop old surfaces before encoding. Once
-            // encoded, neither an SFNB delta nor an H.264 frame can be dropped.
+            // encoded, neither a delta nor an H.264 frame can be dropped.
             nint newer = NextFrame();
             if (newer != 0)
             {

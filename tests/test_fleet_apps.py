@@ -121,8 +121,9 @@ class ApplicationTests(unittest.IsolatedAsyncioTestCase):
                 self.filter_args = command[1:]
                 # Simulate the isolated encoder: only framed guest video is
                 # forwarded, never the raw marker on the SSH side.
+                magic = b'SFBG' if '--text-clarity' in self.filter_args else b'SFNB'
                 code = ('import os, sys\n'
-                        'assert sys.stdin.buffer.read(4) == b"SFNB"\n'
+                        f'assert sys.stdin.buffer.read(4) == {magic!r}\n'
                         'while data := sys.stdin.buffer.read1(4096): os.write(1, data)')
                 proc = await spawn(sys.executable, '-I', '-c', code, **options)
                 self.children['encoder'] = proc
@@ -372,6 +373,30 @@ class ApplicationTests(unittest.IsolatedAsyncioTestCase):
                 peer.write(bytes([offer]) + HELLO[1:])
                 self.assertEqual(await asyncio.wait_for(view.read(), 2), b'')
         self.assertFalse(self.children)
+
+    async def test_text_clarity_requires_pinned_guest_and_both_probes_not_a_gpu(self):
+        self.enterContext(patch('fleet_apps._FILTER', Path(sys.executable)))
+        for alias, results, chosen in [('other', [], False), ('windows-guest-ssh', [False], False),
+                                       ('windows-guest-ssh', [True, False], False),
+                                       ('windows-guest-ssh', [True, True], True)]:
+            with self.subTest(alias=alias, probes=results), patch.dict(
+                    os.environ, SCREENFERRY_NV12_GUEST=alias, SCREENFERRY_ENCODER=''), patch(
+                    'fleet_vm._supports', side_effect=results) as probe:
+                wire = (b'SFBG' if chosen else b'') + HEADER + packet(SMALL)
+                self.code = f'import sys; sys.stdout.buffer.write({wire!r});sys.stdout.flush();sys.stdin.read()'
+                view, peer = await self.send(PREFIX + f'windows {A} 0')
+                peer.write(bytes([0x46]) + HELLO[1:])
+                await self.expect(view, b'DCS6' + struct.pack('>HHB', 320, 240, 100))
+                peer.write(b'Y')
+                await self.expect(view, packet(SMALL))
+                peer.write(b'R')
+                self.assertEqual(probe.await_count, len(results))
+                peer.close()
+                flag = '--window-bgra' if chosen else '--window'
+                await asyncio.wait_for(self.children['windows-guest-ssh', f'{WIN} {flag} {A} 0'].wait(), 2)
+                if chosen:
+                    self.assertEqual(self.filter_args, ('--text-clarity',))
+                    await asyncio.wait_for(self.children['encoder'].wait(), 2)
 
     async def test_hevc_offer_uses_actual_filter_codec_and_respects_legacy_viewer(self):
         self.enterContext(patch.dict(os.environ, SCREENFERRY_ENCODER='sfenc0:10.1.1.2:1234',

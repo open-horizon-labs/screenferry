@@ -136,7 +136,7 @@ def parse_windows(raw: bytes) -> list[dict]:
     return windows
 
 
-def guest_command(target, alias, args, *, nv12=False):
+def guest_command(target, alias, args, *, nv12=False, bgra=False):
     """Build the same fixed guest command for direct SSH and APPS1."""
     import receiver
 
@@ -151,7 +151,10 @@ def guest_command(target, alias, args, *, nv12=False):
     if (not isinstance(args, list) or len(args) != 2 or not isinstance(args[0], str)
             or not _TOKEN.fullmatch(args[0]) or args[1] not in ('0', '1', '2', '3')):
         raise ValueError('Expected a guest window ID and an explicit input mask')
-    return receiver.ssh(alias, program, '--window-nv12' if nv12 and target == 'windows' else '--window', *args)
+    mode = '--window'
+    if target == 'windows':
+        mode = '--window-bgra' if bgra else '--window-nv12' if nv12 else '--window'
+    return receiver.ssh(alias, program, mode, *args)
 
 
 async def _list(source, proc, writer, valid):
@@ -171,13 +174,24 @@ async def serve(reader, writer, target, alias, args, valid, *, live=None):
     try:
         # Only the operator can designate a local guest for uncompressed frames.
         # Direct SSH, listing, macOS and all other aliases keep the original wire.
-        offload = bool(args and target == 'windows' and os.getenv('SCREENFERRY_ENCODER')
-                       and alias == os.getenv('SCREENFERRY_NV12_GUEST') and os.access(_FILTER, os.X_OK))
+        pinned = (bool(args) and target == 'windows' and alias == os.getenv('SCREENFERRY_NV12_GUEST')
+                  and os.access(_FILTER, os.X_OK))
+        offload = pinned and bool(os.getenv('SCREENFERRY_ENCODER'))
         command = guest_command(target, alias, args, nv12=offload)
     except ValueError:
         raise PermissionError from None
     if args:
         flags = await fleet_vm._greeting(reader, target, eligible=offload)
+        if '--text-clarity' in flags:
+            # Only switch the wire when both the filter and the signed-in
+            # broker can carry the original RGB pixels. Never upsample NV12.
+            from remote_shell import ssh
+            if (pinned and valid() and await fleet_vm._supports([_FILTER, '--probe-text-clarity'], b'AVC444')
+                    and valid() and await fleet_vm._supports(
+                        ssh(alias, 'screenferry-accessibility.exe', '--window-codecs'), b'BGRA')):
+                command = guest_command(target, alias, args, bgra=True)
+            else:
+                flags.clear()
 
     async def disconnected():
         # A peer can leave while the guest is still starting or not drawing.
@@ -193,7 +207,7 @@ async def serve(reader, writer, target, alias, args, valid, *, live=None):
     proc = encoder = None
     try:
         with child:
-            if offload:
+            if offload or (args and '--text-clarity' in flags):
                 # Input still goes straight to SSH. Never expose raw pixels to
                 # the viewer or buffer them in the asyncio event loop.
                 raw, capture = socket.socketpair()
@@ -209,7 +223,8 @@ async def serve(reader, writer, target, alias, args, valid, *, live=None):
             # No external input, QEMU feedback or display presentation callback.
             job = fleet_vm._session(reader, writer, source, sink, valid, int(args[1]),
                                     extra_input=None, adaptive=False, presented=None, allow_hevc='--hevc' in flags,
-                                    low_bandwidth='--low-bandwidth' in flags, live=live)
+                                    low_bandwidth='--low-bandwidth' in flags, allow_444='--text-clarity' in flags,
+                                    live=live)
         else:
             sink.write_eof()
             job = _list(source, proc, writer, valid)

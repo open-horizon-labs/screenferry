@@ -74,7 +74,7 @@ void serve(int sync, const sf::EncoderOptions& options) {
     if (statfs(".", &fs) || fs.f_type != TMPFS_MAGIC)
         throw std::runtime_error("VM mirror requires a tmpfs runtime directory");
     std::atomic<bool> stopping{false};
-    sf::QemuEncoder encoder(STDOUT_FILENO, stopping, options.hevc);
+    sf::QemuEncoder encoder(STDOUT_FILENO, stopping, options);
     sf::QemuRate rate(options.low_bandwidth);
     sf::QemuFlight flight(rate.fps);
     const int interval = options.low_bandwidth ? sf::low_interval_us : 41667;
@@ -125,6 +125,7 @@ void serve(int sync, const sf::EncoderOptions& options) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--probe-text-clarity")) return sf::probe_text_clarity();
     sf::EncoderOptions options;
     if (argc < 2 || !options.parse(argc - 2, argv + 2) || prctl(PR_SET_PDEATHSIG, SIGTERM)) return 1;
     int sync;

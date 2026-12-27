@@ -36,8 +36,8 @@ def _size(w, h):
     return w, h
 
 
-def _mode(frame):
-    """Read the progressive Baseline/Main/High SPS before forwarding a changed picture.
+def _mode(frame, *, allow_444=False):
+    """Read the progressive AVC SPS before forwarding a changed picture.
     VideoToolbox and x264 use different, equally valid NAL reference priorities."""
     start = 4 if frame.startswith(b'\0\0\0\1') else 3
     if not frame.startswith(b'\0\0\1', start - 3) or len(frame) <= start:
@@ -46,7 +46,9 @@ def _mode(frame):
         return None
     end = frame.find(b'\0\0\1', start + 1, start + 128)
     profile = frame[start + 1] if end >= start + 5 else 0
-    if (frame[start] not in (0x27, 0x47, 0x67) or end < start + 5 or profile not in (0x42, 0x4d, 0x64) or
+    full = profile == 244 and allow_444  # High 4:4:4 Predictive
+    if (frame[start] not in (0x27, 0x47, 0x67) or end < start + 5 or
+            (not full and profile not in (0x42, 0x4d, 0x64)) or
             end + 3 >= len(frame) or frame[end + 3] not in (0x28, 0x48, 0x68) or
             not _IDR.search(frame, end + 4)):
         raise ValueError('Expected a baseline/main/high SPS/PPS and keyframe')
@@ -70,14 +72,14 @@ def _mode(frame):
 
     try:
         ue()  # parameter set id
-        if profile == 0x64:  # High profile header extensions (H.264 Table 7-1)
-            if ue() != 1:  # chroma_format_idc == 4:2:0 only
+        if profile == 0x64 or full:
+            if ue() != (3 if full else 1) or (full and next(bits)):  # no separate colour planes
                 raise ValueError('Unsupported VM chroma format')
-            ue()  # bit_depth_luma_minus8
-            ue()  # bit_depth_chroma_minus8
+            if ue() or ue():  # bit_depth_luma_minus8, bit_depth_chroma_minus8
+                raise ValueError('Expected 8-bit VM video')
             next(bits)  # qpprime_y_zero_transform_bypass_flag
             if next(bits):  # seq_scaling_matrix_present_flag
-                for idx in range(8):
+                for idx in range(12 if full else 8):
                     if next(bits):  # seq_scaling_list_present_flag[idx]
                         last_scale = next_scale = 8
                         for _ in range(16 if idx < 6 else 64):
@@ -96,9 +98,10 @@ def _mode(frame):
         if not next(bits):
             raise ValueError('Interlaced VM display')
         next(bits)  # direct_8x8_inference_flag
-        if next(bits):  # crop offsets in progressive 4:2:0 samples
-            w -= 2 * (ue() + ue())
-            h -= 2 * (ue() + ue())
+        if next(bits):  # progressive crop offsets are in chroma sample units
+            step = 1 if full else 2
+            w -= step * (ue() + ue())
+            h -= step * (ue() + ue())
         return _size(w, h)
     except StopIteration:
         raise ValueError('Truncated VM SPS') from None
@@ -113,12 +116,14 @@ async def _drain(writer, destination):
 
 
 async def _greeting(peer, target, *, eligible):
-    """HEVC is an offer; a bandwidth limit is mandatory if requested."""
+    """Text clarity and HEVC are offers; a requested bandwidth limit is mandatory."""
     async with asyncio.timeout(15):
         version, w, h = struct.unpack('>BHH', await peer.readexactly(5))
-    if ((version != 6 and not (target == 'windows' and version in (7, 0x86, 0x87)))
+    if ((version != 6 and not (target == 'windows' and version in (7, 0x46, 0x86, 0x87)))
             or not (320 <= w <= 16384 and 240 <= h <= 16384)):
         raise ValueError('Invalid display greeting')
+    if version == 0x46:
+        return ['--text-clarity']
     flags = []
     if version in (7, 0x87) and eligible and os.getenv('SCREENFERRY_ENCODER'):
         flags.append('--hevc')
@@ -129,7 +134,38 @@ async def _greeting(peer, target, *, eligible):
     return flags
 
 
-async def _frame(source, tablet, valid, mode, hevc, first=False, *, send=None):
+async def _supports(command, expected):
+    """Check one fixed capability before opening any display or input channel."""
+    # A guest may print a login banner or reject this command. Bound both the
+    # response and the time; never buffer an arbitrary SSH stream as a probe.
+    local, child = socket.socketpair()
+    with local, child:
+        try:
+            proc = await asyncio.create_subprocess_exec(*command, stdin=asyncio.subprocess.DEVNULL,
+                                                        stdout=child, stderr=asyncio.subprocess.DEVNULL)
+        except OSError:
+            return False
+        child.close()
+        try:
+            async with asyncio.timeout(5):
+                local.setblocking(False)
+                loop = asyncio.get_running_loop()
+                response = b''
+                limit = len(expected) + 2
+                while len(response) <= limit:
+                    part = await loop.sock_recv(local, limit + 1 - len(response))
+                    if not part:
+                        return response in (expected + b'\n', expected + b'\r\n') and await proc.wait() == 0
+                    response += part
+                return False
+        except (OSError, TimeoutError):
+            return False
+        finally:
+            if proc.returncode is None:
+                await _stop(proc)
+
+
+async def _frame(source, tablet, valid, mode, hevc, first=False, *, send=None, allow_444=False):
     while True:
         try:
             async with asyncio.timeout(2):
@@ -165,7 +201,7 @@ async def _frame(source, tablet, valid, mode, hevc, first=False, *, send=None):
         from hevc import mode as hevc_mode
         current = hevc_mode(frame)
     else:
-        current = _mode(frame)
+        current = _mode(frame, allow_444=allow_444)
     if downgrade and not current:
         raise ValueError('Expected AVC keyframe on codec fallback')
     if first and current != mode:
@@ -309,7 +345,7 @@ async def _race(*jobs):
 
 
 async def _session(peer, tablet, source, sink, valid, allowed, extra_input, adaptive, presented, *,
-                   allow_hevc=False, low_bandwidth=False, live=None):
+                   allow_hevc=False, low_bandwidth=False, allow_444=False, live=None):
     clock = asyncio.get_running_loop().time
     fps, maximum = (15, 4_000_000) if low_bandwidth else (60, 40_000_000)
     flow = None
@@ -351,7 +387,7 @@ async def _session(peer, tablet, source, sink, valid, allowed, extra_input, adap
         await tablet.drain()
         if await peer.readexactly(1) != b'Y':
             raise ValueError('iPad cannot decode this VM display')
-        await _frame(source, tablet, valid, mode, hevc, first=True, send=transmit)
+        await _frame(source, tablet, valid, mode, hevc, first=True, send=transmit, allow_444=allow_444)
         await tablet.drain()
         if await peer.readexactly(1) != b'R':
             raise ValueError('iPad did not present the VM display')
@@ -379,7 +415,8 @@ async def _session(peer, tablet, source, sink, valid, allowed, extra_input, adap
                 with suppress(TimeoutError):
                     await asyncio.wait_for(credit.wait(), delay)
                 _check(valid)
-            size, pts, hevc, length = await _frame(source, tablet, valid, size, hevc, send=transmit)
+            size, pts, hevc, length = await _frame(source, tablet, valid, size, hevc, send=transmit,
+                                                   allow_444=allow_444)
             sequence = (sequence + 1) & 0xffffffff
             if flow:
                 now = clock()
@@ -533,6 +570,13 @@ async def serve_vm(serial, remote, valid, *, target, input_roles=(), extra_input
         ssh = remote[0] == 'ssh'
         eligible = os.getenv('SCREENFERRY_HEVC_VM') == remote[-2] if ssh else remote[-1] == 'mirror-0'
         flags = await _greeting(peer, target, eligible=eligible)
+        if '--text-clarity' in flags:
+            # Older restricted dispatchers must never receive a novel attach
+            # command. Probe the exact SSH principal, not the listener's CPU.
+            probe = ([*remote[:-1], '.local/bin/screenferry-serve-vm --codecs --text-clarity']
+                     if ssh else [remote[0], '--codecs', 'mirror-0', '--text-clarity'])
+            if not await _supports(probe, b'AVC AVC444'):
+                flags.clear()
         if flags:
             remote = [*remote[:-1], ' '.join([remote[-1], *flags])] if ssh else [*remote, *flags]
         _check(valid)
@@ -552,7 +596,8 @@ async def serve_vm(serial, remote, valid, *, target, input_roles=(), extra_input
             # support QEMU rate controls on its input channel.
             await _race(watch(proc), _session(peer, tablet, source, sink, valid, allowed,
                                               extra_input, target == 'windows', presented,
-                                              allow_hevc='--hevc' in flags, low_bandwidth='--low-bandwidth' in flags))
+                                              allow_hevc='--hevc' in flags, low_bandwidth='--low-bandwidth' in flags,
+                                              allow_444='--text-clarity' in flags))
         finally:
             if not sink.is_closing():
                 sink.write(_RELEASE)

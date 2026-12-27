@@ -14,19 +14,32 @@ namespace Screenferry;
 
 internal static class WindowStream
 {
-    public const byte Nv12Mode = 0xf9, ListMode = 0xfc, StreamMode = 0xfd;
+    public const byte CodecsMode = 0xf5, BgraMode = 0xf6, Nv12Mode = 0xf9, ListMode = 0xfc, StreamMode = 0xfd;
 
     public static bool Valid(string id, string mask) => id.Length == 32 &&
         !id.AsSpan().ContainsAnyExcept("0123456789abcdef") && mask is [>= '0' and <= '3'];
 
     public static void Relay(NamedPipeClientStream pipe, string[] args)
     {
-        bool list = args.Length == 1;
-        byte mode = list ? ListMode : args[0] == "--window-nv12" ? Nv12Mode : StreamMode;
+        if (args[0] == "--window-codecs")
+        {
+            pipe.WriteByte(CodecsMode);
+            if (pipe.ReadByte() != BgraMode) throw new IOException();
+            Console.WriteLine("BGRA");
+            return;
+        }
+        byte mode = args[0] switch
+        {
+            "--list-windows" => ListMode,
+            "--window-nv12" => Nv12Mode,
+            "--window-bgra" => BgraMode,
+            "--window" => StreamMode,
+            _ => throw new ArgumentException()
+        };
         pipe.WriteByte(mode);
         if (pipe.ReadByte() != mode) throw new IOException();
         using var output = Console.OpenStandardOutput();
-        if (list)
+        if (mode == ListMode)
         {
             if (pipe.ReadByte() != '[') throw new IOException();
             output.WriteByte((byte)'[');
@@ -84,7 +97,7 @@ internal static class WindowStream
             using var target = WindowTarget.Acquire(id);
             using var capture = new WindowCapture(target);
             target.Validate();
-            Pump(pipe, target, mask[0] - '0', capture, mode == Nv12Mode);
+            Pump(pipe, target, mask[0] - '0', capture, mode);
         }
         catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException or ArgumentException
             or InvalidOperationException or ExternalException or System.ComponentModel.Win32Exception or OperationCanceledException
@@ -95,7 +108,7 @@ internal static class WindowStream
         }
     }
 
-    private static void Pump(NamedPipeServerStream pipe, WindowTarget target, int mask, WindowCapture capture, bool raw)
+    private static void Pump(NamedPipeServerStream pipe, WindowTarget target, int mask, WindowCapture capture, byte mode)
     {
         using var timer = new FrameTimer();
         using var end = new CancellationTokenSource();
@@ -132,7 +145,7 @@ internal static class WindowStream
             }
         }
 
-        Action<ReadOnlySpan<byte>>? write = raw ? null : WriteH264;
+        Action<ReadOnlySpan<byte>>? write = mode == StreamMode ? WriteH264 : null;
         // One overlapped reader owns all held input, including cleanup on EOF.
         // Neither a slow WARP map nor a backed-up video write delays releases.
         var reader = Task.Run(async () =>
@@ -168,7 +181,7 @@ internal static class WindowStream
                 if (write != null) capture.Encode(write);
                 else
                 {
-                    var data = capture.ReadNv12();
+                    var data = capture.ReadDelta(mode == BgraMode);
                     frame = !data.IsEmpty;
                     if (frame) Send(data);
                 }

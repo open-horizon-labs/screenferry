@@ -70,12 +70,12 @@ def fixture():
 @unittest.skipUnless((ROOT / 'build/screenferry-qemu-mirror').is_file() and Path('/dev/shm').is_dir(),
                      'requires host/build-vm mirror-0 and tmpfs')
 class MirrorTests(unittest.TestCase):
-    def launch(self, case='ok', domain='guest', mode='mirror-0', base='/dev/shm'):
+    def launch(self, case='ok', domain='guest', mode='mirror-0', base='/dev/shm', options=()):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory(dir=base)))
         if case == 'public':
             self.root.chmod(0o755)
         proc = sp.Popen([sys.executable, '-c', 'from test_vm_mirror import fixture; fixture()',
-                         ROOT / 'host/serve-vm', domain, mode], cwd=ROOT / 'tests',
+                         ROOT / 'host/serve-vm', domain, mode, *options], cwd=ROOT / 'tests',
                         env=dict(os.environ, XDG_RUNTIME_DIR=str(self.root), CASE=case),
                         stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.PIPE, bufsize=0)
         self.enterContext(proc)
@@ -96,6 +96,21 @@ class MirrorTests(unittest.TestCase):
         size, pts = struct.unpack('>IQ', self.read(proc, 12))
         self.assertTrue(0 < size <= 8 * 1024 * 1024 and 10 < pts < 1 << 48)
         return self.read(proc, size)
+
+    def test_text_clarity_preserves_full_chroma_on_resize(self):
+        proc = self.launch(options=('--text-clarity',))
+        self.assertEqual(struct.unpack('>HHff', self.read(proc, 12)), (64, 48, 1., 1.))
+        for dimensions in ('64,48', '80,48'):
+            mode = sp.check_output(['ffprobe', '-v', 'error', '-f', 'h264', '-show_entries',
+                                    'stream=width,height,pix_fmt', '-of', 'csv=p=0', '-'],
+                                   input=self.frame(proc)).decode().strip()
+            self.assertIn(mode, [f'{dimensions},yuv444p', f'{dimensions},yuvj444p'])
+
+    def test_text_clarity_never_overrides_low_or_hevc(self):
+        for options in (('--text-clarity', '--low-bandwidth'), ('--hevc', '--text-clarity')):
+            proc = self.launch(options=options)
+            self.assertNotEqual(proc.wait(3), 0)
+            self.assertNotIn(b'capture', proc.stderr.read())
 
     def test_named_primary_only_no_fallback(self):
         for args in [('wrong',), ('inactive',), ('public',), ('ok', '../guest'), ('ok', 'guest', 'mirror-1')]:

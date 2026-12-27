@@ -14,7 +14,7 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'host'))
 import clipferry_windows
@@ -58,6 +58,28 @@ def video_frame(env, color, tag=12345):
 
 
 class FleetTests(unittest.TestCase):
+    def test_text_clarity_negotiates_or_retains_normal_fleet_codec(self):
+        text = fleet_tailnet.TEXT_DISPLAY_ALPN
+        for protocol, supported, low, selected, hevc in [
+                (text, True, False, '--text-clarity', None),
+                (text, False, False, None, 'auto'),
+                (fleet_tailnet.LOW_DISPLAY_ALPN, True, False, None, 'auto'),
+                (fleet_tailnet.DISPLAY_ALPN, True, False, None, 'auto'),
+                (None, True, False, None, None),
+                (text, True, True, '--low-bandwidth', 'auto')]:
+            data = Mock(spec=ssl.SSLSocket)
+            data.selected_alpn_protocol.return_value = protocol
+            with self.subTest(protocol=protocol, supported=supported, low=low), \
+                    patch.dict(os.environ, SCREENFERRY_HEVC='auto'), \
+                    patch.object(receiver, '_viewer_supports', return_value=supported) as probe, \
+                    patch.object(subprocess, 'Popen', side_effect=OSError('stop before launch')) as launch:
+                with self.assertRaisesRegex(OSError, 'stop before launch'):
+                    receiver._fleet_view(None, data, ['viewer', '--window'], threading.Event(), None,
+                                         windows=True, low_bandwidth=low, text_clarity=not low)
+                self.assertEqual(launch.call_args.args[0], ['viewer', '--window'] + ([selected] if selected else []))
+                self.assertEqual(launch.call_args.kwargs['env'].get('SCREENFERRY_HEVC'), hevc)
+                self.assertEqual(probe.called, protocol == text and not low)
+
     def test_low_bandwidth_never_opens_a_normal_stream_to_a_legacy_host(self):
         data, peer = socket.socketpair()
         with data, peer, self.assertRaisesRegex(RuntimeError, 'Low bandwidth'):
@@ -603,19 +625,26 @@ def exercise_viewer(viewer, stream, allowed, target, resize):
 
 
 def exercise_low_bandwidth(panel, pump):
-    assert not panel.low_bandwidth.get_visible()
+    assert not panel.low_bandwidth.get_visible() and not panel.text_clarity.get_visible()
     panel.kind.set_active_id('windows')
     assert panel.low_bandwidth.get_visible() and not panel.low_bandwidth.get_active()
-    panel.low_bandwidth.set_active(True)
+    assert panel.text_clarity.get_visible() and not panel.text_clarity.get_active()
+    panel.text_clarity.clicked()
+    panel.low_bandwidth.clicked()
+    assert not panel.text_clarity.get_active()
     panel.host.set_text('fleet')
     panel.domain.set_text('vm')
     with patch.object(receiver, 'connect') as connect:
         panel.action.clicked()
         eventually(lambda: panel.cancel is None, pump)
         assert connect.call_args.kwargs['low_bandwidth']
+        panel.low_bandwidth.clicked()
+        panel.text_clarity.clicked()
+        assert not panel.low_bandwidth.get_active()
         panel.action.clicked()
         eventually(lambda: panel.cancel is None, pump)
-        assert not connect.call_args.kwargs['low_bandwidth']
+        assert not connect.call_args.kwargs['low_bandwidth'] and connect.call_args.kwargs['text_clarity']
+        assert not panel.text_clarity.get_active()
 
     panel.kind.set_active_id('fleet-windows')
     panel.fleet_host.set_text(HOST)
@@ -630,6 +659,10 @@ def exercise_low_bandwidth(panel, pump):
         panel.action.clicked()
         eventually(lambda: panel.cancel is None, pump)
         assert connect.call_args.kwargs['low_bandwidth'] and connect.call_args.kwargs['reconnect']
+        panel.text_clarity.clicked()
+        panel.action.clicked()
+        eventually(lambda: panel.cancel is None, pump)
+        assert connect.call_args.kwargs['text_clarity'] and not panel.text_clarity.get_active()
 
     panel.kind.set_active_id('windows-app')
     panel.fleet_host.set_text(HOST)
@@ -648,20 +681,24 @@ def exercise_low_bandwidth(panel, pump):
         panel.app_list.set_active(1)
         assert panel.watch.get_visible()
         panel.watch.set_active(True)
+        assert panel.text_clarity.get_visible()
+        panel.text_clarity.clicked()
         assert not panel.inputs.get_visible() and not panel.clip_box.get_visible()
         panel.action.clicked()
         eventually(lambda: not panel.app_views, pump)
         assert connect.call_args.kwargs['show'] and not connect.call_args.kwargs['clipboard']
+        assert connect.call_args.kwargs['text_clarity'] and not panel.text_clarity.get_active()
         assert connect.call_args.args[4:6] == (False, False)
         assert not panel.watch.get_active()
 
-    panel.low_bandwidth.set_active(True)
+    panel.text_clarity.clicked()
     panel.direct.set_active(True)
     assert not panel.low_bandwidth.get_visible() and not panel.low_bandwidth.get_active()
+    assert not panel.text_clarity.get_visible() and not panel.text_clarity.get_active()
     panel.direct.set_active(False)
     for kind in ('macos-app', 'macos', 'fleet', 'linux'):
         panel.kind.set_active_id(kind)
-        assert not panel.low_bandwidth.get_visible()
+        assert not panel.low_bandwidth.get_visible() and not panel.text_clarity.get_visible()
 
 
 def exercise():

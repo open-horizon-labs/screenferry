@@ -100,7 +100,7 @@ GDBusConnection *register_listener(GDBusConnection *conn, const char *path) {
 struct Client {
     int control, input = -1, output = -1;
     unsigned head = 0, physical = 0;
-    bool hevc = false, low_bandwidth = false;
+    sf::EncoderOptions options;
     std::string label;
 
     explicit Client(int fd) : control(fd) {}
@@ -136,12 +136,13 @@ struct Client {
             if (c->cmsg_len >= CMSG_LEN(sizeof(int))) memcpy(&input, CMSG_DATA(c), sizeof(int));
             if (c->cmsg_len == CMSG_LEN(2 * sizeof(int))) memcpy(&output, CMSG_DATA(c) + sizeof(int), sizeof(int));
         }
-        if (n < 3 || (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) || (request[0] & 0x3e) ||
-            request[1] > 1 || input < 0 || output < 0)
+        if (n < 3 || (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) || (request[0] & 0x1e) ||
+            ((request[0] & 0x20) && (request[0] & 0xc0)) || request[1] > 1 || input < 0 || output < 0)
             throw std::runtime_error("Invalid VM display request");
         head = request[0] & 1;
-        hevc = request[0] & 0x80;
-        low_bandwidth = request[0] & 0x40;
+        options.hevc = request[0] & 0x80;
+        options.low_bandwidth = request[0] & 0x40;
+        options.text_clarity = request[0] & 0x20;
         physical = request[1];
         label.assign(reinterpret_cast<char *>(request + 2), n - 2);
         if (!g_unix_set_fd_nonblocking(output, true, nullptr))
@@ -195,7 +196,7 @@ public:
 
 private:
     void encode() {
-        sf::QemuEncoder encoder(client->output, done, client->hevc);
+        sf::QemuEncoder encoder(client->output, done, client->options);
         std::vector<uint32_t> pixels;
         for (;;) {
             std::unique_lock guard(lock);
@@ -253,7 +254,7 @@ private:
 
 public:
     Stream(GDBusConnection *conn, sf::QemuSeat& seat, const std::string& path, std::unique_ptr<Client> request)
-        : device(conn, seat, path.c_str()), rate(request->low_bandwidth), client(std::move(request)) {
+        : device(conn, seat, path.c_str()), rate(request->options.low_bandwidth), client(std::move(request)) {
         writer = std::thread([this] {
             try { encode(); }
             catch (const std::exception& e) {
@@ -477,6 +478,7 @@ public:
 } // namespace
 
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--probe-text-clarity")) return sf::probe_text_clarity();
     int fd = -1, listener_fd = -1;
     if (argc != 3 || std::from_chars(argv[1], argv[1] + strlen(argv[1]), fd).ec != std::errc{} || fd < 3 ||
         std::from_chars(argv[2], argv[2] + strlen(argv[2]), listener_fd).ec != std::errc{} || listener_fd < 3)

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "receiver_input.hpp"
+#include "receiver_texture.hpp"
 #include <atomic>
 #include <sys/socket.h>
 #include <thread>
@@ -36,11 +37,11 @@ class Viewer {
             context->time_base = {1, 1};
             context->thread_count = 1; // One still image, no delayed frame-thread output.
             context->compression_level = 2;
+            const bool fullChroma = source->format == AV_PIX_FMT_YUV444P || source->format == AV_PIX_FMT_YUVJ444P;
             sws = sws_getContext(source->width, source->height, AVPixelFormat(source->format),
-                                 rgb->width, rgb->height, context->pix_fmt, SWS_BILINEAR, nullptr, nullptr, nullptr);
-            const int *matrix = sws_getCoefficients(source->colorspace == AVCOL_SPC_BT709 ? SWS_CS_ITU709 : SWS_CS_ITU601);
-            bool full = source->color_range == AVCOL_RANGE_JPEG || source->format == AV_PIX_FMT_YUVJ420P;
-            ok = sws && sws_setColorspaceDetails(sws, matrix, full, matrix, 1, 0, 1 << 16, 1 << 16) >= 0 &&
+                                 rgb->width, rgb->height, context->pix_fmt,
+                                 SWS_BILINEAR | (fullChroma ? SWS_FULL_CHR_H_INT : 0), nullptr, nullptr, nullptr);
+            ok = rgbColors(sws, source) &&
                  av_frame_get_buffer(rgb, 0) >= 0 &&
                  sws_scale(sws, source->data, source->linesize, 0, source->height, rgb->data, rgb->linesize) == rgb->height &&
                  avcodec_open2(context, codec, nullptr) >= 0 && avcodec_send_frame(context, rgb) >= 0 &&

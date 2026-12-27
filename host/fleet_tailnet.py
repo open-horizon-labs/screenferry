@@ -18,6 +18,8 @@ from devices import digest
 # ignores ALPN, so viewers never have to risk a v7 greeting on a DCS6 lease.
 DISPLAY_ALPN = 'screenferry-dcs7'
 LOW_DISPLAY_ALPN = 'screenferry-dcs7-low1'
+# The newest greeting also understands the older bandwidth and codec offers.
+TEXT_DISPLAY_ALPN = 'screenferry-dcs7-text1'
 _INTERFACE = b'tailscale0'
 _SOCKET = '/var/run/tailscale/tailscaled.sock'
 _NETWORK = ipaddress.IPv4Network('100.64.0.0/10')
@@ -160,7 +162,7 @@ def connect(host, port):
     name = hostname(host)
     context = ssl.create_default_context()
     if ssl.HAS_ALPN:
-        context.set_alpn_protocols([LOW_DISPLAY_ALPN, DISPLAY_ALPN])
+        context.set_alpn_protocols([TEXT_DISPLAY_ALPN, LOW_DISPLAY_ALPN, DISPLAY_ALPN])
     with _socket() as sock:
         sock.settimeout(8)
         sock.connect((address(socket.gethostbyname(name)), port))
@@ -195,8 +197,11 @@ def certificate(config, identity):
     """Prepare TLS without a pairing leaf or a long-lived key in fleet state."""
     _, name = identity
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    if ssl.HAS_ALPN and (os.getenv('SCREENFERRY_ENCODER') or os.getenv('SCREENFERRY_HEVC_VM')):
-        ctx.set_alpn_protocols([LOW_DISPLAY_ALPN, DISPLAY_ALPN])
+    if ssl.HAS_ALPN:
+        protocols = [TEXT_DISPLAY_ALPN]
+        if os.getenv('SCREENFERRY_ENCODER') or os.getenv('SCREENFERRY_HEVC_VM'):
+            protocols.extend((LOW_DISPLAY_ALPN, DISPLAY_ALPN))
+        ctx.set_alpn_protocols(protocols)
     if 'cert_file' in config.settings:
         ctx.load_cert_chain(config.settings['cert_file'], config.settings['key_file'])
     else:

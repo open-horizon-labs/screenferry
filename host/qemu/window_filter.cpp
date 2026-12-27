@@ -4,6 +4,7 @@
 #include <csignal>
 #include <cstdio>
 #include <cstring>
+#include <drm_fourcc.h>
 #include <memory>
 #include <poll.h>
 #include <stdexcept>
@@ -22,7 +23,7 @@ bool read_exact(uint8_t *data, size_t size, Wait& wait, bool boundary = false) {
         ssize_t n = read(STDIN_FILENO, data, size);
         if (n < 0 && errno == EINTR) continue;
         if (!n && boundary) return false;
-        if (n <= 0) throw std::runtime_error("Incomplete SFNB frame");
+        if (n <= 0) throw std::runtime_error("Incomplete window frame");
         boundary = false;
         data += n;
         size -= n;
@@ -32,23 +33,27 @@ bool read_exact(uint8_t *data, size_t size, Wait& wait, bool boundary = false) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && !std::strcmp(argv[1], "--probe-text-clarity")) return sf::probe_text_clarity();
     sf::EncoderOptions options;
     if (!options.parse(argc - 1, argv + 1)) return 1;
     std::signal(SIGPIPE, SIG_IGN);
     try {
         const std::atomic<bool> stopping{false};
-        sf::Nv12Stream stream(STDOUT_FILENO, stopping, options.hevc);
+        sf::QemuEncoder encoder(STDOUT_FILENO, stopping, options);
         const sf::QemuRate rate(options.low_bandwidth, 30);
         std::unique_ptr<uint8_t[]> pixels, delta, block;
         size_t capacity = 0, block_capacity = 0;
         int width = 0, height = 0;
-        // Apply every SFNB delta, but only encode the latest complete image.
+        // Apply every delta, but only encode the latest complete image.
         // An idle or partially transmitted next frame must not strand it.
         int64_t next = 0;
         bool pending = false;
         auto emit = [&] {
             if (options.low_bandwidth) next = av_gettime_relative() + sf::low_interval_us;
-            stream.frame(width, height, pixels.get(), width, pixels.get() + width * height, width, rate);
+            if (options.text_clarity)
+                encoder.frame({width, height, width * 4, DRM_FORMAT_XRGB8888, pixels.get()}, rate);
+            else
+                encoder.frame_nv12(width, height, pixels.get(), rate);
             pending = false;
         };
         auto wait = [&](bool eof = false) {
@@ -64,19 +69,22 @@ int main(int argc, char **argv) {
         uint8_t header[12];
         while (read_exact(header, sizeof header, wait, true)) {
             const int w = AV_RB16(header + 4), h = AV_RB16(header + 6);
-            if (std::memcmp(header, "SFNB", 4) || !sf::Offload::supported(w, h) || h > 2304)
-                throw std::runtime_error("Invalid SFNB header");
-            const size_t luma = size_t(w) * h, bytes = luma + luma / 2;
+            if (std::memcmp(header, options.text_clarity ? "SFBG" : "SFNB", 4) ||
+                !sf::Offload::supported(w, h) || h > 2304)
+                throw std::runtime_error("Invalid window frame header");
+            const size_t luma = size_t(w) * h;
+            const size_t bytes = options.text_clarity ? luma * 4 : luma + luma / 2;
             const size_t compressed = AV_RB32(header + 8);
             if (!compressed || compressed > bytes + 65536)
-                throw std::runtime_error("Invalid SFNB length");
+                throw std::runtime_error("Invalid window frame length");
             if (compressed > block_capacity) {
                 block_capacity = bytes + 65536;
                 block.reset(new uint8_t[block_capacity]);
             }
             read_exact(block.get(), compressed, wait);
             if (bytes > capacity) {
-                pixels.reset(new uint8_t[bytes]);
+                // libswscale SIMD loads may extend beyond the last BGRA pixel.
+                pixels.reset(new uint8_t[bytes + (options.text_clarity ? 64 : 0)]);
                 delta.reset(new uint8_t[bytes]);
                 capacity = bytes;
             }
@@ -84,7 +92,7 @@ int main(int argc, char **argv) {
             size_t decoded = bytes;
             if (BrotliDecoderDecompress(compressed, block.get(), &decoded, reset ? pixels.get() : delta.get())
                     != BROTLI_DECODER_RESULT_SUCCESS || decoded != bytes)
-                throw std::runtime_error("Invalid SFNB block");
+                throw std::runtime_error("Invalid window frame block");
             if (!reset)
                 for (size_t i = 0; i < bytes; ++i) pixels[i] ^= delta[i];
             width = w;

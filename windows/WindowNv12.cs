@@ -9,7 +9,7 @@ namespace Screenferry;
 
 // A raw 1920x1200 frame is 3.5 MB over guest SSH. Encode an independent
 // Brotli block of XOR changes; reset the predictor whenever geometry changes.
-// Keep the last sent NV12 picture and an all-zero XOR scratch buffer. An
+// Keep the last sent picture and an all-zero XOR scratch buffer. An
 // edit to one line of text need only touch its own pairs of scanlines.
 internal sealed class WindowDelta
 {
@@ -63,21 +63,60 @@ internal sealed class WindowDelta
         }
     }
 
-    public unsafe ReadOnlyMemory<byte> Frame(WindowNv12 mode, byte* source, int pitch)
+    private const int Header = 12;
+
+    private Span<byte> Prepare(int bytes, bool reset)
     {
-        const int header = 12;
-        int bytes = mode.Bytes;
-        bool reset = width != mode.Width || height != mode.Height;
-        var (top, bottom) = ChangedRows(mode, source, pitch, reset);
-        if (top == bottom) return default;
         if (previous.Length < bytes)
         {
             previous = GC.AllocateUninitializedArray<byte>(bytes);
             delta = new byte[bytes];
-            packet = GC.AllocateUninitializedArray<byte>(header + BrotliEncoder.GetMaxCompressedLength(bytes));
+            packet = GC.AllocateUninitializedArray<byte>(Header + BrotliEncoder.GetMaxCompressedLength(bytes));
         }
+        return (reset ? previous : delta).AsSpan(0, bytes);
+    }
 
-        var data = (reset ? previous : delta).AsSpan(0, bytes);
+    public unsafe ReadOnlyMemory<byte> BgraFrame(WindowNv12 mode, byte* source, int pitch)
+    {
+        bool reset = width != mode.Width || height != mode.Height;
+        int stride = mode.Width * 4;
+        var data = Prepare(stride * mode.Height, reset);
+        int top = mode.Height, bottom = 0;
+        for (int y = 0; y < mode.Height; y++)
+        {
+            var row = data.Slice(y * stride, stride);
+            var history = previous.AsSpan(y * stride, stride);
+            if (mode.Resample)
+            {
+                mode.ScaleBgraRow(source, pitch, y, row);
+                if (!reset)
+                {
+                    XorAndRemember(history, row);
+                    if (!row.ContainsAnyExcept((byte)0)) continue;
+                }
+            }
+            else
+            {
+                var pixels = new ReadOnlySpan<byte>(source + (nint)y * pitch, stride);
+                if (!reset && pixels.SequenceEqual(history)) continue;
+                pixels.CopyTo(row);
+                if (!reset) XorAndRemember(history, row);
+            }
+            top = Math.Min(top, y);
+            bottom = y + 1;
+        }
+        if (bottom == 0) return default;
+        var packet = Pack("SFBG"u8, mode, data);
+        if (!reset) data.Slice(top * stride, (bottom - top) * stride).Clear();
+        return packet;
+    }
+
+    public unsafe ReadOnlyMemory<byte> Frame(WindowNv12 mode, byte* source, int pitch)
+    {
+        bool reset = width != mode.Width || height != mode.Height;
+        var (top, bottom) = ChangedRows(mode, source, pitch, reset);
+        if (top == bottom) return default;
+        var data = Prepare(mode.Bytes, reset);
         // Convert directly from the tight rows we just saved rather than
         // reading the mapped GPU surface twice.
         fixed (byte* cached = bgra)
@@ -95,20 +134,27 @@ internal sealed class WindowDelta
             // Alpha-only changes and differences lost to rounding are idle.
             if (!y.ContainsAnyExcept((byte)0) && !uv.ContainsAnyExcept((byte)0)) return default;
         }
-        if (!BrotliEncoder.TryCompress(data, packet.AsSpan(header), out int size, quality: 1, window: 20))
-            throw new InvalidDataException();
+        var result = Pack("SFNB"u8, mode, data);
         if (!reset)
         {
             y.Clear();
             uv.Clear();
         }
+        return result;
+    }
+
+    private ReadOnlyMemory<byte> Pack(ReadOnlySpan<byte> magic, WindowNv12 mode, ReadOnlySpan<byte> data)
+    {
+        if (!BrotliEncoder.TryCompress(data, packet.AsSpan(Header), out int size, quality: 1, window: 20)
+            || size > data.Length + 65536)
+            throw new InvalidDataException();
         width = mode.Width;
         height = mode.Height;
-        "SFNB"u8.CopyTo(packet);
+        magic.CopyTo(packet);
         BinaryPrimitives.WriteUInt16BigEndian(packet.AsSpan(4), (ushort)width);
         BinaryPrimitives.WriteUInt16BigEndian(packet.AsSpan(6), (ushort)height);
         BinaryPrimitives.WriteInt32BigEndian(packet.AsSpan(8), size);
-        return packet.AsMemory(0, header + size);
+        return packet.AsMemory(0, Header + size);
     }
 }
 
@@ -181,7 +227,20 @@ internal readonly unsafe struct WindowNv12
         }
     }
 
-    private byte SampleBilinear(byte* source, int pitch, int fx, int fy, bool fullRange, ref int r, ref int g, ref int b)
+    public void ScaleBgraRow(byte* source, int pitch, int y, Span<byte> row)
+    {
+        int dx = (sourceWidth << 16) / Width, fy = y * ((sourceHeight << 16) / Height);
+        for (int x = 0; x < Width; x++)
+        {
+            var (red, green, blue) = SampleRgb(source, pitch, x * dx, fy);
+            row[x * 4] = (byte)blue;
+            row[x * 4 + 1] = (byte)green;
+            row[x * 4 + 2] = (byte)red;
+            row[x * 4 + 3] = 255;
+        }
+    }
+
+    private (int Red, int Green, int Blue) SampleRgb(byte* source, int pitch, int fx, int fy)
     {
         int x0 = Math.Min(fx >> 16, sourceWidth - 1), y0 = Math.Min(fy >> 16, sourceHeight - 1);
         int x1 = Math.Min(x0 + 1, sourceWidth - 1), y1 = Math.Min(y0 + 1, sourceHeight - 1);
@@ -192,6 +251,12 @@ internal readonly unsafe struct WindowNv12
         int bl = (p00[0] * iw00 + p10[0] * iw10 + p01[0] * iw01 + p11[0] * iw11 + 32768) >> 16;
         int gr = (p00[1] * iw00 + p10[1] * iw10 + p01[1] * iw01 + p11[1] * iw11 + 32768) >> 16;
         int rd = (p00[2] * iw00 + p10[2] * iw10 + p01[2] * iw01 + p11[2] * iw11 + 32768) >> 16;
+        return (rd, gr, bl);
+    }
+
+    private byte SampleBilinear(byte* source, int pitch, int fx, int fy, bool fullRange, ref int r, ref int g, ref int b)
+    {
+        var (rd, gr, bl) = SampleRgb(source, pitch, fx, fy);
         r += rd; g += gr; b += bl;
         return Luma(rd, gr, bl, fullRange);
     }

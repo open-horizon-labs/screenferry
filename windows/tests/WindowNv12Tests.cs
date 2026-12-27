@@ -29,18 +29,44 @@ internal static class WindowNv12Tests
         pixels[1] = pixels[6] = 0xff000000;
         pixels[2] = pixels[3] = pixels[8] = pixels[9] = 0xffff0000;
         var encoder = new WindowDelta();
-        byte[] Decode(ReadOnlyMemory<byte> packet, int width, int height)
+        byte[] Decode(ReadOnlyMemory<byte> packet, int width, int height, bool bgra = false)
         {
             var frame = packet.Span;
-            check(frame[..4].SequenceEqual("SFNB"u8) && BinaryPrimitives.ReadUInt16BigEndian(frame[4..]) == width
+            check(frame[..4].SequenceEqual(bgra ? "SFBG"u8 : "SFNB"u8) && BinaryPrimitives.ReadUInt16BigEndian(frame[4..]) == width
                 && BinaryPrimitives.ReadUInt16BigEndian(frame[6..]) == height
                 && BinaryPrimitives.ReadInt32BigEndian(frame[8..]) == frame.Length - 12, "Invalid block header");
-            byte[] data = new byte[width * height * 3 / 2];
+            byte[] data = new byte[bgra ? width * height * 4 : width * height * 3 / 2];
             check(BrotliDecoder.TryDecompress(frame[12..], data, out int size) && size == data.Length,
-                "Wrong decoded NV12 size");
+                "Wrong decoded picture size");
             return data;
         }
         var mode = new WindowNv12(5, 3);
+        var text = new WindowDelta();
+        uint* stripes = stackalloc uint[12];
+        new Span<uint>(stripes, 12).Fill(0xff0000ff);
+        stripes[1] = stripes[7] = 0xffff0000;
+        ReadOnlySpan<byte> stripe = [255,0,0,255, 0,0,255,255, 255,0,0,255, 255,0,0,255];
+        var original = Decode(text.BgraFrame(mode, (byte*)stripes, 24), 4, 2, true);
+        check(original.AsSpan(0, 16).SequenceEqual(stripe) && original.AsSpan(16).SequenceEqual(stripe),
+            "One-pixel red stroke bled into blue neighbours or picked up row padding");
+        stripes[5] = stripes[10] = 0xffffffff;
+        check(text.BgraFrame(mode, (byte*)stripes, 24).IsEmpty, "Padding or cropped pixels caused damage");
+        foreach (int index in new[] { 1, 7, 1 })
+        {
+            stripes[index] ^= 0x0000ff00;
+            var change = Decode(text.BgraFrame(mode, (byte*)stripes, 24), 4, 2, true);
+            int green = index == 1 ? 5 : 21;
+            check(change[green] == 255, "Lost one-pixel colour delta");
+            change[green] = 0;
+            check(!change.AsSpan().ContainsAnyExcept((byte)0), "Replayed stale row damage");
+        }
+        var smaller = Decode(text.BgraFrame(new WindowNv12(2, 2), (byte*)stripes, 24), 2, 2, true);
+        check(smaller.AsSpan().SequenceEqual(new byte[] {255,0,0,255, 0,0,255,255, 255,0,0,255, 0,255,255,255}),
+            "Resize did not restart with a full BGRA picture");
+        var scaled = new WindowNv12(2, 2, minimum: 4);
+        var expanded = Decode(text.BgraFrame(scaled, (byte*)stripes, 24), 4, 4, true);
+        check(expanded.AsSpan(4, 4).SequenceEqual(new byte[] {128,0,128,255})
+            && text.BgraFrame(scaled, (byte*)stripes, 24).IsEmpty, "Bilinear BGRA resize or idle detection failed");
         var first = Decode(encoder.Frame(mode, (byte*)pixels, 24), 4, 2);
         ReadOnlySpan<byte> expected = [255, 0, 76, 76, 0, 255, 76, 76, 128, 128, 85, 255];
         check(first.AsSpan().SequenceEqual(expected), "Wrong pitch, range, matrix or chroma order");

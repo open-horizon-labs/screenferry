@@ -1,3 +1,5 @@
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 import json
 import os
 import socket
@@ -218,6 +220,37 @@ class ReceiverTests(unittest.TestCase):
         result = subprocess.CompletedProcess([], 255, '["DP-1"]', 'Host key verification failed.')
         with patch.object(receiver.sp, 'run', return_value=result), self.assertRaisesRegex(RuntimeError, 'Host key'):
             receiver.displays('fleet')
+
+    def test_text_clarity_cli_routes_and_conflicts(self):
+        fleet = ['--fleet', '--target', 'windows', 'desk.example.ts.net', 'work']
+        for route, args in [('connect', ['host', 'vm']), ('connect_fleet', fleet),
+                            ('connect_app', [*fleet, '--show', '1' * 32])]:
+            with patch.object(receiver, route) as connect:
+                receiver.main([*args, '--text-clarity'])
+                self.assertTrue(connect.call_args.kwargs['text_clarity'])
+                self.assertFalse(connect.call_args.kwargs['low_bandwidth'])
+        for args in [['host', 'vm', '--low-bandwidth'], ['--desktop', 'host', 'DP-1'],
+                     ['--fleet', 'host', 'desk'], ['--target', 'windows', '--window', '1' * 32, 'host'],
+                     [*fleet, '--list-windows'], ['--fleet', '--target', 'macos', '--window', '1' * 32, 'host', 'desk']]:
+            with self.subTest(args=args), patch.object(sys, 'stderr'), self.assertRaises(SystemExit) as error:
+                receiver.main([*args, '--text-clarity'])
+            self.assertEqual(error.exception.code, 2)
+
+    def test_direct_text_clarity_requires_both_probes_and_falls_back_to_hevc(self):
+        ok = subprocess.CompletedProcess([], 0)
+        hevc = subprocess.CompletedProcess([], 0, b'AVC HEVC\n')
+        for probes, selected in [([ok, subprocess.CompletedProcess([], 0, b'AVC AVC444\n')], True),
+                                 ([ok, subprocess.CompletedProcess([], 0, b'AVC AVC444\nextra'), ok, hevc], False),
+                                 ([subprocess.CompletedProcess([], 1), ok, hevc], False)]:
+            remote, local = receiver.commands('host', 'vm', True)
+            with patch.dict(os.environ, SCREENFERRY_HEVC='auto'), patch.object(subprocess, 'run', side_effect=probes) as run:
+                mode = receiver._ssh_video(remote, local, False, True)
+                self.assertEqual(run.call_args_list[0].args[0][-1], '--probe-text-clarity')
+                if selected:
+                    self.assertEqual(run.call_args.args[0], [*remote[:-1], '.local/bin/screenferry-serve-vm --codecs --text-clarity'])
+                self.assertEqual(mode, None if selected else 'auto')
+                self.assertEqual('--text-clarity' in local, selected)
+                self.assertTrue(remote[-1].endswith(' vm 0 ' + ('--text-clarity' if selected else '--hevc')))
 
     def test_direct_hevc_requires_local_decoder_and_exact_master_reply(self):
         remote = receiver.vm_command('user@fleet', 'win-1', 1)
@@ -517,6 +550,40 @@ os.read(0, 1)
         self._children('signal.pause()', 'sys.exit(0)')
         with self.assertRaisesRegex(RuntimeError, 'remote session ended'):
             self._connect()
+
+    def test_only_old_broker_rejection_retries_at_default_quality(self):
+        serve = runpy.run_path(str(Path(receiver.__file__).with_name('serve-vm')))
+        guest = unittest.mock.Mock()
+        guest.UUIDString.return_value = 'test'
+        guest.ID.return_value = 1
+        with tempfile.TemporaryDirectory(dir='/tmp') as tmp, patch.dict(os.environ, XDG_RUNTIME_DIR=tmp):
+            path = Path(tmp) / 'sf-vm-test'
+            path.mkdir(mode=0o700)
+            with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener, ThreadPoolExecutor(1) as pool:
+                listener.bind(str(path / '1'))
+                listener.listen()
+                listener.settimeout(2)
+
+                def answer(*responses):
+                    requests = []
+                    for status in responses:
+                        with listener.accept()[0] as conn:
+                            data, fds, _, _ = socket.recv_fds(conn, 256, 2)
+                            for fd in fds:
+                                os.close(fd)
+                            self.assertEqual(len(fds), 2)
+                            requests.append(data)
+                            conn.send(status)
+                    return requests
+
+                with ExitStack() as resources:
+                    requests = pool.submit(answer, b'Invalid VM display request', b'OK')
+                    serve['broker'](guest, resources, 0, 'gpu', 0, 1, text_clarity=True)
+                    self.assertEqual(requests.result(), [b'\x21\x00gpu', b'\x01\x00gpu'])
+                    requests = pool.submit(answer, b'already connected')
+                    with self.assertRaisesRegex(RuntimeError, 'already connected'):
+                        serve['broker'](guest, resources, 0, 'gpu', 0, 1, text_clarity=True)
+                    self.assertEqual(requests.result(), [b'\x21\x00gpu'])
 
     def test_only_peer_to_peer_dbus_can_be_opened(self):
         target = runpy.run_path(str(receiver.ROOT / 'host/serve-vm'))['display_target']

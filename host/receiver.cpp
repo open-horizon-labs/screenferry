@@ -1,6 +1,7 @@
 // SSH broker or DCS6/DCS7 fleet display on stdin, reverse channel on stdout.
 #include "receiver_decoder.hpp"
 #include "receiver_input.hpp"
+#include "receiver_texture.hpp"
 #include "receiver_visibility.hpp"
 #include "receiver_viewer.hpp"
 #include <atomic>
@@ -267,33 +268,68 @@ public:
     }
 };
 
-void check(bool ok) {
-    if (!ok) throw std::runtime_error(SDL_GetError());
+using sf::check;
+
+// A single 16x16 x264 High 4:4:4 Predictive IDR, full-range SMPTE 170M,
+// constant Y/Cb/Cr = 120/80/176. Exercise the real decoder and RGB upload
+// without a display connection, hardware probe or local encoder dependency.
+bool probeTextClarity() {
+    uint8_t sample[60 + AV_INPUT_BUFFER_PADDING_SIZE]{
+        0x00,0x00,0x00,0x01,0x67,0xf4,0x00,0x0a,0x91,0x96,0x9e,0xc0,0x5b,0x81,0x01,0x03,
+        0x20,0x00,0x00,0x03,0x00,0x20,0x00,0x00,0x03,0x00,0x51,0xe2,0x44,0xd4,0x00,0x00,
+        0x00,0x01,0x68,0xce,0x0f,0x19,0x20,0x00,0x00,0x01,0x65,0x88,0x84,0x3a,0x24,0x50,
+        0x00,0x10,0x07,0x8a,0x00,0x02,0x0a,0xb1,0x40,0x00,0x41,0x53
+    };
+    if (avcodec_find_decoder(AV_CODEC_ID_H264) != avcodec_find_decoder_by_name("h264")) return false;
+    AVPacket packet{};
+    packet.data = sample;
+    packet.size = sizeof sample - AV_INPUT_BUFFER_PADDING_SIZE;
+    AVFrame *frame = av_frame_alloc();
+    if (!frame) return false;
+    bool ok = false;
+    try {
+        sf::VideoDecoder decoder;
+        decoder.open(64 * 64, nullptr);
+        decoder.decode(&packet, frame, [&] {
+            std::unique_ptr<SDL_Surface, decltype(&SDL_FreeSurface)> surface(
+                SDL_CreateRGBSurfaceWithFormat(0, 16, 16, 32, SDL_PIXELFORMAT_BGRA32), SDL_FreeSurface);
+            check(bool(surface));
+            std::unique_ptr<SDL_Renderer, decltype(&SDL_DestroyRenderer)> renderer(
+                SDL_CreateSoftwareRenderer(surface.get()), SDL_DestroyRenderer);
+            check(bool(renderer));
+            sf::VideoTexture video(renderer.get());
+            video.update(frame);
+            check(SDL_RenderCopy(renderer.get(), video.get(), nullptr, nullptr) == 0);
+            SDL_RenderPresent(renderer.get());
+            auto pixel = static_cast<const uint8_t *>(surface->pixels);
+            ok = video.fullChroma() && !frame->decode_error_flags && std::abs(pixel[0] - 35) <= 4 &&
+                 std::abs(pixel[1] - 102) <= 4 && std::abs(pixel[2] - 187) <= 4;
+        });
+    } catch (const std::exception &) {
+        ok = false;
+    }
+    av_frame_free(&frame);
+    return ok;
 }
 
 class Picture {
     SDL_Renderer *renderer;
-    SDL_Texture *texture = nullptr;
-    SwsContext *sws = nullptr;
-    AVFrame *frame = av_frame_alloc(), *converted = av_frame_alloc();
-    int width = 0, height = 0;
+    sf::VideoTexture texture;
+    AVFrame *frame = av_frame_alloc();
     uint64_t mode = 0;
 
 public:
-    explicit Picture(SDL_Renderer *r) : renderer(r) {}
-    ~Picture() {
-        av_frame_free(&frame);
-        av_frame_free(&converted);
-        sws_freeContext(sws);
-        SDL_DestroyTexture(texture);
-    }
+    explicit Picture(SDL_Renderer *r) : renderer(r), texture(r) {}
+    ~Picture() { av_frame_free(&frame); }
+
+    bool fullChroma() const { return texture.fullChroma(); }
 
     sf::PointerView bounds(SDL_Window *window) const {
-        if (!texture) return {};
+        if (!texture.get()) return {};
         int ww, wh, dw, dh;
         SDL_GetWindowSize(window, &ww, &wh);
         check(SDL_GetRendererOutputSize(renderer, &dw, &dh) == 0);
-        return {sf::fit(dw, dh, width, height), ww, wh, dw, dh};
+        return {sf::fit(dw, dh, texture.width(), texture.height()), ww, wh, dw, dh};
     }
 
     const AVFrame *current(const Stream &stream) const {
@@ -301,38 +337,11 @@ public:
     }
 
     bool update(Stream& stream, Feedback& report, bool suspended, sf::Viewer &viewer) {
-        if (!frame || !converted) throw std::runtime_error("Cannot allocate video frame");
+        if (!frame) throw std::runtime_error("Cannot allocate video frame");
         if (!stream.take(frame, report, suspended)) return false;
         if (mode != report.mode) viewer.invalidate();
         mode = report.mode;
-        if (!texture || width != frame->width || height != frame->height) {
-            SDL_DestroyTexture(texture);
-            av_frame_unref(converted);
-            width = frame->width;
-            height = frame->height;
-            SDL_SetYUVConversionMode(frame->color_range == AVCOL_RANGE_JPEG ? SDL_YUV_CONVERSION_JPEG :
-                frame->colorspace == AVCOL_SPC_BT709 ? SDL_YUV_CONVERSION_BT709 : SDL_YUV_CONVERSION_BT601);
-            texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_IYUV, SDL_TEXTUREACCESS_STREAMING, width, height);
-            check(texture);
-        }
-        // Broker NV12 encoders decode to planar 4:2:0, directly uploadable.
-        AVFrame *src = frame;
-        if (frame->format != AV_PIX_FMT_YUV420P && frame->format != AV_PIX_FMT_YUVJ420P) {
-            sws = sws_getCachedContext(sws, width, height, AVPixelFormat(frame->format), width, height,
-                                       AV_PIX_FMT_YUV420P, SWS_BILINEAR, nullptr, nullptr, nullptr);
-            if (!converted->data[0]) {
-                converted->width = width;
-                converted->height = height;
-                converted->format = AV_PIX_FMT_YUV420P;
-                if (av_frame_get_buffer(converted, 0) < 0) throw std::runtime_error("Cannot allocate video buffer");
-            }
-            if (!sws || sws_scale(sws, frame->data, frame->linesize, 0, height,
-                                  converted->data, converted->linesize) != height)
-                throw std::runtime_error("Cannot convert remote picture");
-            src = converted;
-        }
-        check(SDL_UpdateYUVTexture(texture, nullptr, src->data[0], src->linesize[0], src->data[1],
-                                   src->linesize[1], src->data[2], src->linesize[2]) == 0);
+        texture.update(frame);
         if (!viewer.enabled()) av_frame_unref(frame);
         return true;
     }
@@ -340,9 +349,7 @@ public:
     void detach() {
         // Wayland can expose the last committed buffer as soon as the user
         // returns, before a replacement link has authenticated its selection.
-        SDL_DestroyTexture(texture);
-        texture = nullptr;
-        av_frame_unref(converted);
+        texture.reset();
         draw();
     }
 
@@ -350,9 +357,9 @@ public:
         int w, h;
         check(SDL_GetRendererOutputSize(renderer, &w, &h) == 0);
         check(SDL_RenderClear(renderer) == 0);
-        if (texture) {
-            SDL_Rect dest = sf::fit(w, h, width, height);
-            check(SDL_RenderCopy(renderer, texture, nullptr, &dest) == 0);
+        if (texture.get()) {
+            SDL_Rect dest = sf::fit(w, h, texture.width(), texture.height());
+            check(SDL_RenderCopy(renderer, texture.get(), nullptr, &dest) == 0);
         }
         SDL_RenderPresent(renderer);
     }
@@ -521,9 +528,9 @@ void writeClipboard(const char *text) {
 
 void view(const char *title, bool windowMode, bool vm, int control, std::optional<int> paste,
           std::optional<unsigned> fleet, unsigned sshRoles, sf::PasteMode pasteMode, int viewerFd,
-          bool lowBandwidth, bool watching, bool nativeText) {
+          bool lowBandwidth, bool textClarity, bool watching, bool nativeText) {
     const bool dynamic = windowMode || vm;
-    const sf::HevcOffer hevc(fleet || vm);
+    const sf::HevcOffer hevc(!textClarity && (fleet || vm));
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "linear");
     std::unique_ptr<SDL_Window, decltype(&SDL_DestroyWindow)> window(
         SDL_CreateWindow(title, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 1280, 720,
@@ -545,6 +552,7 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
         h = std::clamp(h, 240, 8192);
         uint8_t version = hevc.codec ? 7 : 6;
         if (lowBandwidth) version |= 0x80;
+        if (textClarity) version |= 0x40;
         uint8_t hello[]{version, uint8_t(w >> 8), uint8_t(w), uint8_t(h >> 8), uint8_t(h)};
         reply(hello, sizeof hello);
     }
@@ -552,8 +560,13 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
     stream->start();
     sf::Input input(paste.value_or(-1), [] { return sf::Clipboard::Text(SDL_GetClipboardText(), SDL_free); },
                     fleet, sshRoles, pasteMode, writeClipboard, sf::Clipboard::bootTime, nativeText);
+    const char *status = nullptr;
     auto setStatus = [&](const char *message) {
-        SDL_SetWindowTitle(window.get(), message ? (std::string(title) + " — " + message).c_str() : title);
+        status = message;
+        std::string caption(title);
+        if (message) caption.append(" — ").append(message);
+        if (picture.fullChroma()) caption.append(" — Text clarity (4:4:4)");
+        SDL_SetWindowTitle(window.get(), caption.c_str());
     };
     auto shown = sf::PasteState::Inactive, notified = shown;
     Uint64 firstPaint = 0, sample = 0;
@@ -697,6 +710,7 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
             request(control, 'P');
             shutdown(STDIN_FILENO, SHUT_RDWR);
             picture.detach();
+            setStatus(status);
             stream.reset();
         }
         if (pasteMode == sf::PasteMode::Kvm || (paste && *paste >= 0)) {
@@ -719,8 +733,10 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
             stream->start();
         }
         Feedback report;
+        const bool was444 = picture.fullChroma();
         if (picture.update(*stream, report, fleetHidden && ready, viewer)) {
             picture.draw();
+            if (was444 != picture.fullChroma()) setStatus(status);
             if (!ready) {
                 ready = true;
                 if (announced) setStatus(nullptr);
@@ -782,6 +798,10 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
 } // namespace
 
 int main(int argc, char **argv) {
+    if (argc == 2 && !std::strcmp(argv[1], "--probe-text-clarity")) {
+        av_log_set_level(AV_LOG_QUIET);
+        return probeTextClarity() ? 0 : 1;
+    }
     if (argc == 2 && !std::strcmp(argv[1], "--probe-hevc")) {
         av_log_set_level(AV_LOG_QUIET);
         return sf::HevcOffer(true, true).codec ? 0 : 1;
@@ -793,7 +813,8 @@ int main(int argc, char **argv) {
     const bool nativeText = argc == 3 && !std::strcmp(argv[2], "--native-text");
     if (nativeText) --argc;
     const bool lowBandwidth = argc >= 6 && !std::strcmp(argv[argc - 1], "--low-bandwidth");
-    if (lowBandwidth) --argc;
+    const bool textClarity = argc >= 4 && !std::strcmp(argv[argc - 1], "--text-clarity");
+    if (lowBandwidth || textClarity) --argc;
     if (argc >= 4) {
         const char *flag = argv[argc - 1];
         if (!std::strcmp(flag, "--clipferry-ctrl-v") || !std::strcmp(flag, "--clipferry-paste=ctrl-v")) {
@@ -823,13 +844,14 @@ int main(int argc, char **argv) {
     const bool fleetWindow = watching || (argc == 5 && !std::strcmp(argv[4], "--window"));
     const bool vm = sshVM || fleetVM || kvm;
     const bool fleetMode = (argc == 4 || fleetWindow || fleetVM) && !std::strcmp(argv[2], "--fleet");
-    if (lowBandwidth && !(fleetMode && (fleetVM || fleetWindow))) return 2;
+    const bool fleetVideo = fleetMode && (fleetVM || fleetWindow);
+    if ((lowBandwidth && !fleetVideo) || (textClarity && !fleetVideo && !sshVM)) return 2;
     if ((window || kvm || (sshVM && argc == 4) || fleetMode) &&
         std::strlen(argv[3]) == 1 && argv[3][0] >= '0' && argv[3][0] <= '3') {
         if (fleetMode) fleet = argv[3][0] - '0';
         else sshRoles = argv[3][0] - '0';
     } else if (argc != 2 && !(argc == 3 && sshVM)) {
-        std::fputs("Usage: screenferry-view --probe-hevc | TITLE [--native-text | --kvm MASK | --window MASK | --dynamic [MASK] | --fleet MASK [--dynamic | --window | --show] [--low-bandwidth]]\n", stderr);
+        std::fputs("Usage: screenferry-view --probe-hevc | --probe-text-clarity | TITLE [--native-text | --kvm MASK | --window MASK | --dynamic [MASK] [--text-clarity] | --fleet MASK [--dynamic | --window | --show] [--low-bandwidth | --text-clarity]]\n", stderr);
         return 2;
     }
     std::signal(SIGPIPE, SIG_IGN);
@@ -880,7 +902,8 @@ int main(int argc, char **argv) {
         check(SDL_Init(SDL_INIT_VIDEO) == 0);
         SDL_StopTextInput(); // Local IME is selected only for opted-in desktop input.
         SDL_EnableScreenSaver();
-        view(argv[1], window || fleetWindow, vm, control, paste, fleet, sshRoles, pasteMode, viewerFd, lowBandwidth, watching, nativeText);
+        view(argv[1], window || fleetWindow, vm, control, paste, fleet, sshRoles, pasteMode, viewerFd,
+             lowBandwidth, textClarity, watching, nativeText);
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
         SDL_Quit();
