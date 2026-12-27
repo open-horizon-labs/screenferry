@@ -19,7 +19,15 @@ TEXT = 'naïve €\r\nsecond 😀\n'
 
 
 def guest(returncode=0, stdout=b'', stderr=b''):
-    return patch.object(windows.sp, 'run', return_value=sp.CompletedProcess([], returncode, stdout, stderr))
+    real_run = sp.run
+    reply = sp.CompletedProcess([], returncode, stdout, stderr)
+
+    def dispatch(cmd, *args, **kwargs):
+        if cmd and cmd[0] == 'ssh':
+            return reply
+        return real_run(cmd, *args, **kwargs)
+
+    return patch.object(windows.sp, 'run', side_effect=dispatch)
 
 
 def mapped(alias='guest'):
@@ -76,7 +84,9 @@ class WindowTests(unittest.TestCase):
         if sp.call(['/usr/bin/python3', '-c', "import gi; gi.require_version('Gtk','3.0')"]):
             self.skipTest('Needs GTK 3')
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        env = dict(HOME=str(root), XDG_RUNTIME_DIR=str(root), LANG='C.UTF-8', PATH='/usr/bin',
+        path_dirs = [str(Path(shutil.which(x)).parent) for x in ('sway', 'swaymsg', 'wtype', 'wl-copy', 'wl-paste')]
+        env = dict(HOME=str(root), XDG_RUNTIME_DIR=str(root), LANG='C.UTF-8',
+                   PATH=':'.join(dict.fromkeys(['/usr/bin', *path_dirs])),
                    WLR_BACKENDS='headless', WLR_RENDERER='pixman', GDK_BACKEND='wayland',
                    GSETTINGS_BACKEND='memory', NO_AT_BRIDGE='1', XDG_SESSION_TYPE='wayland',
                    DBUS_SESSION_BUS_ADDRESS=f'unix:path={root}/none',
@@ -94,6 +104,9 @@ class WindowTests(unittest.TestCase):
                 with sp.Popen(['wtype', '-s', '20000'], env=env) as keyboard:
                     try:
                         sp.run(['/usr/bin/python3', '-B', __file__, '--exercise'], env=env, check=True, timeout=18)
+                        # Copied text must survive after Clipferry exits on Wayland.
+                        after = sp.run(['wl-paste', '--no-newline'], env=env, stdout=sp.PIPE, check=True, timeout=4)
+                        self.assertEqual(after.stdout.decode('utf-8'), TEXT)
                     finally:
                         keyboard.terminate()
             finally:
@@ -125,7 +138,8 @@ def exercise():
         with guest(returncode, stdout, stderr) as run:
             window.action.clicked()
             until(lambda: not window.busy)
-        run.assert_called_once()
+        ssh_calls = [c for c in run.call_args_list if c.args and c.args[0][0] == 'ssh']
+        assert len(ssh_calls) == 1, ssh_calls
 
     with mapped():
         sp.run(['wl-copy'], input=b'local selection', check=True)

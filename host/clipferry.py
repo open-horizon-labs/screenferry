@@ -1,6 +1,8 @@
 #!/usr/bin/python3
 """Copy one text item. No desktop session, key injection or clipboard watcher."""
 
+import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -34,6 +36,42 @@ DESCRIPTIONS = {
 }
 
 
+def _write_local_clipboard(data, text):
+    # On Wayland, Gtk.Clipboard.set_text() drops the selection when Clipferry
+    # closes (store() is a no-op) or lacks a fresh input serial. wl-copy holds
+    # the selection via wlr-data-control, matching clipferry_linux.receive().
+    if os.environ.get('WAYLAND_DISPLAY') and shutil.which('wl-copy'):
+        subprocess.run(['wl-copy', '--type', 'text/plain;charset=utf-8'], input=data,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=4)
+        return
+
+    done = threading.Event()
+
+    def copy_here():
+        try:
+            clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+            clipboard.set_text(text, -1)
+            clipboard.store()
+        finally:
+            done.set()
+
+    GLib.idle_add(copy_here)
+    if not done.wait(4):
+        raise RuntimeError('Could not update this clipboard.')
+
+
+def _read_wayland_clipboard():
+    if not (os.environ.get('WAYLAND_DISPLAY') and shutil.which('wl-paste')):
+        return None
+    for mime in ('text/plain;charset=utf-8', 'text/plain', 'UTF8_STRING'):
+        result = subprocess.run(['wl-paste', '--no-newline', '--type', mime],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, timeout=4)
+        if result.returncode == 0 and result.stdout:
+            return result.stdout.decode('utf-8')
+    return ''
+
+
 def receive_from_windows(route):
     status, data = windows.read_clipboard(route)
     if status != b'r':
@@ -44,14 +82,7 @@ def receive_from_windows(route):
             b't': 'Windows clipboard text is over 1 MiB or has unsupported characters.',
         }.get(status, 'Windows not ready. Check your guest mapping and connection.'))
     text = data.decode('utf-8')
-
-    def copy_here():
-        clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
-        clipboard.set_text(text, -1)
-        clipboard.store()
-
-    # Queued ahead of the status update, so success is never shown first.
-    GLib.idle_add(copy_here)
+    _write_local_clipboard(data, text)
     return 'Copied from Windows. Press Ctrl+V here to paste.'
 
 
@@ -267,14 +298,29 @@ class ClipWindow(Gtk.Window):
             return
         self.status.set_text('Reading this clipboard once…')
 
-        def selected(_clipboard, text, _data):
+        def send_text(text):
             if not text:
                 self.finish('Copy some text here first.')
                 return
             self.status.set_text('Waiting for approval…' if mode == 'linux' else 'Sending one text item…')
             self.run_task(lambda: transfer(mode, target, text))
 
-        Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).request_text(selected, None)
+        if os.environ.get('WAYLAND_DISPLAY') and shutil.which('wl-paste'):
+            def read_and_send():
+                try:
+                    text = _read_wayland_clipboard()
+                except UnicodeDecodeError:
+                    raise ValueError('Only UTF-8 text can be sent.') from None
+                if not text:
+                    return 'Copy some text here first.'
+                GLib.idle_add(self.status.set_text,
+                              'Waiting for approval…' if mode == 'linux' else 'Sending one text item…')
+                return transfer(mode, target, text)
+
+            self.run_task(read_and_send)
+            return
+
+        Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).request_text(lambda _c, text, _d: send_text(text), None)
 
 
 if __name__ == '__main__':

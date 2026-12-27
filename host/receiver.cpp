@@ -439,29 +439,37 @@ bool hasDataControl() {
 }
 
 void writeClipboard(const char *text) {
-    if (SDL_GetKeyboardFocus() || std::strcmp(SDL_GetCurrentVideoDriver(), "wayland")) {
-        SDL_SetClipboardText(text);
-        return;
-    }
-    static const bool supported = hasDataControl();
-    if (!supported) return;
-    // A private memory file keeps text off argv and avoids blocking the SDL
-    // event loop on a full stdin pipe. pwrite leaves the read offset at zero.
-    int fd = memfd_create("clipboard", MFD_CLOEXEC);
-    if (fd < 0) return;
-    size_t bytes = std::strlen(text);
-    posix_spawn_file_actions_t actions;
-    if (pwrite(fd, text, bytes, 0) == ssize_t(bytes) && !posix_spawn_file_actions_init(&actions)) {
-        if (!posix_spawn_file_actions_adddup2(&actions, fd, STDIN_FILENO) &&
-            !posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0) &&
-            !posix_spawn_file_actions_adddup2(&actions, STDOUT_FILENO, STDERR_FILENO) &&
-            !posix_spawn_file_actions_addclosefrom_np(&actions, 3)) {
-            const char *args[]{"wl-copy", "--foreground", "--type", "text/plain;charset=utf-8", nullptr};
-            posix_spawnp(nullptr, args[0], &actions, nullptr, const_cast<char **>(args), environ);
+    const bool wayland = !std::strcmp(SDL_GetCurrentVideoDriver(), "wayland");
+    if (wayland) {
+        static const bool supported = hasDataControl();
+        if (supported) {
+            // Always use wlr-data-control (wl-copy) on Wayland when available:
+            // SDL_SetClipboardText relies on a fresh focus serial (often stale
+            // after the 120 ms + SSH pull) and drops the selection when the
+            // viewer closes. A private memory file keeps text off argv and
+            // avoids blocking the SDL event loop on a full stdin pipe.
+            int fd = memfd_create("clipboard", MFD_CLOEXEC);
+            if (fd >= 0) {
+                size_t bytes = std::strlen(text);
+                posix_spawn_file_actions_t actions;
+                bool spawned = false;
+                if (pwrite(fd, text, bytes, 0) == ssize_t(bytes) && !posix_spawn_file_actions_init(&actions)) {
+                    if (!posix_spawn_file_actions_adddup2(&actions, fd, STDIN_FILENO) &&
+                        !posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0) &&
+                        !posix_spawn_file_actions_adddup2(&actions, STDOUT_FILENO, STDERR_FILENO) &&
+                        !posix_spawn_file_actions_addclosefrom_np(&actions, 3)) {
+                        const char *args[]{"wl-copy", "--type", "text/plain;charset=utf-8", nullptr};
+                        spawned = posix_spawnp(nullptr, args[0], &actions, nullptr, const_cast<char **>(args), environ) == 0;
+                    }
+                    posix_spawn_file_actions_destroy(&actions);
+                }
+                close(fd);
+                if (spawned) return;
+            }
         }
-        posix_spawn_file_actions_destroy(&actions);
+        if (!SDL_GetKeyboardFocus()) return;
     }
-    close(fd);
+    SDL_SetClipboardText(text);
 }
 
 void view(const char *title, bool dynamic, int control, std::optional<int> paste,
