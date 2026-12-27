@@ -1,4 +1,4 @@
-"""uv run --with mcp==1.30.0 python -m unittest discover -s tests -p test_agent_desktop.py"""
+"""uv run --with mcp==1.30.0 --with 'pillow>=11.3' python -m unittest discover -s tests -p test_agent_desktop.py"""
 import asyncio
 import base64
 from contextlib import asynccontextmanager
@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 import sys
@@ -81,7 +82,14 @@ class AgentDesktop(unittest.IsolatedAsyncioTestCase):
             '--profile', str(self.root / 'agent.json')])
         async with stdio_client(params) as streams, ClientSession(*streams) as client:
             await client.initialize()
-            yield client
+
+            async def call(tool, **args):
+                result = await client.call_tool(tool, args)
+                self.assertFalse(result.isError, result.content)
+                self.assertTrue(all(item.type == 'text' for item in result.content))
+                return result.structuredContent
+
+            yield client, call
 
     async def attach_viewer(self):
         denied, _ = await self.send(self.viewer, 'ACCESS1', 'desk linux')
@@ -116,18 +124,49 @@ class AgentDesktop(unittest.IsolatedAsyncioTestCase):
             pending.extend(node['nodes'])
         self.fail('Form is not mapped on the disposable seat')
 
+    @unittest.skipUnless(shutil.which('tesseract', path='/usr/bin'), 'Needs local Tesseract')
+    async def test_stdio_click_text_on_native_button(self):
+        async with asyncio.timeout(20), self.desktop() as (_, call):
+            windows = (await call('list_windows'))['windows']
+            form = dict(window_id=next(w['window_id'] for w in windows if w['name'] == 'Form'))
+            tree = await call('inspect_window', **form)
+            entry = next(e for e in tree['elements'] if e['name'] == 'Input')
+            button = next(e for e in tree['elements'] if e['name'] == 'Apply')
+            # Press copies the entry to the button. Replace the entry so the
+            # rendered label occurs once and a second press is observable.
+            await call('set_value', element_id=entry['element_id'], value='Continue')
+            await call('press', element_id=button['element_id'])
+            await call('wait_for', **form, role='button', name='Continue')
+            await call('set_value', element_id=entry['element_id'], value='Done')
+            await call('wait_for', **form, role='textbox', value='Done')
+
+            reading = await call('read_text', **form)
+            shot = reading['screenshot']
+            self.assertEqual(shot['window_id'], form['window_id'])
+            self.assertTrue(shot['clickable'])
+            self.assertEqual((shot['width'], shot['height']), self.form_dimensions())
+            ocr = reading['ocr']
+            self.assertFalse(ocr['truncated'])
+            self.assertIn('Continue', [line['text'] for line in ocr['lines']])
+            line, = [line for line in ocr['lines'] if line['text'] == 'Continue']
+            (x, y, width, height, confidence), = line['words']
+            self.assertTrue(0 <= x < x + width <= shot['width'])
+            self.assertTrue(0 <= y < y + height <= shot['height'])
+            self.assertGreater(confidence, 0)
+
+            await call('click_text', **form, screenshot_id=shot['screenshot_id'], text='Continue')
+            result = await call('wait_for', **form, role='button', name='Done')
+            self.assertEqual(result['element']['element_id'], button['element_id'])
+
     async def test_stdio_accessibility_without_video_and_independent_viewer(self):
         grant = self.config.directory / self.profile['key']
-        async with asyncio.timeout(20), self.desktop() as client:
-            async def call(tool, **args):
-                result = await client.call_tool(tool, args)
-                self.assertFalse(result.isError, result.content)
-                return result.structuredContent
-
+        async with asyncio.timeout(20), self.desktop() as (client, call):
             windows = {w['name']: w['window_id'] for w in (await call('list_windows'))['windows']}
             self.assertEqual(set(windows), {'Form', 'Other'})
             form = dict(window_id=windows['Form'])
             tree = await call('inspect_window', **form)
+            self.assertNotIn('ocr', tree)
+            self.assertNotIn('screenshot', tree)
             self.assertNotIn('not-for-agents', str(tree))
             entry = next(e for e in tree['elements'] if e['name'] == 'Input')
             self.assertEqual(entry['value'], 'initial')
@@ -148,6 +187,14 @@ class AgentDesktop(unittest.IsolatedAsyncioTestCase):
             await call('click', **click)
             await call('wait_for', **form, role='button', name='Clicked')
             self.assertTrue((await client.call_tool('click', click)).isError)
+            region = dict(x=13, y=21, width=96, height=48)
+            crop = await client.call_tool('screenshot', dict(**form, region=region))
+            self.assertFalse(crop.isError, crop.content)
+            image, _ = crop.content
+            self.assertEqual(self.dimensions(base64.b64decode(image.data, validate=True)), (96, 48))
+            metadata = crop.structuredContent
+            self.assertEqual((metadata['origin_x'], metadata['origin_y']), (13, 21))
+            self.assertEqual((metadata['width'], metadata['height']), (96, 48))
             self.assertFalse(self.service.controls)
             self.assertFalse(self.service.screens)
             self.assertEqual({r for r, _ in self.service.roles.snapshot()}, {'accessibility', 'screenshot'})
@@ -165,7 +212,7 @@ class AgentDesktop(unittest.IsolatedAsyncioTestCase):
 
         # Reconnect with the unchanged client profile. The host, not the tool
         # list, decides whether a fresh window ID is eligible for capture.
-        async with asyncio.timeout(10), self.desktop() as client:
+        async with asyncio.timeout(10), self.desktop() as (client, _):
             listing = await client.call_tool('list_windows', {})
             form = dict(window_id=next(w['window_id'] for w in listing.structuredContent['windows']
                                        if w['name'] == 'Form'))

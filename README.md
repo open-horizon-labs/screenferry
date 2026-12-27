@@ -324,11 +324,15 @@ Use this stdio command with the same full hostname, workspace and target as Rece
 uv run /path/to/screenferry/host/agent_mcp.py --host machine.tailnet.ts.net --workspace desk --target windows
 ```
 
-Start with `list_windows`. Use `inspect_window` or `find` to locate controls, `press` or `set_value` to operate them, and `wait_for` to verify the result. Native controls work without a viewer. If inspection finds no controls or a search has no matches, the result includes a snapshot of that window when available.
+Start with `list_windows`. Use `inspect_window` or `find` to locate native controls, `press` or `set_value` to operate them, and `wait_for` to verify the result. Native controls work without a viewer.
 
-Connected receivers also appear under `receivers`. Use their `window_id` for the remote image as rendered by that viewer, without the local desktop or app chrome. If there are no native windows and just one receiver, `list_windows` includes its image automatically. With several receivers, choose one by ID. View-only receivers cannot send clicks.
+For text inside a canvas or nested remote desktop, install **Tesseract and English language data** on the machine running the MCP command (`tesseract --list-langs` should include `eng`). If inspection finds no usable controls or a native search misses, Screenferry reads the window locally. The response retains the native result and adds `ocr.lines` and `screenshot` metadata, **not the image**. Each line pairs its text with `[x, y, width, height, confidence]` for each word. If OCR is unavailable the result reports `ocr_error`; native tools and explicit screenshots still work.
 
-`screenshot` returns a PNG and its dimensions. For a clickable image, call `click` with the returned `window_id`, `screenshot_id` and zero-based `x`, `y` pixels from the PNG’s top left. Each click consumes the snapshot. Capture again after a move, resize, focus change or reconnect. Check the result before repeating an action.
+- `read_text(window_id)` reads the visible text directly. To narrow the search, pass `region` such as `{"x":300,"y":30,"width":600,"height":200}`. Word positions are always relative to the full window’s top left.
+- `click_text(window_id, screenshot_id, "Continue")` uses the latest OCR snapshot. It requires one confident, case-insensitive whole-word phrase on a single line. If labels repeat, read a smaller region first. Check the result before repeating an action.
+- For icons or unclear layouts, `screenshot(window_id)` returns a PNG for the agent to inspect or pass to a vision model it chooses. Screenferry never calls a model. Use the same optional `region` to share only a crop. For `click(window_id, screenshot_id, x, y)`, add the crop’s `origin_x` and `origin_y` to its zero-based image coordinates. A new capture replaces the previous target; a click consumes it. Read again after any UI change or reconnect.
+
+Connected receivers appear under `receivers`. Use their `window_id` to read the remote surface without local desktop chrome. With no native windows and just one receiver, `list_windows` automatically reads its text. With several receivers, choose one by ID. View-only receivers cannot send clicks.
 
 For native controls, the fleet host uses its pinned Linux session, configured Mac host or Windows `[applications]` guest alias. If Windows has no app route, set `windows = "windows-guest"` under `[accessibility]` in the host configuration. This is the SSH destination **inside the guest**, not the hypervisor.
 

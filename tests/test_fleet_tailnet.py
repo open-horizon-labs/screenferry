@@ -224,7 +224,7 @@ class TailnetTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(shot.isError, shot.content[0].type)
                 meta = shot.structuredContent['screenshot']
                 self.assertEqual((meta['width'], meta['height'], meta['clickable']), (320, 240, True))
-                self.assertEqual(shot.content[0].type, 'image')
+                self.assertEqual([part.type for part in shot.content], ['text'])
                 click = dict(window_id=meta['window_id'], screenshot_id=meta['screenshot_id'], x=80, y=180)
                 self.assertFalse((await client.call_tool('click', click)).isError)
                 events = [struct.unpack('>BHHh', await loop.sock_recv(pointer, 7)) for _ in range(2)]
@@ -382,7 +382,7 @@ for line in sys.stdin:
             respond(b'{"screenshot_id":"one","width":1,"height":1,"clickable":true}')
             respond(png)
             shot = await listing
-            self.assertEqual(base64.b64decode(shot.content[0].data), png)
+            self.assertEqual([part.type for part in shot.content], ['text'])
             info = shot.structuredContent['screenshot']
             window = info['window_id']
             self.assertTrue(window.startswith('viewer:' + key + ':'))
@@ -393,6 +393,52 @@ for line in sys.stdin:
             respond(b'{"ok":true}')
             self.assertTrue((await pending).structuredContent['ok'])
             self.assertTrue((await client.call_tool('click', click)).isError)
+
+            if shutil.which('tesseract') and importlib.util.find_spec('PIL'):
+                from PIL import Image, ImageDraw, ImageFont
+                canvas = Image.new('RGB', (600, 180), 'white')
+                draw = ImageDraw.Draw(canvas)
+                font = ImageFont.load_default(size=44)
+                draw.text((10, 55), 'Continue', fill='black', font=font)
+                draw.text((345, 55), 'Continue', fill='black', font=font)
+                buf = io.BytesIO()
+                canvas.save(buf, format='PNG')
+
+                async def observe(tool, token, clickable=True, **args):
+                    pending = asyncio.create_task(client.call_tool(tool, dict(window_id=window, **args)))
+                    self.assertEqual(await request(), {'op': 'screenshot'})
+                    respond(json.dumps(dict(screenshot_id=token, width=600, height=180,
+                                            clickable=clickable)).encode())
+                    respond(buf.getvalue())
+                    result = await pending
+                    self.assertFalse(result.isError, result.content)
+                    return result
+
+                read = await observe('inspect_window', 'two')
+                self.assertEqual([part.type for part in read.content], ['text'])
+                lines = read.structuredContent['ocr']['lines']
+                self.assertEqual(' '.join(line['text'] for line in lines).count('Continue'), 2)
+                label = dict(window_id=window, screenshot_id='two', text='Continue')
+                self.assertTrue((await client.call_tool('click_text', label)).isError)
+                region = dict(x=300, y=30, width=300, height=110)
+                await observe('read_text', 'three', region=region)
+                self.assertTrue((await client.call_tool('click_text', label)).isError)
+                label['screenshot_id'] = 'three'
+                wrong = dict(label, window_id='different')
+                self.assertTrue((await client.call_tool('click_text', wrong)).isError)
+                pending = asyncio.create_task(client.call_tool('click_text', label))
+                pressed = await request()
+                self.assertEqual((pressed['op'], pressed['screenshot_id']), ('click', 'three'))
+                self.assertTrue(345 <= pressed['x'] < 550 and 55 <= pressed['y'] < 110)
+                respond(b'{"ok":true}')
+                self.assertTrue((await pending).structuredContent['ok'])
+                self.assertTrue((await client.call_tool('click_text', label)).isError)
+                await observe('read_text', 'four', clickable=False, region=region)
+                self.assertTrue((await client.call_tool('click_text', dict(label, screenshot_id='four'))).isError)
+                await observe('read_text', 'five', region=region)
+                shot = await observe('screenshot', 'six')
+                self.assertEqual(base64.b64decode(shot.content[0].data), buf.getvalue())
+                self.assertTrue((await client.call_tool('click_text', dict(label, screenshot_id='five'))).isError)
             stream.close()
             self.assertEqual(await incoming.read(), b'')
             self.assertTrue((await client.call_tool('screenshot', {'window_id': window})).isError)

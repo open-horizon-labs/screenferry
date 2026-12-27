@@ -1,4 +1,4 @@
-"""Run with: uv run --with mcp==1.30.0 python -m unittest discover -s tests -p test_agent_api.py"""
+"""Run with: uv run --with mcp==1.30.0 --with 'pillow>=11.3' python -m unittest discover -s tests -p test_agent_api.py"""
 import asyncio
 import importlib.util
 import json
@@ -78,6 +78,8 @@ for line in sys.stdin:
     op = q['op']
     if op == 'list_windows':
         r = {'windows': [{'window_id':'w1', 'name':'Editor', 'app':'Sample'}]}
+    elif op == 'inspect_window' and q['window_id'] == 'nested':
+        r = {'truncated': False, 'elements': [dict(role='window', name='Browser'), dict(role='pane', name='Display')]}
     elif op == 'inspect_window':
         r = {'truncated': False, 'elements': [dict(window_id='w1', element_id=i, role='textbox',
             name='Address', depth=1, enabled=True, value=v, actions=['set_value'])
@@ -147,19 +149,40 @@ class AgentSession(unittest.IsolatedAsyncioTestCase):
             self.assertTrue((await client.call_tool('press', {'element_id': 'lost'})).isError)
             self.spawn.assert_called_once()
 
-    async def test_visual_fallback_keeps_search_result_and_clicks_exact_image(self):
+    async def test_ocr_fallback_keeps_search_result_and_clicks_exact_image(self):
         async with self.session as client:
             args = {'window_id': 'w1'}
             match = await client.call_tool('find', dict(args, name='Address'))
             self.assertNotIn('image', [part.type for part in match.content])
+            self.assertNotIn('screenshot', match.structuredContent)
             missing = await client.call_tool('find', dict(args, name='Canvas'))
             self.assertEqual(missing.structuredContent['elements'], [])
-            self.assertEqual(missing.content[0].type, 'image')
+            self.assertEqual([part.type for part in missing.content], ['text'])
             meta = missing.structuredContent['screenshot']
             self.assertEqual((meta['window_id'], meta['width'], meta['height']), ('w1', 1, 1))
             click = dict(args, screenshot_id=meta['screenshot_id'], x=0, y=0)
             self.assertTrue((await client.call_tool('click', click | {'x': True})).isError)
             self.assertTrue((await client.call_tool('click', click)).structuredContent['ok'])
+
+    async def test_missing_ocr_keeps_native_tree_but_never_sends_pixels_implicitly(self):
+        async with self.session as client, asyncio.timeout(5):
+            args = {'window_id': 'nested'}
+            with patch.dict('os.environ', PATH=''):
+                result = await client.call_tool('inspect_window', args)
+                self.assertFalse(result.isError)
+                self.assertEqual(result.structuredContent['elements'][1]['name'], 'Display')
+                self.assertIn('tesseract', result.structuredContent['ocr_error'].lower())
+                self.assertEqual([p.type for p in result.content], ['text'])
+                self.assertTrue((await client.call_tool('read_text', args)).isError)
+                image = await client.call_tool('screenshot', args)
+                self.assertEqual(image.content[0].type, 'image')
+
+    async def test_region_must_be_inside_the_window(self):
+        async with self.session as client:
+            region = dict(x=0, y=0, width=1, height=1)
+            for invalid in [dict(x=-1), dict(width=0), dict(y=True), dict(width=2), dict(y=1)]:
+                args = dict(window_id='w1', region=region | invalid)
+                self.assertTrue((await client.call_tool('screenshot', args)).isError)
 
     async def test_revocation_interrupts_a_live_wait_and_releases_lease(self):
         async with self.session as client:
@@ -183,6 +206,7 @@ class AgentSession(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(shot.isError)
             self.assertFalse((await client.call_tool('list_windows', {})).isError)
         other = agent_mcp.Desktop(dict(self.desktop.profile, roles=['accessibility']))
-        self.assertNotIn('screenshot', {t.name for t in await agent_mcp.server(other).list_tools()})
+        tools = {t.name for t in await agent_mcp.server(other).list_tools()}
+        self.assertFalse(tools & {'screenshot', 'click', 'read_text', 'click_text'})
         with self.assertRaises(PermissionError):
             agent_mcp.Desktop(dict(self.desktop.profile, roles=['display']))
