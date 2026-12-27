@@ -18,7 +18,7 @@ from devices import fleet_output
 from fleet_config import Grant, DEVICE
 from fleet_media import AUDIO, FleetMedia
 from fleet_pipewire import remote_name
-from fleet_roles import WorkspaceRoles, MEDIA, INPUT, valid_spatial_roles
+from fleet_roles import WorkspaceRoles, AGENT, MEDIA, INPUT, valid_spatial_roles
 from fleet_workspace import HeadlessSession, Workspace
 from ipad_wifi import _Route
 
@@ -37,6 +37,7 @@ class DisplayRoute(_Route):
         self.resume = False
         self.spatial = None
         self.attachment = None
+        self.viewer = None
 
     def allowed(self):
         return not self.writer.is_closing() and self._valid()
@@ -64,6 +65,9 @@ class DisplayRoute(_Route):
         return result
 
     def release_data(self):
+        if self.viewer:
+            self.viewer.close()
+            self.viewer = None
         self.attachment = None
         # TLS close() would keep flushing stale video to a stalled peer.
         self.data.transport.abort()
@@ -238,9 +242,11 @@ class Service:
         if self._identity is None or not line.startswith(b'TAILNET ') or not line.endswith(b'\n'):
             raise PermissionError
         fields = line[:-1].decode('ascii').split(' ')
-        if len(fields) < 4 or fields[2] != self.workspace or fields[3] not in self.config.targets:
+        if len(fields) < 4 or fields[2] != self.workspace:
             raise PermissionError
         _, mode, _, target, *args = fields
+        if target not in self.config.targets and not (mode == 'ACCESS1' and target in self.config.agents):
+            raise PermissionError
         device = await fleet_tailnet.identify(writer, self.config.address, self._identity)
         owner = asyncio.current_task()
 
@@ -255,6 +261,28 @@ class Service:
             if mode == 'ID' and not args:
                 writer.write(f'ID {device}\n'.encode('ascii'))
                 await writer.drain()
+            elif mode == 'ACCESS1' and not args:
+                if target not in self.config.agents and not self.viewers(target):
+                    raise PermissionError
+                await self.agent(reader, writer, Grant(device, target, AGENT, ''), valid)
+            elif mode == 'VIEWER1' and len(args) == 1:
+                from agent_api import Viewer
+                route = self.controls.get(device)
+                if (not route or route.target != target or not route.allowed()
+                        or not route.attachment or route.viewer or not route.data_ticket
+                        or not hmac.compare_digest(route.data_ticket, args[0])):
+                    raise PermissionError
+                # Bind the reverse channel to this verified node's exact DATA
+                # connection. Its START ticket is never sent to an agent.
+                viewer = route.viewer = Viewer(device, route.attachment, reader, writer, valid)
+                try:
+                    writer.write(b'OK\n')
+                    await writer.drain()
+                    await route.done.wait()
+                finally:
+                    if route.viewer is viewer:
+                        route.viewer = None
+                    viewer.close()
             elif mode == 'APPS1' and target in self.config.applications:
                 from fleet_apps import serve
                 await serve(reader, writer, target, self.config.applications[target], args, valid)
@@ -335,17 +363,23 @@ class Service:
         finally:
             watcher.cancel()
 
+    def viewers(self, target):
+        return {r.viewer.window_id: r.viewer for r in self.controls.values()
+                if r.target == target and r.allowed() and r.viewer and r.viewer.valid()}
+
     async def agent(self, reader, writer, grant, valid):
         from agent_api import serve_agent
 
         # A revoke unlinks the profile. Never let the periodic grant snapshot
         # authorize a reconnect, native action or reply after that point.
         def authorized():
-            return valid() and self.config.grant(grant.device) == grant
+            return valid() and (self.config.tailnet or self.config.grant(grant.device) == grant)
 
         if not authorized():
             raise PermissionError
-        route = self.linux.pin if grant.target == 'linux' else self.config.agents[grant.target]
+        route = self.config.agents.get(grant.target)
+        if grant.target == 'linux' and route:
+            route = self.linux.pin
         session = self.connect(grant, 'accessibility', grant.roles)
         owner = asyncio.current_task()
         leases = self.roles.select(session, *grant.roles)
@@ -361,7 +395,8 @@ class Service:
 
         watcher = asyncio.create_task(watch())
         try:
-            await serve_agent(reader, writer, grant.target, route, grant.roles, current)
+            options = {'viewers': lambda: self.viewers(grant.target)} if self.config.tailnet else {}
+            await serve_agent(reader, writer, grant.target, route, grant.roles, current, **options)
         finally:
             watcher.cancel()
             self.roles.disconnect(session)

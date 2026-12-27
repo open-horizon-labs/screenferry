@@ -29,6 +29,10 @@ class Protocol(unittest.IsolatedAsyncioTestCase):
                         dict(op='find', window_id='x'), dict(op='press', element_id=['a'])]:
             with self.subTest(request=request):
                 self.assertIn('error', await api.execute(request, {'accessibility'}, native))
+        click = dict(op='click', window_id='a', screenshot_id='s', x=0, y=1)
+        for values in [dict(x=True), dict(y=-1), dict(x=32768), dict(y=0.5), dict(screenshot_id='')]:
+            self.assertIn('error', await api.execute(click | values, {'accessibility', 'screenshot'}, native))
+        self.assertIn('error', await api.execute(click, {'accessibility'}, native))
         for request, roles in [(dict(op='screenshot', window_id='a'), {'accessibility'}),
                                (dict(op='list_windows'), {'display', 'mouse', 'keyboard'})]:
             self.assertIn('error', await api.execute(request, roles, native))
@@ -86,7 +90,10 @@ for line in sys.stdin:
         value = q['value']
         r = {'ok':True}
     elif op == 'screenshot':
-        r = {'png':'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='}
+        r = {'png':'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+             'screenshot_id':'still'}
+    elif op == 'click' and q == dict(op='click', window_id='w1', screenshot_id='still', x=0, y=0):
+        r = {'ok':True}
     else:
         raise RuntimeError('unexpected request')
     print(json.dumps(r),flush=True)
@@ -139,6 +146,20 @@ class AgentSession(unittest.IsolatedAsyncioTestCase):
             self.assertTrue((await client.call_tool('press', {'element_id': 'lost'})).isError)
             self.assertTrue((await client.call_tool('press', {'element_id': 'lost'})).isError)
             self.spawn.assert_called_once()
+
+    async def test_visual_fallback_keeps_search_result_and_clicks_exact_image(self):
+        async with self.session as client:
+            args = {'window_id': 'w1'}
+            match = await client.call_tool('find', dict(args, name='Address'))
+            self.assertNotIn('image', [part.type for part in match.content])
+            missing = await client.call_tool('find', dict(args, name='Canvas'))
+            self.assertEqual(missing.structuredContent['elements'], [])
+            self.assertEqual(missing.content[0].type, 'image')
+            meta = missing.structuredContent['screenshot']
+            self.assertEqual((meta['window_id'], meta['width'], meta['height']), ('w1', 1, 1))
+            click = dict(args, screenshot_id=meta['screenshot_id'], x=0, y=0)
+            self.assertTrue((await client.call_tool('click', click | {'x': True})).isError)
+            self.assertTrue((await client.call_tool('click', click)).structuredContent['ok'])
 
     async def test_revocation_interrupts_a_live_wait_and_releases_lease(self):
         async with self.session as client:

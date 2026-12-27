@@ -2,8 +2,7 @@
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
-#import <libproc.h>
-#import <unistd.h>
+#import "MacWindowPolicy.h"
 
 // There is no public AX -> SCWindow identifier bridge. If this SPI is absent,
 // refuse snapshots; guessing from titles or bounds could expose another window.
@@ -327,10 +326,24 @@ static CGWindowID snapshotID(SFAXWindow *window) {
     return number;
 }
 
-static NSDictionary *snapshot(SFAXWindow *window, BOOL (^allowed)(void)) {
+@interface SFAXSnapshot : NSObject
+@property(strong) NSString *identifier;
+@property(strong) NSString *windowID;
+@property WindowIdentity owner;
+@property CGRect bounds;
+@property CGSize pixels;
+@property BOOL focused;
+@end
+@implementation SFAXSnapshot
+@end
+
+static NSDictionary *snapshot(SFAXWindow *window, SFAXSnapshot *shot, BOOL (^allowed)(void)) {
     CGWindowID number = snapshotID(window);
-    if (!number) return failure(@"No exact window capture target available.");
+    pid_t pid = window.app.processIdentifier;
+    shot.owner = (WindowIdentity){number, pid, birth(pid)};
+    if (!number || !shot.owner.started) return failure(@"No exact window capture target available.");
     if (!CGPreflightScreenCaptureAccess()) return failure(@"Allow Screen Recording for Screenferry Host to take snapshots.");
+    shot.focused = window.focused;
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     __block NSData *png;
     [SCShareableContent getShareableContentExcludingDesktopWindows:YES onScreenWindowsOnly:YES
@@ -340,18 +353,22 @@ static NSDictionary *snapshot(SFAXWindow *window, BOOL (^allowed)(void)) {
                     if (target.windowID != number || target.owningApplication.processID != window.app.processIdentifier) continue;
                     SCContentFilter *filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:target];
                     if (filter.style != SCShareableContentStyleWindow) break;
-                    CGSize size = filter.contentRect.size;
+                    shot.bounds = target.frame;
+                    CGSize size = target.frame.size;
                     if (!(size.width > 0 && size.height > 0)) break;
                     double scale = MIN(1.0, 1600.0 / MAX(size.width, size.height));
                     SCStreamConfiguration *config = [SCStreamConfiguration new];
                     config.width = MAX(1, round(size.width * scale));
                     config.height = MAX(1, round(size.height * scale));
+                    config.scalesToFit = YES;
+                    config.preservesAspectRatio = NO;
                     config.showsCursor = NO;
                     config.includeChildWindows = NO;
                     config.ignoreShadowsSingleWindow = YES;
                     [SCScreenshotManager captureImageWithFilter:filter configuration:config
                         completionHandler:^(CGImageRef image, NSError *captureError) {
                             if (image && !captureError) {
+                                shot.pixels = CGSizeMake(CGImageGetWidth(image), CGImageGetHeight(image));
                                 NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithCGImage:image];
                                 png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
                             }
@@ -363,15 +380,84 @@ static NSDictionary *snapshot(SFAXWindow *window, BOOL (^allowed)(void)) {
             dispatch_semaphore_signal(done);
         }];
     if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) || !png.length ||
-        !allowed() || !CGPreflightScreenCaptureAccess() || snapshotID(window) != number)
+        !allowed() || !CGPreflightScreenCaptureAccess() || snapshotID(window) != number || birth(pid) != shot.owner.started)
         return failure(@"Unable to capture that Mac window.");
     if (png.length > 4 * 1024 * 1024) return failure(@"Window snapshot exceeds 4 MiB.");
-    return @{@"png": [png base64EncodedStringWithOptions:0]};
+    if (shot.focused) {
+        NSArray *rows = CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, number));
+        shot.focused = rows.count == 1 && CGRectEqualToRect(shot.bounds, checkedBounds(rows.firstObject, number, pid)) &&
+                       window.focused;
+    }
+    shot.identifier = NSUUID.UUID.UUIDString;
+    return @{@"png": [png base64EncodedStringWithOptions:0], @"screenshot_id": shot.identifier};
+}
+
+static BOOL pixel(NSNumber *value, CGFloat extent) {
+    return value && CFGetTypeID((__bridge CFTypeRef)value) == CFNumberGetTypeID() &&
+           !CFNumberIsFloatType((__bridge CFNumberRef)value) && value.doubleValue >= 0 && value.doubleValue < extent;
+}
+
+static BOOL clickPoint(SFAXSnapshot *shot, NSDictionary *request, CGPoint *point) {
+    NSNumber *x = request[@"x"], *y = request[@"y"];
+    if (![shot.identifier isEqual:request[@"screenshot_id"]] || ![shot.windowID isEqual:request[@"window_id"]] ||
+        !pixel(x, shot.pixels.width) || !pixel(y, shot.pixels.height)) return NO;
+    // The PNG covers the shadowless frame, not necessarily at display scale.
+    CGRect frame = shot.bounds;
+    *point = CGPointMake(frame.origin.x + (x.doubleValue + 0.5) * frame.size.width / shot.pixels.width,
+                         frame.origin.y + (y.doubleValue + 0.5) * frame.size.height / shot.pixels.height);
+    return CGRectContainsPoint(frame, *point);
+}
+
+// AX hit testing can see through an overlay. Also require that the first
+// WindowServer surface covering this point is the exact captured window.
+static BOOL visibleAtPoint(SFAXSnapshot *shot, CGPoint point, NSArray *rows) {
+    for (NSDictionary *row in rows) {
+        if ([row[(__bridge NSString *)kCGWindowAlpha] isEqual:@0]) continue;
+        CGRect frame = windowFrame(row);
+        if (CGRectIsNull(frame)) return NO;
+        if (CGRectContainsPoint(frame, point))
+            return CGRectEqualToRect(shot.bounds, checkedBounds(row, shot.owner.number, shot.owner.pid));
+    }
+    return NO;
+}
+
+static NSDictionary *click(SFAXSnapshot *shot, NSDictionary *request, SFAXWindow *window, BOOL (^allowed)(void)) {
+    CGPoint point;
+    if (!window || !clickPoint(shot, request, &point)) return failure(@"Stale Mac screenshot or invalid coordinates.");
+    if (!shot.focused) return failure(@"Focus the window on the Mac and take another screenshot.");
+    CGEventRef down = CGEventCreateMouseEvent(NULL, kCGEventLeftMouseDown, point, kCGMouseButtonLeft);
+    CGEventRef up = CGEventCreateMouseEvent(NULL, kCGEventLeftMouseUp, point, kCGMouseButtonLeft);
+    WindowIdentity owner = shot.owner;
+    BOOL sent = NO;
+    if (down && up && [window containsEventTarget:down] && [window shareable:owner.number owner:owner.pid] &&
+        window.focused && CGPreflightScreenCaptureAccess() && CGPreflightPostEventAccess()) {
+        NSArray *rows = CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly, kCGNullWindowID));
+        CGDirectDisplayID display;
+        uint32_t count = 0;
+        if (visibleAtPoint(shot, point, rows) && CGGetDisplaysWithPoint(point, 1, &display, &count) == kCGErrorSuccess &&
+            count && birth(owner.pid) == owner.started && allowed()) {
+            // Prepare both edges before posting either. Never activate, move
+            // the cursor or post to the global session event tap.
+            CGEventSetFlags(down, 0);
+            CGEventSetFlags(up, 0);
+            CGEventSetIntegerValueField(down, kCGMouseEventClickState, 1);
+            CGEventSetIntegerValueField(up, kCGMouseEventClickState, 1);
+            targetMouseEvent(down, owner.number);
+            targetMouseEvent(up, owner.number);
+            CGEventPostToPid(owner.pid, down);
+            CGEventPostToPid(owner.pid, up);
+            sent = YES;
+        }
+    }
+    if (down) CFRelease(down);
+    if (up) CFRelease(up);
+    return sent ? @{@"ok": @YES} : failure(@"Mac window changed, covered, unfocused or unavailable. Take another screenshot.");
 }
 
 @interface SFAXSession : NSObject
 @property(copy) BOOL (^allowed)(void);
 @property(strong) NSDictionary<NSString *, SFAXWindow *> *windows;
+@property(strong) SFAXSnapshot *snapshot;
 @property(strong) NSMutableArray<NSMapTable<id, SFAXControl *> *> *pages;
 @end
 
@@ -483,11 +569,24 @@ static NSDictionary *snapshot(SFAXWindow *window, BOOL (^allowed)(void)) {
 - (NSDictionary *)request:(NSDictionary *)request {
     NSString *op = request[@"op"];
     if ([op isEqual:@"list_windows"]) return [self listWindows];
+    if ([op isEqual:@"click"]) {
+        SFAXSnapshot *shot = _snapshot;
+        _snapshot = nil;
+        if (!shot) return failure(@"Stale Mac screenshot.");
+        return click(shot, request, _windows[shot.windowID], _allowed);
+    }
+    if ([op isEqual:@"screenshot"]) _snapshot = nil;
     if ([op isEqual:@"inspect_window"] || [op isEqual:@"screenshot"]) {
         NSString *key = request[@"window_id"];
         SFAXWindow *window = [key isKindOfClass:NSString.class] ? _windows[key] : nil;
         if (!window) return failure(@"Stale or unknown Mac window.");
-        if ([op isEqual:@"screenshot"]) return snapshot(window, _allowed);
+        if ([op isEqual:@"screenshot"]) {
+            SFAXSnapshot *shot = [SFAXSnapshot new];
+            shot.windowID = key;
+            NSDictionary *reply = snapshot(window, shot, _allowed);
+            if (shot.identifier) _snapshot = shot;
+            return reply;
+        }
         NSNumber *limit = request[@"limit"];
         if (![limit isKindOfClass:NSNumber.class] || CFGetTypeID((__bridge CFTypeRef)limit) != CFNumberGetTypeID() ||
             CFNumberIsFloatType((__bridge CFNumberRef)limit) || limit.integerValue < 1 || limit.integerValue > MaxElements)
@@ -495,6 +594,7 @@ static NSDictionary *snapshot(SFAXWindow *window, BOOL (^allowed)(void)) {
         return [self inspect:key window:window limit:limit.unsignedIntegerValue];
     }
     if ([op isEqual:@"press"] || [op isEqual:@"set_value"]) {
+        _snapshot = nil;
         NSString *key = request[@"element_id"];
         NSString *value = request[@"value"];
         if (![key isKindOfClass:NSString.class] || ([op isEqual:@"set_value"] && ![value isKindOfClass:NSString.class]))

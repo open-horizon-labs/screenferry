@@ -8,9 +8,7 @@ namespace Screenferry;
 
 internal static class Capture
 {
-    // Print directly into a private bitmap. Never copy a rectangle from the desktop:
-    // an overlapping window would disclose pixels outside the requested capability.
-    public static byte[] Window(IntPtr hwnd)
+    public static System.Drawing.Rectangle Bounds(IntPtr hwnd)
     {
         if (IsIconic(hwnd) || !GetWindowDisplayAffinity(hwnd, out uint affinity) || affinity != 0
             || !GetWindowRect(hwnd, out var bounds))
@@ -18,6 +16,15 @@ internal static class Capture
         int width = bounds.Right - bounds.Left, height = bounds.Bottom - bounds.Top;
         if (width <= 0 || height <= 0 || (long)width * height > 16 * 1024 * 1024)
             throw new InvalidOperationException();
+        return new(bounds.Left, bounds.Top, width, height);
+    }
+
+    // Print directly into a private bitmap. Never copy a rectangle from the desktop:
+    // an overlapping window would disclose pixels outside the requested capability.
+    public static byte[] Window(IntPtr hwnd, out System.Drawing.Rectangle bounds)
+    {
+        bounds = Bounds(hwnd);
+        int width = bounds.Width, height = bounds.Height;
         var info = new BitmapInfo
         {
             Size = Marshal.SizeOf<BitmapInfo>(), Width = width, Height = -height, Planes = 1, Bits = 32

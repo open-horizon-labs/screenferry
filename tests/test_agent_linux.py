@@ -20,6 +20,8 @@ import gi
 gi.require_version('Gtk', '3.0')
 from gi.repository import Gtk
 
+Gtk.Settings.get_default().set_property('gtk-enable-animations', False)
+
 main = Gtk.Window(title='Form')
 other = Gtk.Window(title='Other')
 box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
@@ -33,6 +35,9 @@ box.add(Gtk.Label(label='L' * 600, ellipsize=3))
 submit = Gtk.Button(label='Apply')
 submit.connect('clicked', lambda _: submit.set_label(entry.get_text()))
 box.add(submit)
+# Give the disposable form a known hit at (12, 12), independent of theme.
+box.reorder_child(submit, 0)
+submit.grab_focus()
 move = Gtk.Button(label='Move')
 def move_entry(_):
     box.remove(entry)
@@ -173,6 +178,65 @@ class LinuxAgentTests(unittest.TestCase):
         self.assertEqual(len(self.ask('list_windows')['windows']), 2)
         self.assertTrue(self.find('Apply'))
         self.assertIsNone(self.find('Private'))
+
+    def test_click_is_bound_to_latest_active_window_pixels(self):
+        window = self.ids['Form']
+
+        def shot():
+            return self.ask('screenshot', window_id=window)['screenshot_id']
+
+        def click(token, x=12, y=12, target=window):
+            return self.ask('click', window_id=target, screenshot_id=token, x=x, y=y)
+
+        old = shot()
+        shot()
+        self.assertIn('error', click(old))
+        self.assertIn('error', click(shot(), target=self.ids['Other']))
+        for x, y in ((True, 12), (12, 1.5), (-1, 0), (0, 100000), (100000, 0)):
+            self.assertIn('error', click(shot(), x, y))
+        self.assertIn('receiver screenshot', click(shot(), 12, 400)['error'])
+        locked = shot()
+        self.lock.touch()
+        self.assertIn('error', click(locked))
+        self.lock.unlink()
+        self.assertIn('error', click(locked))
+
+        def sway(command):
+            subprocess.run(['swaymsg', command], env=self.env, check=True, stdout=subprocess.DEVNULL)
+
+        inactive = shot()
+        sway('[title="^Other$"] focus')
+        self.assertIn('error', click(inactive))
+        self.assertIn('error', click(shot()))
+        sway('[title="^Form$"] focus')
+        moved = shot()
+        sway('move left')
+        self.assertIn('error', click(moved))
+        self.assertTrue(self.find('Apply'))
+        before = self.ask('screenshot', window_id=window)
+        changed = before['screenshot_id']
+        original = self.agent
+        self.agent = self.launch(PYTHON, AGENT)
+        other = next(w['window_id'] for w in self.ask('list_windows')['windows'] if w['name'] == 'Form')
+        self.assertIn('error', self.ask('click', window_id=other, screenshot_id=changed, x=12, y=12))
+        rows = self.ask('inspect_window', window_id=other, limit=100)['elements']
+        entry = next(e for e in rows if e['name'] == 'Input')
+        self.assertEqual(self.ask('set_value', element_id=entry['element_id'], value='updated'), {'ok': True})
+        eventually(lambda: self.ask('screenshot', window_id=other)['png'] != before['png'])
+        self.agent = original
+        self.assertIn('Window changed', click(changed)['error'])
+        token = shot()
+        self.assertEqual(click(token), {'ok': True})
+        eventually(lambda: self.find('updated'))
+        self.assertIn('error', click(token))
+
+        # Keep keyboard focus on Form while a floating window covers Apply.
+        sway('[title="^Other$"] floating enable')
+        sway('[title="^Other$"] move position 640 0')
+        sway('[title="^Form$"] focus')
+        eventually(lambda: struct.unpack_from('>I', base64.b64decode(
+            self.ask('screenshot', window_id=window)['png']), 16)[0] > 670)
+        self.assertIn('occluded', click(shot(), 670, 12)['error'])
 
     def test_single_window_png_and_session_isolation(self):
         window = self.ids['Form']

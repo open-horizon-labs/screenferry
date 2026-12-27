@@ -47,8 +47,6 @@ class Config:
         if self.tailnet:
             from fleet_tailnet import address
             address(self.address)
-            if settings.get('accessibility'):
-                raise ValueError('Accessibility requires a separate profile listener')
             if 'cert_file' in settings or 'key_file' in settings:
                 if not all(isinstance(settings.get(k), str) and Path(settings[k]).is_absolute()
                            for k in ('cert_file', 'key_file')):
@@ -124,6 +122,18 @@ class Config:
                 if alias.split('@')[-1].lower().rstrip('.') == hypervisor.split('@')[-1].lower().rstrip('.'):
                     raise ValueError('Use the signed-in guest SSH alias, not the Windows VM host')
             self.applications[target] = alias
+        if self.tailnet:
+            # The signed-in guest, never the QEMU host, owns the UI tree.
+            if 'linux' in settings:
+                self.agents.setdefault('linux', True)
+            if 'macos' in settings:
+                self.agents.setdefault('macos', settings['macos']['host'])
+            if 'windows' in self.applications:
+                self.agents.setdefault('windows', self.applications['windows'])
+            if 'windows' in self.agents and 'windows' in settings:
+                guest = self.agents['windows'].split('@')[-1].lower().rstrip('.')
+                if guest == settings['windows']['host'].split('@')[-1].lower().rstrip('.'):
+                    raise ValueError('Use the signed-in guest SSH alias, not the Windows VM host')
         self.directory = directory / self.workspace
         self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         info = self.directory.lstat()

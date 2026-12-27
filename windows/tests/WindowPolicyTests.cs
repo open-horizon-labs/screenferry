@@ -28,6 +28,26 @@ Check(WindowPolicy.InClient(0, 0, 640, 480) && WindowPolicy.InClient(639, 479, 6
 Check(!WindowPolicy.InClient(40, -1, 640, 480), "Drag over caption");
 Check(!WindowPolicy.InClient(640, 20, 640, 480) && !WindowPolicy.InClient(10, 480, 640, 480), "Drag beyond client edge");
 
+var shot = new ScreenshotTicket();
+var bounds = new System.Drawing.Rectangle(-800, 90, 640, 480);
+void Reject(string token, string window, int x, int y)
+{
+    try { shot.Take(token, window, x, y); }
+    catch (InvalidOperationException) { return; }
+    throw new Exception("Unsafe screenshot click accepted");
+}
+string id = shot.Issue("a", bounds, true);
+Check(shot.Take(id, "a", 639, 479) == bounds, "Lost physical screenshot geometry");
+Reject(id, "a", 0, 0);
+Reject(shot.Issue("a", bounds, false), "a", 0, 0);
+Reject(shot.Issue("a", bounds, true), "b", 0, 0);
+Reject(shot.Issue("a", bounds, true), "a", 640, 0);
+Reject(shot.Issue("a", bounds, true), "a", 0, -1);
+id = shot.Issue("a", bounds, true);
+string newer = shot.Issue("a", bounds, true);
+Reject(id, "a", 0, 0);
+Reject(newer, "a", 0, 0);
+
 // A fake property store: destroying the window drops the property with it.
 nint property = 0;
 bool Mark(nint value) { property = value; return true; }

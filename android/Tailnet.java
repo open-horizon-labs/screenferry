@@ -37,6 +37,9 @@ final class Tailnet implements Closeable {
     private boolean closed;
     private final Resolver resolver;
     private CompletableFuture<List<InetAddress>> pending;
+    private interface ViewerChannel { Socket open(Tailnet lane) throws IOException; }
+    private ViewerChannel viewerChannel;
+    private Tailnet viewer;
 
     Tailnet(String host, String workspace, boolean windows, boolean keyboard, boolean pointer, Resolver resolver) {
         this(host, workspace, windows ? "windows" : "linux", keyboard, pointer, resolver, null);
@@ -259,9 +262,30 @@ final class Tailnet implements Closeable {
         }
         commands.setSoTimeout(60000);
         send(commands, "REQUEST");
-        Socket video = channel(address, factory, "DATA", expect(commands, "START", true));
+        String ticket = expect(commands, "START", true);
+        Socket video = channel(address, factory, "DATA", ticket);
         expect(video, "OK", false);
+        InetSocketAddress endpoint = address;
+        viewerChannel = lane -> lane.channel(endpoint, factory, "VIEWER1", ticket);
         return video;
+    }
+
+    // Called after the first rendered frame. Use the accepted DATA destination,
+    // not a second DNS lookup. APPS1 and local displays have no START ticket.
+    synchronized void startViewer(ViewerWire receiver) {
+        if (closed || viewerChannel == null) return;
+        ViewerChannel open = viewerChannel;
+        viewerChannel = null;
+        Tailnet lane = viewer = probe();
+        new Thread(() -> {
+            try (Tailnet lease = lane) {
+                Socket socket = open.open(lease);
+                expect(socket, "OK", false);
+                receiver.serve(socket, lease::cancel);
+            } catch (IOException ignored) {
+                // Older hosts can refuse VIEWER1. Never retry or end the display.
+            }
+        }, "Screenferry viewer").start();
     }
 
     // Mark the route closed on the cancelling thread, before dispatching
@@ -270,6 +294,7 @@ final class Tailnet implements Closeable {
         if (closed) return false;
         closed = true;
         if (pending != null) pending.cancel(false);
+        if (viewer != null) viewer.cancel();
         return true;
     }
 

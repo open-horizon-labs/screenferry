@@ -3,6 +3,7 @@ package dev.daylight.display;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Intent;
+import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.media.*;
@@ -15,6 +16,11 @@ import java.io.*;
 import java.nio.ByteBuffer;
 import java.net.InetAddress;
 import java.util.List;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.LinkedBlockingQueue;
 
@@ -58,6 +64,7 @@ public class Viewer extends Activity implements SurfaceHolder.Callback {
         getWindow().getDecorView().setSystemUiVisibility(5894);
         layout = new FrameLayout(this);
         layout.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+            if (windowWidth != r - l || windowHeight != b - t) touch.invalidateFrame();
             windowWidth = r - l;
             windowHeight = b - t;
             fitVideo();
@@ -569,7 +576,9 @@ public class Viewer extends Activity implements SurfaceHolder.Callback {
         session = new Session(holder.getSurface());
         session.start();
     }
-    public void surfaceChanged(SurfaceHolder h, int f, int w, int height) {}
+    public void surfaceChanged(SurfaceHolder h, int f, int w, int height) {
+        touch.invalidateFrame();
+    }
     public void surfaceDestroyed(SurfaceHolder h) {
         clearSwitch();
         resetApps();
@@ -981,7 +990,8 @@ public class Viewer extends Activity implements SurfaceHolder.Callback {
             }
         }
 
-        final class Connection {
+        final class Connection extends ViewerWire {
+            Decoder rendered;
             final Closeable socket;
             final boolean remote;
             final DisplayReport report;
@@ -1004,6 +1014,53 @@ public class Viewer extends Activity implements SurfaceHolder.Callback {
                 runOnUiThread(() -> {
                     if (session == Session.this && client == socket && !stopped && !(remote && cancelled)) action.run();
                 });
+            }
+            private <T> T onDisplay(Callable<T> action) throws IOException {
+                FutureTask<T> task = new FutureTask<>(action);
+                runOnUiThread(task);
+                try {
+                    return task.get(2, TimeUnit.SECONDS);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new InterruptedIOException();
+                } catch (TimeoutException | ExecutionException failure) {
+                    return null;
+                } finally {
+                    task.cancel(false); // A delayed UI callback must not replay an expired click.
+                }
+            }
+            private boolean current() {
+                return session == Session.this && client == socket && !stopped && !cancelled &&
+                        resumed && hasWindowFocus() && streaming && onboarding.getVisibility() != View.VISIBLE &&
+                        rendered != null && !rendered.closed && surface.isValid();
+            }
+            private boolean matches(Frame frame) {
+                return current() && touch.matches(frame) &&
+                        videoWidth == frame.width && videoHeight == frame.height;
+            }
+            @Override Frame capture(OutputStream png) throws IOException {
+                Frame frame = onDisplay(() -> current() ? touch.frame(videoWidth, videoHeight) : null);
+                if (frame == null || (long)frame.width * frame.height > 16 * 1024 * 1024) return null;
+                // Copy only the decoder's surface, never the Android window or overlays.
+                Bitmap pixels = Bitmap.createBitmap(frame.width, frame.height, Bitmap.Config.ARGB_8888);
+                CompletableFuture<Integer> copy = new CompletableFuture<>();
+                try {
+                    PixelCopy.request(surface, pixels, copy::complete, new Handler(Looper.getMainLooper()));
+                    if (copy.get(2, TimeUnit.SECONDS) != PixelCopy.SUCCESS ||
+                            !pixels.compress(Bitmap.CompressFormat.PNG, 100, png)) return null;
+                    return Boolean.TRUE.equals(onDisplay(() -> matches(frame))) ? frame : null;
+                } catch (IllegalArgumentException | IllegalStateException | TimeoutException | ExecutionException failure) {
+                    return null;
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new InterruptedIOException();
+                } finally {
+                    // If a copy is still in flight, Android retains the bitmap until completion.
+                    if (copy.isDone()) pixels.recycle();
+                }
+            }
+            @Override boolean click(Frame frame, int nx, int ny) throws IOException {
+                return Boolean.TRUE.equals(onDisplay(() -> matches(frame) && touch.click(nx, ny)));
             }
             void sample() {
                 long now = SystemClock.elapsedRealtime(), cpu = android.os.Process.getElapsedCpuTime();
@@ -1039,6 +1096,7 @@ public class Viewer extends Activity implements SurfaceHolder.Callback {
                     if (remote) {
                         acknowledged = true;
                         touch.ready(control, fleet.input);
+                        fleet.startViewer(this);
                         sample();
                     } else {
                         control.writeByte('R');
@@ -1121,6 +1179,8 @@ public class Viewer extends Activity implements SurfaceHolder.Callback {
                         } else c.setOnFrameRenderedListener(null, null);
                         connection.ui(() -> {
                             if (closed) return;
+                            connection.rendered = this;
+                            touch.invalidateFrame();
                             parked.setVisibility(View.GONE);
                             connection.acknowledge();
                             updateOverlays();

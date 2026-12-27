@@ -33,6 +33,12 @@ final class TouchInput implements View.OnTouchListener {
         writer.start();
         queue = new Handler(writer.getLooper());
     }
+    void invalidateFrame() { if (fleet != null) fleet.invalidateFrame(); }
+    ViewerWire.Frame frame(int width, int height) {
+        return fleet == null ? null : new ViewerWire.Frame(width, height, fleet, !tracking);
+    }
+    boolean matches(ViewerWire.Frame frame) { return frame.matches(fleet); }
+    boolean click(int x, int y) { return !tracking && fleet.click(x, y); }
     void attach(OutputStream out) {
         channel = out;
         fleet = null;
@@ -55,9 +61,10 @@ final class TouchInput implements View.OnTouchListener {
                     return;
                 }
             }
-            long queued = SystemClock.elapsedRealtime();
+            FleetInput click = bytes.length == 14 ? fleet : null;
+            long queued = SystemClock.elapsedRealtime(), epoch = click == null ? 0 : click.generation();
             queue.postDelayed(() -> {
-                if (channel != out) return;
+                if (channel != out || (click != null && click.generation() != epoch)) return;
                 // A stale up cannot just be dropped: end the old connection
                 // so the host releases held keys and buttons on disconnect.
                 if (SystemClock.elapsedRealtime() - queued >= 3000) {

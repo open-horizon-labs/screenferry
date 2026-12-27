@@ -11,6 +11,7 @@ final class FleetInput {
     private final int requested;
     private int granted, selected, buttons;
     private boolean focused;
+    private volatile long generation;
     private final Keys keys;
 
     FleetInput(int requested, Consumer<byte[]> sink) {
@@ -25,11 +26,25 @@ final class FleetInput {
     }
     int granted() { return granted; }
     boolean pointer() { return (selected & MOUSE) != 0; }
+    long generation() { return generation; }
+    void invalidateFrame() { generation++; }
+    boolean canClick() { return pointer() && buttons == 0; }
+    boolean click(int x, int y) {
+        if (!canClick()) return false;
+        // Queue down and up together so a later cancellation cannot split them.
+        ByteBuffer pair = ByteBuffer.allocate(14);
+        for (int action = 1; action <= 2; action++)
+            pair.put((byte)action).putShort((short)x).putShort((short)y).putShort((short)0);
+        sink.accept(pair.array());
+        return true;
+    }
     void offer(int roles) {
+        if (granted != (requested & roles)) invalidateFrame();
         granted = requested & roles;
         select(focused ? granted : 0);
     }
     void focus(boolean active) {
+        if (!active) invalidateFrame();
         focused = active;
         select(active ? granted : 0);
     }

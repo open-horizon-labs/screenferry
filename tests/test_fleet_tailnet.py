@@ -3,6 +3,8 @@
 Never contact real tailscaled, a desktop, an input device or a system graph.
 """
 import asyncio
+import base64
+import importlib.util
 from functools import partial
 import io
 import ipaddress
@@ -152,6 +154,10 @@ class TailnetTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(stop, relay)
         self.assertEqual(await asyncio.wait_for(relay.stderr.readline(), 3), b'VM pointer relay ready\n')
         self.config.remote['windows'] = {1: (sys.executable, str(target), 'bridge', str(root), domain, str(frame))}
+        with_mcp = importlib.util.find_spec('mcp') is not None
+        if with_mcp:
+            from agent_mcp import Desktop, server
+            from mcp.shared.memory import create_connected_server_and_client_session
         self.enterContext(patch.object(fleet_client, 'Tailnet', partial(Tailnet, port=self.port)))
         self.enterContext(patch.object(socket, 'gethostbyname', return_value=IP))
         self.enterContext(patch.dict(os.environ, SSL_CERT_FILE=self.settings['cert_file']))
@@ -208,6 +214,25 @@ class TailnetTests(unittest.IsolatedAsyncioTestCase):
         grant = self.service.controls[seat]
         first_window = await verify_click_and_shift()
 
+        if with_mcp:
+            agent = Desktop(Tailnet(NAME, 'desk', 'windows', self.port))
+            self.enterContext(agent.connection)
+            async with asyncio.timeout(6), create_connected_server_and_client_session(server(agent)) as client:
+                while not self.service.viewers('windows'):
+                    await asyncio.sleep(.01)
+                shot = await client.call_tool('list_windows', {})
+                self.assertFalse(shot.isError, shot.content[0].type)
+                meta = shot.structuredContent['screenshot']
+                self.assertEqual((meta['width'], meta['height'], meta['clickable']), (320, 240, True))
+                self.assertEqual(shot.content[0].type, 'image')
+                click = dict(window_id=meta['window_id'], screenshot_id=meta['screenshot_id'], x=80, y=180)
+                self.assertFalse((await client.call_tool('click', click)).isError)
+                events = [struct.unpack('>BHHh', await loop.sock_recv(pointer, 7)) for _ in range(2)]
+                self.assertEqual([event[0] for event in events], [1, 2])
+                for _, x, y, _ in events:
+                    self.assertAlmostEqual(x / 65535, .25, delta=.01)
+                    self.assertAlmostEqual(y / 65535, .75, delta=.01)
+
         # The child dies; actual fleet_vm and receiver code retire only DATA.
         _, interrupt = await asyncio.open_unix_connection(root / 'drop-data.sock')
         interrupt.close()
@@ -216,6 +241,9 @@ class TailnetTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(self.service.controls[seat], grant)
         second_window = await verify_click_and_shift()
         self.assertNotEqual(first_window, second_window)
+        if with_mcp:
+            old = await agent.request('screenshot', window_id=meta['window_id'])
+            self.assertIn('error', old)
 
         # A regular window close terminates the receiver; a normal reopen
         # gets a new CONTROL grant and the same scoped aux mouse route.
@@ -269,12 +297,106 @@ class TailnetTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             self.config.enroll(self.root / 'private', 'linux', ['mic'])
         for options in [dict(admission='auto'), dict(address='0.0.0.0'), dict(address='10.0.0.1'),
-                        dict(accessibility={'windows': 'guest'}), dict(cert_file='relative.pem')]:
+                        dict(accessibility={'windows': 'user@unused'}), dict(cert_file='relative.pem')]:
             with self.subTest(options=options), self.assertRaises(ValueError):
                 Config(self.settings | options, self.root)
         for name in ['127.0.0.1', 'desk', 'example.com', 'desk.bad.ts.net.example', '*.example.ts.net']:
             with self.subTest(name=name), self.assertRaises(ValueError):
                 Tailnet(name, 'desk')
+
+    async def test_tailnet_agent_no_profile_no_video_and_peer_loss(self):
+        import agent_api
+        config = Config(self.settings | {'applications': {'windows': 'guest'}}, self.root)
+        self.assertEqual(config.agents['windows'], 'guest')
+        self.assertEqual(Config(self.settings | {'accessibility': {'windows': 'guest'}},
+                                self.root).agents['windows'], 'guest')
+        self.service.config = config
+        provider = '''
+import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    print(json.dumps({'op':req['op']}),flush=True)
+'''
+        with patch.object(agent_api, '_command', return_value=[sys.executable, '-c', provider]) as launch:
+            for bad in ['TAILNET ACCESS1 desk windows token', 'TAILNET ACCESS1 other windows',
+                        'TAILNET ACCESS1 desk macos']:
+                await self.denied(bad)
+            with patch.dict(self.nodes[PAD], Expired=True):
+                await self.denied('TAILNET ACCESS1 desk windows')
+            reader, writer = await self.send('TAILNET ACCESS1 desk windows')
+            self.assertEqual(await reader.readline(), b'OK windows\n')
+            for req in [dict(op='list_windows'), dict(op='screenshot', window_id='w'),
+                        dict(op='click', window_id='w', screenshot_id='s', x=1, y=0)]:
+                data = agent_api.encode(req)
+                writer.write(agent_api.SIZE.pack(len(data)) + data)
+                size, = agent_api.SIZE.unpack(await reader.readexactly(4))
+                self.assertEqual(json.loads(await reader.readexactly(size)), {'op': req['op']})
+            launch.assert_called_once_with('windows', 'guest')
+            self.assertFalse(self.service.screens)
+            self.assertFalse(config.grants())
+            self.nodes[PAD]['Expired'] = True
+            self.assertEqual(await asyncio.wait_for(reader.read(), 2), b'')
+
+    @unittest.skipUnless(importlib.util.find_spec('mcp'), 'Needs MCP SDK')
+    async def test_mcp_receiver_only_fallback_pins_data_and_rejects_replay(self):
+        from agent_mcp import Desktop, server
+        from mcp.shared.memory import create_connected_server_and_client_session
+
+        control, writer = await self.ready(PAD, 'display,mouse')
+        key = digest('tailscale:pad')
+        self.service.linux = Mock()
+        self.service.linux.poll.return_value = None
+        writer.write(b'REQUEST\n')
+        async with asyncio.timeout(2):
+            while key not in self.service.screens:
+                await asyncio.sleep(.01)
+        local, sender = await asyncio.open_unix_connection(self.root / 'daylight-display' / f'wifi-{key}.sock')
+        self.addCleanup(sender.close)
+        command, ticket = (await control.readline()).decode().split()
+        self.assertEqual(command, 'START')
+        data, stream = await self.send('TAILNET DATA desk linux ' + ticket)
+        self.assertEqual(await data.readline(), b'OK\n')
+        register = 'TAILNET VIEWER1 desk linux ' + ticket
+        await self.denied(register, PHONE)
+        await self.denied(register + '0')
+        await self.denied(register.replace('linux', 'windows'))
+        incoming, outgoing = await self.send(register)
+        self.assertEqual(await incoming.readline(), b'OK\n')
+        await self.denied(register)
+
+        async def request():
+            size = int.from_bytes(await incoming.readexactly(4), 'big')
+            return json.loads(await incoming.readexactly(size))
+
+        def respond(data):
+            outgoing.write(len(data).to_bytes(4, 'big') + data)
+
+        self.enterContext(patch('socket.gethostbyname', return_value=IP))
+        self.enterContext(patch.dict(os.environ, SSL_CERT_FILE=self.settings['cert_file']))
+        desktop = Desktop(Tailnet(NAME, 'desk', port=self.port))
+        self.enterContext(desktop.connection)
+        png = base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=')
+        async with asyncio.timeout(6), create_connected_server_and_client_session(server(desktop)) as client:
+            listing = asyncio.create_task(client.call_tool('list_windows', {}))
+            self.assertEqual(await request(), {'op': 'screenshot'})
+            respond(b'{"screenshot_id":"one","width":1,"height":1,"clickable":true}')
+            respond(png)
+            shot = await listing
+            self.assertEqual(base64.b64decode(shot.content[0].data), png)
+            info = shot.structuredContent['screenshot']
+            window = info['window_id']
+            self.assertTrue(window.startswith('viewer:' + key + ':'))
+            self.assertNotIn(ticket, window)
+            click = dict(window_id=window, screenshot_id='one', x=0, y=0)
+            pending = asyncio.create_task(client.call_tool('click', click))
+            self.assertEqual(await request(), dict(op='click', screenshot_id='one', x=0, y=0))
+            respond(b'{"ok":true}')
+            self.assertTrue((await pending).structuredContent['ok'])
+            self.assertTrue((await client.call_tool('click', click)).isError)
+            stream.close()
+            self.assertEqual(await incoming.read(), b'')
+            self.assertTrue((await client.call_tool('screenshot', {'window_id': window})).isError)
+            await self.denied(register)
 
     def graph_listener(self):
         listener = self.enterContext(socket.socket(socket.AF_UNIX))

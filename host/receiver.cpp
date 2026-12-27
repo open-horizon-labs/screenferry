@@ -1,6 +1,7 @@
 // SSH broker or DCS6 fleet display on stdin, reverse channel on stdout.
 #include "receiver_input.hpp"
 #include "receiver_visibility.hpp"
+#include "receiver_viewer.hpp"
 #include <atomic>
 #include <climits>
 #include <csignal>
@@ -35,6 +36,7 @@ void reply(const void *data, size_t size) {
 struct Feedback {
     int64_t tag = AV_NOPTS_VALUE;
     uint16_t decodeUS = 0;
+    uint64_t mode = 0;
 };
 
 class Stream {
@@ -42,6 +44,7 @@ class Stream {
     const std::optional<unsigned> fleet;
     std::atomic<bool> rendered{false}, offered{false};
     Feedback feedback;
+    std::atomic<uint64_t> mode{0};
     std::atomic<bool> stopping{false};
     std::mutex mutex;
     const AVCodec *codec = avcodec_find_decoder(AV_CODEC_ID_H264);
@@ -131,6 +134,9 @@ class Stream {
                             w = AV_RB16(header + 8);
                             h = AV_RB16(header + 10);
                             if (!vmSize(w, h)) throw std::runtime_error("Invalid fleet VM display size");
+                            // Invalidate the previous mode before the next IDR,
+                            // even if the dimensions quickly change back.
+                            ++mode;
                             continue;
                         }
                         if ((pts & ~uint64_t(7)) == 0x5346490200ULL) {
@@ -186,6 +192,7 @@ class Stream {
                     auto us = std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count();
                     feedback = {latest->pts, uint16_t(std::min<int64_t>(us, 65535))};
                 }
+                feedback.mode = mode;
                 if (empty) wake();
             }
             if (result != AVERROR(EAGAIN) && result != AVERROR_EOF)
@@ -203,6 +210,7 @@ public:
     }
 
     bool authorized() const { return !fleet || !*fleet || offered; }
+    bool current(uint64_t presentedMode) const { return mode == presentedMode; }
 
     void start() {
         if (!codec || !decoder || !packet || !decoded || !latest)
@@ -212,6 +220,7 @@ public:
                 decode();
             } catch (const std::exception&) {
                 std::lock_guard lock(mutex);
+                ++mode;
                 failure = std::current_exception();
                 wake();
             }
@@ -225,6 +234,7 @@ public:
         if (suspended && failure) std::rethrow_exception(failure);
         if (!suspended && latest->data[0]) {
             report = feedback;
+            av_frame_unref(frame);
             av_frame_move_ref(frame, latest);
             return true;
         }
@@ -252,6 +262,7 @@ class Picture {
     SwsContext *sws = nullptr;
     AVFrame *frame = av_frame_alloc(), *converted = av_frame_alloc();
     int width = 0, height = 0;
+    uint64_t mode = 0;
 
 public:
     explicit Picture(SDL_Renderer *r) : renderer(r) {}
@@ -268,9 +279,15 @@ public:
         return texture ? sf::fit(w, h, width, height) : SDL_Rect{};
     }
 
-    bool update(Stream& stream, Feedback& report, bool suspended) {
+    const AVFrame *current(const Stream &stream) const {
+        return stream.current(mode) && frame->data[0] ? frame : nullptr;
+    }
+
+    bool update(Stream& stream, Feedback& report, bool suspended, sf::Viewer &viewer) {
         if (!frame || !converted) throw std::runtime_error("Cannot allocate video frame");
         if (!stream.take(frame, report, suspended)) return false;
+        if (mode != report.mode) viewer.invalidate();
+        mode = report.mode;
         if (!texture || width != frame->width || height != frame->height) {
             SDL_DestroyTexture(texture);
             av_frame_unref(converted);
@@ -299,7 +316,7 @@ public:
         }
         check(SDL_UpdateYUVTexture(texture, nullptr, src->data[0], src->linesize[0], src->data[1],
                                    src->linesize[1], src->data[2], src->linesize[2]) == 0);
-        av_frame_unref(frame);
+        if (!viewer.enabled()) av_frame_unref(frame);
         return true;
     }
 
@@ -473,7 +490,7 @@ void writeClipboard(const char *text) {
 }
 
 void view(const char *title, bool dynamic, int control, std::optional<int> paste,
-          std::optional<unsigned> fleet, unsigned sshRoles, bool ctrlV) {
+          std::optional<unsigned> fleet, unsigned sshRoles, bool ctrlV, int viewerFd) {
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "linear");
     std::unique_ptr<SDL_Window, decltype(&SDL_DestroyWindow)> window(
         SDL_CreateWindow(title, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 1280, 720,
@@ -483,6 +500,7 @@ void view(const char *title, bool dynamic, int control, std::optional<int> paste
         SDL_CreateRenderer(window.get(), -1, 0), SDL_DestroyRenderer);
     check(bool(renderer));
     Picture picture(renderer.get());
+    sf::Viewer viewer(viewerFd);
     picture.draw();
     if (paste && *paste >= 0) std::signal(SIGCHLD, SIG_IGN); // Reap notify-send and wl-copy automatically.
     std::unique_ptr<sf::Visibility> visibility;
@@ -544,11 +562,14 @@ void view(const char *title, bool dynamic, int control, std::optional<int> paste
         if (SDL_WaitEventTimeout(&e, input.pasting() ? 16 : 100)) {
             do {
                 if (e.type == SDL_QUIT) return;
+                if (e.type == SDL_KEYDOWN || e.type == SDL_MOUSEBUTTONDOWN || e.type == SDL_MOUSEWHEEL)
+                    viewer.invalidate(); // Local takeover supersedes an earlier screenshot.
                 if (e.type == SDL_WINDOWEVENT) {
                     if (visibility) visibility->event(e.window);
                     switch (e.window.event) {
                         case SDL_WINDOWEVENT_CLOSE: return;
                         case SDL_WINDOWEVENT_SIZE_CHANGED:
+                            viewer.invalidate();
                             input.interruptPaste();
                             bounds = picture.bounds(window.get());
                             redraw = true;
@@ -556,6 +577,7 @@ void view(const char *title, bool dynamic, int control, std::optional<int> paste
                         case SDL_WINDOWEVENT_EXPOSED: redraw = true; break;
                         case SDL_WINDOWEVENT_HIDDEN:
                         case SDL_WINDOWEVENT_MINIMIZED:
+                            viewer.invalidate();
                             input.interruptPaste();
                             minimized = true;
                             if (fleet) input.focus(false);
@@ -567,8 +589,13 @@ void view(const char *title, bool dynamic, int control, std::optional<int> paste
                         case SDL_WINDOWEVENT_FOCUS_GAINED:
                             input.focus(ready && announced && !fleetHidden && !minimized);
                             break;
-                        case SDL_WINDOWEVENT_FOCUS_LOST: input.focus(false); break;
+                        case SDL_WINDOWEVENT_FOCUS_LOST:
+                            viewer.invalidate();
+                            input.focus(false);
+                            break;
                     }
+                } else if (e.type == SDL_RENDER_DEVICE_RESET || e.type == SDL_RENDER_TARGETS_RESET) {
+                    viewer.invalidate();
                 } else if (ready && SDL_GetKeyboardFocus() == window.get() && input.handle(e, bounds)) {
                     bool fullscreen = SDL_GetWindowFlags(window.get()) & SDL_WINDOW_FULLSCREEN;
                     check(SDL_SetWindowFullscreen(window.get(), fullscreen ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP) == 0);
@@ -616,7 +643,7 @@ void view(const char *title, bool dynamic, int control, std::optional<int> paste
             stream->start();
         }
         Feedback report;
-        if (picture.update(*stream, report, fleetHidden && ready)) {
+        if (picture.update(*stream, report, fleetHidden && ready, viewer)) {
             picture.draw();
             if (!ready || dynamic) bounds = picture.bounds(window.get());
             if (!ready) {
@@ -651,7 +678,12 @@ void view(const char *title, bool dynamic, int control, std::optional<int> paste
             input.focus(!fleetHidden && SDL_GetKeyboardFocus() == window.get());
             std::fputs("READY\n", stderr);
             announced = true;
+            viewer.ready();
             if (!fleetHidden) attachPaste(true);
+        }
+        if (viewer.enabled() && announced) {
+            const bool active = ready && !fleetHidden && !minimized && SDL_GetKeyboardFocus() == window.get();
+            viewer.poll(input, active ? picture.current(*stream) : nullptr);
         }
         if (ready && fleet) {
             Uint64 now = SDL_GetTicks64();
@@ -715,6 +747,14 @@ int main(int argc, char **argv) {
         }
         if (ctrlV && (!vm || !(fleet.value_or(sshRoles) & sf::input::keyboard)))
             throw std::runtime_error("Ctrl+V sharing requires keyboard permission on a Windows display");
+        int viewerFd = fleet && !fleetWindow ? inheritedSocket("SCREENFERRY_VIEWER_FD", false) : -1;
+        if (viewerFd >= 0) {
+            sockaddr_storage peer{};
+            socklen_t length = sizeof peer;
+            if (viewerFd == paste.value_or(-1) ||
+                getpeername(viewerFd, reinterpret_cast<sockaddr *>(&peer), &length) || peer.ss_family != AF_UNIX)
+                viewerFd = -1;
+        }
         // SDL auto-inhibits org.freedesktop.ScreenSaver and Wayland idle
         // during video init, which cancels Omarchy's idle cycle (and with it
         // the lock that blanks the panel). Override any environment default
@@ -722,7 +762,7 @@ int main(int argc, char **argv) {
         SDL_SetHintWithPriority(SDL_HINT_VIDEO_ALLOW_SCREENSAVER, "1", SDL_HINT_OVERRIDE);
         check(SDL_Init(SDL_INIT_VIDEO) == 0);
         SDL_EnableScreenSaver();
-        view(argv[1], window || vm || fleetWindow, control, paste, fleet, sshRoles, ctrlV);
+        view(argv[1], window || vm || fleetWindow, control, paste, fleet, sshRoles, ctrlV, viewerFd);
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
         SDL_Quit();

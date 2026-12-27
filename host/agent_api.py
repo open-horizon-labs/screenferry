@@ -1,4 +1,4 @@
-"""ACCESS1: one paired session, one native handle namespace, no display attachment."""
+"""ACCESS1: native window controls and optional views of live DATA attachments."""
 import asyncio
 import json
 from pathlib import Path
@@ -11,11 +11,13 @@ import receiver
 SIZE = struct.Struct('!I')
 MAX_REQUEST = 32768
 MAX_REPLY = 8 * 1024 * 1024
+MAX_IMAGE = 32 * 1024 * 1024
 _FILTERS = {'role', 'name', 'enabled', 'value'}
 _FIELDS = {
     'list_windows': set(), 'inspect_window': {'window_id', 'limit'},
     'press': {'element_id'}, 'set_value': {'element_id', 'value'},
     'screenshot': {'window_id'}, 'find': {'window_id', *_FILTERS},
+    'click': {'window_id', 'screenshot_id', 'x', 'y'},
     'wait_for': {'window_id', 'timeout_ms', 'present', *_FILTERS},
 }
 
@@ -26,9 +28,11 @@ def _validate(request, roles):
     op = request['op']
     if op not in _FIELDS or request.keys() - {'op'} - _FIELDS[op]:
         raise ValueError('Unknown operation or argument')
-    if 'accessibility' not in roles or (op == 'screenshot' and 'screenshot' not in roles):
+    if 'accessibility' not in roles or (op in ('screenshot', 'click') and 'screenshot' not in roles):
         raise PermissionError('Role not granted')
-    for field in ('element_id', 'window_id'):
+    if op == 'click' and not {'x', 'y'} <= request.keys():
+        raise ValueError('Expected screenshot pixel coordinates')
+    for field in ('element_id', 'window_id', 'screenshot_id'):
         if field in _FIELDS[op] and not request.get(field):
             raise ValueError(f'Expected {field}')
     if op in ('find', 'wait_for') and not request.keys() & _FILTERS:
@@ -39,6 +43,9 @@ def _validate(request, roles):
         if key in ('enabled', 'present'):
             if type(value) is not bool:
                 raise ValueError('Expected boolean')
+        elif key in ('x', 'y'):
+            if type(value) is not int or not 0 <= value < 32768:
+                raise ValueError('Invalid screenshot coordinate')
         elif key in ('timeout_ms', 'limit'):
             maximum = 30000 if key == 'timeout_ms' else 1000
             if type(value) is not int or not 1 <= value <= maximum:
@@ -99,19 +106,79 @@ def encode(value):
     return json.dumps(value, separators=(',', ':'), ensure_ascii=False, allow_nan=False).encode()
 
 
-async def serve_agent(reader, writer, target, destination, roles, valid):
+class Viewer:
+    """Only the paired DATA receiver may provide pixels or consume its own clicks."""
+
+    def __init__(self, device, attachment, reader, writer, valid):
+        self.window_id = f'viewer:{device}:{attachment}'
+        self.reader, self.writer, self.valid = reader, writer, valid
+        self.busy = False
+
+    def close(self):
+        self.writer.close()
+
+    async def block(self, limit):
+        length, = SIZE.unpack(await self.reader.readexactly(4))
+        if not 0 < length <= limit:
+            raise ValueError('Invalid viewer frame')
+        return await self.reader.readexactly(length)
+
+    async def call(self, request):
+        if self.busy or not self.valid():
+            return {'error': 'Receiver busy or disconnected'}
+        self.busy = True
+        try:
+            data = encode({k: v for k, v in request.items() if k != 'window_id'})
+            async with asyncio.timeout(10):
+                self.writer.write(SIZE.pack(len(data)) + data)
+                await self.writer.drain()
+                reply = json.loads(await self.block(4096))
+                if not self.valid() or not isinstance(reply, dict):
+                    raise ValueError
+                if isinstance(reply.get('error'), str):
+                    return {'error': reply['error']}
+                if request['op'] == 'click':
+                    if reply.get('ok') is not True:
+                        raise ValueError
+                    return {'ok': True}
+                token = reply.get('screenshot_id')
+                if (not isinstance(token, str) or not 1 <= len(token) <= 128
+                        or type(reply.get('clickable')) is not bool):
+                    raise ValueError
+                png = await self.block(MAX_IMAGE)
+                if (not self.valid() or not png.startswith(b'\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR')
+                        or len(png) < 24 or struct.unpack_from('!II', png, 16) !=
+                        (reply.get('width'), reply.get('height'))):
+                    raise ValueError
+                return {'screenshot_id': token, 'clickable': reply['clickable'], 'image': png}
+        except (ValueError, OSError, TimeoutError, asyncio.IncompleteReadError, RecursionError):
+            self.close()
+            return {'error': 'Receiver link lost; last action may have completed'}
+        except asyncio.CancelledError:
+            self.close()
+            raise
+        finally:
+            self.busy = False
+
+
+async def serve_agent(reader, writer, target, destination, roles, valid, *, viewers=None):
     if 'accessibility' not in roles or not valid():
         raise PermissionError
-    command = _command(target, destination)
-    env = await asyncio.to_thread(fleet_workspace.discover, destination) if target == 'linux' else None
-    if not valid():
-        raise PermissionError
-    proc = await asyncio.create_subprocess_exec(
-        *command, env=env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL, limit=MAX_REPLY)
+    proc = env = last_view = None
+    unavailable = destination is None
 
     async def native(request):
-        if env is not None and await asyncio.to_thread(fleet_workspace.discover, destination) != env:
+        nonlocal proc, env
+        if proc is None:
+            command = _command(target, destination)
+            if target == 'linux':
+                env = await asyncio.to_thread(fleet_workspace.discover, destination)
+            if not valid():
+                raise PermissionError
+            proc = await asyncio.create_subprocess_exec(
+                *command, env=env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL, limit=MAX_REPLY)
+        elif env is not None and await asyncio.to_thread(fleet_workspace.discover, destination) != env:
             raise PermissionError
         if not valid() or reader.at_eof():
             raise PermissionError
@@ -126,6 +193,43 @@ async def serve_agent(reader, writer, target, destination, roles, valid):
             raise ConnectionError('Invalid native response')
         return result
 
+    async def dispatch(request):
+        nonlocal unavailable, last_view
+        op = request['op']
+        window = request.get('window_id', '')
+        if window.startswith('viewer:'):
+            viewer = viewers().get(window) if viewers else None
+            if not viewer:
+                return {'error': 'Receiver disconnected; list windows again'}
+            if op not in ('screenshot', 'click'):
+                return {'error': 'Receiver has no accessibility tree'}
+            if op == 'click' and last_view != (window, request['screenshot_id']):
+                return {'error': 'Capture this receiver again before clicking'}
+            last_view = None
+            reply = await viewer.call(request)
+            if reply.get('clickable'):
+                last_view = (window, reply['screenshot_id'])
+            return reply
+        if not unavailable:
+            try:
+                result = await native(request)
+            except (OSError, RuntimeError, ValueError, asyncio.IncompleteReadError):
+                if not viewers or not valid():
+                    raise
+                # Never retry any native action or reuse its IDs in a new process.
+                unavailable = True
+        if unavailable:
+            result = {'error': 'Native accessibility unavailable; list receiver views. '
+                               'The last action may have completed.'}
+        if viewers and op == 'list_windows':
+            surfaces = [{'window_id': key, 'name': 'Receiver display', 'role': 'receiver'}
+                        for key in viewers()]
+            if surfaces:
+                if 'error' in result:
+                    result = {'windows': [], 'native_error': result['error']}
+                result['receivers'] = surfaces
+        return result
+
     try:
         if not valid():
             raise PermissionError
@@ -138,23 +242,33 @@ async def serve_agent(reader, writer, target, destination, roles, valid):
             raw = await asyncio.wait_for(reader.readexactly(length), 5)
             if not valid():
                 return
-            result = await execute(json.loads(raw.decode()), roles, native)
+            result = await execute(json.loads(raw.decode()), roles, dispatch)
             if not valid():
+                return
+            # Forward receiver PNGs without inflating them into a second JSON
+            # string. Only the viewer branch can supply an actual bytes object.
+            image = result.pop('image', None)
+            if isinstance(image, bytes):
+                result['image_bytes'] = len(image)
+            elif 'image_bytes' in result:
                 return
             data = encode(result)
             if len(data) > MAX_REPLY:
                 return
             writer.write(SIZE.pack(len(data)))
             writer.write(data)
+            if isinstance(image, bytes):
+                writer.write(image)
             await asyncio.wait_for(writer.drain(), 10)
     except (TimeoutError, ConnectionError, ValueError, KeyError, RecursionError, asyncio.IncompleteReadError):
         # Never replay an action after an ambiguous failure or log native UI text.
         return
     finally:
-        proc.stdin.close()
-        if proc.returncode is None:
-            try:
-                proc.kill()
-            except ProcessLookupError:
-                pass
-        await proc.communicate()
+        if proc is not None:
+            proc.stdin.close()
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+            await proc.communicate()

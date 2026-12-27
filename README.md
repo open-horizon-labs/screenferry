@@ -313,39 +313,30 @@ Call Memory is off by default. With the meeting connected and permission to tran
 
 ### Give an agent its own connection
 
-An agent can read window controls, press buttons, edit text and wait for changes without opening a video stream. You can watch in a separate viewer. **Accessibility lets the agent act as the signed-in user across the desktop.** A display grant doesn't include it. Use a dedicated account and grant it only to a trusted agent.
+On a Tailscale fleet, **membership is enough**. Any verified peer that can reach the listener can inspect controls, take screenshots and act as the signed-in user. Use Tailscale access rules to restrict who can reach it. There’s no Screenferry enrollment, profile or separate screenshot permission.
 
 <details>
 <summary>Connect an MCP client</summary>
 
-In the fleet host’s `desk.toml`, enable only the desktops you need. The SSH aliases point **inside** the guests, not at the hypervisor.
+Use this stdio command with the same full hostname, workspace and target as Receive:
 
-```toml
-[accessibility]
-linux = true
-macos = "mac-guest"
-windows = "windows-guest"
+```sh
+uv run /path/to/screenferry/host/agent_mcp.py --host machine.tailnet.ts.net --workspace desk --target windows
 ```
+
+Start with `list_windows`. Use `inspect_window` or `find` to locate controls, `press` or `set_value` to operate them, and `wait_for` to verify the result. Native controls work without a viewer. If inspection finds no controls or a search has no matches, the result includes a snapshot of that window when available.
+
+Connected receivers also appear under `receivers`. Use their `window_id` for the remote image as rendered by that viewer, without the local desktop or app chrome. If there are no native windows and just one receiver, `list_windows` includes its image automatically. With several receivers, choose one by ID. View-only receivers cannot send clicks.
+
+`screenshot` returns a PNG and its dimensions. For a clickable image, call `click` with the returned `window_id`, `screenshot_id` and zero-based `x`, `y` pixels from the PNG’s top left. Each click consumes the snapshot. Capture again after a move, resize, focus change or reconnect. Check the result before repeating an action.
+
+For native controls, the fleet host uses its pinned Linux session, configured Mac host or Windows `[applications]` guest alias. If Windows has no app route, set `windows = "windows-guest"` under `[accessibility]` in the host configuration. This is the SSH destination **inside the guest**, not the hypervisor.
 
 - **Linux:** use the pinned `[linux]` session above, with AT-SPI2 and Python GObject bindings. Window snapshots require `grim -T` and compositor support for single-window capture.
 - **Mac:** use the Mac host above with Accessibility enabled. Only video and snapshots require Screen Recording. Snapshots require macOS to expose an exact window ID.
 - **Windows:** in the signed-in desktop, run `.\windows\install.ps1 -AtSignIn` in non-elevated PowerShell with the .NET SDK, or add `-Package` with a self-contained Windows publish directory. This replaces the old Startup shortcut with a per-user **Screenferry Accessibility** task. It runs without a console, only while you're signed in. Every minute, Task Scheduler starts the broker if it's not already running. To stop guest access, **disable the task and then end it** in Task Scheduler. For a manual install, omit `-AtSignIn` on first install and run `screenferry-accessibility-broker --broker` on subsequent sign-ins. SSH still uses `screenferry-accessibility`.
 
-Start the fleet service with that configuration. `python3 host/fleet_tether.py list` shows advertised targets on a fleet-enabled Tether. Discovery doesn't authorize a connection.
-
-```sh
-python3 host/fleet_config.py --config desk.toml enroll --target macos --out agent.json accessibility
-```
-
-Transfer `agent.json` privately to the agent machine (mode `0600`). Use this stdio command in your MCP client, with absolute paths:
-
-```sh
-uv run /path/to/screenferry/host/agent_mcp.py --profile /private/agent.json
-```
-
-Start with `list_windows`, then `inspect_window` or `find`. Use the returned IDs for `press` and `set_value`, and `wait_for` to check the result. IDs belong to this connection; inspect again after reconnecting.
-
-Add `screenshot` after `accessibility` when enrolling to allow single-window images. Images can include sensitive content. To cut off access, run `python3 host/fleet_config.py --config desk.toml revoke DEVICE_ID` using the ID printed at enrollment.
+On Linux, native window clicks invoke the accessible control under the pixel. For a canvas or a window with no accessible controls, use the receiver image instead. Existing private, non-Tailscale hosts still accept `--profile /private/agent.json` with the permissions stored on that host.
 
 </details>
 

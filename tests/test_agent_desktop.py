@@ -137,12 +137,17 @@ class AgentDesktop(unittest.IsolatedAsyncioTestCase):
             await call('press', element_id=button['element_id'])
             result = await call('wait_for', **form, role='button', name=text)
             self.assertEqual(result['element']['element_id'], button['element_id'])
+            await call('set_value', element_id=entry['element_id'], value='Clicked')
             shot = await client.call_tool('screenshot', form)
             self.assertFalse(shot.isError, shot.content)
-            image, = shot.content
+            image, metadata = shot.content
             self.assertEqual((image.type, image.mimeType), ('image', 'image/png'))
             window_size = self.dimensions(base64.b64decode(image.data, validate=True))
             self.assertEqual(window_size, self.form_dimensions())
+            click = dict(**form, screenshot_id=json.loads(metadata.text)['screenshot_id'], x=12, y=12)
+            await call('click', **click)
+            await call('wait_for', **form, role='button', name='Clicked')
+            self.assertTrue((await client.call_tool('click', click)).isError)
             self.assertFalse(self.service.controls)
             self.assertFalse(self.service.screens)
             self.assertEqual({r for r, _ in self.service.roles.snapshot()}, {'accessibility', 'screenshot'})

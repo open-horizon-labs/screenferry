@@ -2,6 +2,31 @@ using System;
 
 namespace Screenferry;
 
+// One per ACCESS1 connection. Even a rejected click spends the latest token.
+internal sealed class ScreenshotTicket
+{
+    private (string Token, string Window, System.Drawing.Rectangle Bounds)? latest;
+
+    public string Issue(string window, System.Drawing.Rectangle bounds, bool active)
+    {
+        string token = Guid.NewGuid().ToString("N");
+        latest = active ? (token, window, bounds) : null;
+        return token;
+    }
+
+    public void Clear() => latest = null;
+
+    public System.Drawing.Rectangle Take(string token, string window, int x, int y)
+    {
+        var shot = latest;
+        Clear();
+        if (shot is not { } s || s.Token != token || s.Window != window
+            || !WindowPolicy.InClient(x, y, s.Bounds.Width, s.Bounds.Height))
+            throw new InvalidOperationException();
+        return s.Bounds;
+    }
+}
+
 // Decisions over snapshots, independent of Win32 and the interactive desktop.
 internal static class WindowPolicy
 {

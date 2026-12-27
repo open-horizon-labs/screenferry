@@ -121,7 +121,7 @@ static void tailnetDisplay(nw_connection_t c, NSDictionary *profile, NSString *t
 
 @interface WiFi : NSObject <NSNetServiceBrowserDelegate,NSNetServiceDelegate>
 @property(nonatomic,copy) void (^changed)(void);
-@property(nonatomic,copy) BOOL (^acceptStream)(int);
+@property(nonatomic,copy) BOOL (^acceptStream)(int,NSString *);
 // Picker consumes only count/allKeys. A saved route takes precedence for that
 // pairing until explicitly cleared, never silently retrying a denied route as LAN.
 @property(nonatomic,readonly) NSDictionary *services;
@@ -518,7 +518,7 @@ static void tailnetDisplay(nw_connection_t c, NSDictionary *profile, NSString *t
         if (SFFleetTailnet(self.fleet)) tailnetDisplay(c,v,ticket);
         else
             lineNW(c,[NSString stringWithFormat:@"DATA %@ %@ %@%@\n",v[@"key"],v[@"token"],ticket,routed ? @" PRIVATE" : @""]);
-        if(!routed){[self bridgeData:c];return;}
+        if(!routed){[self bridgeData:c ticket:nil];return;}
         // Consume only the fixed-size handshake; leave any coalesced display bytes queued.
         uint32_t length=probe ? 39 : 3;
         nw_connection_receive(c,length,length,^(dispatch_data_t data,nw_content_context_t ctx,bool end,nw_error_t error){
@@ -538,15 +538,15 @@ static void tailnetDisplay(nw_connection_t c, NSDictionary *profile, NSString *t
                 nw_connection_cancel(c);
             } else if(!end && !memcmp(bytes.bytes,"OK\n",3)){
                 acknowledged=YES;
-                [self bridgeData:c];
+                [self bridgeData:c ticket:SFFleetTailnet(self.fleet) ? ticket : nil];
             } else nw_connection_cancel(c);
         });
     });nw_connection_start(c);
 }
-- (void)bridgeData:(nw_connection_t)c {
+- (void)bridgeData:(nw_connection_t)c ticket:(NSString *)ticket {
         int pair[2];if(socketpair(AF_UNIX,SOCK_STREAM,0,pair)){nw_connection_cancel(c);return;}
         int yes=1;for(int i=0;i<2;i++)setsockopt(pair[i],SOL_SOCKET,SO_NOSIGPIPE,&yes,sizeof yes);
-        if(!self.acceptStream(pair[0])){close(pair[0]);close(pair[1]);nw_connection_cancel(c);return;}
+        if(!self.acceptStream(pair[0],ticket)){close(pair[0]);close(pair[1]);nw_connection_cancel(c);return;}
         int fd=pair[1],rd=dup(fd);[self readData:c fd:rd];
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
             uint8_t buf[4096];ssize_t n;

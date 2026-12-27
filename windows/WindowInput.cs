@@ -88,6 +88,11 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable
     {
         target.Validate();
         if (!Inside(hwnd)) throw new UnauthorizedAccessException();
+        SendAddressed(hwnd, message, value, detail);
+    }
+
+    internal static void SendAddressed(nint hwnd, int message, int value, int detail)
+    {
         const int flags = 2 | 32; // SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT
         if (SendMessageTimeout(hwnd, message, value, detail, flags, 150, out _) == 0)
             throw new IOException("Selected control unavailable");
@@ -224,7 +229,7 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    private struct Point
+    internal struct Point
     {
         public int X, Y;
         // Mouse messages encode signed 16-bit coordinates, including screen coordinates for wheel events.
@@ -232,18 +237,18 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable
             ? (X & 65535) | Y << 16 : throw new InvalidDataException();
     }
     [StructLayout(LayoutKind.Sequential)]
-    private struct Rect { public int Left, Top, Right, Bottom; }
+    internal struct Rect { public int Left, Top, Right, Bottom; }
     [StructLayout(LayoutKind.Sequential)]
     private struct GuiThreadInfo { public int Size, Flags; public nint Active, Focus, Capture, Menu, Move, Caret; public Rect Bounds; }
-    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(nint hwnd, out int pid);
+    [DllImport("user32.dll")] internal static extern uint GetWindowThreadProcessId(nint hwnd, out int pid);
     [DllImport("user32.dll")] private static extern bool GetGUIThreadInfo(uint thread, ref GuiThreadInfo info);
     [DllImport("user32.dll")] private static extern nint GetKeyboardLayout(uint thread);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int MapVirtualKeyEx(int code, int type, nint layout);
     [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)] private static extern int ToUnicodeEx(int key, int scan, byte[] state, [Out] char[] text, int max, int flags, nint layout);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern nint SendMessageTimeout(nint hwnd, int msg, nint wParam, nint lParam, int flags, int timeout, out nint result);
     [DllImport("user32.dll")] private static extern nint ChildWindowFromPointEx(nint hwnd, Point point, int flags);
-    [DllImport("user32.dll")] private static extern nint SetThreadDpiAwarenessContext(nint awareness);
-    [DllImport("user32.dll")] private static extern bool ScreenToClient(nint hwnd, ref Point point);
-    [DllImport("user32.dll")] private static extern bool GetClientRect(nint hwnd, out Rect rect);
+    [DllImport("user32.dll")] internal static extern nint SetThreadDpiAwarenessContext(nint awareness);
+    [DllImport("user32.dll")] internal static extern bool ScreenToClient(nint hwnd, ref Point point);
+    [DllImport("user32.dll")] internal static extern bool GetClientRect(nint hwnd, out Rect rect);
     [DllImport("dwmapi.dll")] private static extern int DwmGetWindowAttribute(nint hwnd, int attribute, out Rect rect, int size);
 }

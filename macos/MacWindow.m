@@ -1,32 +1,10 @@
 #import "MacWindow.h"
 #import "MacAccessibility.h"
-#import <libproc.h>
-#import <unistd.h>
-
-// CGWindowID is unique within a WindowServer session. Bind it to the owning
-// process's full birth stamp, not just a reusable PID or a mutable title.
-static uint64_t birth(pid_t pid) {
-    struct proc_bsdinfo info;
-    if (pid <= 0 || pid == getpid() ||
-        proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, sizeof info) != sizeof info ||
-        info.pbi_uid != getuid() || info.pbi_ruid != getuid()) return 0;
-    return info.pbi_start_tvsec * 1000000ULL + info.pbi_start_tvusec;
-}
-
-typedef struct {
-    CGWindowID number;
-    pid_t pid;
-    uint64_t started;
-} WindowIdentity;
+#import "MacWindowPolicy.h"
 
 static WindowIdentity identity(SCWindow *source) {
     pid_t pid = source.owningApplication.processID;
     return (WindowIdentity){source.windowID, pid, birth(pid)};
-}
-
-static BOOL sameWindow(WindowIdentity selected, WindowIdentity current) {
-    return selected.number && selected.pid > 0 && selected.started &&
-           current.number == selected.number && current.pid == selected.pid && current.started == selected.started;
 }
 
 static NSString *token(WindowIdentity window) {
@@ -35,21 +13,6 @@ static NSString *token(WindowIdentity window) {
 
 static BOOL windowOnly(SCShareableContentStyle style, WindowIdentity selected, WindowIdentity current) {
     return style == SCShareableContentStyleWindow && sameWindow(selected, current);
-}
-
-static CGRect checkedBounds(NSDictionary *row, CGWindowID number, pid_t pid) {
-    NSInteger sharing = [row[(__bridge NSString *)kCGWindowSharingState] integerValue];
-    NSDictionary *bounds = row[(__bridge NSString *)kCGWindowBounds];
-    CGRect rect;
-    if ((sharing != kCGWindowSharingReadOnly && sharing != kCGWindowSharingReadWrite) ||
-        ![row[(__bridge NSString *)kCGWindowNumber] isEqual:@(number)] ||
-        ![row[(__bridge NSString *)kCGWindowOwnerPID] isEqual:@(pid)] ||
-        ![row[(__bridge NSString *)kCGWindowLayer] isEqual:@0] ||
-        ![row[(__bridge NSString *)kCGWindowIsOnscreen] boolValue] ||
-        !([row[(__bridge NSString *)kCGWindowAlpha] doubleValue] > 0) ||
-        !bounds || !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)bounds, &rect) ||
-        !(rect.size.width >= 2 && rect.size.height >= 2) || CGRectIsInfinite(rect)) return CGRectNull;
-    return rect;
 }
 
 static CGRect currentBounds(WindowIdentity selected, WindowIdentity current, NSArray *rows) {
@@ -147,8 +110,7 @@ static BOOL appendRow(NSMutableData *data, NSString *key, NSString *app, NSStrin
     CGEventType type = CGEventGetType(event);
     if (type != kCGEventKeyDown && type != kCGEventKeyUp && type != kCGEventFlagsChanged) {
         if (!CGRectContainsPoint(bounds, CGEventGetLocation(event))) return;
-        CGEventSetIntegerValueField(event, kCGMouseEventWindowUnderMousePointer, _selected.number);
-        CGEventSetIntegerValueField(event, kCGMouseEventWindowUnderMousePointerThatCanHandleThisEvent, _selected.number);
+        targetMouseEvent(event, _selected.number);
     }
     // Never activate an app, move the real cursor, or post to a session tap.
     CGEventPostToPid(_selected.pid, event);

@@ -258,6 +258,7 @@ class _Route:
         self.peer = writer.get_extra_info("peername")[0]
         self.pending = None
         self.data = None
+        self.data_ticket = None
         self.local_task = None
 
     def allowed(self):
@@ -295,6 +296,7 @@ class _Route:
         if future.done() or not hmac.compare_digest(ticket, expected):
             return
         self.data = writer
+        self.data_ticket = ticket
         done = self.done = asyncio.Event()
         future.set_result((reader, writer, done))
         await done.wait()
@@ -309,11 +311,11 @@ class _Route:
             reply = await asyncio.wait_for(control.readline(), 5)
             return reply == f"PROOF {proof}\n".encode() and self.allowed()
         finally:
-            self.data = None
+            self.data = self.data_ticket = None
             done.set()
 
     def release_data(self):
-        self.data = None
+        self.data = self.data_ticket = None
         self.done.set()
 
     async def local(self, reader, writer):

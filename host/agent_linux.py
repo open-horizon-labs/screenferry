@@ -4,6 +4,7 @@
 import base64
 from collections import Counter, OrderedDict
 from dataclasses import dataclass
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -41,23 +42,35 @@ class Client:
     name: str
     app: str
     identity: str
+    rect: tuple
+    focused: bool
 
 
-def clients():
+def hypr_query(signature, command):
+    path = Path(os.environ['XDG_RUNTIME_DIR']) / 'hypr' / signature / '.socket.sock'
+    with socket.socket(socket.AF_UNIX) as ipc:
+        ipc.settimeout(2)
+        ipc.connect(str(path))
+        ipc.sendall(command)
+        with ipc.makefile('rb') as reply:
+            return json.load(reply)
+
+
+def clients(obstacles):
     # The accessibility bus can span several desktops for the same uid. Never
     # discover another compositor if the provisioner's selected one is missing.
     signature = os.environ.get('HYPRLAND_INSTANCE_SIGNATURE')
     if signature:
-        path = Path(os.environ['XDG_RUNTIME_DIR']) / 'hypr' / signature / '.socket.sock'
-        with socket.socket(socket.AF_UNIX) as ipc:
-            ipc.settimeout(2)
-            ipc.connect(str(path))
-            ipc.sendall(b'j/clients')
-            with ipc.makefile('rb') as reply:
-                rows = json.load(reply)
-        for row in rows:
-            if row['mapped'] and not row['hidden'] and not row['xwayland']:
-                yield Client(row['pid'], row['title'], row['class'], row.get('stableId') or row['address'])
+        active = hypr_query(signature, b'j/activewindow').get('address') if obstacles is not None else None
+        for row in hypr_query(signature, b'j/clients'):
+            if row['mapped'] and not row['hidden']:
+                rect = (*row['at'], *row['size'])
+                identity = row.get('stableId') or row['address']
+                if obstacles is not None:
+                    obstacles.append((identity, rect))
+                if not row['xwayland']:
+                    yield Client(row['pid'], row['title'], row['class'], identity, rect,
+                                 row['address'] == active)
     elif os.environ.get('SWAYSOCK'):
         tree = json.loads(subprocess.check_output(
             ['swaymsg', '-s', os.environ['SWAYSOCK'], '-rt', 'get_tree'],
@@ -67,8 +80,16 @@ def clients():
             node = pending.pop()
             pending.extend(node['nodes'])
             pending.extend(node['floating_nodes'])
-            if node.get('pid') and node.get('app_id') and node.get('foreign_toplevel_identifier'):
-                yield Client(node['pid'], node['name'], node['app_id'], node['foreign_toplevel_identifier'])
+            if node.get('pid'):
+                frame, surface = node['rect'], node['window_rect']
+                identity = node.get('foreign_toplevel_identifier')
+                if obstacles is not None and node.get('visible'):
+                    obstacles.append((identity, tuple(frame[k] for k in ('x', 'y', 'width', 'height'))))
+                if node.get('app_id') and identity:
+                    rect = (frame['x'] + surface['x'], frame['y'] + surface['y'],
+                            surface['width'], surface['height'])
+                    yield Client(node['pid'], node['name'], node['app_id'], identity, rect,
+                                 node['focused'] and node.get('visible', False))
     else:
         raise Unavailable('No selected compositor')
 
@@ -145,7 +166,7 @@ def capture(identifier):
         data = image.read()
     if not data.startswith(b'\x89PNG\r\n\x1a\n'):
         raise Unavailable('Window capture unavailable')
-    return base64.b64encode(data).decode('ascii')
+    return data
 
 
 Role = Atspi.Role
@@ -238,11 +259,38 @@ def describe(node, states, role):
     return row, press
 
 
+NO_CLICK = 'No safe primary action here; use a receiver screenshot and click instead'
+
+
+def hit_test(root, x, y, width, height):
+    # Wayland has no safe global mouse synthesis scoped to a toplevel. Walk
+    # the application's own hit-test path in logical window coordinates.
+    coords = Atspi.CoordType.WINDOW
+    bounds = root.get_extents(coords)
+    if (bounds.x, bounds.y, bounds.width, bounds.height) != (0, 0, width, height):
+        raise Unavailable(NO_CLICK)
+    node = root
+    for _ in range(64):
+        child = node.get_accessible_at_point(x, y, coords)
+        if child is None or child == node:
+            break
+        if (child.app != root.app or child.get_parent() != node
+                or not child.get_component_iface() or not child.contains(x, y, coords)):
+            raise Unavailable(NO_CLICK)
+        node = child
+    else:
+        raise Unavailable(NO_CLICK)
+    if node == root:
+        raise Unavailable(NO_CLICK)
+    return node
+
+
 class Session:
     def __init__(self):
         self.windows = {}
         self.elements = {}
         self.handles = OrderedDict()
+        self.shot = None
 
     def element_id(self, key, node, role, actions):
         # Repeated polling must not evict a live handle for the same control.
@@ -258,9 +306,10 @@ class Session:
             del self.elements[expired]
         return token
 
-    def refresh(self):
+    def refresh(self, visual=False):
         check_session()
-        mapped = list(clients())
+        self.obstacles = [] if visual else None
+        mapped = list(clients(self.obstacles))
         context = GLib.MainContext.default()
         while context.iteration(False):
             pass
@@ -301,12 +350,8 @@ class Session:
                 pending.append((children(node), node))
         return {'elements': rows, 'truncated': truncated}
 
-    def act(self, request):
+    def act(self, request, root, node, role):
         op = request['op']
-        window_id, node, role, actions = self.elements[request['element_id']]
-        root, _ = self.windows[window_id]
-        if op not in actions:
-            raise Unavailable('Action not supported')
         # A live object can be reparented, hidden, disabled or made protected
         # between inspection and dispatch. Verify both sides of every link.
         child = node
@@ -329,9 +374,12 @@ class Session:
         if node.get_role() != role:
             raise Unavailable(STALE)
         row, press = describe(node, states, role)
-        if op not in row['actions']:
+        if op == 'click':
+            if press is None or node.get_action_name(press).lower() not in ('press', 'click', 'toggle', 'jump'):
+                raise Unavailable(NO_CLICK)
+        elif op not in row['actions']:
             raise Unavailable('Action no longer supported')
-        if op == 'press':
+        if op in ('press', 'click'):
             ok = node.do_action(press)
         else:
             ok = node.set_text_contents(request['value'])
@@ -339,25 +387,63 @@ class Session:
             raise Unavailable('Application declined the action')
         return {'ok': True}
 
+    def click(self, request, shot, mapped, key, root, client):
+        if not shot or (request['screenshot_id'], key, client) != shot[:3] or not client.focused:
+            raise Unavailable('Stale screenshot or inactive window')
+        _, _, _, identifier, width, height, digest = shot
+        x, y = request['x'], request['y']
+        if type(x) is not int or type(y) is not int or not (0 <= x < width and 0 <= y < height):
+            raise Unavailable('Invalid screenshot coordinates')
+        left, top, w, h = client.rect
+        if w <= 0 or h <= 0 or abs(w * height - h * width) > max(width, height):
+            raise Unavailable(NO_CLICK)
+        x, y = x * w // width, y * h // height
+        if capture_id(client, mapped) != identifier or hashlib.sha256(capture(identifier)).digest() != digest:
+            raise Unavailable('Window changed; take a new screenshot')
+        node = hit_test(root, x, y, w, h)
+        role = node.get_role()
+        after = self.refresh(visual=True)
+        if self.windows.get(key) != (root, client) or capture_id(client, after) != identifier:
+            raise Unavailable(STALE)
+        for other, (ox, oy, ow, oh) in self.obstacles:
+            if other != client.identity and ox <= left + x < ox + ow and oy <= top + y < oy + oh:
+                raise Unavailable('Window may be occluded')
+        if hit_test(root, x, y, w, h) != node:
+            raise Unavailable(STALE)
+        return self.act(request, root, node, role)
+
     def request(self, request):
         op = request['op']
-        mapped = self.refresh()
+        if op in ('screenshot', 'click', 'press', 'set_value'):
+            shot, self.shot = self.shot, None
+        mapped = self.refresh(visual=op in ('screenshot', 'click'))
         if op == 'list_windows':
             return {'windows': [{'window_id': key, 'name': c.name[:512], 'app': c.app[:512]}
                                 for key, (_, c) in self.windows.items()]}
         if op in ('press', 'set_value'):
-            return self.act(request)
+            window_id, node, role, actions = self.elements[request['element_id']]
+            if op not in actions:
+                raise Unavailable('Action not supported')
+            return self.act(request, self.windows[window_id][0], node, role)
         key = request['window_id']
         root, client = self.windows[key]
         if op == 'inspect_window' and 1 <= request['limit'] <= 1000:
             return self.inspect(key, root, request['limit'])
+        if op == 'click':
+            try:
+                return self.click(request, shot, mapped, key, root, client)
+            except GLib.Error:
+                raise Unavailable('Cannot confirm click; inspect a receiver screenshot before retrying') from None
         if op == 'screenshot':
             identifier = capture_id(client, mapped)
             png = capture(identifier)
-            after = self.refresh()
-            if key not in self.windows or capture_id(self.windows[key][1], after) != identifier:
+            after = self.refresh(visual=True)
+            if self.windows.get(key) != (root, client) or capture_id(client, after) != identifier:
                 raise Unavailable(STALE)
-            return {'png': png}
+            token = secrets.token_urlsafe(18)
+            width, height = struct.unpack_from('>II', png, 16)
+            self.shot = token, key, client, identifier, width, height, hashlib.sha256(png).digest()
+            return {'png': base64.b64encode(png).decode('ascii'), 'screenshot_id': token}
         raise Unavailable('Invalid request')
 
 

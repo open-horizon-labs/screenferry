@@ -241,7 +241,8 @@ public final class AndroidTailnetHarness {
             return;
         }
         boolean resume = args[2].startsWith("resume:");
-        String mode = resume ? args[2].substring(7) : args[2];
+        boolean viewer = args[2].startsWith("viewer:");
+        String mode = resume || viewer ? args[2].substring(7) : args[2];
         boolean windows = mode.equals("windows");
         boolean keyboard = windows || mode.equals("keyboard") || mode.equals("both");
         boolean pointer = windows || mode.equals("pointer") || mode.equals("both");
@@ -251,6 +252,30 @@ public final class AndroidTailnetHarness {
             assert mode.equals("linux") || keyboard || pointer;
             video.getOutputStream().write(new byte[]{6, 5, 0, 3, 0});
             assert new DataInputStream(video.getInputStream()).readInt() == 0x44435336;
+            if (viewer) {
+                ByteArrayOutputStream events = new ByteArrayOutputStream();
+                FleetInput input = new FleetInput(route.input, bytes -> events.write(bytes, 0, bytes.length));
+                input.focus(true);
+                input.offer(FleetInput.MOUSE);
+                events.reset();
+                ViewerWire receiver = new ViewerWire() {
+                    Frame capture(OutputStream out) throws IOException {
+                        java.awt.image.BufferedImage image = new java.awt.image.BufferedImage(3, 2,
+                                java.awt.image.BufferedImage.TYPE_INT_RGB);
+                        javax.imageio.ImageIO.write(image, "png", out);
+                        return new Frame(3, 2, input, true);
+                    }
+                    boolean click(Frame frame, int x, int y) {
+                        return frame.matches(input) && input.click(x, y);
+                    }
+                };
+                route.startViewer(receiver);
+                route.startViewer(receiver);
+                // A rejected side channel must leave display DATA usable.
+                assert video.getInputStream().read() == 42;
+                video.getOutputStream().write(events.toByteArray());
+                video.getOutputStream().write(43);
+            }
         } catch (SSLException ex) {
             if (!mode.equals("wildcard")) throw ex;
         } catch (ProtocolException ex) {
@@ -797,6 +822,30 @@ public final class AndroidTailnetHarness {
 
     private static void input() {
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        FleetInput mouse = new FleetInput(2, msg -> bytes.write(msg, 0, msg.length));
+        mouse.focus(true);
+        assert !mouse.click(0, 0);
+        mouse.offer(2);
+        ViewerWire.Frame frame = new ViewerWire.Frame(4, 3, mouse, true);
+        assert frame.clickable && frame.matches(mouse);
+        assert !frame.matches(new FleetInput(2, msg -> { throw new AssertionError(); }));
+        mouse.focus(false);
+        assert !mouse.click(0, 0);
+        mouse.focus(true);
+        assert !frame.matches(mouse);
+        frame = new ViewerWire.Frame(4, 3, mouse, true);
+        mouse.offer(0);
+        mouse.offer(2);
+        assert !frame.matches(mouse);
+        frame = new ViewerWire.Frame(4, 3, mouse, true);
+        mouse.invalidateFrame();
+        assert !frame.matches(mouse);
+        mouse.point(1, 5, 6, 0);
+        assert !mouse.click(1, 1);
+        assert !new ViewerWire.Frame(4, 3, mouse, true).clickable;
+        mouse.point(2, 5, 6, 0);
+        assert !new ViewerWire.Frame(4, 3, mouse, false).clickable;
+        bytes.reset();
         for (int requested : new int[]{0, 3}) {
             FleetInput denied = new FleetInput(requested, msg -> bytes.write(msg, 0, msg.length));
             denied.focus(true);

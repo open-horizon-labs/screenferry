@@ -24,6 +24,7 @@ internal sealed class Session(SecurityIdentifier user)
     private readonly Dictionary<string, Window> windows = new();
     private readonly Dictionary<string, Control> controls = new();
     private readonly Queue<string> order = new();
+    private readonly ScreenshotTicket screenshot = new();
 
     private sealed record Window(string Id, IntPtr Hwnd, (int Pid, uint ThreadId, long Started, string App) Owner,
         nint Cookie, AutomationElement Root, int[] RuntimeId);
@@ -42,7 +43,8 @@ internal sealed class Session(SecurityIdentifier user)
             {
                 "list_windows" => ListWindows(),
                 "inspect_window" => Inspect(Resolve(args), args.GetProperty("limit").GetInt32()),
-                "screenshot" => Screenshot(Resolve(args)),
+                "screenshot" => Visual(args, false),
+                "click" => Visual(args, true),
                 "press" => Act(args, false),
                 "set_value" => Act(args, true),
                 _ => throw new JsonException()
@@ -61,6 +63,7 @@ internal sealed class Session(SecurityIdentifier user)
         windows.Clear();
         controls.Clear();
         order.Clear();
+        screenshot.Clear();
         return Locked;
     }
 
@@ -135,11 +138,78 @@ internal sealed class Session(SecurityIdentifier user)
                 cookie => WindowTarget.SetProp(hwnd, Marker, cookie));
     }
 
-    private object Screenshot(Window window)
+    [DllImport("user32.dll")] private static extern nint GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern nint WindowFromPoint(WindowInput.Point point);
+
+    private object Visual(JsonElement args, bool click)
     {
-        var png = Capture.Window(window.Hwnd);
+        // PrintWindow, UIA hit-testing and screen coordinates must all use physical pixels.
+        nint previous = WindowInput.SetThreadDpiAwarenessContext(-4);
+        try
+        {
+            if (previous == 0) throw new InvalidOperationException();
+            var window = Resolve(args);
+            if (click) return Click(window, args);
+            bool active = GetForegroundWindow() == window.Hwnd;
+            var png = Capture.Window(window.Hwnd, out var bounds);
+            RequireLive(window);
+            if (Capture.Bounds(window.Hwnd) != bounds) throw new InvalidOperationException();
+            var screenshot_id = screenshot.Issue(window.Id, bounds, active && GetForegroundWindow() == window.Hwnd);
+            return new { png, screenshot_id };
+        }
+        catch
+        {
+            screenshot.Clear();
+            throw;
+        }
+        finally
+        {
+            if (previous != 0) WindowInput.SetThreadDpiAwarenessContext(previous);
+        }
+    }
+
+    private object Click(Window window, JsonElement args)
+    {
+        int x = args.GetProperty("x").GetInt32(), y = args.GetProperty("y").GetInt32();
+        var bounds = screenshot.Take(args.GetProperty("screenshot_id").GetString()!, window.Id, x, y);
+        var screen = new WindowInput.Point { X = checked(bounds.Left + x), Y = checked(bounds.Top + y) };
+        nint hit = WindowFromPoint(screen);
+        bool Inside() => hit != 0 && WindowInput.GetWindowThreadProcessId(hit, out int pid) != 0
+            && WindowPolicy.CanAddress(window.Hwnd, window.Owner.Pid, Desktop.GetAncestor(hit, 2), pid, null);
+        if (!Inside() || GetForegroundWindow() != window.Hwnd || Capture.Bounds(window.Hwnd) != bounds)
+            throw new InvalidOperationException();
+        var cookie = Pin(hit);
+        if (cookie == 0) throw new InvalidOperationException();
+
+        // A visual fallback must not bypass a protected or disabled UIA ancestor.
+        var node = AutomationElement.FromPoint(new System.Windows.Point(screen.X, screen.Y));
+        for (int depth = 0; ; depth++)
+        {
+            if (depth > 64 || node == null || !InWindow(window, node)
+                || node.Current.IsPassword || !node.Current.IsEnabled)
+                throw new ElementNotAvailableException();
+            if (Automation.Compare(node, window.Root)) break;
+            node = Walker.GetParent(node);
+        }
+
         RequireLive(window);
-        return new { png };
+        var client = screen;
+        bool Pinned() => Inside() && WindowTarget.GetProp(hit, Marker) == cookie
+            && WindowTarget.GetProp(window.Hwnd, Marker) == window.Cookie;
+        if (!Desktop.Unlocked() || Capture.Bounds(window.Hwnd) != bounds
+            || GetForegroundWindow() != window.Hwnd || WindowFromPoint(screen) != hit || !Pinned()
+            || !WindowInput.ScreenToClient(hit, ref client) || !WindowInput.GetClientRect(hit, out var rect)
+            || !WindowPolicy.InClient(client.X, client.Y, rect.Right, rect.Bottom))
+            throw new InvalidOperationException();
+        int packed = client.Pack();
+        // Even a timeout can leave DOWN in flight. Release only the same pinned recipient.
+        try { WindowInput.SendAddressed(hit, 0x201, 1, packed); }
+        finally
+        {
+            if (!Pinned() || !Desktop.Unlocked()) throw new InvalidOperationException();
+            WindowInput.SendAddressed(hit, 0x202, 0, packed);
+        }
+        return new { ok = true };
     }
 
     private static bool InWindow(Window window, AutomationElement element)

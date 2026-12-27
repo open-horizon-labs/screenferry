@@ -1,7 +1,7 @@
 """Receive a desktop, VM or individual Mac or Windows application window."""
 
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import json
 import os
 from pathlib import Path
@@ -127,23 +127,36 @@ def _stop(process):
 
 
 @contextmanager
-def _viewer_channel(paste, control=None):
+def _viewer_channel(paste, control=None, viewer=None):
     # Never let a stale environment variable give an unrelated viewer a capability.
     env = os.environ.copy()
-    for key in ('SCREENFERRY_CONTROL_FD', 'SCREENFERRY_PASTE_FD'):
+    for key in ('SCREENFERRY_CONTROL_FD', 'SCREENFERRY_PASTE_FD', 'SCREENFERRY_VIEWER_FD'):
         env.pop(key, None)
-    fds = ()
+    fds = []
     if control is not None:
-        fds = (control.fileno(),)
-        env['SCREENFERRY_CONTROL_FD'] = str(fds[0])
-    if not paste:
-        yield dict(env=env, pass_fds=fds)
-        return
-    server, client = socket.socketpair()
-    with client:
-        env['SCREENFERRY_PASTE_FD'] = str(client.fileno())
-        threading.Thread(target=_paste, args=(server, paste), daemon=True).start()
-        yield dict(env=env, pass_fds=(*fds, client.fileno()))
+        fds.append(control.fileno())
+        env['SCREENFERRY_CONTROL_FD'] = str(control.fileno())
+    with ExitStack() as children:
+        def bridge(name, target, *args):
+            server, child = socket.socketpair()
+            children.enter_context(child)
+            try:
+                threading.Thread(target=target, args=(server, *args), daemon=True).start()
+            except (OSError, RuntimeError):
+                server.close()
+                raise
+            env[name] = str(child.fileno())
+            fds.append(child.fileno())
+
+        if paste:
+            bridge('SCREENFERRY_PASTE_FD', _paste, paste)
+        if viewer:
+            import receiver_viewer
+            try:
+                bridge('SCREENFERRY_VIEWER_FD', receiver_viewer.relay, *viewer)
+            except (OSError, RuntimeError):
+                pass  # The optional control lane must never prevent viewing.
+        yield dict(env=env, pass_fds=tuple(fds))
 
 
 def _viewer_ready(data):
@@ -400,7 +413,7 @@ class FleetDisplayLost(RuntimeError):
 _DISPLAY_UNAVAILABLE = b'ERROR Display unavailable. Check the fleet host.\n'
 
 
-def _fleet_view(control, data, command, cancel, ready, paste=None, on_paste=None, *, retry_display=False):
+def _fleet_view(control, data, command, cancel, ready, paste=None, on_paste=None, *, retry_display=False, viewer=None):
     # Keep both TLS sockets in one thread. SSL reads can consume multiple
     # records; pending() must be drained even when the TCP socket goes idle.
     # Each application has a dedicated connection, no desktop CONTROL lease.
@@ -413,7 +426,7 @@ def _fleet_view(control, data, command, cancel, ready, paste=None, on_paste=None
     # on a pipe so concurrent, short feedback and input writes stay atomic.
     video, child = socket.socketpair()
     with video, selectors.DefaultSelector() as selector:
-        with child, _viewer_channel(paste) as options:
+        with child, _viewer_channel(paste, viewer=viewer) as options:
             view = sp.Popen(command, stdin=child, stdout=sp.PIPE, stderr=sp.PIPE, bufsize=0, **options)
         try:
             video.settimeout(1)
@@ -537,17 +550,15 @@ def connect_fleet(host, workspace, keyboard, mouse, cancel, ready, *, target='li
                 ready()
 
             try:
-                with client.channel('DATA', start[1].decode('ascii')) as data:
+                ticket = start[1].decode('ascii')
+                with client.channel('DATA', ticket) as data:
                     client._reply(data, b'OK')
                     if not cancel.is_set():
                         # Never contact a guest before the host grants input.
                         view_command = command.copy() if clipboard else command
                         paste = _viewer_clipboard(view_command, host, workspace, ctrl_v, on_paste) if clipboard else None
-                        if reconnect:
-                            _fleet_view(control, data, view_command, cancel, presented_frame, paste, on_paste,
-                                        retry_display=True)
-                        else:
-                            _fleet_view(control, data, view_command, cancel, ready, paste, on_paste)
+                        _fleet_view(control, data, view_command, cancel, presented_frame if reconnect else ready,
+                                    paste, on_paste, retry_display=reconnect, viewer=(client, ticket))
                 return  # The owner closed the viewer; never open it again.
             except FleetDisplayLost as exc:
                 if not reconnect or not presented or cancel.is_set():

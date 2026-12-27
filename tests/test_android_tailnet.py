@@ -32,7 +32,7 @@ class AndroidTailnetTests(unittest.TestCase):
         cls.addClassCleanup(tmp.cleanup)
         cls.work = Path(tmp.name)
         subprocess.run(['javac', '--release', '8', '-d', cls.work, ROOT / 'android/Tailnet.java',
-                        ROOT / 'android/GuestWindows.java',
+                        ROOT / 'android/GuestWindows.java', ROOT / 'android/ViewerWire.java',
                         ROOT / 'android/FrameFeedback.java', ROOT / 'android/FleetInput.java',
                         ROOT / 'android/MediaWire.java', ROOT / 'android/InputWire.java',
                         ROOT / 'tests/AndroidTailnetHarness.java'], check=True)
@@ -103,7 +103,67 @@ class AndroidTailnetTests(unittest.TestCase):
         with self.client('resume:windows'):
             pass  # No server handshake: a connection attempt would block the client.
 
-    def exercise_display(self, accept, target, roles):
+    def test_viewer_display_ticket_framing_single_use_and_pointer_grant(self):
+        for mode, target, roles in [('windows', 'windows', 'display,keyboard,mouse'),
+                                    ('linux', 'linux', 'display'), ('pointer', 'linux', 'display,mouse')]:
+            with self.subTest(mode=mode), self.client('viewer:' + mode) as accept:
+                self.exercise_display(accept, target, roles, viewer=mode)
+
+    def viewer_requests(self, accept, target, mode, video, data):
+        with accept() as lane, lane.makefile('rb') as stream:
+            self.assertEqual(stream.readline(), f'TAILNET VIEWER1 desk {target} '.encode() + b'c'*32 + b'\n')
+            if mode == 'pointer':
+                lane.sendall(b'DENIED\n')
+                self.assertEqual(stream.read(1), b'')
+            else:
+                lane.sendall(b'OK\n')
+
+                def block():
+                    size, = struct.unpack('>I', stream.read(4))
+                    return stream.read(size)
+
+                def send(body):
+                    lane.sendall(struct.pack('>I', len(body)) + body)
+                    return json.loads(block())
+
+                def capture():
+                    meta = send(b'{"op":"screenshot"}')
+                    self.assertEqual((meta['width'], meta['height'], meta['clickable']), (3, 2, mode == 'windows'))
+                    self.assertRegex(meta['screenshot_id'], r'^[a-zA-Z0-9]{1,128}$')
+                    image = block()
+                    self.assertEqual(image[:8], b'\x89PNG\r\n\x1a\n')
+                    self.assertEqual(struct.unpack('>II', image[16:24]), (3, 2))
+                    return meta['screenshot_id']
+
+                def click(token, x=1, y=1):
+                    return send(json.dumps(dict(x=x, y=y, screenshot_id=token, op='click')).encode())
+
+                old, current = capture(), capture()
+                self.assertIn('error', click(old))
+                self.assertIn('error', click(current, 3))
+                self.assertIn('error', click(current))
+                current = capture()
+                for x in (1.0, '1', True, 1 << 32):
+                    self.assertIn('error', click(current, x))
+                duplicate = '{"op":"click","x":0,"x":1,"y":1,"screenshot_id":"' + current + '"}'
+                self.assertIn('error', send(duplicate.encode()))
+                if mode == 'windows':
+                    self.assertEqual(click(current), {'ok': True})
+                else:
+                    self.assertIn('error', click(current))
+                self.assertIn('error', click(current))
+                if mode == 'linux':
+                    lane.sendall(struct.pack('>I', 1025))
+                    self.assertIn('error', json.loads(block()))
+                    self.assertEqual(stream.read(1), b'')
+            video.sendall(b'*')
+            if mode == 'windows':
+                self.assertEqual(data.read(14), b''.join(struct.pack('>BHHH', action, 32768, 65535, 0)
+                                                        for action in (1, 2)))
+            self.assertEqual(data.read(1), b'+')
+            self.assertEqual(stream.read(1), b'')  # An idle lane closes with DATA.
+
+    def exercise_display(self, accept, target, roles, viewer=None):
         with accept() as control, control.makefile('rb') as lines:
             self.assertEqual(lines.readline(), f'TAILNET CONTROL desk {target} {roles}\n'.encode())
             control.sendall(b'PROBE ' + b'a'*32 + b'\n')
@@ -118,6 +178,8 @@ class AndroidTailnetTests(unittest.TestCase):
                 self.assertEqual(data.readline(), f'TAILNET DATA desk {target} '.encode() + b'c'*32 + b'\n')
                 video.sendall(b'OK\nDCS6')
                 self.assertEqual(data.read(5), b'\x06\x05\x00\x03\x00')
+                if viewer:
+                    self.viewer_requests(accept, target, viewer, video, data)
                 self.assertEqual(lines.read(1), b'')
 
     app_token = b'0123456789abcdef0123456789abcdef'

@@ -44,13 +44,14 @@ static BOOL cropRect(id values, CGSize video, CGRect *out) {
             [wifi requestMode:@"REQUEST"];
         } else [v refreshPicker];
     };
-    route.acceptStream=^BOOL(int fd){
+    route.acceptStream=^BOOL(int fd,NSString *ticket){
         Viewer *v=viewer;
         WiFi *wifi=source;
         if (!v || !wifi || v->_fleet!=wifi || v->_stream || !wifi.requestTimer) return NO;
         Stream *stream=[[Stream alloc] initWithFD:fd];
         stream.fleet=YES;
         stream.trackpad=input;
+        stream.viewerTicket=ticket;
         stream.link=[NSString stringWithFormat:@"%@ · %@",host,workspace];
         [wifi clearSelection];
         [v receive:stream];
@@ -166,6 +167,7 @@ static BOOL cropRect(id values, CGSize video, CGRect *out) {
     CGRect desktop;
     CGSize mode=CGSizeZero;
     NSArray *size=nil;
+    NSNumber *focus=nil;
     NSMutableDictionary *crops=[NSMutableDictionary dictionary];
     if (![state isKindOfClass:NSDictionary.class] || ![state[@"epoch"] isKindOfClass:NSNumber.class] ||
         ![state[@"apps"] isKindOfClass:NSArray.class] || [state[@"apps"] count]>8 ||
@@ -187,6 +189,7 @@ static BOOL cropRect(id values, CGSize video, CGRect *out) {
         crops[identifier]=[NSValue valueWithCGRect:rect];
     }
     if (!_workspaceData || _epoch!=[state[@"epoch"] integerValue]) {
+        [_viewerChannel resetFrame];
         if (_workspaceData && [state[@"epoch"] integerValue]<_epoch) goto invalid;
         [self resetWorkspaceInput];
         _lastImage=nil;
@@ -199,6 +202,10 @@ static BOOL cropRect(id values, CGSize video, CGRect *out) {
         _desktopMode=mode;
         [self.view setNeedsLayout];
     }
+    focus=state[@"focusedOutput"];
+    if (![focus isKindOfClass:NSNumber.class]) focus=nil;
+    if (_focusedOutput!=focus && ![_focusedOutput isEqual:focus]) [_viewerChannel invalidateClick];
+    _focusedOutput=focus;
     _workspaceData=data;
     if (_presented) [self.spatial workspaceState:data];
     [self updateOverlays];
@@ -262,6 +269,7 @@ invalid:
 }
 - (CIImage *)drawWorkspace:(CIImage *)atlas command:(id<MTLCommandBuffer>)cmd colorSpace:(CGColorSpaceRef)cs {
     for (AppPanel *panel in _appSurfaces) {
+        panel.drawing=NO;
         NSValue *value=_crops[@(panel.appID)];
         if (!value || !panel.window || panel.window.windowScene.activationState==UISceneActivationStateBackground) continue;
         if (![self.spatial ownsApp:panel.appID owner:panel.owner]) continue;
@@ -269,6 +277,7 @@ invalid:
         if (panel.curve) {
             id<MTLTexture> target=[panel.curve target:r.size using:cmd];
             if (target) [_context render:atlas toMTLTexture:target commandBuffer:cmd bounds:r colorSpace:cs];
+            panel.drawing=target!=nil;
             continue;
         }
         CAMetalLayer *layer=(CAMetalLayer *)panel.canvas.layer;
@@ -282,6 +291,7 @@ invalid:
         [_context render:atlas toMTLTexture:surface.texture commandBuffer:cmd bounds:r colorSpace:cs];
         [cmd presentDrawable:surface];
         panel.hidden=NO;
+        panel.drawing=YES;
     }
     CGRect r=_desktopCrop;
     if (CGSizeEqualToSize(r.size,_video)) return atlas;

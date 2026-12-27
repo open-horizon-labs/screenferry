@@ -428,6 +428,25 @@ public:
         focused = active;
     }
 
+    bool canClick() const {
+        return focused && (allowed & input::mouse) && !buttons && keys.none() && !pasting();
+    }
+
+    bool click(int x, int y, int width, int height) {
+        if (!canClick() || x < 0 || y < 0 || x >= width || y >= height) return false;
+        // Screenshot pixels already refer to the encoded image. Use the
+        // same permission, normalization and release path as local input.
+        SDL_Event event{};
+        event.button.button = SDL_BUTTON_LEFT;
+        event.button.x = x;
+        event.button.y = y;
+        event.type = SDL_MOUSEBUTTONDOWN;
+        handle(event, {0, 0, width, height});
+        event.type = SDL_MOUSEBUTTONUP;
+        handle(event, {0, 0, width, height});
+        return true;
+    }
+
     // Returns true for the local fullscreen shortcut only.
     bool handle(const SDL_Event& e, SDL_Rect view) {
         if (!focused) return false;

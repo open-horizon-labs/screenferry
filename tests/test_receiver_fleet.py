@@ -280,13 +280,17 @@ class FleetTests(unittest.TestCase):
                 self.assertNotIn(b'READY', result.stderr)
 
     @unittest.skipUnless(os.getuid() and receiver.VIEWER.is_file() and all(shutil.which(c) for c in
-                         ('sway', 'openssl', 'ffmpeg', 'wtype')), 'Needs host/build-receiver, Sway, OpenSSL, ffmpeg and wtype')
+                         ('sway', 'swaymsg', 'openssl', 'ffmpeg', 'wtype')), 'Needs host/build-receiver, Sway, OpenSSL, ffmpeg and wtype')
     def test_native_receive(self):
         env = private_desktop(self)
         if subprocess.call([PYTHON, '-c', "import gi; gi.require_version('Gtk','3.0')"], env=env):
             self.skipTest('Needs GTK3 GI bindings')
+        # Keep a virtual keyboard attached between keystrokes. Without one
+        # Sway removes keyboard focus when the short-lived wtype exits.
+        keyboard = self.enterContext(subprocess.Popen(['wtype', '-s', '60000'], env=env))
+        self.addCleanup(keyboard.terminate)
         subprocess.run([PYTHON, '-c', 'from test_receiver_fleet import exercise; exercise()'], env=env,
-                       cwd=Path(__file__).parent, timeout=20, check=True)
+                       cwd=Path(__file__).parent, timeout=30, check=True)
 
     def visibility_desktop(self):
         if not (os.getuid() and receiver.VIEWER.is_file() and all(shutil.which(c) for c in
@@ -385,6 +389,71 @@ class FleetTests(unittest.TestCase):
         self.assertNotEqual(viewer.wait(timeout=3), 0, 'A hidden lease must honor revocation')
 
 
+def exercise_viewer(viewer, stream, allowed, target, resize):
+    viewer.sendall(b'OK\n')
+    with viewer.makefile('rb') as lane:
+        def block():
+            size, = struct.unpack('>I', lane.read(4))
+            assert 0 < size <= 32 * 1024 * 1024
+            return lane.read(size)
+
+        def call(op, **args):
+            payload = json.dumps(dict(op=op, **args)).encode()
+            viewer.sendall(struct.pack('>I', len(payload)) + payload)
+            return json.loads(block())
+
+        def snapshot():
+            reply = call('screenshot')
+            assert reply.get('clickable') is bool(allowed), reply
+            w, h = (640, 360) if target == 'windows' else (320, 240)
+            assert (reply['width'], reply['height']) == (w, h)
+            png = block()
+            assert png[:8] == b'\x89PNG\r\n\x1a\n' and struct.unpack('>II', png[16:24]) == (w, h)
+            return dict(screenshot_id=reply['screenshot_id'], x=w - 1, y=h - 1), png
+
+        def next_input():
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                action, x, y, value = struct.unpack('>BHHH', stream.read(7))
+                if action not in (0, 6, 13):
+                    return action, x, y, value
+            raise AssertionError('Missing viewer input')
+
+        old, png = snapshot()
+        if not allowed:
+            assert 'error' in call('click', **old)
+            return
+        if target == 'linux':
+            rgb = subprocess.check_output(['ffmpeg', '-v', 'error', '-i', '-', '-pix_fmt', 'rgb24',
+                                           '-f', 'rawvideo', '-'], input=png, timeout=3)
+            assert rgb[2] > 240 and rgb[-1] > 240 and max(rgb[:2]) < 10
+            for x in (True, 320, -1, 1.0):
+                assert 'error' in call('click', **dict(old, x=x))
+                assert 'error' in call('click', **old)
+                old, _ = snapshot()
+        current, _ = snapshot()
+        assert 'error' in call('click', **old)
+        assert call('click', **current) == {'ok': True}
+        assert 'error' in call('click', **current)
+        assert next_input() == (1, 65535, 65535, 0)
+        assert next_input() == (2, 65535, 65535, 0)
+        stale, _ = snapshot()
+        if target == 'windows':
+            # Returning to the same dimensions must not re-arm an old shot.
+            resize()
+            for _ in range(3):
+                action, count, _, _ = struct.unpack('>BHHH', stream.read(7))
+                if action == 6 and count:
+                    break
+            else:
+                raise AssertionError('Missing resized picture')
+        else:
+            for workspace, mask in ((2, 0), (1, allowed)):
+                subprocess.run(['swaymsg', 'workspace', str(workspace)], check=True, stdout=subprocess.DEVNULL)
+                assert next_input() == (19, 0, 0, mask)
+        assert 'error' in call('click', **stale)
+
+
 def exercise():
     # Run in a child so GTK cannot reuse an existing GDK connection.
     if os.environ['XDG_RUNTIME_DIR'] != os.environ['HOME'] or os.environ['WLR_BACKENDS'] != 'headless':
@@ -413,7 +482,7 @@ def exercise():
 
     status_metric = threading.Event()
 
-    def serve(allowed, target, resume):
+    def serve(allowed, target, resume, check_viewer=False):
         def accept():
             peer, _ = listener.accept()
             peer.settimeout(5)
@@ -493,6 +562,15 @@ def exercise():
                         if action == 19:
                             assert tag == 0 and value == 3
                         observed.add(action)
+                    with accept() as viewer:
+                        expect(viewer, b'TAILNET VIEWER1 desk ' + target.encode() + b' ' + b'c' * 32 + b'\n')
+                        if check_viewer:
+                            exercise_viewer(viewer, stream, allowed, target,
+                                            lambda: data.sendall(resize + packet(12347, wide)))
+                        else:
+                            # A host denying the optional lane must not break video or trigger a retry.
+                            viewer.sendall(b'DENIED\n')
+                            assert not viewer.recv(1)
                     # Losing CONTROL must retire DATA even if video is still live.
                     if not allowed:
                         control.close()
@@ -694,7 +772,7 @@ def exercise():
             else:
                 assert not panel.clip_box.get_visible()
             status_metric.clear()
-            server = executor.submit(serve, mask, target, resume)
+            server = executor.submit(serve, mask, target, resume, check_viewer=bool(mask or resume))
             panel.action.clicked()
             try:
                 if mask != 1:
