@@ -1,0 +1,12 @@
+[package]
+name = "kvmferry"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+screenferry-core = { path = "../screenferry-core" }
+rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
+serde_json = "1"
+tungstenite = "0.29"
+libc = "0.2"

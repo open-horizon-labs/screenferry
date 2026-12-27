@@ -141,6 +141,31 @@ Click the viewer to control it. **F11** toggles full screen. Minimize it to paus
 For a receiver-only laptop, use GTK 3, PyGObject and OpenSSH. Run `host/build-receiver` with SDL2 and FFmpeg development libraries. Include the Wayland client development library for automatic workspace pausing. Launch `host/control` from the checkout.
 
 <details>
+<summary>Receive a physical computer through a stock NanoKVM Go</summary>
+
+Use the NanoKVM's Tailscale node name, not the attached computer's. This requires Tailscale SSH access as root on the Go, stock HTTPS on port 443 and a working **H.264 Direct** stream. Close other video modes first: the appliance has one active encoder mode, shared with the web interface. The attached computer needs no software.
+
+On the Linux receiver install Rust via rustup, Clang and LLVM, then run:
+
+```sh
+rustup target add armv7-unknown-linux-musleabihf
+host/build-receiver
+host/build-kvmferry
+host/install-kvmferry NODE
+host/kvm-login NODE
+tailscale ssh root@NODE /usr/local/bin/kvmferry status
+python3 host/receiver.py --kvm NODE
+```
+
+`host/kvm-login` uses the existing NanoKVM web login. For a 1Password Login, use `op item get ITEM --format=json --reveal | host/kvm-login NODE --op-stdin` instead. It saves only a root-readable vendor session on the Go. Repeat when the session expires or is revoked. A two-factor login challenge is not supported. No new Screenferry enrollment, network listener, firmware flash or change to the vendor services is needed.
+
+The viewer starts **view only**. Add `--keyboard`, `--mouse` or both for control. Select absolute mouse mode on the Go and check that `status` reports USB `configured` before sharing input. To check the first picture without opening a viewer, run `tailscale ssh root@NODE /usr/local/bin/kvmferry probe`. Close the viewer to stop the on-demand host.
+
+An upgrade saves the previous executable as `/usr/local/bin/kvmferry.previous`. To roll back, move it over `/usr/local/bin/kvmferry` on the device. To uninstall, remove those two files and `/var/lib/kvmferry/session`.
+
+</details>
+
+<details>
 <summary>Set up a macOS guest</summary>
 
 Inside the guest (macOS 15 or later, Xcode command line tools), run `macos/build --install` as the desktop user. Open **Screenferry Host** in your Applications folder and allow **Screen & System Audio Recording** and **Accessibility** in System Settings. Keep the guest signed in and unlocked. Anyone who can SSH as that user can control its desktop, so use a dedicated account.

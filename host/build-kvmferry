@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+target=armv7-unknown-linux-musleabihf
+export CC_armv7_unknown_linux_musleabihf=clang AR_armv7_unknown_linux_musleabihf=llvm-ar
+export CFLAGS_armv7_unknown_linux_musleabihf='-ffreestanding'
+export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_LINKER=rust-lld
+cargo build --manifest-path rust/Cargo.toml --locked -p kvmferry --release --target "$target" --target-dir build/rust
+install -m 755 "build/rust/$target/release/kvmferry" build/kvmferry

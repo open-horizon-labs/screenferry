@@ -247,7 +247,57 @@ class ReceiverTests(unittest.TestCase):
         remote, _ = receiver.commands('fleet', 'DP-1', False)
         self.assertEqual(remote[-1], '.local/bin/screenferry-serve DP-1')
 
-    def _children(self, viewer, video, master=None):
+    def test_kvm_rejects_non_hosts_and_other_connection_modes(self):
+        invalid = ['', 'root@kvm-dbda', '-oPort', 'kvm.local:22', 'kvm;id', 'kvm dbda', 'kvm\n',
+                   'kvm..ts.net', 'kvm.-bad.ts.net', 'kvm-', '100.64.0.1', 'a' * 64, '.'.join(['b' * 63] * 4)]
+        conflicts = [['guest'], ['--target', 'linux'], ['--list-windows'], ['--window', '123'],
+                     ['--head', '0'], ['--desktop'], ['--fleet'], ['--resume'], ['--reconnect'],
+                     ['--copy-clipboard'], ['--check-clipboard'], ['--keyboard', '--clipferry-ctrl-v'],
+                     ['--keyboard', '--clipferry-paste', 'standard']]
+        with patch.object(receiver.sp, 'Popen') as spawn, patch('sys.stderr'):
+            for args in [[host] for host in invalid] + [['kvm-dbda', *flags] for flags in conflicts]:
+                with self.subTest(args=args), self.assertRaises(SystemExit) as error:
+                    receiver.main(['--kvm', '--', *args] if args == ['-oPort'] else ['--kvm', *args])
+                self.assertEqual(error.exception.code, 2)
+            spawn.assert_not_called()
+
+    def test_kvm_duplex_uses_only_requested_inputs_and_reports_first_frame_once(self):
+        self._children('''
+assert os.read(0, 1) == b'V'
+os.write(1, b'I')
+assert os.read(0, 1) == b'A'
+os.write(2, b'READY\\nREADY\\n')
+''', '''
+os.write(1, b'V')
+assert os.read(0, 1) == b'I'
+os.write(1, b'A')
+signal.pause()
+''', kvm=True)
+        for flags, mask, inputs in (([], '0', 'view only'), (['--keyboard'], '1', 'keyboard'),
+                                    (['--mouse'], '2', 'mouse'), (['--keyboard', '--mouse'], '3', 'keyboard + mouse')):
+            host = 'kvm-dbda' if not flags else 'kvm-dbda.tailnet.ts.net'
+            with self.subTest(flags=flags), patch('builtins.print') as status, \
+                    patch.dict(os.environ, SCREENFERRY_CONTROL_FD='4', SCREENFERRY_PASTE_FD='5', SCREENFERRY_VIEWER_FD='6'):
+                receiver.main(['--kvm', host, *flags])
+                remote, local = receiver.sp.Popen.call_args_list[-2:]
+                self.assertEqual(remote.args[0], ['tailscale', 'ssh', 'root@' + host, '/usr/local/bin/kvmferry serve ' + mask])
+                self.assertEqual(local.args[0][2:], ['--dynamic', mask])
+                self.assertIn(inputs, local.args[0][1])
+                status.assert_called_once_with(f'Connected to KVM ({inputs}) on {host}. F11 toggles full screen.', flush=True)
+
+    def test_kvm_transport_cannot_announce_ready_or_hide_its_error(self):
+        self._children('signal.pause()', "sys.exit('READY\\nKVM busy')", kvm=True)
+        with patch('builtins.print') as status, self.assertRaisesRegex(SystemExit, 'KVM busy'):
+            receiver.main(['--kvm', 'kvm-dbda'])
+        status.assert_not_called()
+
+    def test_kvm_interrupt_reaps_both_ends(self):
+        self._children("os.write(2, b'READY\\n'); signal.pause()", 'signal.pause()', kvm=True)
+        with patch('builtins.print', side_effect=KeyboardInterrupt), self.assertRaises(SystemExit) as error:
+            receiver.main(['--kvm', 'kvm-dbda'])
+        self.assertEqual(error.exception.code, 130)
+
+    def _children(self, viewer, video, master=None, *, kvm=False):
         # Real children, socketpairs and SCM_RIGHTS without an SSH account or SDL.
         spawn = subprocess.Popen
         self.children = []
@@ -255,7 +305,14 @@ class ReceiverTests(unittest.TestCase):
         self.path = None
 
         def launch(command, **options):
-            if command[0] == 'ssh':
+            if kvm:
+                self.assertIn(command[0], ('tailscale', str(receiver.VIEWER)))
+                self.assertIs(options['stdin'], options['stdout'])
+                self.assertFalse(options.get('pass_fds'))
+                for key in ('SCREENFERRY_CONTROL_FD', 'SCREENFERRY_PASTE_FD', 'SCREENFERRY_VIEWER_FD'):
+                    self.assertNotIn(key, options.get('env', os.environ))
+                code = video if command[0] == 'tailscale' else viewer
+            elif command[0] == 'ssh':
                 self.assertEqual(command.count('-S'), 1)
                 path = Path(command[command.index('-S') + 1])
                 self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
@@ -284,10 +341,11 @@ class ReceiverTests(unittest.TestCase):
 
         self.enterContext(patch.object(receiver, 'VIEWER', Path(sys.executable)))
         self.enterContext(patch.object(receiver.sp, 'Popen', side_effect=launch))
-        self.addCleanup(self._check_cleanup)
+        self.addCleanup(self._check_cleanup, kvm)
 
-    def _check_cleanup(self):
-        self.assertFalse(self.path.parent.exists())
+    def _check_cleanup(self, kvm):
+        if not kvm:
+            self.assertFalse(self.path.parent.exists())
         for child in self.children:
             self.assertIsNotNone(child.returncode, f'child {child.pid} was not reaped')
             self.assertTrue(child.stderr.closed)

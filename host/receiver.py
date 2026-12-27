@@ -1,4 +1,4 @@
-"""Receive a desktop, VM or individual Mac or Windows application window."""
+"""Receive a desktop, VM, physical KVM or individual Mac or Windows application window."""
 
 import argparse
 from contextlib import ExitStack, contextmanager
@@ -182,16 +182,9 @@ def _paste_events(previous, data, callback):
                 callback(line[6:].decode('ascii', errors='replace'))
 
 
-def _supervise(remote, local, path, cancel, ready, selector, control, child, paste=None, on_paste=None):
-    # Replace -S none only for this viewer. A foreground, non-persistent
-    # master can be reaped even if cancelled during authentication.
-    remote[remote.index('-S') + 1] = str(path)
-    remote[1:1] = ['-oControlPersist=no', '-oForkAfterAuthentication=no']
-    master_command = ['ssh', '-MN', *remote[1:-1]]
-    # A missing master must fail the session, not silently authenticate again.
-    remote[1:1] = ['-oControlMaster=no', '-oProxyCommand=false']
+def _supervise(remote, local, path, cancel, ready, selector, control=None, child=None, paste=None, on_paste=None):
     errors = {}
-    view = link = None
+    master = view = link = None
 
     def launch(command, **kwargs):
         process = sp.Popen(command, stderr=sp.PIPE, **kwargs)
@@ -218,7 +211,7 @@ def _supervise(remote, local, path, cancel, ready, selector, control, child, pas
         # An exit can race the selector. Include the underlying SSH error as
         # well as decoder/SDL diagnostics, without waiting on a live writer.
         details = []
-        if view is not None and link is None and master.poll() is not None:
+        if master and view is not None and link is None and master.poll() is not None:
             action = 'Find the window again.' if '--window' in local else 'Choose Connect to reopen it.'
             details.append(f'The connection closed while this display was hidden. {action}')
         elif view is not None and view.returncode is not None and view.returncode < 0:
@@ -236,9 +229,24 @@ def _supervise(remote, local, path, cancel, ready, selector, control, child, pas
 
     try:
         deadline = time.monotonic() + 20
-        master = launch(master_command, stdin=sp.DEVNULL, stdout=sp.DEVNULL)
+        if path is None:
+            # Tailscale SSH owns one duplex session, without a resumable
+            # OpenSSH master or any clipboard, pause or viewer-control lane.
+            a, b = socket.socketpair()
+            with a, b, _viewer_channel(None) as options:
+                link = launch(remote, stdin=a, stdout=a, **options)
+                view = launch(local, stdin=b, stdout=b, **options)
+        else:
+            # Replace -S none only for this viewer. A foreground, non-persistent
+            # master can be reaped even if cancelled during authentication.
+            remote[remote.index('-S') + 1] = str(path)
+            remote[1:1] = ['-oControlPersist=no', '-oForkAfterAuthentication=no']
+            master_command = ['ssh', '-MN', *remote[1:-1]]
+            # A missing master must fail the session, not silently authenticate again.
+            remote[1:1] = ['-oControlMaster=no', '-oProxyCommand=false']
+            master = launch(master_command, stdin=sp.DEVNULL, stdout=sp.DEVNULL)
         while not cancel.is_set():
-            if view is None and path.is_socket():
+            if master and view is None and path.is_socket():
                 attach()
             for key, _ in selector.select(0.15 if view else 0.05):
                 process = key.data
@@ -259,7 +267,7 @@ def _supervise(remote, local, path, cancel, ready, selector, control, child, pas
             # down video. Never mistake that link's exit for a new link's EOF.
             ended = link if link and link.poll() is not None else None
             closed = False
-            while view:
+            while view and control is not None:
                 try:
                     request = control.recv(2, socket.MSG_DONTWAIT)
                 except BlockingIOError:
@@ -284,7 +292,7 @@ def _supervise(remote, local, path, cancel, ready, selector, control, child, pas
                 else:
                     raise RuntimeError('Invalid viewer control request.')
 
-            disconnected = closed or master.poll() is not None or (ended and ended is link)
+            disconnected = closed or (master and master.poll() is not None) or (ended and ended is link)
             if view and disconnected:
                 # The normal close path can release the sockets before waitpid
                 # sees the exit. Don't hang on a live viewer with no control fd.
@@ -344,10 +352,14 @@ def connect(host, target, windows, cancel, ready, *, head=0, keyboard=True, mous
     _ssh_view(remote, local, cancel, ready, paste, on_paste)
 
 
-def _ssh_view(remote, local, cancel, ready, paste=None, on_paste=None):
+def _ssh_view(remote, local, cancel, ready, paste=None, on_paste=None, *, multiplex=True):
     if not os.access(VIEWER, os.X_OK):
         raise RuntimeError('Run host/build-receiver on this laptop to receive a desktop.')
     if cancel.is_set():
+        return
+    if not multiplex:
+        with selectors.DefaultSelector() as selector:
+            _supervise(remote, local, None, cancel, ready, selector)
         return
     # Short, private (0700) path, independent of shared SSH aliases and TMPDIR.
     with tempfile.TemporaryDirectory(prefix='screenferry-', dir='/tmp') as directory, \
@@ -599,9 +611,16 @@ def connect_fleet(host, workspace, keyboard, mouse, cancel, ready, *, target='li
                 late_error = not exc.reported
 
 
+def _kvm_host(host):
+    label = r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?'
+    return (len(host) <= 253 and not host.rpartition('.')[2].isdigit()
+            and all(re.fullmatch(label, part) for part in host.split('.')))
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument('host', help='Full MagicDNS name for --fleet, otherwise SSH alias or user@host')
+    parser.add_argument('host', help='Tailscale node name or FQDN for --kvm, full MagicDNS name for --fleet, '
+                                     'otherwise SSH alias or user@host')
     parser.add_argument('target', nargs='?', help='Fleet workspace ID, libvirt domain name or desktop display name')
     parser.add_argument('--target', dest='fleet_target', choices=FLEET_TARGETS | APP_TARGETS,
                         help='Platform for a fleet display or application window')
@@ -610,8 +629,8 @@ def main(argv=None):
     apps.add_argument('--window', metavar='ID', help='Receive one listed guest window, not a display')
     parser.add_argument('--resume', action='store_true',
                         help='Ask to resume a disconnected workspace if this Linux fleet display is empty')
-    parser.add_argument('--keyboard', action='store_true', help='Share this keyboard with the focused fleet viewer')
-    parser.add_argument('--mouse', action='store_true', help='Share the pointer with the focused fleet viewer')
+    parser.add_argument('--keyboard', action='store_true', help='Share this keyboard with the focused viewer')
+    parser.add_argument('--mouse', action='store_true', help='Share the pointer with the focused viewer')
     parser.add_argument('--reconnect', action='store_true',
                         help='Reattach an interrupted Windows fleet display without renewing its permissions')
     parser.add_argument('--clipferry-ctrl-v', action='store_true',
@@ -619,6 +638,7 @@ def main(argv=None):
     parser.add_argument('--clipferry-paste', choices=PASTE_MODES,
                         help='Enable mapped Windows clipboard paste with the selected shortcut mode')
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--kvm', action='store_true', help='View a NanoKVM over Tailscale SSH (view only unless input is selected)')
     mode.add_argument('--fleet', action='store_true', help='Receive a fleet display over Tailscale (view only unless input is selected)')
     mode.add_argument('--head', choices=('0', '1'), help='VM display (default: 0)')
     mode.add_argument('--desktop', action='store_true', help='View the named desktop display instead of a VM')
@@ -627,7 +647,12 @@ def main(argv=None):
     args = parser.parse_args(argv)
     fleet_target = args.fleet_target or 'linux'
     app = args.list_windows or args.window is not None
-    if app:
+    if args.kvm:
+        if app or args.target is not None or args.fleet_target:
+            parser.error('--kvm takes only a host and optional --keyboard and --mouse')
+        if not _kvm_host(args.host):
+            parser.error('--kvm requires a Tailscale node name or FQDN without a username')
+    elif app:
         if fleet_target not in APP_TARGETS or args.desktop or args.head or args.copy_clipboard or args.check_clipboard or args.resume:
             parser.error('Window commands require --target windows or --target macos and no display options')
         if args.fleet != bool(args.target):
@@ -637,7 +662,7 @@ def main(argv=None):
     elif not args.target or fleet_target not in FLEET_TARGETS:
         parser.error('A display requires a workspace, domain or display name and a supported target')
     elif (args.fleet_target or args.keyboard or args.mouse) and not args.fleet:
-        parser.error('--target, --keyboard and --mouse require --fleet or a window command')
+        parser.error('--target requires --fleet or a window command; --keyboard and --mouse also support --kvm')
     if args.resume and (not args.fleet or fleet_target != 'linux'):
         parser.error('--resume requires a Linux --fleet display')
     if args.reconnect and (app or not args.fleet or fleet_target != 'windows'):
@@ -654,17 +679,24 @@ def main(argv=None):
 
     def ready():
         target = args.target if args.desktop else f'{args.target} head {head}'
-        if app:
+        if args.kvm:
+            target = f'KVM ({_inputs(args.keyboard, args.mouse)})'
+        elif app:
             target = f'{APP_TARGETS[fleet_target]} application window'
         elif args.fleet:
             target = fleet_label(args.target, args.keyboard, args.mouse, fleet_target)
-        detail = '' if app or args.fleet or args.desktop else ' See the viewer title for Windows paste status.'
+        detail = '' if app or args.kvm or args.fleet or args.desktop else ' See the viewer title for Windows paste status.'
         print(f'Connected to {target} on {args.host}. F11 toggles full screen.{detail}', flush=True)
 
     cancel = threading.Event()
     previous = signal.signal(signal.SIGTERM, lambda *_: cancel.set())
     try:
-        if args.list_windows:
+        if args.kvm:
+            mask = str(int(args.keyboard) | (int(args.mouse) << 1))
+            remote = ['tailscale', 'ssh', 'root@' + args.host, '/usr/local/bin/kvmferry serve ' + mask]
+            title = f'KVM on {args.host} — Screenferry — {_inputs(args.keyboard, args.mouse)}'
+            _ssh_view(remote, [str(VIEWER), title, '--dynamic', mask], cancel, ready, multiplex=False)
+        elif args.list_windows:
             print(json.dumps(app_windows(args.host, args.target, fleet_target), ensure_ascii=False))
         elif app:
             connect_app(args.host, args.target, fleet_target, args.window, args.keyboard, args.mouse, cancel, ready,

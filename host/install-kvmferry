@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+[[ $# == 1 && $1 =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]] || { echo 'usage: host/install-kvmferry NODE' >&2; exit 2; }
+binary=build/kvmferry
+hash=$(sha256sum "$binary" | cut -d' ' -f1)
+installer=$(cat <<'REMOTE'
+set -eu
+[ "$(uname -m)" = armv7l ] && [ -S /run/kvm/vin_video.sock ] && [ -f /etc/kvm/server.crt ] || { echo "Expected stock NanoKVM Go with HTTPS" >&2; exit 1; }
+mkdir -p /usr/local/bin
+cd /usr/local/bin
+stage=$(mktemp .kvmferry.XXXXXXXX)
+trap 'rm -f "$stage"' EXIT
+cat > "$stage"
+printf "%s  %s\n" "$expected" "$stage" | sha256sum -c -
+chmod 700 "$stage"
+"./$stage" --version
+if [ -f kvmferry ] && ! cmp -s "$stage" kvmferry; then
+    ln -f kvmferry kvmferry.previous
+fi
+mv -f "$stage" kvmferry
+REMOTE
+)
+tailscale ssh "root@$1" "expected=$hash; $installer" < "$binary"

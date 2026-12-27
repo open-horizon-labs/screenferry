@@ -1,0 +1,56 @@
+#!/usr/bin/env python3
+"""Authorize KVMferry against the stock server without storing its password."""
+import argparse
+import getpass
+import json
+import re
+import shlex
+import subprocess
+import sys
+
+# Run on the device. The password travels via SSH stdin, never in argv or logs.
+LOGIN = '''
+import json, os, ssl, sys, tempfile, urllib.request
+from pathlib import Path
+
+ctx = ssl.create_default_context(cafile='/etc/kvm/server.crt')
+client = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=ctx))
+request = urllib.request.Request('https://localhost/api/auth/login', data=sys.stdin.buffer.read(16384),
+                                 headers={'Content-Type': 'application/json', 'Origin': 'https://localhost'})
+with client.open(request, timeout=10) as response:
+    reply = json.load(response)
+if reply.get('code') != 0:
+    sys.exit('NanoKVM web API rejected the login (code %s). No session saved.' % reply.get('code'))
+data = reply.get('data') or {}
+if data.get('requires2FA'):
+    sys.exit('Vendor two-factor challenge required; no session saved.')
+token = data.get('token')
+if not token or token == 'disabled':
+    sys.exit('NanoKVM login did not return an authenticated session.')
+path = Path('/var/lib/kvmferry')
+path.mkdir(mode=0o700, exist_ok=True)
+with tempfile.NamedTemporaryFile('w', dir=path, delete=False) as out:
+    out.write(token)
+os.replace(out.name, path / 'session')
+'''
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('node')
+parser.add_argument('--op-stdin', action='store_true', help='Read an existing 1Password Login as JSON on stdin')
+args = parser.parse_args()
+if not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9.-]*', args.node):
+    parser.error('Use the Tailscale node name')
+if args.op_stdin:
+    try:
+        fields = {f.get('purpose'): f.get('value') for f in json.load(sys.stdin)['fields']}
+    except (ValueError, TypeError, KeyError, AttributeError):
+        sys.exit('No 1Password Login received; check 1Password CLI access.')
+    username, password = fields.get('USERNAME'), fields.get('PASSWORD')
+else:
+    username = input('NanoKVM web username: ')
+    password = getpass.getpass('NanoKVM web password: ')
+if not username or not password:
+    sys.exit('Expected NanoKVM web username and password.')
+result = subprocess.run(['tailscale', 'ssh', 'root@' + args.node, shlex.join(['python3', '-I', '-c', LOGIN])],
+                        input=json.dumps(dict(username=username, password=password)).encode())
+sys.exit(result.returncode)
