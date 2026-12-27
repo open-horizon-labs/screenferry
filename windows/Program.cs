@@ -27,10 +27,10 @@ internal static class Program
     private static int Main(string[] args)
     {
         bool windows = args is ["--list-windows"] ||
-            args is ["--window", var id, var mask] && WindowStream.Valid(id, mask);
+            args is ["--window" or "--window-nv12", var id, var mask] && WindowStream.Valid(id, mask);
         if (!windows && args is not ([] or ["--broker"] or ["--clipboard"] or ["--clipboard-check"] or ["--clipboard-read"]))
         {
-            Console.Error.WriteLine("Usage: screenferry-accessibility [--broker | --clipboard | --clipboard-check | --clipboard-read | --list-windows | --window ID MASK]");
+            Console.Error.WriteLine("Usage: screenferry-accessibility [--broker | --clipboard | --clipboard-check | --clipboard-read | --list-windows | --window ID MASK | --window-nv12 ID MASK]");
             return 2;
         }
         try
@@ -203,6 +203,7 @@ internal static class Program
         {
             case WindowStream.ListMode:
             case WindowStream.StreamMode:
+            case WindowStream.Nv12Mode:
                 WindowStream.Serve(connection, user, (byte)mode);
                 return;
             case ClipboardCheckMode:

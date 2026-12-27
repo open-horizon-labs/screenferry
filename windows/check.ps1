@@ -61,7 +61,22 @@ function Read-Keyframe($relay) {
     if ($size -le 0 -or $size -gt 8388608) { throw 'Bad window packet size' }
     $data = Read-Exact $stream $size
     $index = if ($data[2] -eq 1) { 3 } else { 4 }
-    if (($data[$index] -band 31) -ne 7 -or $data[$index + 1] -ne 66) { throw 'Expected baseline SPS' }
+    if (($data[$index] -band 31) -ne 7 -or $data[$index + 1] -notin 66, 77, 100) { throw 'Expected H.264 SPS' }
+    return $w
+}
+
+function Read-Nv12Frame($relay) {
+    $stream = $relay.StandardOutput.BaseStream
+    $bytes = Read-Exact $stream 12
+    $w = $bytes[4] * 256 + $bytes[5]
+    $h = $bytes[6] * 256 + $bytes[7]
+    if ([Text.Encoding]::ASCII.GetString($bytes, 0, 4) -cne 'SFNB' -or
+        $w -lt 2 -or $w -gt 4096 -or $h -lt 2 -or $h -gt 2304 -or $w % 2 -or $h % 2) {
+        throw 'Bad NV12 frame header'
+    }
+    $length = $bytes[8] * 16777216 + $bytes[9] * 65536 + $bytes[10] * 256 + $bytes[11]
+    if ($length -lt 1 -or $length -gt ($w * $h * 3 / 2 + 65536)) { throw 'Invalid NV12 block' }
+    $null = Read-Exact $stream $length
     return $w
 }
 
@@ -70,7 +85,7 @@ function Test-WindowStreams($original) {
     $other.Text = 'Screenferry-' + [guid]::NewGuid().ToString('N')
     $other.Width = $original.Width + 180
     $other.Show()
-    $list = $one = $two = $again = $stale = $null
+    $list = $one = $two = $again = $raw = $stale = $staleRaw = $null
     try {
         $list = Connect-Relay '--list-windows'
         $entries = (Await-Result ($list.StandardOutput.ReadToEndAsync())) | ConvertFrom-Json
@@ -90,15 +105,29 @@ function Test-WindowStreams($original) {
         if ((Read-Keyframe $again) -ne $firstWidth) { throw 'Resume matched by title instead of HWND' }
         $two.StandardInput.Close()
         if (!$two.WaitForExit(3000)) { throw 'Second window lease survived EOF' }
+        $raw = Connect-Relay "--window-nv12 $b 0"
+        $before = Read-Nv12Frame $raw
+        if ($before -le $firstWidth) { throw 'NV12 resumed the wrong window' }
+        $other.Width += 100
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        while ((Read-Nv12Frame $raw) -le $before) {
+            if ($clock.Elapsed.TotalSeconds -gt 15) { throw 'NV12 resize was lost' }
+        }
+        $raw.StandardInput.Close()
+        Await-Result ($raw.StandardOutput.BaseStream.CopyToAsync([IO.Stream]::Null))
+        if (!$raw.WaitForExit(3000)) { throw 'NV12 window lease survived EOF' }
         $other.Close()
         $stale = Connect-Relay "--window $b 0"
+        $staleRaw = Connect-Relay "--window-nv12 $b 0"
         $byte = [byte[]]::new(1)
-        if ((Await-Result ($stale.StandardOutput.BaseStream.ReadAsync($byte, 0, 1))) -ne 0) {
-            throw 'Closed window was replaced by a same-title survivor'
+        foreach ($closed in @($stale, $staleRaw)) {
+            if ((Await-Result ($closed.StandardOutput.BaseStream.ReadAsync($byte, 0, 1))) -ne 0) {
+                throw 'Closed window was replaced by a same-title survivor'
+            }
         }
         Write-Host 'Independent Windows application streams, resume and stale selection passed.'
     } finally {
-        foreach ($p in @($list, $one, $two, $again, $stale)) {
+        foreach ($p in @($list, $one, $two, $again, $raw, $stale, $staleRaw)) {
             if ($p) { $p.StandardInput.Close(); $p.Dispose() }
         }
         $other.Dispose()

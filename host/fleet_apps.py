@@ -1,6 +1,8 @@
 """One guest application per authenticated connection, independent of display leases."""
 import asyncio
 import json
+import os
+from pathlib import Path
 import re
 import socket
 import struct
@@ -9,6 +11,7 @@ import struct
 _TOKEN = re.compile('[0-9a-f]{32}')
 _CONTROL = re.compile(r'[\x00-\x1f\x7f-\x9f\ud800-\udfff]')
 _LIMIT = 65536
+_FILTER = Path(__file__).resolve().parents[1] / 'build/screenferry-window-filter'
 
 
 def _window(fields):
@@ -44,7 +47,7 @@ def parse_windows(raw: bytes) -> list[dict]:
     return windows
 
 
-def guest_command(target, alias, args):
+def guest_command(target, alias, args, *, nv12=False):
     """Build the same fixed guest command for direct SSH and APPS1."""
     import receiver
 
@@ -59,7 +62,7 @@ def guest_command(target, alias, args):
     if (not isinstance(args, list) or len(args) != 2 or not isinstance(args[0], str)
             or not _TOKEN.fullmatch(args[0]) or args[1] not in ('0', '1', '2', '3')):
         raise ValueError('Expected a guest window ID and an explicit input mask')
-    return receiver.ssh(alias, program, '--window', *args)
+    return receiver.ssh(alias, program, '--window-nv12' if nv12 and target == 'windows' else '--window', *args)
 
 
 async def _list(source, proc, writer, valid):
@@ -77,7 +80,11 @@ async def serve(reader, writer, target, alias, args, valid):
     import fleet_vm
 
     try:
-        command = guest_command(target, alias, args)
+        # Only the operator can designate a local guest for uncompressed frames.
+        # Direct SSH, listing, macOS and all other aliases keep the original wire.
+        offload = bool(args and target == 'windows' and os.getenv('SCREENFERRY_ENCODER')
+                       and alias == os.getenv('SCREENFERRY_NV12_GUEST') and os.access(_FILTER, os.X_OK))
+        command = guest_command(target, alias, args, nv12=offload)
     except ValueError:
         raise PermissionError from None
     if args:
@@ -96,15 +103,21 @@ async def serve(reader, writer, target, alias, args, valid):
     # As in serve_vm, a socketpair lets us discard a flooding guest's output
     # and reap SSH without waiting on a paused subprocess stdout transport.
     local, child = socket.socketpair()
-    with child:
-        source, sink = await asyncio.open_unix_connection(sock=local, limit=_LIMIT)
-        try:
-            proc = await asyncio.create_subprocess_exec(*command, stdin=child, stdout=child,
-                                                        stderr=asyncio.subprocess.DEVNULL)
-        except BaseException:
-            sink.close()
-            raise
+    source, sink = await asyncio.open_unix_connection(sock=local, limit=_LIMIT)
+    proc = encoder = None
     try:
+        with child:
+            if offload:
+                # Input still goes straight to SSH. Never expose raw pixels to
+                # the viewer or buffer them in the asyncio event loop.
+                raw, capture = socket.socketpair()
+                with raw, capture:
+                    encoder = await asyncio.create_subprocess_exec(_FILTER, stdin=raw, stdout=child)
+                    proc = await asyncio.create_subprocess_exec(*command, stdin=child, stdout=capture,
+                                                                stderr=asyncio.subprocess.DEVNULL)
+            else:
+                proc = await asyncio.create_subprocess_exec(*command, stdin=child, stdout=child,
+                                                            stderr=asyncio.subprocess.DEVNULL)
         if args:
             # SFI2 still requires explicit selection within the requested mask.
             # No external input, QEMU feedback or display presentation callback.
@@ -113,8 +126,13 @@ async def serve(reader, writer, target, alias, args, valid):
         else:
             sink.write_eof()
             job = _list(source, proc, writer, valid)
-        await fleet_vm._race(disconnected(), job)
+        # SSH also owns a copy of child for input, so the encoder exiting
+        # won't necessarily produce EOF on source. Revoke both together.
+        if encoder is not None:
+            await fleet_vm._race(disconnected(), job, encoder.wait())
+        else:
+            await fleet_vm._race(disconnected(), job)
     finally:
         # EOF ends this guest's input ownership even before its first frame.
         sink.close()
-        await fleet_vm._stop(proc)
+        await asyncio.gather(*(fleet_vm._stop(p) for p in (proc, encoder) if p is not None))

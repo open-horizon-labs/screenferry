@@ -60,7 +60,7 @@ int64_t QemuFlight::delay(int64_t now) const {
     return std::max<int64_t>(0, 200000 - (now - starts[(sent - 1) % starts.size()]));
 }
 
-void QemuEncoder::send_bytes(const uint8_t *data, size_t size) {
+void Nv12Stream::send_bytes(const uint8_t *data, size_t size) {
     while (size && !stopping) {
         ssize_t n = write(output_fd, data, size);
         if (n < 0 && errno == EINTR) continue;
@@ -69,15 +69,13 @@ void QemuEncoder::send_bytes(const uint8_t *data, size_t size) {
             pollfd fd{output_fd, POLLOUT, 0};
             if (poll(&fd, 1, 50) >= 0 || errno == EINTR) continue;
         }
-        if (n <= 0) throw std::runtime_error("Cannot write QEMU display stream");
+        if (n <= 0) throw std::runtime_error("Cannot write display stream");
         data += n;
         size -= n;
     }
 }
 
 void QemuEncoder::close() {
-    if (codec) x264_encoder_close(codec);
-    codec = nullptr;
     sws_freeContext(sws); // Joins the slice workers before releasing their buffers.
     sws = nullptr;
     av_frame_free(&source);
@@ -121,25 +119,22 @@ void QemuEncoder::open(const Image& image, int encoded_width, int encoded_height
     nv12->format = AV_PIX_FMT_NV12;
     if (av_frame_get_buffer(nv12, 32) < 0) throw std::bad_alloc();
 
-    // x264 borrows the scaler's output directly, including its aligned strides.
-    x264_picture_init(&picture);
-    picture.img.i_csp = X264_CSP_NV12;
-    picture.img.i_plane = 2;
-    for (int i = 0; i < 2; ++i) {
-        picture.img.plane[i] = nv12->data[i];
-        picture.img.i_stride[i] = nv12->linesize[i];
-    }
+    width = image.width;
+    height = image.height;
+    fourcc = image.fourcc;
+}
 
+void Nv12Stream::open_software() {
     x264_param_t params;
     if (x264_param_default_preset(&params, "ultrafast", "zerolatency") < 0)
         throw std::runtime_error("Cannot configure low-latency x264");
     params.i_log_level = X264_LOG_ERROR;
-    params.i_width = encoded_width;
-    params.i_height = encoded_height;
+    params.i_width = width;
+    params.i_height = height;
     params.i_csp = X264_CSP_NV12;
     params.vui.b_fullrange = 1;
     params.vui.i_colmatrix = AVCOL_SPC_SMPTE170M;
-    params.i_fps_num = 60;
+    params.i_fps_num = fps;
     params.i_fps_den = 1;
     params.i_keyint_max = 30;
     params.b_repeat_headers = 1;
@@ -151,10 +146,7 @@ void QemuEncoder::open(const Image& image, int encoded_width, int encoded_height
     limit_rate(params, applied_kbps);
     codec = x264_encoder_open(&params);
     if (!codec)
-        throw std::runtime_error("Cannot open QEMU H.264 encoder");
-    width = image.width;
-    height = image.height;
-    fourcc = image.fourcc;
+        throw std::runtime_error("Cannot open H.264 encoder");
 }
 
 void QemuEncoder::convert(const Image& image) {
@@ -180,28 +172,55 @@ void QemuEncoder::convert(const Image& image) {
 
 void QemuEncoder::frame(const Image& image, const QemuRate& rate) {
     const int w = std::max(2, image.width & ~1), h = std::max(2, image.height & ~1);
-    const bool first = !width;
-    if (!codec || image.width != width || image.height != height || image.fourcc != fourcc)
+    if (!nv12 || image.width != width || image.height != height || image.fourcc != fourcc)
         open(image, w, h);
-
-    const int kbps = rate.kbps();
-    if (kbps != applied_kbps) {
-        x264_param_t params;
-        x264_encoder_parameters(codec, &params);
-        limit_rate(params, kbps);
-        if (x264_encoder_reconfig(codec, &params) < 0)
-            throw std::runtime_error("Cannot change QEMU H.264 rate limit");
-        applied_kbps = kbps;
-    }
-
     convert(image);
-    x264_picture_t output;
-    x264_nal_t *nals;
-    int count;
-    int size = x264_encoder_encode(codec, &nals, &count, &picture, &output);
-    if (size <= 0 || size > 8 * 1024 * 1024)
-        throw std::runtime_error("Invalid QEMU H.264 packet size");
-    ++picture.i_pts;
+    stream.frame(w, h, nv12->data[0], nv12->linesize[0], nv12->data[1], nv12->linesize[1],
+                 rate.kbps());
+}
+
+void Nv12Stream::frame(int w, int h, uint8_t *y, int y_stride, uint8_t *uv, int uv_stride, int kbps) {
+    if (stopping) return;
+    const bool first = !width;
+    if (width != w || height != h) {
+        if (codec) x264_encoder_close(codec);
+        codec = nullptr;
+        width = w;
+        height = h;
+        x264_picture_init(&picture);
+        picture.img.i_csp = X264_CSP_NV12;
+        picture.img.i_plane = 2;
+    }
+    picture.img.plane[0] = y;
+    picture.img.plane[1] = uv;
+    picture.img.i_stride[0] = y_stride;
+    picture.img.i_stride[1] = uv_stride;
+
+    int size = offload.encode(w, h, kbps, fps, picture.img);
+    const uint8_t *payload = offload.data();
+    if (!size) {
+        if (stopping) return;
+        // Lazy open means a failed hardware request always re-encodes this
+        // very frame as the first IDR of a fresh software stream.
+        if (!codec) open_software();
+        if (kbps != applied_kbps) {
+            x264_param_t params;
+            x264_encoder_parameters(codec, &params);
+            limit_rate(params, kbps);
+            if (x264_encoder_reconfig(codec, &params) < 0)
+                throw std::runtime_error("Cannot change H.264 rate limit");
+            applied_kbps = kbps;
+        }
+        x264_picture_t output;
+        x264_nal_t *nals;
+        int count;
+        size = x264_encoder_encode(codec, &nals, &count, &picture, &output);
+        if (size <= 0 || size > Offload::max_packet)
+            throw std::runtime_error("Invalid H.264 packet size");
+        ++picture.i_pts;
+        // x264 guarantees the NAL payloads of an access unit are contiguous.
+        payload = nals[0].p_payload;
+    }
 
     // Only the first mode has a wire header. Later mode switches start at
     // the new encoder's SPS/PPS and IDR, in the same packet stream.
@@ -216,7 +235,6 @@ void QemuEncoder::frame(const Image& image, const QemuRate& rate) {
     AV_WB32(header, size);
     AV_WB64(header + 4, av_gettime_relative() & ((1LL << 48) - 1));
     send_bytes(header, sizeof header);
-    // x264 guarantees the NAL payloads of an access unit are contiguous.
-    send_bytes(nals[0].p_payload, size);
+    send_bytes(payload, size);
 }
 }

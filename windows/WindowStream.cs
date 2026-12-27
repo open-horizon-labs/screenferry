@@ -13,7 +13,7 @@ namespace Screenferry;
 
 internal static class WindowStream
 {
-    public const byte ListMode = 0xfc, StreamMode = 0xfd;
+    public const byte Nv12Mode = 0xf9, ListMode = 0xfc, StreamMode = 0xfd;
 
     public static bool Valid(string id, string mask) => id.Length == 32 &&
         !id.AsSpan().ContainsAnyExcept("0123456789abcdef") && mask is [>= '0' and <= '3'];
@@ -21,7 +21,7 @@ internal static class WindowStream
     public static void Relay(NamedPipeClientStream pipe, string[] args)
     {
         bool list = args.Length == 1;
-        byte mode = list ? ListMode : StreamMode;
+        byte mode = list ? ListMode : args[0] == "--window-nv12" ? Nv12Mode : StreamMode;
         pipe.WriteByte(mode);
         if (pipe.ReadByte() != mode) throw new IOException();
         using var output = Console.OpenStandardOutput();
@@ -55,9 +55,9 @@ internal static class WindowStream
         try
         {
             var bytes = new byte[65536];
-            pipe.ReadExactlyAsync(bytes.AsMemory(0, 12), end.Token).AsTask().GetAwaiter().GetResult();
-            output.Write(bytes, 0, 12);
-            int n;
+            int n = pipe.ReadAtLeastAsync(bytes, 12, cancellationToken: end.Token)
+                .AsTask().GetAwaiter().GetResult();
+            output.Write(bytes, 0, n);
             while ((n = pipe.ReadAsync(bytes, end.Token).AsTask().GetAwaiter().GetResult()) > 0)
                 output.Write(bytes, 0, n);
         }
@@ -84,7 +84,7 @@ internal static class WindowStream
             using var capture = new WindowCapture(target);
             target.Validate();
             using var input = new WindowInput(target, mask[0] - '0');
-            Pump(pipe, target, input, capture);
+            Pump(pipe, target, input, capture, mode == Nv12Mode);
         }
         catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException or ArgumentException
             or InvalidOperationException or ExternalException or System.ComponentModel.Win32Exception or OperationCanceledException
@@ -95,12 +95,12 @@ internal static class WindowStream
         }
     }
 
-    private static void Pump(NamedPipeServerStream pipe, WindowTarget target, WindowInput input, WindowCapture capture)
+    private static void Pump(NamedPipeServerStream pipe, WindowTarget target, WindowInput input, WindowCapture capture, bool raw)
     {
         using var timeout = new CancellationTokenSource();
         byte[] packet = Array.Empty<byte>();
         bool first = true;
-        void Write(ReadOnlySpan<byte> data)
+        void WriteH264(ReadOnlySpan<byte> data)
         {
             int prefix = first ? 12 : 0;
             int length = prefix + 12 + data.Length;
@@ -115,15 +115,20 @@ internal static class WindowStream
             BinaryPrimitives.WriteInt32BigEndian(packet.AsSpan(prefix), data.Length);
             BinaryPrimitives.WriteInt64BigEndian(packet.AsSpan(prefix + 4), Stopwatch.GetElapsedTime(0).Ticks / 10);
             data.CopyTo(packet.AsSpan(prefix + 12));
+            Send(packet.AsMemory(0, length));
+        }
+
+        void Send(ReadOnlyMemory<byte> frame)
+        {
             target.Validate();
             timeout.CancelAfter(4000);
-            pipe.WriteAsync(packet.AsMemory(0, length), timeout.Token).AsTask().GetAwaiter().GetResult();
+            pipe.WriteAsync(frame, timeout.Token).AsTask().GetAwaiter().GetResult();
             timeout.CancelAfter(Timeout.Infinite);
             if (first) target.Presented();
             first = false;
         }
 
-        Action<ReadOnlySpan<byte>> write = Write;
+        Action<ReadOnlySpan<byte>>? write = raw ? null : WriteH264;
         Span<byte> record = stackalloc byte[7];
         long deadline = Environment.TickCount64 + 12000, next = 0, check = 0;
         while (PeekNamedPipe(pipe.SafePipeHandle, 0, 0, 0, out uint available, 0))
@@ -143,9 +148,14 @@ internal static class WindowStream
             if (now >= next)
             {
                 next = now + 33;
-                capture.Poll(write);
+                if (write != null) capture.Encode(write);
+                else
+                {
+                    var frame = capture.ReadNv12();
+                    if (!frame.IsEmpty) Send(frame);
+                }
             }
-            if (available < 7) Thread.Sleep(5);
+            if (available < 7 && (!raw || Environment.TickCount64 < next)) Thread.Sleep(5);
         }
     }
 

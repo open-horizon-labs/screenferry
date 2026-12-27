@@ -9,35 +9,18 @@ namespace Screenferry;
 // size), so a resize always starts a new SPS/PPS/IDR, never a dependent frame.
 internal sealed unsafe class WindowEncoder : IDisposable
 {
-    private const int Fps = 30, MaxWidth = 4096, MaxHeight = 2304, NeedMoreInput = unchecked((int)0xc00d6d72);
+    private const int Fps = 30, NeedMoreInput = unchecked((int)0xc00d6d72);
     private const long Duration = 10_000_000 / Fps;
     private nint transform, outputSample, outputBuffer;
     private long time;
     private bool first = true;
-    private readonly int sourceWidth, sourceHeight;
-    private readonly bool downscale;
-    public int Width { get; }
-    public int Height { get; }
+    private readonly WindowNv12 video;
+    public int Width => video.Width;
+    public int Height => video.Height;
 
     public WindowEncoder(int width, int height)
     {
-        sourceWidth = width;
-        sourceHeight = height;
-        if (width <= MaxWidth && height <= MaxHeight)
-        {
-            // Keep exact 1:1 native pixels (trimming at most 1 trailing odd pixel)
-            // instead of resampling crisp UI/terminal text.
-            Width = Math.Max(64, width & ~1);
-            Height = Math.Max(64, height & ~1);
-            downscale = false;
-        }
-        else
-        {
-            double scale = Math.Min((double)MaxWidth / width, (double)MaxHeight / height);
-            Width = Math.Max(64, (int)(width * scale) & ~1);
-            Height = Math.Max(64, (int)(height * scale) & ~1);
-            downscale = true;
-        }
+        video = new WindowNv12(width, height, minimum: 64);
         Check(MFStartup(0x20070, 0));
         try
         {
@@ -179,12 +162,12 @@ internal sealed unsafe class WindowEncoder : IDisposable
 
     public void Encode(byte* pixels, int pitch, Action<ReadOnlySpan<byte>> emit)
     {
-        int bytes = Width * Height * 3 / 2;
+        int bytes = video.Bytes;
         Sample(bytes, out nint sample, out nint buffer);
         try
         {
             byte* dest = Lock(buffer, out _);
-            try { ConvertNV12(pixels, pitch, dest); }
+            try { video.Convert(pixels, pitch, dest, fullRange: false); }
             finally { Unlock(buffer); }
             Length(buffer, bytes);
             Check(((delegate* unmanaged[Stdcall]<nint, long, int>)Method(sample, 36))(sample, time));
@@ -241,70 +224,6 @@ internal sealed unsafe class WindowEncoder : IDisposable
         if (previous is not (5 or 1)) throw new InvalidDataException();
         first = false;
         return data[..written];
-    }
-
-    // Top-down BGRA to limited-range BT.601, 2x2 box-filtered chroma. Exact 1:1
-    // native pixels whenever the window fits within 4096x2304; bilinear only if >4K.
-    private void ConvertNV12(byte* source, int pitch, byte* yPlane)
-    {
-        byte* uv = yPlane + Width * Height;
-        if (!downscale)
-        {
-            for (int y = 0; y < Height; y += 2)
-            {
-                byte* row = source + y * pitch;
-                byte* next = row + pitch;
-                for (int x = 0; x < Width; x += 2)
-                {
-                    int o = x * 4, r = 0, g = 0, blue = 0;
-                    yPlane[x] = Luma(row + o, ref r, ref g, ref blue);
-                    yPlane[x + 1] = Luma(row + o + 4, ref r, ref g, ref blue);
-                    yPlane[Width + x] = Luma(next + o, ref r, ref g, ref blue);
-                    yPlane[Width + x + 1] = Luma(next + o + 4, ref r, ref g, ref blue);
-                    *uv++ = (byte)(128 + ((-38 * r - 74 * g + 112 * blue + 512) >> 10));
-                    *uv++ = (byte)(128 + ((112 * r - 94 * g - 18 * blue + 512) >> 10));
-                }
-                yPlane += 2 * Width;
-            }
-            return;
-        }
-        int dx = (sourceWidth << 16) / Width;
-        int dy = (sourceHeight << 16) / Height;
-        for (int y = 0, fy = 0; y < Height; y += 2, fy += 2 * dy)
-        {
-            for (int x = 0, fx = 0; x < Width; x += 2, fx += 2 * dx)
-            {
-                int r = 0, g = 0, blue = 0;
-                yPlane[x] = SampleBilinear(source, pitch, fx, fy, ref r, ref g, ref blue);
-                yPlane[x + 1] = SampleBilinear(source, pitch, fx + dx, fy, ref r, ref g, ref blue);
-                yPlane[Width + x] = SampleBilinear(source, pitch, fx, fy + dy, ref r, ref g, ref blue);
-                yPlane[Width + x + 1] = SampleBilinear(source, pitch, fx + dx, fy + dy, ref r, ref g, ref blue);
-                *uv++ = (byte)(128 + ((-38 * r - 74 * g + 112 * blue + 512) >> 10));
-                *uv++ = (byte)(128 + ((112 * r - 94 * g - 18 * blue + 512) >> 10));
-            }
-            yPlane += 2 * Width;
-        }
-    }
-
-    private byte SampleBilinear(byte* source, int pitch, int fx, int fy, ref int r, ref int g, ref int b)
-    {
-        int x0 = Math.Min(fx >> 16, sourceWidth - 1), y0 = Math.Min(fy >> 16, sourceHeight - 1);
-        int x1 = Math.Min(x0 + 1, sourceWidth - 1), y1 = Math.Min(y0 + 1, sourceHeight - 1);
-        int wx = (fx >> 8) & 255, wy = (fy >> 8) & 255;
-        int iw00 = (256 - wx) * (256 - wy), iw10 = wx * (256 - wy), iw01 = (256 - wx) * wy, iw11 = wx * wy;
-        byte* p00 = source + y0 * pitch + x0 * 4, p10 = source + y0 * pitch + x1 * 4;
-        byte* p01 = source + y1 * pitch + x0 * 4, p11 = source + y1 * pitch + x1 * 4;
-        int bl = (p00[0] * iw00 + p10[0] * iw10 + p01[0] * iw01 + p11[0] * iw11 + 32768) >> 16;
-        int gr = (p00[1] * iw00 + p10[1] * iw10 + p01[1] * iw01 + p11[1] * iw11 + 32768) >> 16;
-        int rd = (p00[2] * iw00 + p10[2] * iw10 + p01[2] * iw01 + p11[2] * iw11 + 32768) >> 16;
-        r += rd; g += gr; b += bl;
-        return (byte)(16 + ((66 * rd + 129 * gr + 25 * bl + 128) >> 8));
-    }
-
-    private static byte Luma(byte* p, ref int r, ref int g, ref int b)
-    {
-        r += p[2]; g += p[1]; b += p[0];
-        return (byte)(16 + ((66 * p[2] + 129 * p[1] + 25 * p[0] + 128) >> 8));
     }
 
     [StructLayout(LayoutKind.Explicit, Size = 24)]

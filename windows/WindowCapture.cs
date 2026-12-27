@@ -13,6 +13,7 @@ internal sealed unsafe class WindowCapture : IDisposable
     private nint device, context, winrtDevice, pool, session, staging;
     private Size size;
     private WindowEncoder? encoder;
+    private WindowDelta? delta;
     public int Width => encoder!.Width;
     public int Height => encoder!.Height;
 
@@ -96,14 +97,49 @@ internal sealed unsafe class WindowCapture : IDisposable
         finally { WindowsDeleteString(type); }
     }
 
-    public void Poll(Action<ReadOnlySpan<byte>> emit)
+    public void Encode(Action<ReadOnlySpan<byte>> emit)
+    {
+        if (!Poll(latest: false)) return;
+        encoder ??= new WindowEncoder(size.Width, size.Height);
+        var mapped = Map();
+        try { encoder.Encode(mapped.Data, mapped.Pitch, emit); }
+        finally { Unmap(); }
+    }
+
+    public ReadOnlyMemory<byte> ReadNv12()
+    {
+        if (!Poll(latest: true)) return default;
+        var video = new WindowNv12(size.Width, size.Height);
+        var mapped = Map();
+        try { return (delta ??= new WindowDelta()).Frame(video, mapped.Data, mapped.Pitch); }
+        finally { Unmap(); }
+    }
+
+    private nint NextFrame()
     {
         nint frame;
         Check(((delegate* unmanaged[Stdcall]<nint, nint*, int>)Method(pool, 7))(pool, &frame)); // TryGetNextFrame
-        if (frame == 0) return;
+        return frame;
+    }
+
+    private bool Poll(bool latest)
+    {
+        nint frame = NextFrame();
+        if (frame == 0) return false;
         Size current;
         try
         {
+            // A raw write can take longer than a frame interval. Prefer the
+            // newest frame in the two-buffer pool before copying to staging.
+            if (latest)
+            {
+                nint newer = NextFrame();
+                if (newer != 0)
+                {
+                    Close(ref frame);
+                    frame = newer;
+                }
+            }
             Check(((delegate* unmanaged[Stdcall]<nint, Size*, int>)Method(frame, 8))(frame, &current));
             current.Validate();
             if (current.Equals(size)) Copy(frame);
@@ -119,19 +155,26 @@ internal sealed unsafe class WindowCapture : IDisposable
             size = current;
             Check(((delegate* unmanaged[Stdcall]<nint, nint, int, int, Size, int>)Method(pool, 6))(
                 pool, winrtDevice, Bgra8, Buffers, size));
-            return;
+            return false;
         }
-        encoder ??= new WindowEncoder(size.Width, size.Height);
+        return true;
+    }
+
+    private Mapping Map()
+    {
         Mapping mapped;
         Check(((delegate* unmanaged[Stdcall]<nint, nint, int, int, int, Mapping*, int>)Method(context, 14))(
             context, staging, 0, 1, 0, &mapped)); // D3D11_MAP_READ
-        try
+        if (mapped.Data == null || mapped.Pitch < size.Width * 4)
         {
-            if (mapped.Data == null || mapped.Pitch < size.Width * 4) throw new InvalidDataException();
-            encoder.Encode(mapped.Data, mapped.Pitch, emit);
+            Unmap();
+            throw new InvalidDataException();
         }
-        finally { ((delegate* unmanaged[Stdcall]<nint, nint, int, void>)Method(context, 15))(context, staging, 0); }
+        return mapped;
     }
+
+    private void Unmap() =>
+        ((delegate* unmanaged[Stdcall]<nint, nint, int, void>)Method(context, 15))(context, staging, 0);
 
     private void Copy(nint frame)
     {

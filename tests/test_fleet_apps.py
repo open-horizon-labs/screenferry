@@ -1,6 +1,7 @@
 """Loopback TLS, fixture tailscaled and synthetic subprocesses; no genuine SSH."""
 import asyncio
 import json
+import os
 from pathlib import Path
 import struct
 import sys
@@ -90,6 +91,15 @@ class ApplicationTests(unittest.IsolatedAsyncioTestCase):
         spawn = asyncio.create_subprocess_exec
 
         async def guest(*command, **options):
+            if len(command) == 1:
+                # Simulate the isolated encoder: only framed guest video is
+                # forwarded, never the raw marker on the SSH side.
+                code = ('import os, sys\n'
+                        'assert sys.stdin.buffer.read(4) == b"SFNB"\n'
+                        'while data := sys.stdin.buffer.read1(4096): os.write(1, data)')
+                proc = await spawn(sys.executable, '-I', '-c', code, **options)
+                self.children['encoder'] = proc
+                return proc
             proc = await spawn(sys.executable, '-I', '-c', self.code, *command[-2:], **options)
             self.children[command[-2:]] = proc
             return proc
@@ -152,6 +162,23 @@ class ApplicationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await asyncio.wait_for(reader.read(), 2), b'')
             self.assertIsNotNone(self.children['windows-guest-ssh', WIN + ' --list-windows'].returncode)
         self.assertFalse(self.service.roles.snapshot())
+
+    async def test_only_pinned_local_windows_guest_uses_filter_and_releases_input_on_filter_exit(self):
+        self.enterContext(patch.dict(os.environ, SCREENFERRY_ENCODER='sfenc0:10.1.1.2:1234',
+                                     SCREENFERRY_NV12_GUEST='windows-guest-ssh'))
+        self.enterContext(patch('fleet_apps._FILTER', Path(sys.executable)))
+        view, viewer = await self.send(PREFIX + f'macos {A} 0')
+        await self.handshake(view, viewer, 'mac-guest', f'{MAC} --window {A} 0', 0)
+        self.assertNotIn('encoder', self.children)
+        self.code = 'import sys; sys.stdout.buffer.write(b"SFNB")\n' + _STREAM
+        stream, keys = await self.send(PREFIX + f'windows {B} 1')
+        guest = await self.handshake(stream, keys, 'windows-guest-ssh', f'{WIN} --window-nv12 {B} 1', 1)
+        keys.write(record(19, 0, 0, 1) + record(17, 0, 0, 4))
+        await self.expect(stream, packet(b'\0\0\1\x41' + record(17, 30, 0, 0)))
+        self.children['encoder'].terminate()
+        self.assertEqual(await asyncio.wait_for(stream.read(), 2), b'')
+        await asyncio.wait_for(guest.wait(), 2)
+        viewer.close()
 
     async def test_concurrent_windows_preserve_full_head_and_scope_input(self):
         control, owner = await self.ready(tailnet.PAD, 'display,keyboard', 'windows')

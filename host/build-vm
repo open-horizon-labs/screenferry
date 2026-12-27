@@ -13,12 +13,26 @@ build() {
     mv "build/$target.new" "build/$target"
 }
 
+if [[ $# == 1 && $1 == va-worker ]]; then
+    pkg-config --exists --print-errors libavcodec libavutil
+    read -ra flags <<<"$(pkg-config --cflags --libs libavcodec libavutil)"
+    c++ -O2 -Wall -Wextra -std=c++17 host/qemu/va_worker.cpp \
+        -o build/screenferry-va-worker.new "${flags[@]}"
+    mv build/screenferry-va-worker.new build/screenferry-va-worker
+    exit
+fi
+
 deps=(glib-2.0 libdrm 'libswscale >= 6' libavutil x264)
+if [[ $# == 1 && $1 == window-filter ]]; then
+    deps+=(libbrotlidec)
+    build screenferry-window-filter host/qemu/window_filter.cpp
+    exit
+fi
 if (($# == 0)); then
     deps+=(gio-unix-2.0 pixman-1)
     build screenferry-qemu host/qemu/{bridge,input,scanout}.cpp
 elif (($# != 1)) || [[ $1 != mirror-0 ]]; then
-    echo 'Usage: host/build-vm [mirror-0]' >&2
+    echo 'Usage: host/build-vm [mirror-0|va-worker|window-filter]' >&2
     exit 1
 fi
 build screenferry-qemu-mirror host/qemu/mirror.cpp
