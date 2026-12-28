@@ -30,6 +30,8 @@ internal sealed class WindowTarget : IDisposable
     private bool Expired => !connected && deadline <= Environment.TickCount64;
     public nint Handle { get; }
     public int Pid => owner.Pid;
+    internal Microsoft.Win32.SafeHandles.SafeProcessHandle? OpenRenderer(int pid) =>
+        Desktop.OpenRenderer(pid, user, owner.Pid, owner.Started);
     public uint ThreadId => owner.ThreadId;
 
     private WindowTarget(nint hwnd, SecurityIdentifier user, (int, uint, long, string) owner, VirtualDesktop destination)
@@ -186,13 +188,14 @@ internal sealed class WindowTarget : IDisposable
         pipe.Write(result.GetBuffer(), 0, (int)result.Length);
     }
 
-    public static WindowTarget Acquire(string id)
+    public static WindowTarget Acquire(string id, out bool switched)
     {
         lock (Listed)
         {
             foreach (var target in Listed.Values)
             {
                 if (target.id != id || target.connected || target.Expired) continue;
+                switched = target.destination != default;
                 target.Activate();
                 target.Validate();
                 target.connected = true;

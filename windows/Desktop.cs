@@ -72,7 +72,7 @@ internal static class Desktop
         IntPtr hwnd, SecurityIdentifier user, bool discovery, out VirtualDesktop destination)
     {
         destination = default;
-        const int root = 2, cloaked = 14, query = 8, queryLimitedInformation = 0x1000;
+        const int root = 2, cloaked = 14, queryLimitedInformation = 0x1000;
         var threadId = GetWindowThreadProcessId(hwnd, out var pid);
         if (threadId == 0 || pid == Environment.ProcessId || GetAncestor(hwnd, root) != hwnd
             || !IsWindowVisible(hwnd) || IsHungAppWindow(hwnd)
@@ -80,14 +80,7 @@ internal static class Desktop
             || (hidden != 0 && (!discovery || hidden != VirtualDesktop.ShellCloak)))
             return null;
         using var handle = OpenProcess(queryLimitedInformation, false, pid);
-        if (handle.IsInvalid || !OpenProcessToken(handle, query, out var token))
-            return null;
-        using (token)
-        using (var identity = new WindowsIdentity(token.DangerousGetHandle()))
-        {
-            if (identity.User is not { } owner || !user.Equals(owner) || Elevated(token))
-                return null;
-        }
+        if (!SameUser(handle, user)) return null;
         // Process looks up the PID again. Bind its metadata to the process whose
         // token we checked, and reject a change of window owner during the lookup.
         if (!GetProcessTimes(handle, out long started, out _, out _, out _)) return null;
@@ -101,6 +94,52 @@ internal static class Desktop
             return null;
         return (pid, threadId, started, app);
     }
+
+    private static bool SameUser(SafeProcessHandle handle, SecurityIdentifier user)
+    {
+        const int query = 8;
+        if (handle.IsInvalid || !OpenProcessToken(handle, query, out var token)) return false;
+        using (token)
+        using (var identity = new WindowsIdentity(token.DangerousGetHandle()))
+            return identity.User is { } owner && user.Equals(owner) && !Elevated(token);
+    }
+
+    // Keep a handle to the original process so PID reuse cannot inherit a grant.
+    internal static SafeProcessHandle? OpenRenderer(int pid, SecurityIdentifier user, int targetPid, long targetStart)
+    {
+        const int queryLimitedInformation = 0x1000, synchronize = 0x100000;
+        var child = OpenProcess(queryLimitedInformation | synchronize, false, pid);
+        bool retain = false;
+        try
+        {
+            if (!SameUser(child, user) || !ProcessIdToSessionId(pid, out int session) || session != SessionId
+                || !GetProcessTimes(child, out long started, out _, out _, out _)
+                || NtQueryInformationProcess(child, 0, out var info, Marshal.SizeOf<ProcessBasicInformation>(), out _) != 0
+                || info.Parent != targetPid) return null;
+            using var parent = OpenProcess(queryLimitedInformation, false, targetPid);
+            if (parent.IsInvalid || !GetProcessTimes(parent, out long original, out _, out _, out _)
+                || original != targetStart) return null;
+            var path = new StringBuilder(1024);
+            int length = path.Capacity;
+            if (!QueryFullProcessImageName(parent, 0, path, ref length)) return null;
+            string image = path.ToString();
+            length = path.Capacity;
+            if (!QueryFullProcessImageName(child, 0, path, ref length)
+                || !WindowPolicy.Renderer(targetPid, info.Parent, original, started,
+                    Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), image, path.ToString())) return null;
+            retain = true;
+            return child;
+        }
+        finally { if (!retain) child.Dispose(); }
+    }
+
+    [StructLayout(LayoutKind.Sequential)] private struct ProcessBasicInformation
+    {
+        public nint Reserved, Peb, Reserved2, Reserved3, Pid, Parent;
+    }
+    [DllImport("ntdll.dll")] private static extern int NtQueryInformationProcess(SafeProcessHandle process, int type, out ProcessBasicInformation info, int size, out int written);
+    [DllImport("kernel32.dll")] private static extern bool ProcessIdToSessionId(int pid, out int session);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] private static extern bool QueryFullProcessImageName(SafeProcessHandle process, int flags, StringBuilder name, ref int size);
 
     private static bool Elevated(SafeAccessTokenHandle token)
     {

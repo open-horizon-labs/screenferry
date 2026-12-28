@@ -88,9 +88,24 @@ internal static class WindowPolicy
     public static bool InClient(int x, int y, int width, int height) =>
         x >= 0 && y >= 0 && x < width && y < height;
 
-    // Accept the selected window or a same-PID owned popup/menu/dialog, never a foreign process.
-    public static bool OwnsWindow(int targetPid, nint hwnd, int hwndPid) =>
-        hwnd != 0 && targetPid > 0 && hwndPid == targetPid;
+    // A second top-level window in the same process may be an entirely different session.
+    public static bool OwnsWindow(nint target, int targetPid, nint root, nint rootOwner, int recipientPid,
+        bool verifiedRenderer) =>
+        target != 0 && root != 0 && targetPid > 0 && recipientPid > 0 &&
+        (targetPid == recipientPid ? root == target || rootOwner == target : root == target && verifiedRenderer);
+
+    // Only a direct child from the same protected installation can supply a
+    // cross-process input surface. Never authorize by executable name alone.
+    public static bool Renderer(int targetPid, nint parentPid, long targetStart, long childStart,
+        string programFiles, string targetImage, string childImage)
+    {
+        int directory = targetImage.LastIndexOf('\\');
+        return targetPid > 0 && parentPid == targetPid && childStart >= targetStart
+            && programFiles.Length > 0 && directory > programFiles.Length
+            && targetImage.StartsWith(programFiles, StringComparison.OrdinalIgnoreCase)
+            && targetImage[programFiles.Length] == '\\' && childImage.LastIndexOf('\\') == directory
+            && targetImage.AsSpan(0, directory).Equals(childImage.AsSpan(0, directory), StringComparison.OrdinalIgnoreCase);
+    }
 
     public static (int X, int Y) TargetPoint(int left, int top, int right, int bottom, int x, int y)
     {

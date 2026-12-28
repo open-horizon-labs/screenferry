@@ -89,9 +89,19 @@ Check(WindowPolicy.InClient(0, 0, 640, 480) && WindowPolicy.InClient(639, 479, 6
 Check(!WindowPolicy.InClient(40, -1, 640, 480), "Drag over caption");
 Check(!WindowPolicy.InClient(640, 20, 640, 480) && !WindowPolicy.InClient(10, 480, 640, 480), "Drag beyond client edge");
 
-Check(WindowPolicy.OwnsWindow(42, 10, 42), "Target PID window rejected");
-Check(!WindowPolicy.OwnsWindow(42, 10, 43), "Foreign PID window accepted");
-Check(!WindowPolicy.OwnsWindow(42, 0, 42), "Null HWND accepted");
+Check(WindowPolicy.OwnsWindow(10, 42, 10, 10, 42, false), "Selected window rejected");
+Check(WindowPolicy.OwnsWindow(10, 42, 11, 10, 42, false), "Owned popup rejected");
+Check(!WindowPolicy.OwnsWindow(10, 42, 11, 11, 42, false), "Sibling session accepted");
+Check(!WindowPolicy.OwnsWindow(10, 42, 10, 10, 43, false), "Foreign child accepted");
+Check(!WindowPolicy.OwnsWindow(10, 42, 11, 10, 43, true), "Renderer outside selected root accepted");
+Check(WindowPolicy.OwnsWindow(10, 42, 10, 10, 43, true), "Embedded renderer rejected");
+Check(!WindowPolicy.OwnsWindow(10, 42, 0, 0, 42, false), "Null HWND accepted");
+const string folder = @"C:\Program Files", client = folder + @"\Client\client.exe", renderer = folder + @"\Client\protocol.exe";
+Check(WindowPolicy.Renderer(42, 42, 100, 110, folder, client, renderer), "Same-installation child rejected");
+Check(!WindowPolicy.Renderer(42, 43, 100, 110, folder, client, renderer), "Unrelated process accepted");
+Check(!WindowPolicy.Renderer(42, 42, 100, 99, folder, client, renderer), "Stale parent PID accepted");
+Check(!WindowPolicy.Renderer(42, 42, 100, 110, folder, client, folder + @"\Other\protocol.exe"), "Foreign installation accepted");
+Check(!WindowPolicy.Renderer(42, 42, 100, 110, folder, @"C:\Temp\client.exe", @"C:\Temp\protocol.exe"), "User-writable pair accepted");
 Check(WindowPolicy.TargetPoint(100, 50, 900, 550, 0, 0) == (100, 50), "Top-left window corner mis-mapped");
 Check(WindowPolicy.TargetPoint(100, 50, 900, 550, 65535, 65535) == (899, 549), "Bottom-right window corner mis-mapped");
 Check(WindowPolicy.NormalizeDesktop(-1280, -1280, 2560) == 12, "Virtual desktop left edge mis-normalized");

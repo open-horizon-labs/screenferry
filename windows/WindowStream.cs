@@ -112,10 +112,16 @@ internal static class WindowStream
             pipe.ReadExactly(request);
             string id = Encoding.ASCII.GetString(request[..32]), mask = Encoding.ASCII.GetString(request[32..]);
             if (!Valid(id, mask)) return;
-            using var target = WindowTarget.Acquire(id);
+            using var target = WindowTarget.Acquire(id, out bool switched);
+            using var input = new WindowInput(target, mask[0] - '0');
+            // A shell switch can leave the previous, now cloaked window holding
+            // keyboard focus indefinitely. Transfer focus before publishing the
+            // first frame, only for an explicit interactive desktop switch.
+            // Every actual gesture still rechecks the target and its ownership.
+            if (switched && mask[0] != '0') input.EnsureForeground();
             using var capture = new WindowCapture(target);
             target.Validate();
-            Pump(pipe, target, mask[0] - '0', capture, mode);
+            Pump(pipe, target, input, capture, mode);
         }
         catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException or ArgumentException
             or InvalidOperationException or ExternalException or System.ComponentModel.Win32Exception or OperationCanceledException
@@ -126,7 +132,7 @@ internal static class WindowStream
         }
     }
 
-    private static void Pump(NamedPipeServerStream pipe, WindowTarget target, int mask, WindowCapture capture, byte mode)
+    private static void Pump(NamedPipeServerStream pipe, WindowTarget target, WindowInput input, WindowCapture capture, byte mode)
     {
         using var timer = new FrameTimer();
         using var end = new CancellationTokenSource();
@@ -168,7 +174,6 @@ internal static class WindowStream
         // Neither a slow WARP map nor a backed-up video write delays releases.
         var reader = Task.Run(async () =>
         {
-            using var input = new WindowInput(target, mask);
             var record = new byte[7];
             try
             {

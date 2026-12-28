@@ -9,8 +9,8 @@ namespace Screenferry;
 
 // Target-verified foreground SendInput so modern apps (Chromium/Edge, WorkSpaces,
 // Horizon, Electron, WinUI3) receive real keyboard modifiers, clicks, drags, wheel,
-// and non-client tab/titlebar interactions while strictly refusing input whenever
-// foreground or hit-test ownership belongs to another process.
+// and non-client interactions. Foreground and hit tests must resolve to the
+// selected window, not another session in the same process.
 internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable
 {
     private const uint InputMouse = 0, InputKeyboard = 1;
@@ -23,6 +23,8 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable
 
     private readonly Dictionary<int, int> held = new();
     private int buttons;
+    private Microsoft.Win32.SafeHandles.SafeProcessHandle? renderer;
+    private int rendererPid;
 
     public void Consume(ReadOnlySpan<byte> record)
     {
@@ -54,18 +56,41 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable
         if ((buttons & 2) != 0) { buttons &= ~2; SendMouse(MouseRightUp, 0, 0, 0); }
     }
 
-    public void Dispose() => Release();
+    public void Dispose()
+    {
+        try { Release(); }
+        finally { renderer?.Dispose(); }
+    }
 
-    private bool OwnsWindow(nint hwnd) =>
-        hwnd != 0 && GetWindowThreadProcessId(hwnd, out int pid) != 0
-        && WindowPolicy.OwnsWindow(target.Pid, hwnd, pid);
+    private bool OwnsWindow(nint hwnd)
+    {
+        const int root = 2, rootOwner = 3;
+        if (hwnd == 0 || GetWindowThreadProcessId(hwnd, out int pid) == 0) return false;
+        nint top = Desktop.GetAncestor(hwnd, root);
+        if (pid == target.Pid)
+            return WindowPolicy.OwnsWindow(target.Handle, target.Pid, top, Desktop.GetAncestor(hwnd, rootOwner), pid, false);
+        if (top != target.Handle || hwnd == top) return false;
+        const uint waitTimeout = 258; // An unsignaled process handle is still alive.
+        if (renderer == null || rendererPid != pid || WaitForSingleObject(renderer, 0) != waitTimeout)
+        {
+            renderer?.Dispose();
+            renderer = target.OpenRenderer(pid);
+            rendererPid = pid;
+            if (renderer == null || WaitForSingleObject(renderer, 0) != waitTimeout) return false;
+        }
+        return GetWindowThreadProcessId(hwnd, out var current) != 0 && current == pid
+            && WindowPolicy.OwnsWindow(target.Handle, target.Pid, Desktop.GetAncestor(hwnd, root), 0, pid, true);
+    }
 
-    private bool EnsureForeground()
+    internal bool EnsureForeground()
     {
         target.Validate();
         nint fg = GetForegroundWindow();
         if (OwnsWindow(fg)) return true;
         if (SetForegroundWindow(target.Handle) && OwnsWindow(GetForegroundWindow())) return true;
+        // The reader runs on a pool thread. AttachThreadInput requires a
+        // message queue on both threads, even if this thread owns no windows.
+        PeekMessageW(out _, 0, 0, 0, 0);
         uint me = GetCurrentThreadId();
         uint fgThread = fg != 0 ? GetWindowThreadProcessId(fg, out _) : 0;
         bool attached = fgThread != 0 && fgThread != me && AttachThreadInput(me, fgThread, true);
@@ -106,6 +131,19 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable
         };
         if (scan == 0) return;
         if (!EnsureForeground()) return;
+        // Foreground ownership can change before the app has assigned focus
+        // to its input control, especially during a virtual desktop switch.
+        // Never send through a transition to a different foreground window.
+        var gui = new GuiThreadInfo { Size = Marshal.SizeOf<GuiThreadInfo>() };
+        long until = Environment.TickCount64 + 250;
+        while (true)
+        {
+            if (!OwnsWindow(GetForegroundWindow())) return;
+            if (GetGUIThreadInfo(0, ref gui) && OwnsWindow(gui.Active) && OwnsWindow(gui.Focus)) break;
+            if (Environment.TickCount64 >= until) return;
+            Thread.Sleep(5);
+            target.Validate();
+        }
         held[code] = scan;
         SendKey(scan, true);
     }
@@ -223,6 +261,25 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable
         public nuint ExtraInfo;
     }
 
+    [StructLayout(LayoutKind.Sequential)] private struct GuiThreadInfo
+    {
+        public int Size, Flags;
+        public nint Active, Focus, Capture, Menu, Move, Caret;
+        public Rect CaretRect;
+    }
+    [StructLayout(LayoutKind.Sequential)] private struct Message
+    {
+        public nint Window;
+        public uint Id;
+        public nuint WParam;
+        public nint LParam;
+        public uint Time;
+        public Point Position;
+        public uint Private;
+    }
+    [DllImport("user32.dll")] private static extern bool PeekMessageW(out Message message, nint hwnd, uint min, uint max, uint remove);
+    [DllImport("user32.dll")] private static extern bool GetGUIThreadInfo(uint thread, ref GuiThreadInfo info);
+    [DllImport("kernel32.dll")] private static extern uint WaitForSingleObject(Microsoft.Win32.SafeHandles.SafeProcessHandle handle, uint milliseconds);
     [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
     [DllImport("user32.dll")] internal static extern uint GetWindowThreadProcessId(nint hwnd, out int pid);
     [DllImport("user32.dll")] private static extern nint GetForegroundWindow();
