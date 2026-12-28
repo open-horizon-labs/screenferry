@@ -176,14 +176,14 @@ def _send_clipboard(host, workspace, route):
     return b'n'
 
 
-def _actions(channel, host, workspace, keyboard, route):
-    # Only the local viewer owns the peer. It checks live baton ownership before requesting C.
+def _actions(channel, host, workspace, keyboard, route, allow_media):
+    # Only the local viewer owns the peer. App viewers check live baton ownership before requesting C.
     with channel:
         try:
             while request := channel.recv(1):
                 result = b'-'
                 try:
-                    if request == b'M':
+                    if request == b'M' and allow_media:
                         result = _open_mediaferry(host, workspace)
                     elif request == b'C' and keyboard:
                         result = _send_clipboard(host, workspace, route)
@@ -195,7 +195,7 @@ def _actions(channel, host, workspace, keyboard, route):
 
 
 @contextmanager
-def _viewer_channel(paste, control=None, viewer=None, actions=None):
+def _viewer_channel(paste, control=None, viewer=None, actions=None, *, actions_media=True):
     env = _viewer_env()
     fds = []
     if control is not None:
@@ -218,8 +218,8 @@ def _viewer_channel(paste, control=None, viewer=None, actions=None):
         if actions:
             host, workspace, keyboard = actions
             # Pin the exact route on attachment even when automatic clipboard sharing is off.
-            route = paste or _clipboard_route(host, workspace) if keyboard else None
-            bridge('SCREENFERRY_ACTIONS_FD', _actions, host, workspace, keyboard, route)
+            route = (paste or _clipboard_route(host, workspace)) if keyboard else None
+            bridge('SCREENFERRY_ACTIONS_FD', _actions, host, workspace, keyboard, route, actions_media)
         if viewer:
             import receiver_viewer
             try:
@@ -319,7 +319,7 @@ def _paste_events(previous, data, callback):
 
 
 def _supervise(remote, local, path, cancel, ready, selector, control=None, child=None, paste=None, on_paste=None,
-               *, low_bandwidth=False, text_clarity=False):
+               *, low_bandwidth=False, text_clarity=False, actions=None):
     errors = {}
     master = view = link = None
     hevc = None
@@ -339,7 +339,8 @@ def _supervise(remote, local, path, cancel, ready, selector, control=None, child
         with a, b:
             link = launch(remote, stdin=a, stdout=a)
             if view is None:
-                with child, _viewer_channel(paste, child) as options:
+                # The SSH host and VM domain do not identify a fleet media workspace.
+                with child, _viewer_channel(paste, child, actions=actions, actions_media=False) as options:
                     if hevc:
                         options['env']['SCREENFERRY_HEVC'] = hevc
                     view = launch(local, stdin=b, stdout=b, **options)
@@ -497,11 +498,12 @@ def connect(host, target, windows, cancel, ready, *, head=0, keyboard=True, mous
                              native_text=native_text)
     paste = (_viewer_clipboard(local, host, target, ctrl_v, on_paste, paste_mode=paste_mode)
              if windows and clipboard else None)
-    _ssh_view(remote, local, cancel, ready, paste, on_paste, low_bandwidth=low_bandwidth, text_clarity=text_clarity)
+    _ssh_view(remote, local, cancel, ready, paste, on_paste, low_bandwidth=low_bandwidth, text_clarity=text_clarity,
+              actions=(host, target, keyboard) if windows else None)
 
 
 def _ssh_view(remote, local, cancel, ready, paste=None, on_paste=None, *, multiplex=True,
-              low_bandwidth=False, text_clarity=False):
+              low_bandwidth=False, text_clarity=False, actions=None):
     if not os.access(VIEWER, os.X_OK):
         raise RuntimeError('Run host/build-receiver on this laptop to receive a desktop.')
     if cancel.is_set():
@@ -516,7 +518,7 @@ def _ssh_view(remote, local, cancel, ready, paste=None, on_paste=None, *, multip
         control, child = socket.socketpair(type=socket.SOCK_SEQPACKET)
         with control, child:
             _supervise(remote, local, Path(directory) / 'ssh', cancel, ready, selector, control, child, paste, on_paste,
-                       low_bandwidth=low_bandwidth, text_clarity=text_clarity)
+                       low_bandwidth=low_bandwidth, text_clarity=text_clarity, actions=actions)
 
 
 FLEET_TARGETS = {'linux': 'Linux workspace', 'windows': 'Windows VM'}
@@ -825,6 +827,7 @@ def connect_fleet(host, workspace, keyboard, mouse, cancel, ready, *, target='li
                                  if clipboard else None)
                         _fleet_view(control, data, view_command, cancel, presented_frame if reconnect else ready,
                                     paste, on_paste, retry_display=reconnect, viewer=(client, ticket),
+                                    actions=(host, workspace, keyboard) if target == 'windows' else None,
                                     windows=target == 'windows', low_bandwidth=low_bandwidth, text_clarity=text_clarity)
                 return  # The owner closed the viewer; never open it again.
             except FleetDisplayLost as exc:

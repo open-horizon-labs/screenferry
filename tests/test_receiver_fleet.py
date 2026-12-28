@@ -382,6 +382,7 @@ class FleetTests(unittest.TestCase):
 
                 def viewer(control, data, command, cancel, ready, *args, **kwargs):
                     visible.append(data)
+                    self.assertEqual(kwargs['actions'], (HOST, 'desk', True))
                     # The real rendering loop switches CONTROL to nonblocking.
                     self.assertIsNone(control.gettimeout())
                     control.setblocking(False)
@@ -835,6 +836,86 @@ class FleetTests(unittest.TestCase):
         self.assertEqual(record(), (19, 0, 3))
         title('You have control')
         guest_click()
+
+    def desktop_toolbar(self, mask):
+        actions, child = (self.enterContext(sock) for sock in socket.socketpair())
+        peer, _, _, key, record, title, env, cursor = self.controlled_window(
+            '--dynamic', mask, pointer=True, SCREENFERRY_ACTIONS_FD=child)
+        child.close()
+        # A desktop selects its own roles without a window grant or an acknowledgement.
+        peer.sendall(struct.pack('>IQ', 0, 0x5346490200 | mask))
+        self.assertEqual(record(), (19, 0, mask))
+        return actions, key, record, title, cursor, peer, env
+
+    @unittest.skipUnless(shutil.which('wayland-scanner') and shutil.which('cc'), 'Needs Wayland seat tools')
+    @unittest.skipUnless(shutil.which('wtype'), 'Needs wtype')
+    def test_desktop_toolbar_projects_video_and_pauses_only_guest_input(self):
+        actions, key, record, title, cursor, _, _ = self.desktop_toolbar(3)
+        actions.settimeout(3)
+        client = title('Demo')['window_rect']
+        mid, height = client['width'] // 2, client['height']
+
+        def click_center(y):
+            cursor(mid, y)
+            while True:
+                action, coords, value = record()
+                for axis in (coords >> 16, coords & 0xffff):
+                    self.assertAlmostEqual(axis, 32768, delta=256)
+                if action != 0:
+                    break
+            self.assertEqual((action, value), (1, 0))
+            self.assertEqual(record(), (2, coords, 0))
+
+        click_center((height + 44) // 2)
+        cursor(-222)  # The overlay no longer reserves image space.
+        click_center(height // 2)
+        cursor(-222)
+        cursor(20, 22, drag_to=(20, -22))
+        click_center((height - 44) // 2)
+        cursor(-98, -22)
+        self.assertEqual(record(), (19, 0, 0))
+
+        key('a')
+        cursor(mid, height // 2)
+        cursor(-470, -22)  # Clipboard is disabled, Mediaferry is still local.
+        cursor(-324, -22)
+        self.assertEqual(actions.recv(1), b'M')
+        actions.sendall(b'm')
+        cursor(-98, -22)
+        self.assertEqual(record(), (19, 0, 3))  # No paused input or baton request.
+        for name, usage in [('F8', 65), ('F9', 66)]:
+            key(name)
+            self.assertEqual(record(), (17, 0, usage))
+            self.assertEqual(record(), (18, 0, usage))
+        cursor(-470, -22)
+        self.assertEqual(actions.recv(1), b'C')
+        actions.sendall(b'+')
+        cursor(-98, -22)
+        self.assertEqual(record(), (19, 0, 0))  # No local gesture reached Windows.
+
+    @unittest.skipUnless(shutil.which('wayland-scanner') and shutil.which('cc'), 'Needs Wayland seat tools')
+    def test_desktop_toolbar_mouse_only_resumes_without_keyboard_or_clipboard(self):
+        actions, _, record, title, cursor, peer, env = self.desktop_toolbar(2)
+        cursor(-470)
+        cursor()
+        self.assertEqual(record(), (19, 0, 0))
+        with self.assertRaises(BlockingIOError):
+            actions.recv(1, socket.MSG_DONTWAIT)
+        cursor()
+        self.assertEqual(record(), (19, 0, 2))
+        cursor()
+        self.assertEqual(record(), (19, 0, 0))
+        cursor(-612)  # Fullscreen, not the app viewer's remote Fit.
+        eventually(lambda: title('Input paused')['fullscreen_mode'])
+        # Sway updates its tree before SDL has processed the new geometry.
+        # Wait for a fresh presentation; pausing input must leave video live.
+        peer.sendall(video_frame(env, 'lime', 12346))
+        def green():
+            ppm = subprocess.check_output(['grim', '-g', '640,360 1x1', '-t', 'ppm', '-'], env=env, timeout=3)
+            return ppm[-2] > 225
+        eventually(green)
+        cursor()
+        self.assertEqual(record(), (19, 0, 2))
 
     def controlled_toolbar(self, mask):
         actions, child = (self.enterContext(sock) for sock in socket.socketpair())

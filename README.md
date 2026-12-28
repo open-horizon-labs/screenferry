@@ -157,6 +157,7 @@ Drag the grip to the top or bottom edge, or click it to switch edges. **Unpin** 
 
 - **Fit Window** resizes the Windows app to the space available in your viewer, leaving room for a pinned strip. It requires mouse control. Click again after resizing the viewer. Some apps restrict their size.
 - **Oversize** is off by default. Check it, then click **Fit Window** to let the app extend past the Windows desktop without changing the display resolution. **You can see off-screen areas but can’t click them.** Uncheck it and click **Fit Window** again to fit within the Windows work area.
+- **Amazon WorkSpaces and Omnissa Horizon** keep the remote desktop inside the clickable Windows work area even with Oversize checked. The viewer scales the picture and pointer together to fill the available space. This doesn’t increase the remote desktop’s native resolution.
 - **Send clipboard** copies one text or PNG item to the mapped Windows clipboard. It requires keyboard control and a Clipferry mapping, but not automatic sync. Accept a PNG in Windows. Nothing is typed; paste in the intended field yourself.
 - **Mediaferry** opens device settings. Opening the panel doesn’t start sharing a microphone, speaker or camera.
 
@@ -207,6 +208,12 @@ This mode uses software H.264 on the host and costs more CPU. Choose it for code
 On Linux, select **Low bandwidth** in **Receive** before opening a Windows VM desktop (fleet or SSH) or a Windows app through a fleet host. Screenferry keeps the original pixel dimensions, prefers hardware HEVC and limits video to 15 fps and 4 Mb/s instead of 40 Mb/s. The same limits apply to H.264 fallback. Direct SSH app windows don’t use this mode.
 
 This is a video encoder budget, not a cap on your data plan. Keyframes can burst, and audio and camera traffic are separate. With a compatible VM bridge and a fleet viewer that reports frame delivery, each desktop screen can also lower its bitrate when frames arrive late and raise it again when the link clears.
+
+### Control a Windows desktop
+
+The Windows desktop viewer shows the enabled inputs on a movable strip. **Pause input** releases held keys and buttons without disconnecting or giving another device control. **Resume input** restores only the inputs you selected. **Fullscreen** also works with **F11**. Move or unpin the strip just as you would for an app window.
+
+**Send clipboard** sends one item to a mapped Windows guest when keyboard input is enabled. On a fleet desktop, **Mediaferry** opens the device picker without starting a new share. Fit Window, Oversize and Take control are app-window actions.
 
 ### Receive a full desktop over SSH
 

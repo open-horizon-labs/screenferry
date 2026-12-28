@@ -351,7 +351,7 @@ bool probeTextClarity() {
 class Picture {
     SDL_Renderer *renderer;
     SDL_Window *window;
-    bool baton;
+    const bool hasStrip, app;
     sf::VideoTexture texture;
     AVFrame *frame = av_frame_alloc();
     uint64_t mode = 0;
@@ -359,9 +359,9 @@ class Picture {
 public:
     sf::ViewerStrip strip;
 
-    Picture(SDL_Renderer *r, SDL_Window *win, bool showBar, int actions, unsigned roles)
-        : renderer(r), window(win), baton(showBar), texture(r),
-          strip(actions, roles & sf::input::keyboard, roles & sf::input::mouse) {}
+    Picture(SDL_Renderer *r, SDL_Window *win, bool baton, bool desktop, int actions, unsigned roles, bool media)
+        : renderer(r), window(win), hasStrip(baton || desktop), app(baton), texture(r),
+          strip(actions, roles & sf::input::keyboard, roles & sf::input::mouse, desktop, media) {}
     ~Picture() { av_frame_free(&frame); }
 
     bool fullChroma() const { return texture.fullChroma(); }
@@ -373,7 +373,7 @@ public:
         int ww, wh, dw, dh;
         SDL_GetWindowSize(window, &ww, &wh);
         check(SDL_GetRendererOutputSize(renderer, &dw, &dh) == 0);
-        int reserved = baton && this->strip.reserved() && wh > 0
+        int reserved = hasStrip && this->strip.reserved() && wh > 0
             ? std::min(dh, int(std::lround(double(dh) * sf::ControlBar::height / wh))) : 0;
         if (strip) *strip = reserved;
         SDL_Rect image{};
@@ -392,7 +392,7 @@ public:
         if (!frame) throw std::runtime_error("Cannot allocate video frame");
         if (!stream.take(frame, report, suspended)) return false;
         if (mode != report.mode) viewer.invalidate();
-        if (baton && (frame->width != texture.width() || frame->height != texture.height()))
+        if (app && (frame->width != texture.width() || frame->height != texture.height()))
             syslog(LOG_INFO, "Screenferry app decoded %dx%d", frame->width, frame->height);
         mode = report.mode;
         texture.update(frame);
@@ -412,7 +412,7 @@ public:
         check(SDL_RenderClear(renderer) == 0);
         if (texture.get())
             check(SDL_RenderCopy(renderer, texture.get(), nullptr, &view.image) == 0);
-        if (baton)
+        if (hasStrip)
             strip.draw(renderer, view.drawableWidth, view.drawableHeight, view.windowWidth, view.windowHeight);
         SDL_RenderPresent(renderer);
     }
@@ -581,22 +581,24 @@ void writeClipboard(const char *text) {
 
 void view(const char *title, bool windowMode, bool vm, int control, std::optional<int> paste,
           std::optional<unsigned> fleet, unsigned sshRoles, sf::PasteMode pasteMode, int viewerFd,
-          bool lowBandwidth, bool textClarity, ControlMode controlMode, bool nativeText, int actions) {
+          bool lowBandwidth, bool textClarity, ControlMode controlMode, bool nativeText, int actions, bool desktop) {
     const bool dynamic = windowMode || vm;
     const bool shared = controlMode != ControlMode::Regular;
     const bool baton = controlMode == ControlMode::Baton;
+    const bool hasStrip = baton || desktop;
+    const unsigned roles = fleet.value_or(sshRoles);
     const sf::HevcOffer hevc(!textClarity && (fleet || vm));
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "linear");
     std::unique_ptr<SDL_Window, decltype(&SDL_DestroyWindow)> window(
         SDL_CreateWindow(title, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 1280,
-                         720 + (baton ? sf::ControlBar::height : 0),
+                         720 + (hasStrip ? sf::ControlBar::height : 0),
                          SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI), SDL_DestroyWindow);
     check(bool(window));
     std::unique_ptr<SDL_Renderer, decltype(&SDL_DestroyRenderer)> renderer(
         SDL_CreateRenderer(window.get(), -1, 0), SDL_DestroyRenderer);
     check(bool(renderer));
-    if (baton) SDL_SetWindowMinimumSize(window.get(), sf::ControlBar::minWidth, 240 + sf::ControlBar::height);
-    Picture picture(renderer.get(), window.get(), baton, actions, fleet.value_or(0));
+    if (hasStrip) SDL_SetWindowMinimumSize(window.get(), sf::ControlBar::minWidth, 240 + sf::ControlBar::height);
+    Picture picture(renderer.get(), window.get(), baton, desktop, actions, roles, fleet.has_value());
     auto &strip = picture.strip;
     sf::Viewer viewer(viewerFd);
     picture.draw();
@@ -622,7 +624,12 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
     bool minimized = false, fleetHidden = false;
     Control owner = Control::Waiting;
     uint32_t epoch = 0;
+    bool inputPaused = false;
+    auto desktopState = [&] {
+        return !roles ? Control::Watching : inputPaused ? Control::Paused : Control::Yours;
+    };
     auto canControl = [&] {
+        if (inputPaused) return false;
         // A newer wire state can already be queued behind a local event.
         return !shared || (owner == Control::Yours && (!baton || (announced && stream->currentEpoch(epoch))));
     };
@@ -637,7 +644,8 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
         }
         if (baton && canControl() && *fleet != 3)
             caption.append(*fleet == sf::input::keyboard ? " — Keyboard only" : " — Mouse only");
-        if (message && !baton) caption.append(" — ").append(message);
+        if (inputPaused) caption.append(" — Input paused");
+        else if (message && !baton) caption.append(" — ").append(message);
         if (picture.fullChroma()) caption.append(" — Text clarity (4:4:4)");
         if (message && baton && canControl()) caption.append(" — ").append(message);
         SDL_SetWindowTitle(window.get(), caption.c_str());
@@ -736,12 +744,28 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
         ownership(take ? Control::Taking : Control::Returning);
         sendControl(take);
     };
+    auto toggleFullscreen = [&] {
+        bool fullscreen = SDL_GetWindowFlags(window.get()) & SDL_WINDOW_FULLSCREEN;
+        check(SDL_SetWindowFullscreen(window.get(), fullscreen ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP) == 0);
+        if (desktop) strip.fullscreen(!fullscreen);
+        redraw = true;
+    };
     auto chromeEvent = [&](const SDL_Event &e) {
         sf::BarAction action = sf::BarAction::Idle;
         if (!strip.pointer(window.get(), e, action, redraw)) return false;
-        if (!announced || fleetHidden || minimized || SDL_GetKeyboardFocus() != window.get()) return true;
-        if (action == sf::BarAction::Baton) changeControl(owner != Control::Yours);
-        else if (action == sf::BarAction::Fit) requestFit();
+        if (!ready || !announced || fleetHidden || minimized || SDL_GetKeyboardFocus() != window.get()) return true;
+        if (desktop && action == sf::BarAction::Fullscreen) toggleFullscreen();
+        else if (desktop && roles && action == sf::BarAction::Pause) {
+            // Local suspension keeps the desktop lease, not an APPS3 baton
+            // handoff. Focus changes must never re-arm a paused viewer.
+            inputPaused = !inputPaused;
+            viewer.invalidate();
+            focus(!inputPaused);
+            attachPaste(!inputPaused);
+            strip.control(desktopState());
+            setStatus(status);
+        } else if (baton && action == sf::BarAction::Baton) changeControl(owner != Control::Yours);
+        else if (baton && action == sf::BarAction::Fit) requestFit();
         else if (action == sf::BarAction::Media || (action == sf::BarAction::Clipboard && canControl())) {
             input.interruptPaste();
             strip.request(action);
@@ -784,7 +808,7 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
                            (e.key.keysym.sym == SDLK_F8 || e.key.keysym.sym == SDLK_F9)) {
                     if (e.type == SDL_KEYDOWN && !e.key.repeat)
                         changeControl(e.key.keysym.sym == SDLK_F8);
-                } else if (baton && chromeEvent(e)) {
+                } else if (hasStrip && chromeEvent(e)) {
                     continue;
                 } else if (e.type == SDL_WINDOWEVENT) {
                     if (visibility) visibility->event(e.window);
@@ -818,11 +842,11 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
                             viewer.invalidate();
                             input.focus(false);
                             strip.cancel();
-                            redraw = baton || redraw;
+                            redraw = hasStrip || redraw;
                             break;
                         case SDL_WINDOWEVENT_LEAVE:
                             strip.leave();
-                            redraw = baton || redraw;
+                            redraw = hasStrip || redraw;
                             break;
                     }
                 } else if (e.type == SDL_RENDER_DEVICE_RESET || e.type == SDL_RENDER_TARGETS_RESET) {
@@ -830,15 +854,14 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
                     strip.reset();
                     redraw = true;
                 } else if (ready && SDL_GetKeyboardFocus() == window.get() && contentEvent(e)) {
-                    bool fullscreen = SDL_GetWindowFlags(window.get()) & SDL_WINDOW_FULLSCREEN;
-                    check(SDL_SetWindowFullscreen(window.get(), fullscreen ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP) == 0);
+                    toggleFullscreen();
                 }
 #if SDL_VERSION_ATLEAST(2,0,22)
                 if (e.type == SDL_TEXTEDITING_EXT) SDL_free(e.editExt.text);
 #endif
             } while (SDL_PollEvent(&e));
         }
-        if (baton && strip.tick()) redraw = true;
+        if (hasStrip && strip.tick()) redraw = true;
         const bool hidden = visibility && visibility->hidden();
         // A fleet lease is not a resumable SSH channel. Keep receiving
         // references, pings and revocations, but don't present or ACK frames
@@ -889,9 +912,15 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
             bool matched = size.x == fitTarget.x && size.y == fitTarget.y;
             bool changed = size.x != beforeFit.x || size.y != beforeFit.y;
             // Restoring a maximized app can produce an intermediate frame.
-            if ((matched && changed) || SDL_GetTicks64() >= fitDeadline) {
+            // A VDI session can already be at the largest reachable size.
+            // The guest rounds the constrained edge down to an even pixel.
+            bool scaled = size.x < fitTarget.x && size.y < fitTarget.y &&
+                (size.y == (fitTarget.y * size.x / fitTarget.x & ~1) ||
+                 size.x == (fitTarget.x * size.y / fitTarget.y & ~1));
+            if (((matched || scaled) && changed) || SDL_GetTicks64() >= fitDeadline) {
                 std::snprintf(fitNotice, sizeof fitNotice, "%s · %d×%d",
-                              !changed ? "Size unchanged" : matched ? "Fits viewer" : "App size", size.x, size.y);
+                              scaled ? "Scaled to fit" : matched ? "Fits viewer" : changed ? "App size" : "Size unchanged",
+                              size.x, size.y);
                 strip.message(fitNotice);
                 fitDeadline = 0;
                 redraw = true;
@@ -932,8 +961,8 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
         }
         if (ready && !announced && stream->authorized() && (!shared || owner != Control::Waiting)) {
             announced = true;
-            if (baton) {
-                strip.control(owner);
+            if (hasStrip) {
+                strip.control(desktop ? desktopState() : owner);
                 setStatus(status);
                 if (!fleetHidden) picture.draw();
             }
@@ -943,7 +972,7 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
             if (!fleetHidden) attachPaste(true);
         }
         if (viewer.enabled() && announced) {
-            const bool active = ready && !fleetHidden && !minimized && SDL_GetKeyboardFocus() == window.get();
+            const bool active = ready && !inputPaused && !fleetHidden && !minimized && SDL_GetKeyboardFocus() == window.get();
             viewer.poll(input, active ? picture.current(*stream) : nullptr);
         }
         if (ready && fleet) {
@@ -1050,7 +1079,8 @@ int main(int argc, char **argv) {
         }
         if (hasPasteFlag && (!canPaste || !(fleet.value_or(sshRoles) & sf::input::keyboard)))
             throw std::runtime_error("Clipboard paste shortcut requires keyboard permission on a Windows display or window");
-        int actions = baton ? inheritedSocket("SCREENFERRY_ACTIONS_FD", false) : -1;
+        const bool desktop = fleetVM || sshVM;
+        int actions = (baton || desktop) ? inheritedSocket("SCREENFERRY_ACTIONS_FD", false) : -1;
         if (actions >= 0) {
             sockaddr_storage peer{};
             socklen_t length = sizeof peer;
@@ -1072,7 +1102,7 @@ int main(int argc, char **argv) {
         // the lock that blanks the panel). Override any environment default
         // before SDL_Init so no transient inhibitor is ever registered.
         SDL_SetHintWithPriority(SDL_HINT_VIDEO_ALLOW_SCREENSAVER, "1", SDL_HINT_OVERRIDE);
-        if (baton) SDL_SetHint(SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH, "1");
+        if (baton || desktop) SDL_SetHint(SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH, "1");
         if (nativeText) {
             SDL_SetHint(SDL_HINT_IME_SHOW_UI, "1");
 #if SDL_VERSION_ATLEAST(2,0,22)
@@ -1084,7 +1114,7 @@ int main(int argc, char **argv) {
         SDL_EnableScreenSaver();
         view(argv[1], window || fleetWindow, vm, control, paste, fleet, sshRoles, pasteMode, viewerFd,
              lowBandwidth, textClarity, watching ? ControlMode::Show : baton ? ControlMode::Baton : ControlMode::Regular,
-             nativeText, actions);
+             nativeText, actions, desktop);
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
         SDL_Quit();

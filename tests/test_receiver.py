@@ -368,7 +368,8 @@ signal.pause()
                 self.assertIn(command[0], ('tailscale', str(receiver.VIEWER)))
                 self.assertIs(options['stdin'], options['stdout'])
                 self.assertFalse(options.get('pass_fds'))
-                for key in ('SCREENFERRY_CONTROL_FD', 'SCREENFERRY_PASTE_FD', 'SCREENFERRY_VIEWER_FD'):
+                for key in ('SCREENFERRY_CONTROL_FD', 'SCREENFERRY_PASTE_FD', 'SCREENFERRY_VIEWER_FD',
+                            'SCREENFERRY_ACTIONS_FD'):
                     self.assertNotIn(key, options.get('env', os.environ))
                 code = video if command[0] == 'tailscale' else viewer
             elif command[0] == 'ssh':
@@ -399,7 +400,7 @@ signal.pause()
             return child
 
         self.enterContext(patch.object(receiver, 'VIEWER', Path(sys.executable)))
-        self.enterContext(patch.dict(os.environ, SCREENFERRY_HEVC='off'))
+        self.enterContext(patch.dict(os.environ, SCREENFERRY_HEVC='off', SCREENFERRY_ACTIONS_FD='invalid'))
         self.enterContext(patch.object(receiver.sp, 'Popen', side_effect=launch))
         self.addCleanup(self._check_cleanup, kvm)
 
@@ -412,6 +413,54 @@ signal.pause()
 
     def _connect(self, ready=lambda: None, cancel=None):
         receiver.connect('user@fleet', 'win-1', True, cancel or threading.Event(), ready, head=1)
+
+    def test_ssh_vm_one_shot_clipboard_pins_guest_without_enabling_paste_or_media(self):
+        self.mapping.write_text('["user@fleet"]\nwin-1="guest"\n')
+        route = clipferry_windows.clipboard_guest('user@fleet', 'win-1')
+        self._children('''
+assert 'SCREENFERRY_PASTE_FD' not in os.environ
+actions = socket.socket(fileno=int(os.environ['SCREENFERRY_ACTIONS_FD']))
+actions.settimeout(2)
+for request, result in [(b'M', b'-'), (b'C', b'+'), (b'C', b'u')]:
+    actions.sendall(request)
+    assert actions.recv(1) == result
+os.write(2, b'READY\\n')
+signal.pause()
+''', 'signal.pause()')
+
+        def copy(pinned, data):
+            self.assertEqual((pinned, data), (route, b'hello'))
+            self.mapping.write_text('["user@fleet"]\nwin-1="other-guest"\n')
+            return True
+
+        cancel = threading.Event()
+        with patch.dict(os.environ, WAYLAND_DISPLAY='test-only'), \
+                patch.object(receiver, '_bounded_output', side_effect=[b'text/plain\n', b'hello']), \
+                patch.object(receiver, '_open_mediaferry') as media, \
+                patch.object(clipferry_windows, 'clipboard_status', return_value=b'r'), \
+                patch.object(clipferry_windows, 'copy_text', side_effect=copy) as transfer:
+            receiver.connect('user@fleet', 'win-1', True, cancel, cancel.set, head=1, clipboard=False)
+            media.assert_not_called()
+            transfer.assert_called_once_with(route, b'hello')
+        self.assertTrue(cancel.is_set())
+
+    def test_ssh_vm_view_only_cannot_read_clipboard(self):
+        self._children('''
+actions = socket.socket(fileno=int(os.environ['SCREENFERRY_ACTIONS_FD']))
+actions.settimeout(2)
+actions.sendall(b'C')
+assert actions.recv(1) == b'-'
+os.write(2, b'READY\\n')
+signal.pause()
+''', 'signal.pause()')
+        cancel = threading.Event()
+        with patch.object(clipferry_windows, 'clipboard_guest') as guest, \
+                patch.object(receiver, '_send_clipboard') as transfer:
+            receiver.connect('user@fleet', 'win-1', True, cancel, cancel.set,
+                             head=1, keyboard=False, mouse=False, clipboard=False)
+            guest.assert_not_called()
+            transfer.assert_not_called()
+        self.assertTrue(cancel.is_set())
 
     def test_pause_retires_only_video_and_restores_duplex_twice(self):
         self._children('''

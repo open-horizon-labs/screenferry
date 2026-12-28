@@ -11,11 +11,19 @@
 namespace sf {
 
 enum class Control { Waiting, Watching, Yours, Paused, Busy, Taking, Returning };
-enum class BarAction { Idle, Move, Oversize, Fit, Clipboard, Media, Pin, Baton, Reveal };
+enum class BarAction { Idle, Move, Oversize, Fit, Clipboard, Media, Pin, Baton, Reveal, Pause, Fullscreen };
 
 class ControlBar {
 public:
     static constexpr int height = 44, tabHeight = 14, minWidth = 872;
+    const bool keyboard, mouse, desktop, mediaAvailable;
+
+    ControlBar(bool keys = false, bool pointerRole = false, bool desktop = false, bool mediaAvailable = true)
+        : keyboard(keys), mouse(pointerRole), desktop(desktop), mediaAvailable(mediaAvailable) {}
+
+    bool pauseEnabled(Control state) const {
+        return (keyboard || mouse) && (state == Control::Yours || state == Control::Paused);
+    }
 
     static bool batonEnabled(Control state) {
         return state == Control::Watching || state == Control::Busy || state == Control::Yours;
@@ -23,7 +31,7 @@ public:
 
     void reset() { texture.reset(); }
 
-    static BarAction hit(int width, int x, int y, bool collapsed) {
+    static BarAction hit(int width, int x, int y, bool collapsed, bool desktop = false, bool mediaAvailable = true) {
         if (x < 0 || x >= width) return BarAction::Idle;
         if (collapsed) {
             const int left = tabLeft(width);
@@ -33,14 +41,15 @@ public:
         if (y < inset || y >= height - inset) return BarAction::Idle;
         for (const auto &button : buttonsFor(width)) {
             const int left = button.left(width);
-            if (x >= left && x < left + button.width) return button.action;
+            if (x >= left && x < left + button.width) return button.actionFor(desktop, mediaAvailable);
         }
         return BarAction::Idle;
     }
 
     void draw(SDL_Renderer *renderer, int drawableWidth, int barPixelHeight, int windowWidth,
               Control state, BarAction hover, BarAction pressed, bool pinned, bool bottom,
-              bool collapsed, bool canSend, bool canMedia, bool canFit, bool oversize, const char *notice) {
+              bool collapsed, bool canSend, bool canMedia, bool canFit, bool oversize, const char *notice,
+              bool fullscreen = false) {
         if (drawableWidth <= 0 || barPixelHeight <= 0 || windowWidth <= 0) return;
         int y = 0;
         if (bottom) {
@@ -65,7 +74,7 @@ public:
         }
         const int width = collapsed ? tabWidth : windowWidth;
         const auto content = std::make_tuple(width, state, hover, pressed, pinned, bottom, collapsed,
-                                             canSend, canMedia, canFit, oversize);
+                                             canSend, canMedia, canFit, oversize, fullscreen);
         if (!notice || collapsed) notice = "";
         if (content != cached || cachedNotice != notice) {
             void *pixels;
@@ -77,7 +86,7 @@ public:
             auto *cr = cairo_create(surface);
             cairo_scale(cr, double(dest.w) / width, double(dest.h) / (collapsed ? tabHeight : height));
             paint(cr, width, state, hover, pressed, pinned, bottom, collapsed,
-                  canSend, canMedia, canFit, oversize, notice);
+                  canSend, canMedia, canFit, oversize, notice, fullscreen);
             const auto status = cairo_status(cr);
             cairo_destroy(cr);
             cairo_surface_destroy(surface);
@@ -97,6 +106,16 @@ private:
         BarAction action;
         int center, width; // Negative centers are relative to the right edge.
         int left(int windowWidth) const { return (center < 0 ? windowWidth + center : center) - width / 2; }
+        BarAction actionFor(bool desktop, bool mediaAvailable) const {
+            if (!mediaAvailable && action == BarAction::Media) return BarAction::Idle;
+            if (!desktop) return action;
+            switch (action) {
+                case BarAction::Oversize: return BarAction::Idle;
+                case BarAction::Fit: return BarAction::Fullscreen;
+                case BarAction::Baton: return BarAction::Pause;
+                default: return action;
+            }
+        }
     };
     using Buttons = Button[7];
     static const Buttons &buttonsFor(int width) {
@@ -124,10 +143,17 @@ private:
 
     std::unique_ptr<SDL_Texture, decltype(&SDL_DestroyTexture)> texture{nullptr, SDL_DestroyTexture};
     int textureWidth = 0, textureHeight = 0;
-    std::tuple<int, Control, BarAction, BarAction, bool, bool, bool, bool, bool, bool, bool> cached{};
+    std::tuple<int, Control, BarAction, BarAction, bool, bool, bool, bool, bool, bool, bool, bool> cached{};
     std::string cachedNotice;
 
-    static const char *statusText(Control state) {
+    const char *statusText(Control state) const {
+        if (desktop) {
+            if (state == Control::Waiting) return "Connecting…";
+            if (state == Control::Paused) return "Input paused";
+            if (state != Control::Yours || (!keyboard && !mouse)) return "View only";
+            if (keyboard && mouse) return "Keyboard + mouse";
+            return keyboard ? "Keyboard only" : "Mouse only";
+        }
         switch (state) {
             case Control::Waiting: return "Checking control…";
             case Control::Watching: return "Watching";
@@ -140,9 +166,9 @@ private:
         return "";
     }
 
-    static void paint(cairo_t *cr, int width, Control state, BarAction hover, BarAction pressed,
-                      bool pinned, bool bottom, bool collapsed, bool canSend, bool canMedia, bool canFit,
-                      bool oversize, const char *notice) {
+    void paint(cairo_t *cr, int width, Control state, BarAction hover, BarAction pressed,
+               bool pinned, bool bottom, bool collapsed, bool canSend, bool canMedia, bool canFit,
+               bool oversize, const char *notice, bool fullscreen) const {
         auto color = [cr](unsigned rgb) {
             cairo_set_source_rgb(cr, (rgb >> 16) / 255., ((rgb >> 8) & 255) / 255., (rgb & 255) / 255.);
         };
@@ -196,7 +222,8 @@ private:
         color(0xf3f7fc);
         const auto &buttons = buttonsFor(width);
         const int statusLeft = 64;
-        label(*notice ? notice : statusText(state), statusLeft, buttons[1].left(width) - statusLeft - 12,
+        const int statusRight = buttons[desktop ? 2 : 1].left(width) - 12;
+        label(*notice ? notice : statusText(state), statusLeft, statusRight - statusLeft,
               PANGO_ALIGN_LEFT);
 
         // A thick round-joined stroke around the inset path gives a six-unit corner radius.
@@ -204,14 +231,20 @@ private:
         cairo_set_line_width(cr, 12);
         for (const auto &button : buttons) {
             const int left = button.left(width);
-            const bool down = pressed == button.action, hot = hover == button.action;
-            const bool primary = button.action == BarAction::Baton;
+            const auto action = button.actionFor(desktop, mediaAvailable);
+            const bool down = pressed == action, hot = hover == action;
+            const bool primary = action == BarAction::Baton || action == BarAction::Pause;
             bool enabled = true;
             const char *text = nullptr;
-            switch (button.action) {
+            switch (action) {
                 case BarAction::Move: break;
                 case BarAction::Oversize: text = "Oversize"; enabled = canFit; break;
                 case BarAction::Fit: text = "Fit Window"; enabled = canFit; break;
+                case BarAction::Fullscreen: text = fullscreen ? "Windowed" : "Fullscreen"; break;
+                case BarAction::Pause:
+                    enabled = pauseEnabled(state);
+                    text = state == Control::Paused ? "Resume input" : "Pause input";
+                    break;
                 case BarAction::Clipboard: text = "Send clipboard"; enabled = canSend; break;
                 case BarAction::Media: text = "Mediaferry"; enabled = canMedia; break;
                 case BarAction::Pin: text = pinned ? "Unpin" : "Pin"; break;
@@ -231,7 +264,7 @@ private:
             }
             if (text) {
                 color(!enabled ? 0x97a9bd : primary ? 0x0b2032 : 0xf3f7fc);
-                const bool checkbox = button.action == BarAction::Oversize;
+                const bool checkbox = action == BarAction::Oversize;
                 if (checkbox) {
                     cairo_save(cr);
                     cairo_set_line_width(cr, 2);

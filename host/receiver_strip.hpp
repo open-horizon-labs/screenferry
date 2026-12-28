@@ -2,6 +2,7 @@
 
 #include "receiver_chrome.hpp"
 #include <algorithm>
+#include <bitset>
 #include <cerrno>
 #include <cmath>
 #include <sys/socket.h>
@@ -14,27 +15,32 @@ class ViewerStrip {
     ControlBar bar;
     Control state = Control::Waiting;
     BarAction hover = BarAction::Idle, pressed = BarAction::Idle;
+    // Desktop presses on blank space or with a non-left button have no action,
+    // but still own their drag and release. SDL button IDs are Uint8.
+    std::bitset<256> localButtons;
     bool inside = false, pinned = true, bottom = false, collapsed = false, revealing = false;
     int dragY = 0;
     Uint64 hideAt = 0, clearAt = 0;
     int actions;
-    bool keyboard, mouse;
+    bool isFullscreen = false;
     bool allowOversize = false;
     const char *notice = nullptr;
     bool busy = false;
 
-    bool canSend() const { return keyboard && state == Control::Yours && actions >= 0 && !busy; }
-    bool canMedia() const { return actions >= 0 && !busy; }
-    bool canFit() const { return mouse && state == Control::Yours; }
+    bool canSend() const { return bar.keyboard && state == Control::Yours && actions >= 0 && !busy; }
+    bool canMedia() const { return bar.mediaAvailable && actions >= 0 && !busy; }
+    bool canFit() const { return !bar.desktop && bar.mouse && state == Control::Yours; }
 
 public:
-    ViewerStrip(int fd, bool keys, bool pointerRole) : actions(fd), keyboard(keys), mouse(pointerRole) {}
+    ViewerStrip(int fd, bool keys, bool pointerRole, bool desktop = false, bool mediaAvailable = true)
+        : bar(keys, pointerRole, desktop, mediaAvailable), actions(fd) {}
 
     void message(const char *text) {
         notice = text;
         clearAt = SDL_GetTicks64() + 3000;
     }
 
+    void fullscreen(bool active) { isFullscreen = active; }
     bool oversize() const { return allowOversize; }
     bool reserved() const { return pinned; }
     bool dockedBelow() const { return bottom; }
@@ -51,6 +57,7 @@ public:
     }
     void cancel() {
         pressed = BarAction::Idle;
+        localButtons.reset();
         leave();
     }
     void draw(SDL_Renderer *renderer, int w, int h, int ww, int wh) {
@@ -59,14 +66,16 @@ public:
         int pixels = std::min(h, int(std::lround(double(h) * size / wh)));
         const char *status = !notice && allowOversize && canFit() ? "No clicks off-screen" : notice;
         bar.draw(renderer, w, pixels, ww, state, hover, pressed, pinned, bottom, collapsed,
-                 canSend(), canMedia(), canFit(), allowOversize, status);
+                 canSend(), canMedia(), canFit(), allowOversize, status, isFullscreen);
     }
 
     // One local request at a time. Neither command bytes nor clipboard data
     // are ever written to the guest's keyboard and pointer stream.
     void request(BarAction action) {
-        if (action == BarAction::Clipboard ? !canSend() : !canMedia()) return;
-        char code = action == BarAction::Clipboard ? 'C' : 'M';
+        char code;
+        if (action == BarAction::Clipboard && canSend()) code = 'C';
+        else if (action == BarAction::Media && canMedia()) code = 'M';
+        else return;
         if (send(actions, &code, 1, MSG_DONTWAIT | MSG_NOSIGNAL) != 1) {
             message("Action unavailable");
             return;
@@ -126,7 +135,7 @@ public:
         SDL_GetWindowSize(window, &w, &h);
         const int size = collapsed ? ControlBar::tabHeight : ControlBar::height;
         const int local = bottom ? y - (h - size) : y;
-        BarAction hit = ControlBar::hit(w, x, local, collapsed);
+        BarAction hit = ControlBar::hit(w, x, local, collapsed, bar.desktop, bar.mediaAvailable);
         bool over = collapsed ? hit == BarAction::Reveal : local >= 0 && local < size;
         if (over && collapsed) {
             collapsed = false;
@@ -147,6 +156,7 @@ public:
         inside = over;
         if (hover != hit) redraw = true;
         hover = hit;
+        if (bar.desktop && e.type == SDL_MOUSEBUTTONDOWN) localButtons.set(e.button.button, over);
         if (e.type == SDL_MOUSEBUTTONDOWN && over) {
             if (e.button.button == SDL_BUTTON_LEFT) {
                 pressed = hit;
@@ -156,24 +166,29 @@ public:
             return true;
         }
         if (e.type == SDL_MOUSEBUTTONUP) {
-            if (e.button.button != SDL_BUTTON_LEFT || pressed == BarAction::Idle) return false;
+            const bool localPress = localButtons.test(e.button.button);
+            localButtons.reset(e.button.button);
+            if (e.button.button != SDL_BUTTON_LEFT || pressed == BarAction::Idle) return localPress;
             if (pressed == BarAction::Move) {
                 bottom = std::abs(y - dragY) < 5 ? !bottom : y >= h / 2;
                 cancel();
             } else if (hit == pressed) {
                 if (hit == BarAction::Pin) pinned = !pinned;
                 else if (hit == BarAction::Baton && ControlBar::batonEnabled(state)) action = hit;
+                else if (hit == BarAction::Pause && bar.pauseEnabled(state)) action = hit;
+                else if (hit == BarAction::Fullscreen) action = hit;
                 else if (hit == BarAction::Oversize && canFit()) {
                     allowOversize = !allowOversize;
                     notice = nullptr;
                 } else if (hit == BarAction::Fit && canFit()) action = hit;
-                else if (hit == BarAction::Clipboard || hit == BarAction::Media) action = hit;
+                else if (hit == BarAction::Clipboard && (!bar.desktop || canSend())) action = hit;
+                else if (hit == BarAction::Media && (!bar.desktop || canMedia())) action = hit;
             }
             pressed = BarAction::Idle;
             redraw = true;
             return true;
         }
-        return over || pressed != BarAction::Idle;
+        return over || pressed != BarAction::Idle || localButtons.any();
     }
 };
 
