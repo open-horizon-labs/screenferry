@@ -1,5 +1,6 @@
 """Local-only Linux Receive tests. No login session, fleet nodes or personal input."""
 from concurrent.futures import ThreadPoolExecutor
+import io
 import ipaddress
 import json
 import os
@@ -270,6 +271,20 @@ class FleetTests(unittest.TestCase):
                 receiver.main(['--fleet', HOST, 'desk', '--target', 'windows', '--show', 'a' * 32])
             channel.assert_called_once_with('APPS2', 'a' * 32)
             ssh.assert_not_called()
+
+    def test_fleet_vdi_ready_line_is_independent_of_control_hints(self):
+        def connected(host, workspace, target, token, keyboard, mouse, cancel, ready, **options):
+            ready()
+
+        with patch.object(receiver, 'connect_app', connected), \
+                patch('sys.stdout', new_callable=io.StringIO) as status, \
+                patch('sys.stderr', new_callable=io.StringIO) as hints:
+            receiver.main([HOST, 'desk', '--fleet', '--target', 'windows', '--window', 'b' * 32,
+                           '--keyboard', '--mouse', '--text-clarity'])
+        self.assertEqual(status.getvalue(),
+                         f'Connected to Windows application window on {HOST}. F11 toggles full screen.\n')
+        self.assertIn('F8', hints.getvalue())
+        self.assertIn('F9', hints.getvalue())
 
     def test_only_windows_fleet_input_uses_the_device_grant(self):
         token = 'b' * 32

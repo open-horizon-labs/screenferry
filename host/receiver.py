@@ -938,11 +938,13 @@ def main(argv=None):
         elif args.fleet:
             target = fleet_label(args.target, args.keyboard, args.mouse, fleet_target)
         detail = '' if app or args.kvm or args.fleet or args.desktop else ' See the viewer title for Windows paste status.'
-        if show:
-            detail = ' F8 takes control. F9 lets the agent continue.'
-        elif args.window and args.fleet and fleet_target == 'windows' and (args.keyboard or args.mouse):
-            detail = ' F8 requests control. F9 releases all shared Windows apps on this device.'
+        # Fleet VDI uses the complete first stdout line as its ready signal.
+        # Keep optional control hints off that pipe: it closes after readiness.
         print(f'Connected to {target} on {args.host}. F11 toggles full screen.{detail}', flush=True)
+        if show:
+            print('F8 takes control. F9 lets the agent continue.', file=sys.stderr)
+        elif args.window and args.fleet and fleet_target == 'windows' and (args.keyboard or args.mouse):
+            print('F8 takes control. F9 releases all shared Windows apps on this device.', file=sys.stderr)
 
     cancel = threading.Event()
     previous = signal.signal(signal.SIGTERM, lambda *_: cancel.set())
