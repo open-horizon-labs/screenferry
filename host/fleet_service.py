@@ -16,7 +16,7 @@ import fleet_tailnet
 from aux_channels import Binding
 from broker import runtime
 from devices import fleet_output
-from fleet_apps import LiveControl
+from fleet_apps import LiveControl, WindowBaton
 from fleet_config import Grant, DEVICE
 from fleet_media import AUDIO, FleetMedia
 from fleet_pipewire import remote_name
@@ -289,12 +289,16 @@ class Service:
             elif (mode == 'LAUNCH1' and target == 'windows' and target in self.config.applications
                   and len(args) <= 1):
                 from fleet_apps import serve_launch
-                await serve_launch(writer, self.config.applications[target], valid, self.live[target], *args)
-            elif mode in ('APPS1', 'APPS2') and target in self.config.applications:
+                await serve_launch(writer, self.config.applications[target], valid, self.live[target], device, *args)
+            elif mode in ('APPS1', 'APPS2', 'APPS3') and target in self.config.applications:
                 from fleet_apps import serve
                 seat = self.live[target]
                 alias = self.config.applications[target]
-                if mode == 'APPS2' and len(args) == 2 and args[1] == 'continue':
+                if mode == 'APPS3':
+                    if target != 'windows' or len(args) != 2 or args[1] not in ('1', '2', '3'):
+                        raise PermissionError
+                    await serve(reader, writer, target, alias, args, valid, baton=WindowBaton(seat, device))
+                elif mode == 'APPS2' and len(args) == 2 and args[1] == 'continue':
                     seat.continue_interrupted(device, args[0])
                     writer.write(b'OK\n')
                     await writer.drain()
@@ -306,7 +310,8 @@ class Service:
                 else:
                     if args and seat.owner and args[0] == seat.owner[1]:
                         raise PermissionError
-                    with seat.legacy_input(app=True) if len(args) == 2 and args[1] != '0' else nullcontext():
+                    node = device if target == 'windows' else None
+                    with seat.legacy_input(node, app=True) if len(args) == 2 and args[1] != '0' else nullcontext():
                         await serve(reader, writer, target, alias, args, valid)
             elif mode == 'MEDIA1' and not args and target == 'linux':
                 roles = self.media.linux_roles(self.workspace, device)
@@ -466,7 +471,8 @@ class Service:
                 try:
                     route.requested = True
                     seat = self.live.get(grant.target)
-                    with seat.legacy_input() if seat and grant.roles & INPUT else nullcontext():
+                    node = grant.device if grant.target == 'windows' else None
+                    with seat.legacy_input(node) if seat and grant.roles & INPUT else nullcontext():
                         await self.display(grant, 'ipad:wifi:' + key, route.allowed)
                 except (RuntimeError, OSError, ValueError, asyncio.IncompleteReadError,
                         subprocess.SubprocessError) as exc:
@@ -635,7 +641,8 @@ class Service:
 
             options = {'vm': inject, 'target': screen.target} if screen.queue is not None else {'pin': self.linux.pin}
             seat = self.live.get(grant.target)
-            with seat.legacy_input() if seat else nullcontext():
+            node = grant.device if grant.target == 'windows' else None
+            with seat.legacy_input(node) if seat else nullcontext():
                 if keyboard:
                     await serve_keyboard(reader, writer, session, screen.output, current, **options)
                 else:

@@ -243,8 +243,8 @@ async def serve_agent(reader, writer, target, destination, roles, valid, *, view
             return await route(request)
         if live.owner:
             return {'error': 'Human has control. Wait for Continue, then inspect again.'}
-        if live.legacy_apps:
-            return {'error': 'A legacy app viewer has input. Inspect again after it disconnects.'}
+        if live.legacy_apps or live.controller:
+            return {'error': 'An app viewer has input. Inspect again after control is released.'}
         if generation != live.generation:
             # Invalidate handles on *every* agent connection, including ones
             # that were idle throughout takeover and did not observe the pause.
@@ -266,7 +266,7 @@ async def serve_agent(reader, writer, target, destination, roles, valid, *, view
             result = await route(request)
         finally:
             if writing:
-                live.writing = False
+                live.finish_write()
         if generation != live.generation:
             return {'error': 'Control changed while reading. Wait for Continue, then inspect again.'}
         if generation and op == 'screenshot':

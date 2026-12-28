@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
+using Microsoft.Win32.SafeHandles;
 
 namespace Screenferry;
 
@@ -11,7 +12,7 @@ namespace Screenferry;
 // Horizon, Electron, WinUI3) receive real keyboard modifiers, clicks, drags, wheel,
 // and non-client interactions. Foreground and hit tests must resolve to the
 // selected window, not another session in the same process.
-internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable
+internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable, IInputSeat
 {
     private const uint InputMouse = 0, InputKeyboard = 1;
     private const uint KeyExtended = 0x0001, KeyUp = 0x0002, KeyScancode = 0x0008;
@@ -27,8 +28,12 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable
     private static WindowInput? active;
     private readonly Dictionary<int, int> held = new();
     private int buttons;
-    private Microsoft.Win32.SafeHandles.SafeProcessHandle? renderer;
+    private readonly InputRoute route = new();
+    private readonly SafeProcessHandle? process = mask == 0 ? null : target.PinOwner();
+    private SafeProcessHandle? renderer;
     private int rendererPid;
+    private bool captured;
+    internal CancellationToken Cancellation { private get; set; }
 
     public void Consume(ReadOnlySpan<byte> record)
     {
@@ -37,6 +42,7 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable
             y = BinaryPrimitives.ReadUInt16BigEndian(record[3..]),
             steps = BinaryPrimitives.ReadInt16BigEndian(record[5..]);
         using var seat = Seat.EnterScope();
+        Cancellation.ThrowIfCancellationRequested();
         switch (action)
         {
             case 4:
@@ -55,42 +61,64 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable
 
     private void Release()
     {
+        route.Reset();
         if (active != this) return;
         active = null;
-        foreach (int scan in held.Values) SendKey(scan, false);
+        // Cleanup is deliberately independent of focus, capture and cancellation.
+        // Never activate or move the pointer for an up, even on disconnect.
+        if ((held.Count != 0 || buttons != 0) && Desktop.InputReady())
+        {
+            foreach (int scan in held.Values) SendKey(scan, false);
+            if ((buttons & 1) != 0) SendMouse(MouseLeftUp, 0, 0, 0);
+            if ((buttons & 2) != 0) SendMouse(MouseRightUp, 0, 0, 0);
+        }
         held.Clear();
-        if ((buttons & 1) != 0) { buttons &= ~1; SendMouse(MouseLeftUp, 0, 0, 0); }
-        if ((buttons & 2) != 0) { buttons &= ~2; SendMouse(MouseRightUp, 0, 0, 0); }
+        buttons = 0;
     }
 
     public void Dispose()
     {
-        try { lock (Seat) Release(); }
-        finally { renderer?.Dispose(); }
+        lock (Seat)
+        {
+            try { Release(); }
+            finally
+            {
+                renderer?.Dispose();
+                process?.Dispose();
+            }
+        }
     }
 
-    private bool OwnsWindow(nint hwnd)
+    private bool OwnsWindow(nint hwnd, bool allowProbe = true)
     {
         const int root = 2, rootOwner = 3;
-        if (hwnd == 0 || GetWindowThreadProcessId(hwnd, out int pid) == 0) return false;
+        if (hwnd == 0) return false;
+        // The root is checked against the pinned process, thread and property
+        // separately. Never extend that shortcut to a sibling or child HWND.
+        if (hwnd == target.Handle) return true;
+        uint thread = GetWindowThreadProcessId(hwnd, out int pid);
+        if (thread == 0 || !Desktop.IsWindowVisible(hwnd)) return false;
         nint top = Desktop.GetAncestor(hwnd, root);
         if (pid == target.Pid)
-            return WindowPolicy.OwnsWindow(target.Handle, target.Pid, top, Desktop.GetAncestor(hwnd, rootOwner), pid, false);
+            return WindowPolicy.OwnsWindow(target.Handle, target.Pid, top,
+                top == target.Handle ? 0 : Desktop.GetAncestor(hwnd, rootOwner), pid, false)
+                && (top == target.Handle || WindowTarget.VisiblePopup(top));
         if (top != target.Handle || hwnd == top) return false;
-        const uint waitTimeout = 258; // An unsignaled process handle is still alive.
-        if (renderer == null || rendererPid != pid || WaitForSingleObject(renderer, 0) != waitTimeout)
+        if (renderer == null || rendererPid != pid || !Desktop.Alive(renderer))
         {
+            if (!allowProbe) return false;
             renderer?.Dispose();
             renderer = target.OpenRenderer(pid);
             rendererPid = pid;
-            if (renderer == null || WaitForSingleObject(renderer, 0) != waitTimeout) return false;
+            if (renderer == null || !Desktop.Alive(renderer)) return false;
         }
-        return GetWindowThreadProcessId(hwnd, out var current) != 0 && current == pid
+        return GetWindowThreadProcessId(hwnd, out var current) == thread && current == pid
             && WindowPolicy.OwnsWindow(target.Handle, target.Pid, Desktop.GetAncestor(hwnd, root), 0, pid, true);
     }
 
-    private bool EnsureForeground()
+    bool IInputSeat.Activate()
     {
+        if (Cancellation.IsCancellationRequested || !Desktop.InputReady() || !target.Pinned(process!)) return false;
         if (active != this)
         {
             // A late focus-loss packet from the old viewer must not release
@@ -98,7 +126,8 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable
             active?.Release();
             active = this;
         }
-        if (!target.Activate()) return false;
+        if (!target.Activate() || Cancellation.IsCancellationRequested || !Desktop.InputReady()
+            || !target.Pinned(process!)) return false;
         nint fg = GetForegroundWindow();
         if (OwnsWindow(fg)) return true;
         if (SetForegroundWindow(target.Handle) && OwnsWindow(GetForegroundWindow())) return true;
@@ -110,6 +139,7 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable
         bool attached = fgThread != 0 && fgThread != me && AttachThreadInput(me, fgThread, true);
         try
         {
+            if (Cancellation.IsCancellationRequested || !Desktop.InputReady() || !target.Pinned(process!)) return false;
             BringWindowToTop(target.Handle);
             SetForegroundWindow(target.Handle);
         }
@@ -125,11 +155,47 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable
         return OwnsWindow(GetForegroundWindow());
     }
 
+    bool IInputSeat.Validate() => !Cancellation.IsCancellationRequested && !target.Validate().Inactive;
+    bool IInputSeat.Live() => !Cancellation.IsCancellationRequested && target.LiveInput(process!);
+
+    // A desktop switch can put the app in front before its renderer receives
+    // focus. Wait only on acquisition. Never open a new process at dispatch.
+    InputFocus? IInputSeat.Observe(bool keyboard, bool acquiring)
+    {
+        if (acquiring && renderer != null)
+        {
+            renderer.Dispose();
+            renderer = null;
+        }
+        var gui = new GuiThreadInfo { Size = Marshal.SizeOf<GuiThreadInfo>() };
+        long until = keyboard && acquiring ? Environment.TickCount64 + 250 : 0;
+        while (!Cancellation.IsCancellationRequested)
+        {
+            nint fg = GetForegroundWindow();
+            if (!OwnsWindow(fg, acquiring)) return null;
+            if (GetGUIThreadInfo(0, ref gui) && gui.Active == fg
+                && (gui.Focus == 0 ? !keyboard : gui.Focus == fg || OwnsWindow(gui.Focus, acquiring))
+                && (gui.Capture == 0 || OwnsWindow(gui.Capture, acquiring))
+                && (gui.Menu == 0 || OwnsWindow(gui.Menu, acquiring))
+                && (gui.Move == 0 || OwnsWindow(gui.Move, acquiring))
+                && GetForegroundWindow() == fg)
+            {
+                captured = gui.Capture != 0;
+                return new InputFocus(fg, gui.Focus, target.DesktopEpoch);
+            }
+            if (until == 0 || Environment.TickCount64 >= until) return null;
+            Thread.Sleep(5);
+        }
+        return null;
+    }
+
+    private bool StillAttached() => !Cancellation.IsCancellationRequested && active == this && target.Pinned(process!);
+
     private void Keyboard(int code, bool down)
     {
         if (!down)
         {
-            if (held.Remove(code, out int released)) SendKey(released, false);
+            if (active == this && held.Remove(code, out int released) && Desktop.InputReady()) SendKey(released, false);
             return;
         }
         // Linux evdev follows scan set 1 through F12; navigation and right
@@ -143,21 +209,8 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable
             125 => 0x15b, 126 => 0x15c, 127 => 0x15d,
             _ => 0
         };
-        if (scan == 0) return;
-        if (!EnsureForeground()) return;
-        // Foreground ownership can change before the app has assigned focus
-        // to its input control, especially during a virtual desktop switch.
-        // Never send through a transition to a different foreground window.
-        var gui = new GuiThreadInfo { Size = Marshal.SizeOf<GuiThreadInfo>() };
-        long until = Environment.TickCount64 + 250;
-        while (true)
-        {
-            if (!OwnsWindow(GetForegroundWindow())) return;
-            if (GetGUIThreadInfo(0, ref gui) && OwnsWindow(gui.Active) && OwnsWindow(gui.Focus)) break;
-            if (Environment.TickCount64 >= until) return;
-            Thread.Sleep(5);
-        }
-        if (target.Validate().Inactive || !OwnsWindow(GetForegroundWindow())) return;
+        if (scan == 0 || !route.Prepare(this, deliberate: true, keyboard: true)
+            || !route.CanDispatch(this, keyboard: true) || !StillAttached()) return;
         if (SendKey(scan, true)) held[code] = scan;
     }
 
@@ -175,28 +228,28 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable
         if (action is 2 or 9)
         {
             int bit = action == 2 ? 1 : 2;
-            if (!WindowPolicy.AllowPointer(action, buttons, false, false)) return;
+            if (active != this || !WindowPolicy.AllowPointer(action, buttons, false, false)) return;
             buttons &= ~bit;
             // Release at the current cursor, never warp onto another desktop.
-            SendMouse(action == 2 ? MouseLeftUp : MouseRightUp, 0, 0, 0);
+            if (Desktop.InputReady()) SendMouse(action == 2 ? MouseLeftUp : MouseRightUp, 0, 0, 0);
             return;
         }
-        if (WindowPolicy.TakesPointerFocus(action, steps))
-        {
-            if (!EnsureForeground()) return;
-        }
-        else if (action != 0 || !OwnsWindow(GetForegroundWindow())) return;
-        if (target.Validate().Inactive) return;
+        bool deliberate = WindowPolicy.TakesPointerFocus(action, steps);
+        if (!deliberate && (action != 0 || (active != null && active != this))) return;
+        int press = action == 1 ? 1 : action == 8 ? 2 : 0;
+        if ((buttons & press) != 0 || !route.Prepare(this, deliberate, keyboard: false)) return;
+        // A first hover can use an already foreground app, never displace a holder.
+        active ??= this;
         if (DwmGetWindowAttribute(target.Handle, 9, out var rect, Marshal.SizeOf<Rect>()) != 0
             || rect.Right <= rect.Left || rect.Bottom <= rect.Top) return;
         var (px, py) = WindowPolicy.TargetPoint(rect.Left, rect.Top, rect.Right, rect.Bottom, x, y);
-        bool fgOwned = OwnsWindow(GetForegroundWindow());
-        bool pointOwned = OwnsWindow(WindowFromPoint(new Point { X = px, Y = py }));
-        if (!WindowPolicy.AllowPointer(action, buttons, fgOwned, pointOwned)) return;
+        var point = new Point { X = px, Y = py };
+        bool pointOwned = OwnsWindow(WindowFromPoint(point));
+        if (!WindowPolicy.AllowPointer(action, buttons, true, pointOwned, captured)) return;
 
         int vx = GetSystemMetrics(SmXVirtualScreen), vy = GetSystemMetrics(SmYVirtualScreen);
         int vw = GetSystemMetrics(SmCxVirtualScreen), vh = GetSystemMetrics(SmCyVirtualScreen);
-        if (vw <= 0 || vh <= 0) return;
+        if (!WindowPolicy.InClient(px - vx, py - vy, vw, vh)) return;
         int nx = WindowPolicy.NormalizeDesktop(px, vx, vw);
         int ny = WindowPolicy.NormalizeDesktop(py, vy, vh);
 
@@ -205,16 +258,8 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable
         switch (action)
         {
             case 0: break;
-            case 1:
-                if ((buttons & 1) != 0) return;
-                buttons |= 1;
-                flags |= MouseLeftDown;
-                break;
-            case 8:
-                if ((buttons & 2) != 0) return;
-                buttons |= 2;
-                flags |= MouseRightDown;
-                break;
+            case 1: flags |= MouseLeftDown; break;
+            case 8: flags |= MouseRightDown; break;
             case 3 or 10:
                 int delta = Math.Clamp(steps, -16, 16) * (action == 3 ? -120 : 120);
                 if (delta == 0) return;
@@ -223,7 +268,10 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable
                 break;
             default: return;
         }
-        SendMouse(flags, nx, ny, data);
+        if (!route.CanDispatch(this, keyboard: false)
+            || !WindowPolicy.AllowPointer(action, buttons, true, OwnsWindow(WindowFromPoint(point), false), captured)
+            || !StillAttached()) return;
+        if (SendMouse(flags, nx, ny, data)) buttons |= press;
     }
 
     private static bool SendKey(int scan, bool down)
@@ -237,14 +285,14 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable
         return SendInput(1, ref input, InputSize) == 1;
     }
 
-    private static void SendMouse(uint flags, int dx, int dy, uint data)
+    private static bool SendMouse(uint flags, int dx, int dy, uint data)
     {
         var input = new Input
         {
             Type = InputMouse,
             Data = new InputUnion { Mouse = new MouseInput { Dx = dx, Dy = dy, MouseData = data, Flags = flags } },
         };
-        SendInput(1, ref input, InputSize);
+        return SendInput(1, ref input, InputSize) == 1;
     }
 
     internal static void SendAddressed(nint hwnd, int message, int value, int detail)
@@ -298,7 +346,6 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable
     }
     [DllImport("user32.dll")] private static extern bool PeekMessageW(out Message message, nint hwnd, uint min, uint max, uint remove);
     [DllImport("user32.dll")] private static extern bool GetGUIThreadInfo(uint thread, ref GuiThreadInfo info);
-    [DllImport("kernel32.dll")] private static extern uint WaitForSingleObject(Microsoft.Win32.SafeHandles.SafeProcessHandle handle, uint milliseconds);
     [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
     [DllImport("user32.dll")] internal static extern uint GetWindowThreadProcessId(nint hwnd, out int pid);
     [DllImport("user32.dll")] private static extern nint GetForegroundWindow();

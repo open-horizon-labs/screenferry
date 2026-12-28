@@ -26,6 +26,7 @@ WIN = 'screenferry-accessibility.exe'
 MAC = '.local/bin/screenferry-serve'
 PREFIX = 'TAILNET APPS1 desk '
 LIVE = 'TAILNET APPS2 desk windows '
+BATON = 'TAILNET APPS3 desk windows '
 TAKE = record(26, 0, 0, 1)
 BACK = record(26, 0, 0, 0)
 SELECT = record(19, 0, 0, 3)
@@ -33,6 +34,18 @@ SELECT = record(19, 0, 0, 3)
 
 def state(value):
     return packet(b'', 0x5346435400 | value)
+
+
+def grant(epoch, state):
+    return packet(b'', 0x5346430300000000 | epoch << 2 | state)
+
+
+def baton(epoch, action):
+    return struct.pack('>BIH', 26, epoch, action)
+
+
+def echoed(event):
+    return packet(b'\0\0\1\x41' + event)
 
 
 def listing(items):
@@ -175,17 +188,117 @@ class ApplicationTests(unittest.IsolatedAsyncioTestCase):
     async def expect(self, reader, data):
         self.assertEqual(await asyncio.wait_for(reader.readexactly(len(data)), 2), data)
 
-    async def handshake(self, reader, writer, alias, command, mask, *, desktop=False):
+    async def handshake(self, reader, writer, alias, command, mask, *, desktop=False, initial=None):
         writer.write(HELLO)
         await self.expect(reader, b'DCS6' + struct.pack('>HHB', 320, 240, 100))
         writer.write(b'Y')
         await self.expect(reader, packet(SMALL + command.encode()))
         writer.write(b'R')
+        if initial is not None:
+            await self.expect(reader, grant(1, initial))
         if mask:
             await self.expect(reader, packet(b'', 0x5346490200 | mask))
         if desktop:
             await self.expect(reader, packet(b'', 0x5346460100))
         return self.children[alias, command]
+
+    async def app_window(self, token, ip, initial, mask=3):
+        view, keys = await self.send(BATON + f'{token} {mask}', ip)
+        await self.handshake(view, keys, 'windows-guest-ssh', f'{WIN} --window {token} {mask}',
+                             mask, initial=initial)
+        return view, keys
+
+    async def test_device_baton_switches_windows_but_not_clients_on_input(self):
+        first, keyboard = await self.app_window(A, tailnet.PAD, 1, 1)
+        second, mouse = await self.app_window(B, tailnet.PAD, 1, 2)
+        other, peer = await self.app_window('c' * 32, tailnet.PHONE, 3)
+        down = record(17, 0, 0, 4)
+        click = record(1, 120, 90, 0)
+        move = record(0, 100, 200, 0)
+        # Neither a peer's activity, a fake acknowledgement, nor F8 while
+        # another controller owns the seat may steal it or queue any input.
+        peer.write(baton(1, 2) + SELECT + move + down + click + baton(1, 1))
+        await self.expect(other, grant(2, 3))
+        keyboard.write(baton(1, 2) + record(19, 0, 0, 1) + click + down)
+        mouse.write(baton(1, 2) + record(19, 0, 0, 2) + down + click)
+        await self.expect(first, echoed(record(17, 30, 0, 0)))
+        await self.expect(second, echoed(click))
+        await self.denied(PREFIX + f'windows {A} 1', tailnet.PHONE)
+        await self.denied(LAUNCH + ' ' + A, tailnet.PHONE)
+
+        # F9 releases the whole device, even a key held in a different window.
+        mouse.write(baton(1, 0))
+        for view, up in ((first, record(18, 30, 0, 0)), (second, record(2, 120, 90, 0))):
+            # Independent video and control lanes can deliver either order.
+            expected = echoed(up)
+            received = await asyncio.wait_for(view.readexactly(len(expected) + 12), 2)
+            self.assertIn(received, (grant(2, 0) + expected, expected + grant(2, 0)))
+        await self.expect(other, grant(3, 0))
+        peer.write(SELECT + down + baton(2, 1) + click + baton(3, 1))
+        await self.expect(other, grant(4, 1))
+        await self.expect(first, grant(3, 3))
+        await self.expect(second, grant(3, 3))
+        peer.write(baton(1, 2) + SELECT + down + baton(4, 2) + move + SELECT + click)
+        await self.expect(other, echoed(click))
+        keyboard.write(baton(1, 2) + SELECT + down + baton(3, 1))
+        await self.expect(first, grant(4, 3))
+
+    async def test_new_device_after_last_viewer_closed_requires_explicit_take(self):
+        first, owner = await self.app_window(A, tailnet.PAD, 1)
+        owner.write(record(5, 0, 0, 0))
+        self.assertEqual(await asyncio.wait_for(first.read(), 2), b'')
+        other, peer = await self.app_window(B, tailnet.PHONE, 0)
+        peer.write(SELECT + record(17, 0, 0, 5) + baton(1, 1))
+        await self.expect(other, grant(2, 1))
+
+    async def test_disconnection_never_promotes_waiting_device_or_its_new_windows(self):
+        first, owner = await self.app_window(A, tailnet.PAD, 1)
+        other, peer = await self.app_window(B, tailnet.PHONE, 3)
+        del self.nodes[tailnet.PAD]
+        self.assertEqual(await asyncio.wait_for(first.read(), 2), b'')
+        await self.expect(other, grant(2, 0))
+        sibling, extra = await self.app_window('d' * 32, tailnet.PHONE, 0)
+        click = record(1, 42, 39, 0)
+        peer.write(SELECT + click + baton(2, 1))
+        await self.expect(other, grant(3, 1))
+        await self.expect(sibling, grant(2, 1))
+        extra.write(baton(2, 2) + SELECT + click)
+        await self.expect(sibling, echoed(click))
+
+    async def test_agent_takeover_and_application_baton_are_mutually_exclusive(self):
+        self.code = _AGENT
+        agent = await self.agent(tailnet.TABLET)
+        await agent('inspect_window', window_id='w')
+        first, keys = await self.app_window(A, tailnet.PAD, 1)
+        view, show = await self.show(B, tailnet.PHONE, 3)
+        self.assertIn('error', await agent('press', element_id='control'))
+        show.write(TAKE)
+        await self.expect(view, state(3))
+        keys.write(baton(1, 0))
+        await self.expect(first, grant(2, 0))
+        self.assertIn('error', await agent('press', element_id='control'))
+        show.write(TAKE)
+        await self.expect(view, state(1))
+        await self.expect(first, grant(3, 3))
+        keys.write(baton(3, 1))
+        await self.expect(first, grant(4, 3))
+        show.write(BACK)
+        await self.expect(view, state(0))
+        await self.expect(first, grant(5, 0))
+
+    async def test_windows_baton_cannot_bypass_older_input_or_claim_a_view_only_mask(self):
+        for suffix in (A, A + ' 0', A + ' 4', A + ' 1 extra'):
+            await self.denied(BATON + suffix)
+        legacy, old = await self.send(PREFIX + f'windows {A} 3')
+        await self.handshake(legacy, old, 'windows-guest-ssh', f'{WIN} --window {A} 3', 3)
+        other, peer = await self.app_window(B, tailnet.PHONE, 3)
+        peer.write(baton(1, 1))
+        await self.expect(other, grant(2, 3))
+        old.write(record(5, 0, 0, 0))
+        self.assertEqual(await asyncio.wait_for(legacy.read(), 2), b'')
+        await self.expect(other, grant(3, 0))
+        peer.write(baton(3, 1))
+        await self.expect(other, grant(4, 1))
 
     async def show(self, token=A, ip=tailnet.PAD, initial=0):
         reader, writer = await self.send(LIVE + token, ip)

@@ -41,12 +41,37 @@ internal static class Desktop
         finally { CloseDesktop(input); }
     }
 
-    private static bool Named(IntPtr handle, string expected)
+    // UOI_IO asks whether this exact desktop receives input, not merely
+    // whether it can be opened. A disconnected session can still open Default.
+    // The console ID is a kernel read; retain the WTS check for remote sessions.
+    internal static unsafe bool InputReady()
+    {
+        const int userObjectIo = 6;
+        var desktop = GetThreadDesktop(GetCurrentThreadId());
+        int receiving = 0;
+        return Named(desktop, "Default")
+            && GetUserObjectInformation(desktop, userObjectIo, &receiving, sizeof(int), out _) && receiving != 0
+            && (WTSGetActiveConsoleSessionId() == SessionId || Unlocked());
+    }
+
+    private static unsafe bool Named(IntPtr handle, string expected)
     {
         const int userObjectName = 2;
-        var buffer = new StringBuilder(128);
-        return handle != 0 && GetUserObjectInformation(handle, userObjectName, buffer, buffer.Capacity * 2, out _)
-            && string.Equals(buffer.ToString(), expected, StringComparison.OrdinalIgnoreCase);
+        char* buffer = stackalloc char[128];
+        return handle != 0 && GetUserObjectInformation(handle, userObjectName, buffer, 256, out int bytes)
+            && bytes == (expected.Length + 1) * sizeof(char)
+            && new ReadOnlySpan<char>(buffer, expected.Length).Equals(expected, StringComparison.OrdinalIgnoreCase);
+    }
+
+    // Explorer's current ID can invalidate a prior COM proof, never grant
+    // access to a new desktop. Unknown IDs require full validation instead.
+    internal static Guid CurrentVirtualDesktop()
+    {
+        const string desktops = @"Software\Microsoft\Windows\CurrentVersion\Explorer\VirtualDesktops";
+        const int binary = 8;
+        int size = 16;
+        return RegGetValue(unchecked((int)0x80000001), desktops, "CurrentVirtualDesktop", binary, 0,
+            out var id, ref size) == 0 && size == 16 ? id : Guid.Empty;
     }
 
     public static List<IntPtr> Windows()
@@ -113,6 +138,31 @@ internal static class Desktop
             return identity.User is { } owner && user.Equals(owner) && !Elevated(token);
     }
 
+    internal static bool Alive(SafeProcessHandle process) =>
+        WaitForSingleObject(process, 0) == 258; // WAIT_TIMEOUT, never WAIT_FAILED
+
+    // Pin the process object, not a PID lookup. A UAC elevation starts a
+    // different process. Full capture and transition checks still query tokens.
+    internal static SafeProcessHandle PinOwner(int pid, long started, SecurityIdentifier user)
+    {
+        const int queryLimitedInformation = 0x1000, synchronize = 0x100000;
+        var process = OpenProcess(queryLimitedInformation | synchronize, false, pid);
+        bool retain = false;
+        try
+        {
+            if (!SameUser(process, user) || !GetProcessTimes(process, out long created, out _, out _, out _)
+                || created != started || !ProcessIdToSessionId(pid, out int session) || session != SessionId
+                || !Alive(process)) throw new UnauthorizedAccessException();
+            retain = true;
+            return process;
+        }
+        finally { if (!retain) process.Dispose(); }
+    }
+
+    internal static bool Uncloaked(nint hwnd) =>
+        IsWindowVisible(hwnd) && !IsHungAppWindow(hwnd)
+        && DwmGetWindowAttribute(hwnd, 14, out int cloak, sizeof(int)) == 0 && cloak == 0;
+
     // Keep a handle to the original process so PID reuse cannot inherit a grant.
     internal static SafeProcessHandle? OpenRenderer(int pid, SecurityIdentifier user, int targetPid, long targetStart)
     {
@@ -163,12 +213,15 @@ internal static class Desktop
     [DllImport("user32.dll")] private static extern IntPtr GetThreadDesktop(uint thread);
     [DllImport("user32.dll")] private static extern IntPtr OpenInputDesktop(int flags, bool inherit, int access);
     [DllImport("user32.dll")] private static extern bool CloseDesktop(IntPtr desktop);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern bool GetUserObjectInformation(IntPtr handle, int index, StringBuilder value, int size, out int needed);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern unsafe bool GetUserObjectInformation(IntPtr handle, int index, void* value, int size, out int needed);
+    [DllImport("kernel32.dll")] private static extern uint WTSGetActiveConsoleSessionId();
+    [DllImport("kernel32.dll")] private static extern uint WaitForSingleObject(SafeProcessHandle handle, uint milliseconds);
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode)] private static extern int RegGetValue(nint key, string path, string name, int flags, nint type, out Guid value, ref int size);
     [DllImport("wtsapi32.dll", CharSet = CharSet.Unicode)] private static extern bool WTSQuerySessionInformation(IntPtr server, int session, int infoClass, out IntPtr value, out int size);
     [DllImport("wtsapi32.dll")] private static extern void WTSFreeMemory(IntPtr memory);
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out int pid);
     [DllImport("user32.dll")] internal static extern IntPtr GetAncestor(IntPtr hwnd, int flags);
-    [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll")] internal static extern bool IsWindowVisible(IntPtr hwnd);
     [DllImport("user32.dll")] private static extern bool IsHungAppWindow(IntPtr hwnd);
     [DllImport("dwmapi.dll")] private static extern int DwmGetWindowAttribute(IntPtr hwnd, int attribute, out int value, int size);
     [DllImport("kernel32.dll")] private static extern SafeProcessHandle OpenProcess(int access, bool inheritHandle, int pid);

@@ -130,12 +130,72 @@ def _stop(process):
         process.stderr.close()
 
 
-@contextmanager
-def _viewer_channel(paste, control=None, viewer=None):
+def _viewer_env():
     # Never let a stale environment variable give an unrelated viewer a capability.
     env = os.environ.copy()
-    for key in ('SCREENFERRY_CONTROL_FD', 'SCREENFERRY_PASTE_FD', 'SCREENFERRY_VIEWER_FD', 'SCREENFERRY_HEVC'):
+    for key in ('SCREENFERRY_CONTROL_FD', 'SCREENFERRY_PASTE_FD', 'SCREENFERRY_VIEWER_FD',
+                'SCREENFERRY_ACTIONS_FD', 'SCREENFERRY_HEVC'):
         env.pop(key, None)
+    return env
+
+
+def _open_mediaferry(host, workspace):
+    # The launcher presents its existing window, or opens the device picker with sharing off.
+    command = ['/usr/bin/python3', str(ROOT / 'host/mediaferry.py'), '--target', 'windows', host, workspace]
+    child = sp.Popen(command, stdin=sp.DEVNULL, stdout=sp.DEVNULL, stderr=sp.DEVNULL,
+                     start_new_session=True, env=_viewer_env())
+    try:
+        return b'm' if child.wait(timeout=.25) == 0 else b'-'
+    except sp.TimeoutExpired:
+        threading.Thread(target=child.wait, daemon=True).start()
+        return b'm'
+
+
+def _send_clipboard(host, workspace, route):
+    if route is None or clipferry_windows.clipboard_guest(host, workspace) != route:
+        return b'u'
+    if not os.environ.get('WAYLAND_DISPLAY'):
+        return b'-'
+    offered = _bounded_output(['wl-paste', '--list-types'], 65536, 4, 'list clipboard types')
+    types = (offered or b'').splitlines()
+    if b'image/png' in types:
+        clipferry_windows.send_png(route)
+        return b'p'
+    if b'text/uri-list' in types or b'x-special/gnome-copied-files' in types:
+        return b'n'
+    for mime in ('text/plain;charset=utf-8', 'text/plain;charset=UTF-8', 'text/plain', 'UTF8_STRING'):
+        if mime.encode() in types:
+            data = _bounded_output(['wl-paste', '--no-newline', '--type', mime],
+                                   clipferry_windows.PASTE_LIMIT, 4, 'read clipboard text')
+            if not data:
+                return b'n'
+            if clipferry_windows.clipboard_status(route) != b'r':
+                return b'-'
+            return b'+' if clipferry_windows.copy_text(route, data) else b'-'
+    return b'n'
+
+
+def _actions(channel, host, workspace, keyboard, route):
+    # Only the local viewer owns the peer. It checks live baton ownership before requesting C.
+    with channel:
+        try:
+            while request := channel.recv(1):
+                result = b'-'
+                try:
+                    if request == b'M':
+                        result = _open_mediaferry(host, workspace)
+                    elif request == b'C' and keyboard:
+                        result = _send_clipboard(host, workspace, route)
+                except (OSError, ValueError, RuntimeError, sp.SubprocessError):
+                    pass  # Never log clipboard contents or return diagnostics over the socket.
+                channel.sendall(result)
+        except OSError:
+            return  # Viewer closed.
+
+
+@contextmanager
+def _viewer_channel(paste, control=None, viewer=None, actions=None):
+    env = _viewer_env()
     fds = []
     if control is not None:
         fds.append(control.fileno())
@@ -154,6 +214,11 @@ def _viewer_channel(paste, control=None, viewer=None):
 
         if paste:
             bridge('SCREENFERRY_PASTE_FD', _paste, paste)
+        if actions:
+            host, workspace, keyboard = actions
+            # Pin the exact route on attachment even when automatic clipboard sharing is off.
+            route = paste or _clipboard_route(host, workspace) if keyboard else None
+            bridge('SCREENFERRY_ACTIONS_FD', _actions, host, workspace, keyboard, route)
         if viewer:
             import receiver_viewer
             try:
@@ -193,7 +258,7 @@ def _check_quality(low_bandwidth, text_clarity, allowed):
 def _viewer_supports(option):
     try:
         return sp.run([VIEWER, option], stdin=sp.DEVNULL, stdout=sp.DEVNULL,
-                      stderr=sp.DEVNULL, timeout=3).returncode == 0
+                      stderr=sp.DEVNULL, timeout=3, env=_viewer_env()).returncode == 0
     except (OSError, sp.TimeoutExpired):
         return False
 
@@ -240,7 +305,8 @@ def _ssh_hevc(remote, low_bandwidth=False):
 
 
 def _viewer_stopped(command):
-    action = 'Find the window again.' if '--window' in command or '--show' in command else 'Choose Connect to try again.'
+    window = any(flag in command for flag in ('--window', '--show', '--baton'))
+    action = 'Find the window again.' if window else 'Choose Connect to try again.'
     return f'The viewer stopped unexpectedly. {action}'
 
 
@@ -397,6 +463,15 @@ def _paste_mode(paste_mode, ctrl_v):
     return paste_mode
 
 
+def _clipboard_route(host, target, direct_alias=False):
+    try:
+        if direct_alias:
+            return next((r for r in clipferry_windows.routes() if r.alias == host), None)
+        return clipferry_windows.clipboard_guest(host, target)
+    except (OSError, ValueError):
+        return None
+
+
 def _viewer_clipboard(command, host, target, ctrl_v, on_paste, *, direct_alias=False, paste_mode=None):
     # Keep the requested shortcut even if the mapping is missing. Falling
     # through to native Ctrl+V could paste unrelated text from Windows.
@@ -405,13 +480,7 @@ def _viewer_clipboard(command, host, target, ctrl_v, on_paste, *, direct_alias=F
         command.append('--clipferry-ctrl-v')
     elif mode != 'standard':
         command.append(f'--clipferry-paste={mode}')
-    try:
-        if direct_alias:
-            route = next((r for r in clipferry_windows.routes() if r.alias == host), None)
-        else:
-            route = clipferry_windows.clipboard_guest(host, target)
-    except (OSError, ValueError):
-        route = None
+    route = _clipboard_route(host, target, direct_alias)
     if route is None and on_paste:
         on_paste('unmapped')
     return route
@@ -453,7 +522,7 @@ FLEET_TARGETS = {'linux': 'Linux workspace', 'windows': 'Windows VM'}
 APP_TARGETS = {'windows': 'Windows', 'macos': 'macOS'}
 
 
-def _guest_reply(command, limit, timeout, action):
+def _bounded_output(command, limit, timeout, action):
     with sp.Popen(command, stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.DEVNULL, bufsize=0) as proc:
         try:
             raw = bytearray()
@@ -466,14 +535,19 @@ def _guest_reply(command, limit, timeout, action):
                         break
                     raw.extend(chunk)
                     if len(raw) > limit:
-                        raise ValueError('Guest reply too large.')
+                        raise ValueError('Command output too large.')
                 else:
                     raise TimeoutError(f'Timed out trying to {action}.')
-            if proc.wait(timeout=2):
-                raise RuntimeError(f'Could not {action}. Check the guest host and signed-in session.')
-            return bytes(raw)
+            return None if proc.wait(timeout=2) else bytes(raw)
         finally:
             _stop(proc)
+
+
+def _guest_reply(command, limit, timeout, action):
+    data = _bounded_output(command, limit, timeout, action)
+    if data is None:
+        raise RuntimeError(f'Could not {action}. Check the guest host and signed-in session.')
+    return data
 
 
 def app_windows(host, workspace, target):
@@ -522,9 +596,10 @@ def connect_app(host, workspace, target, token, keyboard, mouse, cancel, ready, 
     if cancel.is_set():
         return
     mask = str(int(keyboard) | (int(mouse) << 1))
+    baton = workspace is not None and target == 'windows' and mask != '0' and not show
     # Keep guest window titles out of process listings and diagnostics.
     title = f'{APP_TARGETS[target]} app on {host} — Screenferry'
-    if not show:
+    if not show and not baton:
         title += f' — {_inputs(keyboard, mouse)}'
     command = [str(VIEWER), title]
     if workspace is None:
@@ -537,14 +612,19 @@ def connect_app(host, workspace, target, token, keyboard, mouse, cancel, ready, 
         _ssh_view(remote, view_command, cancel, ready, paste, on_paste)
     else:
         from fleet_client import Tailnet
-        # APPS2 offers both roles but neither is selected until explicit takeover.
-        route = ('APPS2', token) if show else ('APPS1', token, mask)
-        view_command = [*command, '--fleet', '3', '--show'] if show else [*command, '--fleet', mask, '--window']
+        if show:
+            # APPS2 offers both roles but neither is selected until explicit takeover.
+            route = ('APPS2', token)
+            view_command = [*command, '--fleet', '3', '--show']
+        else:
+            route = ('APPS3' if baton else 'APPS1', token, mask)
+            view_command = [*command, '--fleet', mask, '--baton' if baton else '--window']
         with Tailnet(host, workspace, target).channel(*route) as data:
             paste = (_viewer_clipboard(view_command, host, workspace, ctrl_v, on_paste,
                                        paste_mode=paste_mode)
                      if clipboard else None)
             _fleet_view(None, data, view_command, cancel, ready, paste, on_paste, windows=target == 'windows',
+                        actions=(host, workspace, keyboard) if baton else None,
                         low_bandwidth=low_bandwidth, text_clarity=text_clarity)
 
 
@@ -567,20 +647,20 @@ _DISPLAY_UNAVAILABLE = b'ERROR Display unavailable. Check the fleet host.\n'
 
 
 def _fleet_view(control, data, command, cancel, ready, paste=None, on_paste=None, *, retry_display=False,
-                viewer=None, windows=False, low_bandwidth=False, text_clarity=False):
+                viewer=None, actions=None, windows=False, low_bandwidth=False, text_clarity=False):
     # Keep both TLS sockets in one thread. SSL reads can consume multiple
     # records; pending() must be drained even when the TCP socket goes idle.
     # Each application has a dedicated connection, no desktop CONTROL lease.
     if control is not None:
         control.setblocking(False)
-    # APPS1 has no preliminary OK. A TLS ticket can make the socket readable
+    # App streams have no preliminary OK. A TLS ticket can make the socket readable
     # before the viewer sends its greeting; never block the reverse direction.
     data.setblocking(False)
     # Bound backpressure from a stuck decoder; keep the reverse direction
     # on a pipe so concurrent, short feedback and input writes stay atomic.
     video, child = socket.socketpair()
     with video, selectors.DefaultSelector() as selector:
-        with child, _viewer_channel(paste, viewer=viewer) as options:
+        with child, _viewer_channel(paste, viewer=viewer, actions=actions) as options:
             if windows:
                 from fleet_tailnet import DISPLAY_ALPN, LOW_DISPLAY_ALPN, TEXT_DISPLAY_ALPN
                 protocol = data.selected_alpn_protocol() if ssl.HAS_ALPN and isinstance(data, ssl.SSLSocket) else None
@@ -860,6 +940,8 @@ def main(argv=None):
         detail = '' if app or args.kvm or args.fleet or args.desktop else ' See the viewer title for Windows paste status.'
         if show:
             detail = ' F8 takes control. F9 lets the agent continue.'
+        elif args.window and args.fleet and fleet_target == 'windows' and (args.keyboard or args.mouse):
+            detail = ' F8 requests control. F9 releases all shared Windows apps on this device.'
         print(f'Connected to {target} on {args.host}. F11 toggles full screen.{detail}', flush=True)
 
     cancel = threading.Event()

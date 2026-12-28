@@ -97,6 +97,58 @@ Check(!WindowPolicy.SameWindow(owner, owner with { Started = 1235 }, 17, 17), "P
 Check(!WindowPolicy.SameWindow(owner, owner with { Pid = 43 }, 17, 17), "Process changed during listing");
 Check(!WindowPolicy.SameWindow(owner, owner with { ThreadId = 9 }, 17, 17), "Window thread changed");
 
+Check(WindowPolicy.PinnedOwner(owner, true, true, 42, 8, 17, 17), "Live selection rejected");
+Check(!WindowPolicy.PinnedOwner(owner, true, false, 42, 8, 17, 17), "Exited process followed by PID reuse accepted");
+Check(!WindowPolicy.PinnedOwner(owner, false, true, 42, 8, 17, 17), "Revoked connection with an intact marker accepted");
+Check(!WindowPolicy.PinnedOwner(owner, true, true, 43, 8, 17, 17), "New owner under the same HWND accepted");
+Check(!WindowPolicy.PinnedOwner(owner, true, true, 42, 9, 17, 17), "Reparented thread accepted");
+Check(!WindowPolicy.PinnedOwner(owner, true, true, 42, 8, 17, 0), "Lost HWND property accepted");
+Check(!WindowPolicy.PinnedOwner(owner, true, true, 42, 8, 17, 19), "New HWND property revived old input");
+
+// Count expensive acquisitions, not wall-clock time on the host running the test.
+var seat = new PolicySeat();
+var route = new InputRoute();
+bool Route(bool deliberate, bool keyboard) => route.Prepare(seat, deliberate, keyboard)
+    && route.CanDispatch(seat, keyboard);
+Check(Route(false, false) && seat.Activations == 0, "Already foreground hover activated the target");
+for (int i = 0; i < 1000; i++)
+    Check(Route(i % 3 != 0, i % 3 == 1), "Lost a steady-state key, click or move");
+Check(seat.Validations == 1 && seat.Activations == 0 && seat.LiveChecks == 1001,
+    "Steady-state input repeated full authorization or stopped checking the live attachment");
+
+seat.Focus = new InputFocus(10, 12, 0);
+Check(Route(true, true) && seat.Validations == 2, "New renderer focus reused previous authorization");
+seat.Focus = new InputFocus(10, 12, 1);
+Check(Route(true, false) && seat.Validations == 3, "Desktop transition was not reauthorized");
+seat.Focus = new InputFocus(11, 12, 1);
+seat.Allowed = false;
+Check(!Route(true, true), "Foreground transition bypassed failed full authorization");
+seat.Allowed = true;
+Check(Route(true, true), "Could not reacquire after a rejected transition");
+int activations = seat.Activations;
+seat.Focus = null;
+Check(!Route(false, false) && seat.Activations == activations, "Hover stole another window's focus");
+Check(!Route(true, true), "Activation alone authorized a foreign keyboard focus");
+seat.Focus = new InputFocus(10, 12, 1);
+Check(route.Prepare(seat, true, true), "Could not prepare a foreground key");
+seat.Focus = new InputFocus(10, 13, 1);
+Check(!route.CanDispatch(seat, true), "Focus moved between authorization and dispatch");
+Check(route.Prepare(seat, true, false), "Could not prepare a click");
+seat.Unlocked = false;
+Check(!route.CanDispatch(seat, false), "Input crossed onto the lock or secure desktop");
+seat.Unlocked = true;
+seat.Allowed = false;
+Check(!Route(true, false), "Unlock reused the pre-lock authorization");
+seat.Allowed = true;
+Check(route.Prepare(seat, true, true), "Could not prepare a key before revocation");
+seat.Alive = false;
+Check(!route.CanDispatch(seat, true), "Lost process or connection during dispatch was ignored");
+seat.Alive = true;
+Check(Route(true, false), "Could not reacquire after a process denial");
+route.Reset();
+seat.Allowed = false;
+Check(!Route(true, true), "A released seat retained the prior proof");
+
 Check(WindowPolicy.CanAddress(10, 42, 10, 42, null), "Fresh in-window hit rejected");
 Check(WindowPolicy.CanAddress(10, 42, 10, 42, 1), "Original held control rejected");
 Check(!WindowPolicy.CanAddress(10, 42, 10, 42, 0), "Cached control replaced under the same root");
@@ -128,7 +180,9 @@ Check(WindowPolicy.NormalizeDesktop(1279, -1280, 2560) == 65523, "Virtual deskto
 Check(!WindowPolicy.AllowPointer(0, 0, false, true), "Unfocused bare hover allowed");
 Check(!WindowPolicy.AllowPointer(0, 0, true, false), "Occluded hover allowed");
 Check(WindowPolicy.AllowPointer(0, 0, true, true), "Focused unoccluded hover blocked");
-Check(WindowPolicy.AllowPointer(0, 1, true, false), "Active drag across child edge blocked");
+Check(WindowPolicy.AllowPointer(0, 1, true, false, true), "Captured drag across child edge blocked");
+Check(!WindowPolicy.AllowPointer(0, 1, true, false), "Lost capture allowed drag onto another app");
+Check(!WindowPolicy.AllowPointer(1, 1, true, false, true), "Capture authorized an occluded click");
 Check(!WindowPolicy.AllowPointer(1, 0, true, false), "Click onto foreign occluding window allowed");
 Check(!WindowPolicy.AllowPointer(1, 0, false, true), "Click without foreground ownership allowed");
 Check(WindowPolicy.AllowPointer(1, 0, true, true), "Valid click blocked");
@@ -180,3 +234,16 @@ Console.WriteLine("Window policy checks passed.");
 
 ClipboardPolicyTests.Run(Check);
 WindowNv12Tests.Run(Check);
+WindowInputBatchTests.Run(Check);
+
+sealed class PolicySeat : IInputSeat
+{
+    public InputFocus? Focus = new InputFocus(10, 10, 0);
+    public bool Allowed = true, Unlocked = true, Alive = true;
+    public int Activations, Validations, LiveChecks;
+
+    public bool Activate() { Activations++; return Unlocked; }
+    public InputFocus? Observe(bool keyboard, bool acquiring) => Focus;
+    public bool Validate() { Validations++; return Allowed; }
+    public bool Live() { LiveChecks++; return Alive && Unlocked; }
+}

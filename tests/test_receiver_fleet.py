@@ -50,11 +50,18 @@ def private_desktop(case):
     return env
 
 
-def video_frame(env, color, tag=12345, *, size='640x360'):
-    data = subprocess.check_output(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'color=' + color + ':s=' + size,
+def video_frame(env, color, tag=12345, *, size='640x360', full_chroma=False, marker=False):
+    source = 'color=' + color + ':s=' + size + (',format=yuv444p' if full_chroma else '')
+    if marker:
+        source += ',drawbox=y=ih*3/4:h=16:color=lime:t=fill'
+    data = subprocess.check_output(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', source,
                                     '-frames:v', '1', '-c:v', 'libx264', '-tune', 'zerolatency', '-f', 'h264', '-'],
                                    env=env, timeout=3)
     return struct.pack('>IQ', len(data), tag) + data
+
+
+def baton_state(epoch, state):
+    return struct.pack('>IQ', 0, 0x5346430300000000 | (epoch << 2) | state)
 
 
 class FleetTests(unittest.TestCase):
@@ -262,6 +269,23 @@ class FleetTests(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, 'unsupported'):
                 receiver.main(['--fleet', HOST, 'desk', '--target', 'windows', '--show', 'a' * 32])
             channel.assert_called_once_with('APPS2', 'a' * 32)
+            ssh.assert_not_called()
+
+    def test_only_windows_fleet_input_uses_the_device_grant(self):
+        token = 'b' * 32
+        for target, mask, version, mode in [('windows', 0, 'APPS1', '--window'), ('macos', 3, 'APPS1', '--window'),
+                                            ('windows', 1, 'APPS3', '--baton'), ('windows', 2, 'APPS3', '--baton'),
+                                            ('windows', 3, 'APPS3', '--baton')]:
+            with self.subTest(target=target, mask=mask), patch('fleet_client.Tailnet.channel') as channel, \
+                    patch.object(receiver, '_fleet_view') as view, patch.object(receiver.os, 'access', return_value=True):
+                receiver.connect_app(HOST, 'desk', target, token, bool(mask & 1), bool(mask & 2), threading.Event(), None)
+                channel.assert_called_once_with(version, token, str(mask))
+                self.assertEqual(view.call_args.args[2][-3:], ['--fleet', str(mask), mode])
+        with patch('fleet_client.Tailnet.channel', side_effect=OSError('unsupported')) as channel, \
+                patch.object(receiver, '_ssh_view') as ssh, patch.object(receiver.os, 'access', return_value=True):
+            with self.assertRaisesRegex(SystemExit, 'unsupported'):
+                receiver.main(['--fleet', HOST, 'desk', '--target', 'windows', '--window', token, '--mouse'])
+            channel.assert_called_once_with('APPS3', token, '2')
             ssh.assert_not_called()
 
     def test_offers_cannot_supply_a_port_ip_ssh_target_or_implicit_windows(self):
@@ -478,42 +502,379 @@ class FleetTests(unittest.TestCase):
 
         return env, center, frame, workspace
 
-    @unittest.skipUnless(shutil.which('wtype'), 'Needs wtype')
-    def test_watch_waits_for_explicit_grant_and_disarms_before_continue(self):
-        env, center, frame, workspace = self.visibility_desktop()
-        keyboard = self.enterContext(subprocess.Popen(['wtype', '-s', '30000'], env=env))
-        self.addCleanup(keyboard.terminate)
+    def controlled_window(self, mode, mask, *, text=False, pointer=False, **channels):
+        env, center, _, switch = self.visibility_desktop()
+        if pointer:
+            # A headless seat needs an actual pointer capability before SDL
+            # can receive the compositor's cursor commands.
+            root = Path(env['XDG_RUNTIME_DIR'])
+            fixtures = Path(__file__).parent
+            for kind, output in [('client-header', 'fleet_input_seat.h'), ('private-code', 'seat.c')]:
+                subprocess.run(['wayland-scanner', kind, fixtures / 'fleet_input_seat.xml', root / output],
+                               check=True, timeout=3)
+            flags = subprocess.check_output(['pkg-config', '--cflags', '--libs', 'wayland-client', 'xkbcommon'],
+                                            text=True).split()
+            subprocess.run(['cc', '-I', root, fixtures / 'fleet_input_seat.c', root / 'seat.c',
+                            *flags, '-o', root / 'seat'], check=True, timeout=10)
+            seat = self.enterContext(subprocess.Popen([root / 'seat'], env=env, stdin=subprocess.PIPE,
+                                                      stdout=subprocess.PIPE))
+            self.addCleanup(seat.terminate)
+            os.set_blocking(seat.stdout.fileno(), False)
+            self.assertEqual(eventually(seat.stdout.readline), b'PRIVATE SEAT READY\n')
+        else:
+            keyboard = self.enterContext(subprocess.Popen(['wtype', '-s', '30000'], env=env))
+            self.addCleanup(keyboard.terminate)
         peer, video = (self.enterContext(sock) for sock in socket.socketpair())
-        view = self.enterContext(subprocess.Popen([receiver.VIEWER, 'Demo', '--fleet', '3', '--show'],
-                                 env=env, stdin=video, stdout=video, stderr=subprocess.PIPE))
+        command = [receiver.VIEWER, 'Demo', '--fleet', str(mask), mode]
+        if text:
+            command.append('--text-clarity')
+        env.update({name: str(channel.fileno()) for name, channel in channels.items()})
+        view = self.enterContext(subprocess.Popen(command, env=env, stdin=video, stdout=video, stderr=subprocess.PIPE,
+                                 pass_fds=tuple(channel.fileno() for channel in channels.values())))
         self.addCleanup(view.terminate)
         video.close()
         peer.settimeout(4)
         stream = self.enterContext(peer.makefile('rb'))
 
+        def key(name, hold=False):
+            if hold:
+                held = self.enterContext(subprocess.Popen(['wtype', '-P', name, '-s', '30000'], env=env))
+                self.addCleanup(held.terminate)
+                return held
+            subprocess.run(['wtype', '-k', name], env=env, timeout=3, check=True)
+
+        def record(*, include_reports=False):
+            deadline = time.monotonic() + 4
+            try:
+                while (remaining := deadline - time.monotonic()) > 0:
+                    peer.settimeout(remaining)
+                    action, coords, value = struct.unpack('>BIH', stream.read(7))
+                    if action != 6 or include_reports:
+                        return action, coords, value
+            except TimeoutError:
+                pass
+            finally:
+                peer.settimeout(4)
+            self.fail('Timed out waiting for viewer input or control, ignoring periodic speed reports')
+
+        def focused():
+            nodes = [json.loads(subprocess.check_output(['swaymsg', '-t', 'get_tree', '-r'], env=env, timeout=3))]
+            while nodes:
+                node = nodes.pop()
+                if node.get('pid') == view.pid and node['focused'] and node['visible']:
+                    return node
+                nodes.extend(node['nodes'])
+                nodes.extend(node['floating_nodes'])
+
+        def title(text):
+            return eventually(lambda: (node := focused()) and text in node['name'] and node)
+
+        def workspace(number):
+            switch(number)
+            if number == 1:
+                eventually(focused)
+                if mode == '--baton':
+                    # Focus in the IPC tree can precede SDL processing the
+                    # restore. Wait for a new presentation, not the old buffer.
+                    peer.sendall(video_frame(env, 'lime', 12346, full_chroma=text))
+                    eventually(lambda: center()[1] > 225)
+            else:
+                eventually(lambda: not focused() and center()[0] < 225)
+
+        def cursor(x=-98, y=22, *, hover=False, drag_to=None):
+            node = eventually(focused)
+            rect, client = node['rect'], node['window_rect']
+
+            def command(action):
+                subprocess.run(['swaymsg', f'seat seat0 cursor {action}'], env=env, check=True,
+                               timeout=3, stdout=subprocess.DEVNULL)
+
+            def move(x, y):
+                # Negative offsets track controls anchored to the right/bottom edge.
+                x += rect['x'] + client['x'] + (client['width'] if x < 0 else 0)
+                y += rect['y'] + client['y'] + (client['height'] if y < 0 else 0)
+                command(f'set {x} {y}')
+
+            move(x, y)
+            if not hover:
+                command('press button1')
+                if drag_to:
+                    move(x, client['height'] // 2)
+                    move(*drag_to)
+                command('release button1')
+
+        self.assertEqual(stream.read(5)[0], 0x46 if text else 6)
+        peer.sendall(struct.pack('>4sHHB', b'DCS6', 640, 360, 100))
+        self.assertEqual(stream.read(1), b'Y')
+        peer.sendall(video_frame(env, 'red', full_chroma=text, marker=pointer))
+        self.assertEqual(stream.read(1), b'R')
+        eventually(lambda: center()[0] > 225)
+        return peer, view, workspace, key, record, title, env, cursor
+
+    @unittest.skipUnless(shutil.which('wtype'), 'Needs wtype')
+    def test_baton_auto_grant_revocation_and_device_release(self):
+        clip, child = (self.enterContext(sock) for sock in socket.socketpair())
+        automation, viewer = (self.enterContext(sock) for sock in socket.socketpair())
+        peer, _, workspace, key, record, title, _, _ = self.controlled_window(
+            '--baton', 1, text=True, SCREENFERRY_PASTE_FD=child, SCREENFERRY_VIEWER_FD=viewer)
+        epoch = 0x23456789  # Packed state exceeds signed SDL_UserEvent.code.
+        peer.sendall(baton_state(epoch, 1))
+        self.assertEqual(record(), (26, epoch, 2))
+        title('Checking control')
+        with self.assertRaises(BlockingIOError):
+            clip.recv(1, socket.MSG_DONTWAIT)
+        peer.sendall(struct.pack('>IQ', 0, 0x5346490201))
+        self.assertEqual(record(), (19, 0, 1))
+        clip.settimeout(3)
+        self.assertEqual(clip.recv(4, socket.MSG_WAITALL), bytes(4))
+        clip.setblocking(True)
+        clip.sendall(b'r')
+        title('Windows paste ready')
+        title('You have control')
+        title('Text clarity')
+        held = key('a', hold=True)
+        self.assertEqual(record(), (17, 0, 4))
+        peer.sendall(baton_state(epoch + 1, 3))
+        self.assertEqual(record(), (19, 0, 0))
+        title('Another device')
+        title('Text clarity')
+        held.terminate()
+        held.wait(timeout=3)
+        workspace(2)
+        workspace(1)
+        key('b')
+        key('F8')
+        self.assertEqual(record(), (26, epoch + 1, 1))
+        key('c')
+        peer.sendall(baton_state(epoch + 2, 3))
+        title('Another device')
+        key('F8')
+        self.assertEqual(record(), (26, epoch + 2, 1))
+        with self.assertRaises(BlockingIOError):
+            clip.recv(1, socket.MSG_DONTWAIT)
+        # Window viewers never open the desktop automation lane.
+        with self.assertRaises(BlockingIOError):
+            automation.recv(1, socket.MSG_DONTWAIT)
+        peer.sendall(baton_state(epoch + 3, 1))
+        self.assertEqual(record(), (26, epoch + 3, 2))
+        self.assertEqual(record(), (19, 0, 1))
+        clip.settimeout(3)
+        self.assertEqual(clip.recv(4, socket.MSG_WAITALL), bytes(4))
+        clip.sendall(b'r')
+        key('a')
+        self.assertEqual(record(), (17, 0, 4))
+        self.assertEqual(record(), (18, 0, 4))
+        key('F9')
+        self.assertEqual(record(), (19, 0, 0))
+        self.assertEqual(record(), (26, epoch + 3, 0))
+        key('a')
+        key('F8')
+        peer.sendall(baton_state(epoch + 4, 0))
+        title('F8 to take control')
+        key('F8')
+        self.assertEqual(record(), (26, epoch + 4, 1))
+
+    @unittest.skipUnless(shutil.which('wayland-scanner') and shutil.which('cc'), 'Needs Wayland seat tools')
+    def test_baton_toolbar_takes_and_releases_without_sending_guest_clicks(self):
+        peer, _, _, _, record, title, env, click = self.controlled_window('--baton', 3, pointer=True)
+        peer.sendall(baton_state(1, 0))
+        node = title('Checking control')
+        rect, client = node['rect'], node['window_rect']
+        # Check the rendered status independently of the window manager's
+        # caption. Exclude the buttons so a hover change cannot satisfy this.
+        region = f"{rect['x'] + client['x']},{rect['y'] + client['y']} {client['width'] - 560}x44"
+        content = client['width'] // 2, (client['height'] + 44) // 2
+
+        def status():
+            return subprocess.check_output(['grim', '-g', region, '-t', 'ppm', '-'], env=env, timeout=3)
+
+        click()
+        self.assertEqual(record(include_reports=True)[0], 6, 'No action before the input offer')
+        waiting = status()
+        peer.sendall(struct.pack('>IQ', 0, 0x5346490203))
+        title('F8 to take control')
+        eventually(lambda: status() != waiting)
+        watching = status()
+        click()
+        self.assertEqual(record(), (26, 1, 1))
+        title('Requesting control')
+        click()  # No duplicate while the first request is pending.
+        peer.sendall(baton_state(2, 3))
+        title('Another device has control')
+        click()
+        self.assertEqual(record(include_reports=True)[0], 6, 'Busy cannot take control by click')
+        busy = status()
+        self.assertTrue(busy not in (waiting, watching), 'Busy status must be visible on the toolbar')
+        peer.sendall(baton_state(3, 0))
+        title('F8 to take control')
+        eventually(lambda: status() == watching)
+        click()
+        self.assertEqual(record(), (26, 3, 1))
+        peer.sendall(baton_state(4, 1))
+        self.assertEqual(record(), (26, 4, 2))
+        self.assertEqual(record(), (19, 0, 3))
+        title('You have control')
+        eventually(lambda: status() not in (waiting, watching, busy))
+
+        click(*content)
+        action, coords, value = record()
+        if action == 0:  # Motion to the center may precede the press.
+            action, coords, value = record()
+        self.assertEqual((action, value), (1, 0))
+        for axis in (coords >> 16, coords & 0xffff):
+            self.assertAlmostEqual(axis, 32768, delta=256)
+        self.assertEqual(record(), (2, coords, 0))
+
+        click()
+        self.assertEqual(record(), (19, 0, 0))  # No motion or press from the bar.
+        self.assertEqual(record(), (26, 4, 0))
+        title('Releasing control')
+        peer.sendall(baton_state(5, 0))
+        title('F8 to take control')
+        click(*content)
+        click()
+        self.assertEqual(record(), (26, 5, 1))  # No guest release or click after handoff.
+
+    def controlled_toolbar(self, mask):
+        actions, child = (self.enterContext(sock) for sock in socket.socketpair())
+        peer, _, _, _, record, title, env, cursor = self.controlled_window(
+            '--baton', mask, pointer=True, SCREENFERRY_ACTIONS_FD=child)
+        child.close()
+        peer.sendall(baton_state(1, 0) + struct.pack('>IQ', 0, 0x5346490200 | mask))
+        title('F8 to take control')
+        cursor(-470)  # Send clipboard while watching.
+        cursor()  # Take is a barrier for the preceding click.
+        self.assertEqual(record(), (26, 1, 1))
+        with self.assertRaises(BlockingIOError):
+            actions.recv(1, socket.MSG_DONTWAIT)
+        peer.sendall(baton_state(2, 1))
+        self.assertEqual(record(), (26, 2, 2))
+        self.assertEqual(record(), (19, 0, mask))
+        return actions, record, title('You have control'), env, cursor
+
+    @unittest.skipUnless(shutil.which('wayland-scanner') and shutil.which('cc'), 'Needs Wayland seat tools')
+    def test_baton_toolbar_mouse_only_cannot_send_clipboard(self):
+        actions, record, _, _, cursor = self.controlled_toolbar(2)
+        cursor(-470)
+        cursor()
+        self.assertEqual(record(), (19, 0, 0))
+        self.assertEqual(record(), (26, 2, 0))
+        with self.assertRaises(BlockingIOError):
+            actions.recv(1, socket.MSG_DONTWAIT)
+
+    @unittest.skipUnless(shutil.which('wayland-scanner') and shutil.which('cc'), 'Needs Wayland seat tools')
+    def test_baton_toolbar_dock_hide_reveal_and_local_actions(self):
+        actions, record, node, env, cursor = self.controlled_toolbar(3)
+        actions.settimeout(3)
+        rect, client = node['rect'], node['window_rect']
+        mid, height = client['width'] // 2, client['height']
+        region = f"{rect['x'] + client['x'] + mid},{rect['y'] + client['y']} 1x{height}"
+
+        def column():
+            ppm = subprocess.check_output(['grim', '-g', region, '-t', 'ppm', '-'], env=env, timeout=3)
+            return list(struct.iter_unpack('BBB', ppm.split(b'\n255\n', 1)[1]))
+
+        initial = column()
+        red = initial[height // 2]
+        self.assertNotEqual(initial[22], red)
+        self.assertEqual(initial[-22], red)
+        cursor(-470)
+        self.assertEqual(actions.recv(1), b'C')
+        actions.sendall(b'+')
+
+        cursor(20, 22, drag_to=(20, -22))
+        pinned = eventually(lambda: (c := column())[22] == red and c[-22] != red and c)
+        cursor(-222, -22)  # Unpin, then move away.
+        cursor(mid, height // 2, hover=True)
+        hidden = eventually(lambda: (c := column())[-22] == red and c[-7] != red and c)
+        # The lime stripe in the guest must move when space is reclaimed,
+        # but stay in exactly the same place while the overlay is visible.
+        self.assertNotEqual(hidden[44:-44], pinned[44:-44])
+        cursor(mid, -7, hover=True)
+        revealed = eventually(lambda: (c := column())[-22] != red and c)
+        self.assertEqual(revealed[44:-44], hidden[44:-44])
+        cursor(-324, -22)
+        self.assertEqual(actions.recv(1), b'M')
+        actions.sendall(b'm')
+        cursor(-222, -22)  # Pin again.
+        eventually(lambda: column()[44:-44] == pinned[44:-44])
+
+        cursor(-98, -22)  # Only the move away from the strip may reach Windows.
+        event = record()
+        if event[0] == 0:
+            for axis in (event[1] >> 16, event[1] & 0xffff):
+                self.assertAlmostEqual(axis, 32768, delta=256)
+            event = record()
+        self.assertEqual(event, (19, 0, 0))
+        self.assertEqual(record(), (26, 2, 0))
+
+    @unittest.skipUnless(shutil.which('wtype'), 'Needs wtype')
+    def test_baton_preserves_order_and_only_arms_selected_roles(self):
+        peer, view, _, key, record, title, _, _ = self.controlled_window('--baton', 2)
+        peer.sendall(baton_state(1, 0))
+        title('Checking control')
+        os.set_blocking(view.stderr.fileno(), False)
+        self.assertNotIn(b'READY', view.stderr.read() or b'')
+        peer.sendall(struct.pack('>IQ', 0, 0x5346490202))
+        title('F8 to take control')
+        key('a')
+        key('F8')
+        self.assertEqual(record(), (26, 1, 1))
+        key('b')
+        peer.sendall(baton_state(2, 0) + baton_state(3, 3))
+        title('Another device')
+        # Another window on this device can obtain control without a local F8.
+        peer.sendall(baton_state(4, 1))
+        self.assertEqual(record(), (26, 4, 2))
+        self.assertEqual(record(), (19, 0, 2))
+        # A release and reacquisition can arrive as a single new grant.
+        peer.sendall(baton_state(0x3fffffff, 1))
+        self.assertEqual(record(), (19, 0, 0))
+        self.assertEqual(record(), (26, 0x3fffffff, 2))
+        self.assertEqual(record(), (19, 0, 2))
+        key('a')
+        key('F9')
+        self.assertEqual(record(), (19, 0, 0))
+        self.assertEqual(record(), (26, 0x3fffffff, 0))
+
+    @unittest.skipUnless(receiver.VIEWER.is_file() and shutil.which('ffmpeg'), 'Needs host/build-receiver and ffmpeg')
+    def test_baton_rejects_unordered_states_and_wrong_offers(self):
+        env = dict(os.environ, SDL_VIDEODRIVER='dummy', SCREENFERRY_HEVC='off')
+        frame = video_frame(env, 'red')
+        offer = struct.pack('>IQ', 0, 0x5346490201)
+        busy = baton_state(2, 3)
+        for messages in (offer, busy + struct.pack('>IQ', 0, 0x5346490203), baton_state(0, 1),
+                         baton_state(1, 2), busy + offer + baton_state(2, 1), busy + offer + baton_state(1, 1)):
+            peer, child = socket.socketpair()
+            with self.subTest(wire=messages.hex()), peer, child, subprocess.Popen(
+                    [receiver.VIEWER, 'App', '--fleet', '1', '--baton'], env=env, stdin=child,
+                    stdout=child, stderr=subprocess.PIPE) as view:
+                child.close()
+                peer.settimeout(4)
+                try:
+                    with peer.makefile('rb') as stream:
+                        self.assertEqual(stream.read(5)[0], 6)
+                        peer.sendall(struct.pack('>4sHHB', b'DCS6', 640, 360, 100))
+                        self.assertEqual(stream.read(1), b'Y')
+                        peer.sendall(frame)
+                        self.assertEqual(stream.read(1), b'R')
+                        peer.sendall(messages)
+                        self.assertNotEqual(view.wait(timeout=3), 0)
+                        self.assertEqual(stream.read(), b'')
+                        self.assertRegex(view.stderr.read(), b'Invalid window control update|Fleet input permissions changed')
+                finally:
+                    if view.poll() is None:
+                        view.kill()
+
+    @unittest.skipUnless(shutil.which('wtype'), 'Needs wtype')
+    def test_watch_waits_for_explicit_grant_and_disarms_before_continue(self):
+        peer, view, workspace, key, record, title, _, _ = self.controlled_window('--show', 3)
+
         def control(state):
             peer.sendall(struct.pack('>IQ', 0, 0x5346435400 + state))
 
-        def key(name):
-            subprocess.run(['wtype', '-k', name], env=env, timeout=3, check=True)
-
-        def record():
-            while True:
-                action, coords, value = struct.unpack('>BIH', stream.read(7))
-                if action != 6:  # A stationary viewer can send a periodic speed report.
-                    return action, coords, value
-
-        self.assertEqual(stream.read(5)[0], 6)
-        peer.sendall(struct.pack('>4sHHB', b'DCS6', 640, 360, 100))
-        self.assertEqual(stream.read(1), b'Y')
-        peer.sendall(frame('red'))
-        self.assertEqual(stream.read(1), b'R')
         control(0)
         peer.sendall(struct.pack('>IQ', 0, 0x5346490203))
-        eventually(lambda: center()[0] > 225)
-        def title(text):
-            eventually(lambda: text in subprocess.check_output(['swaymsg', '-t', 'get_tree', '-r'], env=env,
-                                                               timeout=3, text=True))
         title('Watching')
         key('a')
         key('F8')
@@ -1234,14 +1595,19 @@ def exercise():
             with listener.accept()[0] as conn, ctx.wrap_socket(conn, server_side=True) as data:
                 data.settimeout(5)
                 with data.makefile('rb') as stream:
-                    assert stream.readline(128) == f'TAILNET APPS1 desk {target} {token} {mask}\n'.encode()
+                    baton = target == 'windows' and mask
+                    version = 'APPS3' if baton else 'APPS1'
+                    assert stream.readline(128) == f'TAILNET {version} desk {target} {token} {mask}\n'.encode()
                     assert stream.read(5)[0] == 6
                     data.sendall(struct.pack('>4sHHB', b'DCS6', 320, 240, 100))
                     assert stream.read(1) == b'Y'
                     data.sendall(struct.pack('>IQIQ', 0, 0, len(frame), 12345) + frame)
                     assert stream.read(1) == b'R'
                     if mask:
-                        data.sendall(struct.pack('>IQ', 0, 0x5346490200 | mask))
+                        state = baton_state(1, 1) if baton else b''
+                        data.sendall(state + struct.pack('>IQ', 0, 0x5346490200 | mask))
+                        if baton:
+                            assert stream.read(7) == struct.pack('>BHHH', 26, 0, 1, 2)
                     painted.set()
                     while msg := stream.read(7):
                         assert msg[0] in ((6, 19, 17, 18) if mask else (6,))

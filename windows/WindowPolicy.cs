@@ -27,6 +27,42 @@ internal sealed class ScreenshotTicket
     }
 }
 
+// Only the expensive proof travels between records. Every dispatch still
+// needs a live selection and a fresh observation of the actual recipient.
+internal readonly record struct InputFocus(nint Foreground, nint Focus, int DesktopEpoch);
+
+internal interface IInputSeat
+{
+    bool Activate();
+    InputFocus? Observe(bool keyboard, bool acquiring);
+    bool Validate();
+    bool Live();
+}
+
+internal sealed class InputRoute
+{
+    private InputFocus? authorized;
+
+    public void Reset() => authorized = null;
+
+    public bool Prepare(IInputSeat seat, bool deliberate, bool keyboard)
+    {
+        if (authorized is { } current && seat.Observe(keyboard, false) == current) return true;
+        Reset();
+        if (deliberate && !seat.Activate()) return false;
+        if (seat.Observe(keyboard, true) is not { } focus || !seat.Validate()) return false;
+        authorized = focus;
+        return true;
+    }
+
+    public bool CanDispatch(IInputSeat seat, bool keyboard)
+    {
+        if (authorized is { } focus && seat.Live() && seat.Observe(keyboard, false) == focus) return true;
+        Reset();
+        return false;
+    }
+}
+
 // Decisions over snapshots, independent of Win32 and the interactive desktop.
 internal static class WindowPolicy
 {
@@ -78,6 +114,11 @@ internal static class WindowPolicy
         (int Pid, uint ThreadId, long Started, string App) expected,
         (int Pid, uint ThreadId, long Started, string App)? current, nint cookie, nint marker) =>
         selected == observed && SameWindow(expected, current, cookie, marker);
+
+    public static bool PinnedOwner((int Pid, uint ThreadId, long Started, string App) owner,
+        bool connected, bool processAlive, int pid, uint thread, nint cookie, nint marker) =>
+        connected && processAlive && thread != 0 && thread == owner.ThreadId && pid == owner.Pid
+        && cookie != 0 && marker == cookie;
 
     public static bool TakesPointerFocus(int action, int steps) =>
         action is 1 or 8 || (action is 3 or 10 && steps != 0);
@@ -135,11 +176,12 @@ internal static class WindowPolicy
 
     // Bare hover never steals focus or touches another window; clicks and wheel
     // require both foreground ownership and an unoccluded point on the target PID.
-    public static bool AllowPointer(int action, int buttons, bool foregroundOwned, bool pointOwned) => action switch
+    public static bool AllowPointer(int action, int buttons, bool foregroundOwned, bool pointOwned,
+        bool captured = false) => action switch
     {
         2 => (buttons & 1) != 0,
         9 => (buttons & 2) != 0,
-        0 => foregroundOwned && (buttons != 0 || pointOwned),
+        0 => foregroundOwned && (pointOwned || (buttons != 0 && captured)),
         1 or 8 or 3 or 10 => foregroundOwned && pointOwned,
         _ => false,
     };

@@ -20,6 +20,7 @@ _REPORT = struct.Struct('>BIH')
 _FEEDBACK_OFFER = _PACKET.pack(0, 0x5346460100)
 _AVC_FALLBACK = _PACKET.pack(0, 0x5346430100)
 _LIVE_STATE = 0x5346435400  # APPS2: watching, controlling, interrupted, busy
+_BATON_STATE = 0x5346430300000000  # APPS3: 30-bit attachment epoch + two state bits
 _STALL = 8
 _FRAME_TIMEOUT = 10
 _RELEASE = _RECORD.pack(4, 0, 0, 0)
@@ -347,7 +348,7 @@ async def _race(*jobs):
 
 
 async def _session(peer, tablet, source, sink, valid, allowed, extra_input, adaptive, presented, *,
-                   allow_hevc=False, low_bandwidth=False, allow_444=False, live=None, qemu=False):
+                   allow_hevc=False, low_bandwidth=False, allow_444=False, live=None, baton=None, qemu=False):
     clock = asyncio.get_running_loop().time
     fps, maximum = (15, 4_000_000) if low_bandwidth else (60, 40_000_000)
     flow = None
@@ -399,7 +400,7 @@ async def _session(peer, tablet, source, sink, valid, allowed, extra_input, adap
             presented()
         if live:
             tablet.write(_PACKET.pack(0, _LIVE_STATE | live.state()))
-        if allowed:
+        if allowed and not baton:
             tablet.write(_PACKET.pack(0, OFFER | allowed))
         if adaptive:
             tablet.write(_FEEDBACK_OFFER)
@@ -462,6 +463,20 @@ async def _session(peer, tablet, source, sink, valid, allowed, extra_input, adap
                 await _drain(sink, 'console bridge')
             await asyncio.sleep(.5)
 
+    def publish_baton():
+        if baton.epoch >= 1 << 30:
+            raise PermissionError('Reconnect to renew the application input channel')
+        baton.changed.clear()
+        tablet.write(_PACKET.pack(0, _BATON_STATE | baton.epoch << 2 | baton.state))
+
+    async def changes():
+        while True:
+            await baton.changed.wait()
+            async with wire:
+                _check(valid)
+                publish_baton()
+            await _drain(tablet, 'application receiver')
+
     async def controls():
         nonlocal flow
         while True:
@@ -491,6 +506,15 @@ async def _session(peer, tablet, source, sink, valid, allowed, extra_input, adap
                     flow = Feedback(fps, maximum, clock())
                     opted_in.set()
                 continue
+            if baton:
+                if record[0] == 26:
+                    _, epoch, action = _REPORT.unpack(record)
+                    baton.command(epoch, action)
+                    continue
+                # In particular, neither SFI2 selection, focus changes nor
+                # activity from a waiting viewer can claim input.
+                if not baton.armed and record[0] != 5:
+                    continue
             if live:
                 if record[0] == 26:
                     _, x, y, take = _RECORD.unpack(record)
@@ -522,6 +546,17 @@ async def _session(peer, tablet, source, sink, valid, allowed, extra_input, adap
             _check(valid)
             inputs.external(source, record)
             await _drain(sink, 'console bridge')
+
+    if baton:
+        def release():
+            inputs.ipad(_RECORD.pack(19, 0, 0, 0))
+
+        with baton.join(release):
+            publish_baton()
+            tablet.write(_PACKET.pack(0, OFFER | allowed))
+            await _drain(tablet, 'application receiver')
+            await _race(video(mode), controls(), changes())
+        return
 
     jobs = [video(mode), controls()]
     if adaptive:

@@ -25,14 +25,37 @@ internal sealed class WindowTarget : IDisposable
     private readonly (int Pid, uint ThreadId, long Started, string App) owner;
     private readonly Guid desktopId;
     private long deadline;
-    private bool connected;
-    private volatile bool revoked;
+    private volatile bool connected, revoked, inputBlocked;
+    private int desktopEpoch;
     private bool Expired => !connected && deadline <= Environment.TickCount64;
     public nint Handle { get; }
     public int Pid => owner.Pid;
     internal Microsoft.Win32.SafeHandles.SafeProcessHandle? OpenRenderer(int pid) =>
         Desktop.OpenRenderer(pid, user, owner.Pid, owner.Started);
     public uint ThreadId => owner.ThreadId;
+    internal int DesktopEpoch => Volatile.Read(ref desktopEpoch);
+    internal Microsoft.Win32.SafeHandles.SafeProcessHandle PinOwner() =>
+        Desktop.PinOwner(owner.Pid, owner.Started, user);
+
+    internal bool Pinned(Microsoft.Win32.SafeHandles.SafeProcessHandle process)
+    {
+        uint thread = WindowInput.GetWindowThreadProcessId(Handle, out int pid);
+        return WindowPolicy.PinnedOwner(owner, connected && !revoked && !inputBlocked,
+            Desktop.Alive(process), pid, thread, cookie, GetProp(Handle, Marker));
+    }
+
+    internal bool LiveInput(Microsoft.Win32.SafeHandles.SafeProcessHandle process)
+    {
+        if (revoked || inputBlocked || !connected) return false;
+        Guid current = Desktop.CurrentVirtualDesktop();
+        if (current == Guid.Empty || desktopId == Guid.Empty)
+        {
+            if (Validate().Inactive) return false;
+        }
+        else if (current != desktopId) return false;
+        return Desktop.InputReady() && Desktop.Uncloaked(Handle) && Shareable(Handle)
+            && Desktop.GetAncestor(Handle, 2) == Handle && Pinned(process);
+    }
 
     private WindowTarget(nint hwnd, SecurityIdentifier user, (int, uint, long, string) owner, VirtualDesktop destination)
     {
@@ -56,6 +79,9 @@ internal sealed class WindowTarget : IDisposable
 
     private static bool Shareable(nint hwnd) => !IsIconic(hwnd) && Eligible(hwnd);
 
+    internal static bool VisiblePopup(nint hwnd) => !IsIconic(hwnd) && Desktop.Uncloaked(hwnd)
+        && GetWindowDisplayAffinity(hwnd, out uint affinity) && affinity == 0;
+
     // Explorer, DWM and IVirtualDesktopManager publish a switch independently.
     // During disagreement wait without sending a frame or admitting input.
     private bool Selected(out VirtualDesktop location, out bool switching)
@@ -73,10 +99,16 @@ internal sealed class WindowTarget : IDisposable
         do
         {
             if (revoked || !Desktop.Unlocked()) break;
-            if (Selected(out var location, out bool switching)) return location;
+            if (Selected(out var location, out bool switching))
+            {
+                if (location.Inactive) Interlocked.Increment(ref desktopEpoch);
+                return location;
+            }
+            if (switching) Interlocked.Increment(ref desktopEpoch);
             if (!switching || desktopId == Guid.Empty || GetProp(Handle, Marker) != cookie) break;
             Thread.Sleep(15);
         } while (Environment.TickCount64 < until);
+        inputBlocked = true;
         throw new UnauthorizedAccessException();
     }
 
@@ -198,6 +230,7 @@ internal sealed class WindowTarget : IDisposable
             {
                 if (target.id != id || target.connected || target.Expired) continue;
                 target.Validate();
+                target.inputBlocked = false;
                 target.connected = true;
                 return target;
             }

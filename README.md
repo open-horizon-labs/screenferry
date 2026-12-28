@@ -149,6 +149,15 @@ On Windows, you can keep viewers open for apps on different virtual desktops. **
 
 Choose keyboard and mouse separately for each window. With the corresponding control enabled, pressing a key, clicking or scrolling switches to that app’s desktop if needed, without moving the app. Hovering or releasing a key or mouse button doesn’t switch desktops. Anyone viewing the full Windows desktop sees the switch. Windows still has only one foreground app at a time: Screenferry sends input only when Windows is unlocked and it can verify that the selected app is in the foreground.
 
+**Passing control between devices.** In the Linux viewer, the bar above a Windows fleet app shows who controls it. Click **Release control** (F9) on the current device, then **Take control** (F8) on the other device. This switches all authorized app windows together. Each window keeps its own keyboard and mouse permissions. Switching between your windows needs no handoff.
+
+Another device can watch, but typing, clicking in the video or waiting won’t give it control. If the controller disconnects, the next device still has to choose **Take control**. A full desktop or older viewer with input must disconnect or reconnect view-only before a different device can take over. Update both the fleet listener and viewer for the control bar. Direct SSH connections don’t use the fleet gateway.
+
+Drag the grip to the top or bottom edge, or click it to switch edges. **Unpin** hides the bar when you move away. Hover over the small handle to bring it back, or choose **Pin** to keep it visible.
+
+- **Send clipboard** copies one text or PNG item to the mapped Windows clipboard. It requires keyboard control and a Clipferry mapping, but not automatic sync. Accept a PNG in Windows. Nothing is typed; paste in the intended field yourself.
+- **Mediaferry** opens device settings. Opening the panel doesn’t start sharing a microphone, speaker or camera.
+
 Automatic switching is enabled on Windows 11 builds 26200 and 26300. On other builds, or if Screenferry can’t verify the destination, switch desktops inside Windows before controlling the app. Uncheck both keyboard and mouse for view only. Protected apps may refuse capture. There’s no desktop fallback.
 
 **To start a Windows app**, choose **Find apps**, search the signed-in user’s Start menu, and choose **Start or open app**. No manual app list is needed. Screenferry reuses a matching window, restores a minimized one, or asks Windows to start the app. If several windows match, choose one. If the app takes a while to appear or replaces its sign-in window, choose **Find windows** again.
@@ -207,7 +216,7 @@ For a direct SSH connection, use an alias or `user@host` that already works with
 
 Click the viewer to control it. **F11** toggles full screen. Minimize it to pause video without stopping the guest. On Wayland, moving to another workspace also pauses video when the compositor stops displaying the window. On return, the viewer stays blank with **Resuming…** in the title until a fresh picture arrives. Other screens and audio keep running.
 
-For a receiver-only laptop, use GTK 3, PyGObject and OpenSSH. Run `host/build-receiver` with SDL2 and FFmpeg development libraries. Include the Wayland client development library for automatic workspace pausing. Launch `host/control` from the checkout.
+For a receiver-only laptop, use GTK 3, PyGObject and OpenSSH. Run `host/build-receiver` with SDL2, PangoCairo and FFmpeg development libraries. Include the Wayland client development library for automatic workspace pausing. Launch `host/control` from the checkout.
 
 ### Reach a physical computer with KVMferry
 

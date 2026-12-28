@@ -31,24 +31,47 @@ class LiveControl:
         self.writing = False
         self.legacy = 0
         self.legacy_apps = 0
+        self.legacy_device = None
+        self.controller = None
+        self.last_device = None
+        self.batons = set()
         self.generation = 0
 
     def status(self):
         viewing = [key for key, window in self.windows.items() if window.visible]
-        result = {'state': 'busy' if self.legacy_apps else 'agent', 'viewing': viewing}
+        result = {'state': 'busy' if self.legacy_apps or self.controller else 'agent', 'viewing': viewing}
         if self.owner:
             _, key = self.owner
             window = self.windows.get(key)
             result.update(state='human' if window and window.controlling else 'paused', window_id=key)
         return result
 
+    def _compatible(self, device):
+        return self.controller in (None, device) and self.legacy_device in (None, device)
+
+    def _notify(self):
+        for window in self.batons:
+            window.update()
+
+    def control(self, device):
+        if device != self.controller:
+            self.controller = device
+            if device is not None:
+                self.last_device = device
+            self.generation += 1
+            self._notify()
+
     @contextmanager
-    def legacy_input(self, *, app=False):
-        # Older app, display and auxiliary HID routes cannot negotiate a pause.
-        # Preserve their existing coexistence, but never mix them with takeover.
-        if self.owner or (app and self.writing):
+    def legacy_input(self, device=None, *, app=False):
+        # Older routes cannot negotiate a pause. Their explicitly requested
+        # input must disconnect before another Windows node can take the seat.
+        if self.owner or (app and self.writing) or not self._compatible(device):
             raise PermissionError
+        self.legacy_device = device
+        if device is not None:
+            self.last_device = device
         self.legacy += 1
+        self._notify()
         if app:
             self.generation += 1
             self.legacy_apps += 1
@@ -58,12 +81,15 @@ class LiveControl:
             self.legacy -= 1
             if app:
                 self.legacy_apps -= 1
+            if not self.legacy:
+                self.legacy_device = None
+                self._notify()
 
     @contextmanager
-    def launch(self):
+    def launch(self, device):
         # Opening another app alongside ordinary viewers is allowed, but it
         # can change focus. Never queue it behind an agent action or takeover.
-        if self.owner or self.writing:
+        if self.owner or self.writing or not self._compatible(device):
             raise PermissionError
         self.writing = True
         self.generation += 1
@@ -72,7 +98,11 @@ class LiveControl:
         finally:
             # Discard agent handles acquired during startup, too.
             self.generation += 1
-            self.writing = False
+            self.finish_write()
+
+    def finish_write(self):
+        self.writing = False
+        self._notify()
 
     def continue_interrupted(self, device, token):
         # Closing the guest window itself can make reattaching impossible.
@@ -80,6 +110,7 @@ class LiveControl:
         if self.owner != (device, token) or token in self.windows:
             raise PermissionError
         self.owner = None
+        self._notify()
 
     @contextmanager
     def attach(self, device, token):
@@ -95,6 +126,72 @@ class LiveControl:
             del self.windows[token]
 
 
+class WindowBaton:
+    """An APPS3 channel on a verified node. All mutations run on the service loop.
+
+    Membership starts after first paint. A second node watches until an
+    explicit take; neither input, focus, elapsed time nor EOF transfers control.
+    """
+
+    def __init__(self, seat, device):
+        self.seat = seat
+        self.device = device
+        self.changed = asyncio.Event()
+        self.epoch = 0
+        self.state = None
+        self.armed = False
+
+    @contextmanager
+    def join(self, release):
+        seat = self.seat
+        # A new, explicitly input-enabled session can start an empty seat.
+        # Reopening another window while viewers are waiting is NOT a take.
+        if not seat.batons and seat.last_device in (None, self.device) and self.available():
+            seat.control(self.device)
+        self.release = release
+        seat.batons.add(self)
+        self.update()
+        try:
+            yield
+        finally:
+            seat.batons.remove(self)
+            if seat.controller == self.device and not any(w.device == self.device for w in seat.batons):
+                seat.control(None)
+
+    def available(self):
+        return not self.seat.owner and not self.seat.writing and self.seat._compatible(self.device)
+
+    def update(self, *, reply=False):
+        state = 1 if self.seat.controller == self.device else 0 if self.available() else 3
+        if state == self.state and not reply:
+            return
+        if self.armed:
+            # Do not wait on a slow viewer or on its next input packet to
+            # revoke selection and release every held key and mouse button.
+            self.armed = False
+            self.release()
+        self.state = state
+        self.epoch += 1
+        self.changed.set()
+
+    def command(self, epoch, action):
+        if action not in (0, 1, 2):
+            raise PermissionError
+        if epoch != self.epoch:
+            return
+        if action == 2:
+            # The viewer has consumed this exact grant. Old input still in
+            # flight on the same stream before this barrier cannot be replayed.
+            if self.state == 1:
+                self.armed = True
+        elif action == 1 and self.state != 1 and self.available():
+            self.seat.control(self.device)
+        elif action == 0 and self.state == 1:
+            self.seat.control(None)
+        else:
+            self.update(reply=True)
+
+
 class _LiveWindow:
     def __init__(self, seat, key):
         self.seat, self.key = seat, key
@@ -104,20 +201,22 @@ class _LiveWindow:
         self.visible = True
         if self.seat.owner == self.key:
             return 1 if self.controlling else 2
-        return 3 if self.seat.owner or self.seat.legacy else 0
+        return 3 if self.seat.owner or self.seat.legacy or self.seat.controller else 0
 
     def change(self, take):
         seat = self.seat
         if take:
-            if seat.writing or seat.legacy or seat.owner not in (None, self.key):
+            if seat.writing or seat.legacy or seat.controller or seat.owner not in (None, self.key):
                 return 3
             if seat.owner is None:
+                seat.last_device = self.key[0]
                 seat.generation += 1
                 seat.owner = self.key
             self.controlling = True
         elif seat.owner == self.key:
             self.controlling = False
             seat.owner = None
+        seat._notify()
         return self.state()
 
 
@@ -241,7 +340,7 @@ async def _query(writer, command, valid, parse, limit, timeout):
                 await fleet_vm._stop(proc)
 
 
-async def serve_launch(writer, alias, valid, seat, token=None):
+async def serve_launch(writer, alias, valid, seat, device, token=None):
     try:
         command = launch_command(alias, token)
     except ValueError:
@@ -249,11 +348,11 @@ async def serve_launch(writer, alias, valid, seat, token=None):
     if token is None:
         await _query(writer, command, valid, parse_apps, APP_LIMIT, LIST_TIMEOUT)
     else:
-        with seat.launch():
+        with seat.launch(device):
             await _query(writer, command, valid, parse_windows, WINDOW_LIMIT, LAUNCH_TIMEOUT)
 
 
-async def serve(reader, writer, target, alias, args, valid, *, live=None):
+async def serve(reader, writer, target, alias, args, valid, *, live=None, baton=None):
     # Keep the shared parser independent of host and platform dependencies.
     import fleet_vm
 
@@ -305,7 +404,7 @@ async def serve(reader, writer, target, alias, args, valid, *, live=None):
         job = fleet_vm._session(reader, writer, source, sink, valid, int(args[1]),
                                 extra_input=None, adaptive=False, presented=None, allow_hevc='--hevc' in flags,
                                 low_bandwidth='--low-bandwidth' in flags, allow_444='--text-clarity' in flags,
-                                live=live)
+                                live=live, baton=baton)
         # SSH also owns a copy of child for input, so the encoder exiting
         # won't necessarily produce EOF on source. Revoke both together.
         if encoder is not None:

@@ -111,6 +111,10 @@ class Tailnet:
 
     @contextmanager
     def channel(self, mode, *args):
+        if mode == 'APPS3' and (self.target != 'windows' or len(args) != 2
+                                or not isinstance(args[0], str) or not re.fullmatch('[0-9a-f]{32}', args[0])
+                                or args[1] not in ('1', '2', '3')):
+            raise ValueError('Expected a Windows application window and explicit input roles.')
         if mode == 'APPS2' and (self.target not in ('windows', 'macos') or not args
                                 or args[1:] not in ((), ('continue',)) or not isinstance(args[0], str)
                                 or not re.fullmatch('[0-9a-f]{32}', args[0])):

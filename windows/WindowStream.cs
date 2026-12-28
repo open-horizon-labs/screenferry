@@ -60,7 +60,7 @@ internal static class WindowStream
             try
             {
                 using var input = Console.OpenStandardInput();
-                var packet = new byte[7];
+                var packet = new byte[WindowInputBatch.RecordSize];
                 while (input.ReadAtLeast(packet, packet.Length, false) == packet.Length) pipe.Write(packet);
             }
             catch (IOException) { }
@@ -131,6 +131,7 @@ internal static class WindowStream
     {
         using var timer = new FrameTimer();
         using var end = new CancellationTokenSource();
+        input.Cancellation = end.Token;
         byte[] packet = Array.Empty<byte>();
         bool first = true;
         void WriteH264(ReadOnlySpan<byte> data)
@@ -169,14 +170,12 @@ internal static class WindowStream
         // Neither a slow WARP map nor a backed-up video write delays releases.
         var reader = Task.Run(async () =>
         {
-            var record = new byte[7];
+            var batch = new WindowInputBatch(input.Consume);
             try
             {
-                while (await pipe.ReadAtLeastAsync(record, record.Length, false, end.Token) == record.Length)
-                {
-                    if (end.IsCancellationRequested) break;
-                    if (!Volatile.Read(ref first)) input.Consume(record);
-                }
+                int count;
+                while ((count = await pipe.ReadAsync(batch.Free, end.Token)) > 0)
+                    batch.Advance(count, !Volatile.Read(ref first), end.Token);
             }
             catch (OperationCanceledException) when (end.IsCancellationRequested) { }
             finally { end.Cancel(); }

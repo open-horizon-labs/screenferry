@@ -1,4 +1,5 @@
 // SSH broker or DCS6/DCS7 fleet display on stdin, reverse channel on stdout.
+#include "receiver_strip.hpp"
 #include "receiver_decoder.hpp"
 #include "receiver_input.hpp"
 #include "receiver_texture.hpp"
@@ -39,11 +40,28 @@ struct Feedback {
     uint64_t mode = 0;
 };
 
-// Positive SDL_USEREVENT codes are APPS2 acknowledgements, in wire order.
-enum class Control { Waiting, Watching, Yours, Paused, Busy, Taking, Returning };
+enum class ControlMode { Regular, Show, Baton };
+using sf::Control;
+
+const char *controlNotice(Control state, bool baton) {
+    switch (state) {
+        case Control::Watching: return "Watching · F8 to take control";
+        case Control::Yours: return baton ? "You have control · F9 to release all shared Windows apps"
+                                          : "You have control · F9 to let the agent continue";
+        case Control::Paused: return "Agent paused · F8 to take control · F9 to continue";
+        case Control::Busy: return baton ? "Watching · Another device has control · F8 to request control"
+                                         : "Another viewer has control · F8 to try again";
+        case Control::Taking: return "Requesting control…";
+        case Control::Returning: return baton ? "Releasing control…" : "Returning control…";
+        case Control::Waiting: return baton ? "Checking control…" : nullptr;
+    }
+    return nullptr;
+}
 
 class Stream {
-    const bool dynamic, nativeText, watching;
+    const bool dynamic, nativeText;
+    const ControlMode controlMode;
+    std::atomic<uint32_t> batonEpoch{0};
     const sf::HevcOffer &offer;
     const std::optional<unsigned> fleet;
     std::atomic<bool> rendered{false}, offered{false};
@@ -84,11 +102,14 @@ class Stream {
         return value > 0 && value <= 1;
     }
 
-    static void wake(int code = 0) {
+    static void wake(Control state = Control::Waiting, uint32_t epoch = 0) {
+        // Queue each transition in wire order, not just the newest state.
+        // Only the 30-bit epoch goes in SDL's signed code field.
         SDL_Event event{};
-        event.type = SDL_USEREVENT;
-        event.user.code = code;
-        SDL_PushEvent(&event);
+        event.type = SDL_USEREVENT + unsigned(state);
+        event.user.code = int(epoch);
+        if (SDL_PushEvent(&event) != 1 && state != Control::Waiting)
+            throw std::runtime_error("Cannot update control status. Reopen the window.");
     }
 
     static bool vmSize(int w, int h) {
@@ -147,8 +168,17 @@ class Stream {
                         if (pts == 0) continue; // Idle heartbeat.
                         if (pts == 1) throw std::runtime_error("Fleet display ended");
                         if (!rendered) throw std::runtime_error("Premature fleet capability");
-                        if (watching && (pts & ~uint64_t(3)) == 0x5346435400ULL) {
-                            wake(int(Control::Watching) + int(pts & 3));
+                        if (controlMode == ControlMode::Show && (pts & ~uint64_t(3)) == 0x5346435400ULL) {
+                            wake(Control(unsigned(Control::Watching) + (pts & 3)));
+                            continue;
+                        }
+                        if (controlMode == ControlMode::Baton && (pts >> 32) == 0x53464303) {
+                            uint32_t epoch = uint32_t(pts) >> 2;
+                            unsigned state = pts & 3;
+                            if (epoch <= batonEpoch || state == 2)
+                                throw std::runtime_error("Invalid window control update. Reopen the window.");
+                            batonEpoch = epoch;
+                            wake(Control(unsigned(Control::Watching) + state), epoch);
                             continue;
                         }
                         // fleet_vm announces each new guest mode twice (native
@@ -165,7 +195,8 @@ class Stream {
                         if ((pts & ~uint64_t(7)) == 0x5346490200ULL) {
                             // This lease must authorize exactly the requested input.
                             // Never downgrade to view-only or extend an older grant.
-                            if (!*fleet || (pts & 7) != *fleet || offered)
+                            if (!*fleet || (pts & 7) != *fleet || offered ||
+                                (controlMode == ControlMode::Baton && !batonEpoch))
                                 throw std::runtime_error("Fleet input permissions changed. Reconnect to choose input.");
                             offered = true;
                             wake();
@@ -221,8 +252,8 @@ class Stream {
     }
 
 public:
-    Stream(bool dynamic, const sf::HevcOffer &offer, std::optional<unsigned> roles, bool watching, bool nativeText)
-        : dynamic(dynamic), nativeText(nativeText), watching(watching), offer(offer), fleet(roles) {}
+    Stream(bool dynamic, const sf::HevcOffer &offer, std::optional<unsigned> roles, ControlMode controlMode, bool nativeText)
+        : dynamic(dynamic), nativeText(nativeText), controlMode(controlMode), offer(offer), fleet(roles) {}
 
     void presented() {
         rendered = true;
@@ -230,6 +261,7 @@ public:
     }
 
     bool authorized() const { return !fleet || !*fleet || offered; }
+    bool currentEpoch(uint32_t epoch) const { return epoch == batonEpoch; }
     bool current(uint64_t presentedMode) const { return mode == presentedMode; }
 
     void start() {
@@ -238,6 +270,7 @@ public:
             try {
                 decode();
             } catch (const std::exception&) {
+                batonEpoch = 0;
                 std::lock_guard lock(mutex);
                 ++mode;
                 failure = std::current_exception();
@@ -316,22 +349,36 @@ bool probeTextClarity() {
 
 class Picture {
     SDL_Renderer *renderer;
+    SDL_Window *window;
+    bool baton;
     sf::VideoTexture texture;
     AVFrame *frame = av_frame_alloc();
     uint64_t mode = 0;
 
 public:
-    explicit Picture(SDL_Renderer *r) : renderer(r), texture(r) {}
+    sf::ViewerStrip strip;
+
+    Picture(SDL_Renderer *r, SDL_Window *win, bool showBar, int actions, bool keyboard)
+        : renderer(r), window(win), baton(showBar), texture(r), strip(actions, keyboard) {}
     ~Picture() { av_frame_free(&frame); }
 
     bool fullChroma() const { return texture.fullChroma(); }
 
-    sf::PointerView bounds(SDL_Window *window) const {
-        if (!texture.get()) return {};
+    // Video projection and pointer unprojection must use the identical
+    // drawable rectangle, including any fractional display scaling.
+    sf::PointerView bounds(int *strip = nullptr) const {
         int ww, wh, dw, dh;
         SDL_GetWindowSize(window, &ww, &wh);
         check(SDL_GetRendererOutputSize(renderer, &dw, &dh) == 0);
-        return {sf::fit(dw, dh, texture.width(), texture.height()), ww, wh, dw, dh};
+        int reserved = baton && this->strip.reserved() && wh > 0
+            ? std::min(dh, int(std::lround(double(dh) * sf::ControlBar::height / wh))) : 0;
+        if (strip) *strip = reserved;
+        SDL_Rect image{};
+        if (texture.get()) {
+            image = sf::fit(dw, dh - reserved, texture.width(), texture.height());
+            if (!this->strip.dockedBelow()) image.y += reserved;
+        }
+        return {image, ww, wh, dw, dh};
     }
 
     const AVFrame *current(const Stream &stream) const {
@@ -356,13 +403,12 @@ public:
     }
 
     void draw() {
-        int w, h;
-        check(SDL_GetRendererOutputSize(renderer, &w, &h) == 0);
+        auto view = bounds();
         check(SDL_RenderClear(renderer) == 0);
-        if (texture.get()) {
-            SDL_Rect dest = sf::fit(w, h, texture.width(), texture.height());
-            check(SDL_RenderCopy(renderer, texture.get(), nullptr, &dest) == 0);
-        }
+        if (texture.get())
+            check(SDL_RenderCopy(renderer, texture.get(), nullptr, &view.image) == 0);
+        if (baton)
+            strip.draw(renderer, view.drawableWidth, view.drawableHeight, view.windowWidth, view.windowHeight);
         SDL_RenderPresent(renderer);
     }
 };
@@ -530,44 +576,65 @@ void writeClipboard(const char *text) {
 
 void view(const char *title, bool windowMode, bool vm, int control, std::optional<int> paste,
           std::optional<unsigned> fleet, unsigned sshRoles, sf::PasteMode pasteMode, int viewerFd,
-          bool lowBandwidth, bool textClarity, bool watching, bool nativeText) {
+          bool lowBandwidth, bool textClarity, ControlMode controlMode, bool nativeText, int actions) {
     const bool dynamic = windowMode || vm;
+    const bool shared = controlMode != ControlMode::Regular;
+    const bool baton = controlMode == ControlMode::Baton;
     const sf::HevcOffer hevc(!textClarity && (fleet || vm));
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "linear");
     std::unique_ptr<SDL_Window, decltype(&SDL_DestroyWindow)> window(
-        SDL_CreateWindow(title, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 1280, 720,
+        SDL_CreateWindow(title, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 1280,
+                         720 + (baton ? sf::ControlBar::height : 0),
                          SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI), SDL_DestroyWindow);
     check(bool(window));
     std::unique_ptr<SDL_Renderer, decltype(&SDL_DestroyRenderer)> renderer(
         SDL_CreateRenderer(window.get(), -1, 0), SDL_DestroyRenderer);
     check(bool(renderer));
-    Picture picture(renderer.get());
+    if (baton) SDL_SetWindowMinimumSize(window.get(), sf::ControlBar::minWidth, 240 + sf::ControlBar::height);
+    Picture picture(renderer.get(), window.get(), baton, actions, fleet && (*fleet & sf::input::keyboard));
+    auto &strip = picture.strip;
     sf::Viewer viewer(viewerFd);
     picture.draw();
     if (paste && *paste >= 0) std::signal(SIGCHLD, SIG_IGN); // Reap notify-send and wl-copy automatically.
     std::unique_ptr<sf::Visibility> visibility;
     if (control >= 0 || fleet) visibility = std::make_unique<sf::Visibility>(window.get());
     if (fleet) {
-        int w, h;
-        check(SDL_GetRendererOutputSize(renderer.get(), &w, &h) == 0);
-        w = std::clamp(w, 320, 8192);
-        h = std::clamp(h, 240, 8192);
+        int top;
+        auto view = picture.bounds(&top);
+        int w = std::clamp(view.drawableWidth, 320, 8192);
+        int h = std::clamp(view.drawableHeight - top, 240, 8192);
         uint8_t version = hevc.codec ? 7 : 6;
         if (lowBandwidth) version |= 0x80;
         if (textClarity) version |= 0x40;
         uint8_t hello[]{version, uint8_t(w >> 8), uint8_t(w), uint8_t(h >> 8), uint8_t(h)};
         reply(hello, sizeof hello);
     }
-    auto stream = std::make_unique<Stream>(dynamic, hevc, fleet, watching, nativeText);
+    auto stream = std::make_unique<Stream>(dynamic, hevc, fleet, controlMode, nativeText);
     stream->start();
     sf::Input input(paste.value_or(-1), [] { return sf::Clipboard::Text(SDL_GetClipboardText(), SDL_free); },
                     fleet, sshRoles, pasteMode, writeClipboard, sf::Clipboard::bootTime, nativeText);
+    bool ready = false, announced = false, reconnecting = false;
+    bool minimized = false, fleetHidden = false;
+    Control owner = Control::Waiting;
+    uint32_t epoch = 0;
+    auto canControl = [&] {
+        // A newer wire state can already be queued behind a local event.
+        return !shared || (owner == Control::Yours && (!baton || (announced && stream->currentEpoch(epoch))));
+    };
+    auto focus = [&](bool active) { input.focus(active && canControl()); };
     const char *status = nullptr;
     auto setStatus = [&](const char *message) {
         status = message;
         std::string caption(title);
-        if (message) caption.append(" — ").append(message);
+        if (shared) {
+            if (auto notice = controlNotice(baton && !announced ? Control::Waiting : owner, baton))
+                caption.append(" — ").append(notice);
+        }
+        if (baton && canControl() && *fleet != 3)
+            caption.append(*fleet == sf::input::keyboard ? " — Keyboard only" : " — Mouse only");
+        if (message && !baton) caption.append(" — ").append(message);
         if (picture.fullChroma()) caption.append(" — Text clarity (4:4:4)");
+        if (message && baton && canControl()) caption.append(" — ").append(message);
         SDL_SetWindowTitle(window.get(), caption.c_str());
     };
     auto shown = sf::PasteState::Inactive, notified = shown;
@@ -575,28 +642,6 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
     unsigned frames = 0;
     std::clock_t cpu = 0;
     Uint64 noticeUntil = 0;
-    bool ready = false, announced = false, reconnecting = false;
-    bool minimized = false, fleetHidden = false;
-    Control owner = Control::Waiting;
-    auto focus = [&](bool active) {
-        input.focus(active && (!watching || owner == Control::Yours));
-    };
-    auto ownership = [&](Control state) {
-        // A reconnect is never an implicit takeover, even on the same device.
-        if (state == Control::Yours && owner != Control::Taking)
-            throw std::runtime_error("Unexpected control grant. Reopen the window.");
-        owner = state;
-        focus(ready && announced && !fleetHidden && !minimized && SDL_GetKeyboardFocus() == window.get());
-        switch (owner) {
-            case Control::Watching: setStatus("Watching · F8 to take control"); break;
-            case Control::Yours: setStatus("You have control · F9 to let the agent continue"); break;
-            case Control::Paused: setStatus("Agent paused · F8 to take control · F9 to continue"); break;
-            case Control::Busy: setStatus("Another viewer has control · F8 to try again"); break;
-            case Control::Taking: setStatus("Requesting control…"); break;
-            case Control::Returning: setStatus("Returning control…"); break;
-            case Control::Waiting: break;
-        }
-    };
     auto showPaste = [&](sf::PasteResult result = sf::PasteResult::Idle) {
         auto state = input.pasteState();
         if (state != shown) std::fprintf(stderr, "PASTE %s\n", pasteStatus(state, pasteMode).code);
@@ -618,34 +663,75 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
         shown = state;
     };
     auto attachPaste = [&](bool attached) {
-        if (!paste || *paste < 0) return;
+        if (!paste || *paste < 0 || (attached && !canControl())) return;
         input.videoAttached(attached);
         showPaste();
+    };
+    bool redraw = false;
+    auto sendControl = [&](uint16_t action) {
+        sf::Input::send(26, epoch >> 16, uint16_t(epoch), action);
+    };
+    auto ownership = [&](Control state) {
+        // Only APPS2 requires an explicit takeover before every grant.
+        if (!baton && state == Control::Yours && owner != Control::Taking)
+            throw std::runtime_error("Unexpected control grant. Reopen the window.");
+        if (baton && owner == Control::Yours) {
+            input.focus(false); // Clear held keys/buttons even across two grants.
+            attachPaste(false);
+        }
+        owner = state;
+        if (baton) {
+            strip.control(announced ? owner : Control::Waiting);
+            redraw = true;
+        }
+        if (baton && owner == Control::Yours) {
+            sendControl(2); // Acknowledge this grant before selecting any roles.
+            if (announced && !fleetHidden && !minimized) attachPaste(true);
+        }
+        focus(ready && announced && !fleetHidden && !minimized && SDL_GetKeyboardFocus() == window.get());
+        setStatus(status);
+    };
+    auto changeControl = [&](bool take) {
+        if (!announced || fleetHidden || minimized || SDL_GetKeyboardFocus() != window.get() ||
+            owner == Control::Taking || owner == Control::Returning ||
+            (baton && !stream->currentEpoch(epoch))) return;
+        if (take ? owner == Control::Yours : owner != Control::Yours && owner != Control::Paused) return;
+        // Disarm before relinquishing the seat. Both accelerators and the
+        // local button use this exact path, never a synthetic guest click.
+        ownership(take ? Control::Taking : Control::Returning);
+        sendControl(take);
+    };
+    auto chromeEvent = [&](const SDL_Event &e) {
+        sf::BarAction action = sf::BarAction::Idle;
+        if (!strip.pointer(window.get(), e, action, redraw)) return false;
+        if (!announced || fleetHidden || minimized || SDL_GetKeyboardFocus() != window.get()) return true;
+        if (action == sf::BarAction::Baton) changeControl(owner == Control::Watching);
+        else if (action == sf::BarAction::Media || (action == sf::BarAction::Clipboard && canControl())) {
+            input.interruptPaste();
+            strip.request(action);
+        }
+        return true;
     };
     Uint64 resumeStarted = 0;
     for (;;) {
         SDL_Event e;
-        bool redraw = false;
-        if (SDL_WaitEventTimeout(&e, input.pasting() ? (pasteMode == sf::PasteMode::Kvm ? 8 : 16) : 100)) {
+        redraw = false;
+        if (SDL_WaitEventTimeout(&e, canControl() && input.pasting() ? (pasteMode == sf::PasteMode::Kvm ? 8 : 16) : 100)) {
             do {
                 if (e.type == SDL_QUIT) return;
                 if (e.type == SDL_KEYDOWN || e.type == SDL_TEXTINPUT ||
                     e.type == SDL_MOUSEBUTTONDOWN || e.type == SDL_MOUSEWHEEL)
                     viewer.invalidate(); // Local takeover supersedes an earlier screenshot.
-                if (watching && e.type == SDL_USEREVENT && e.user.code > 0) {
-                    ownership(Control(e.user.code));
-                } else if (watching && (e.type == SDL_KEYDOWN || e.type == SDL_KEYUP) &&
+                if (shared && e.type >= SDL_USEREVENT + unsigned(Control::Watching) &&
+                    e.type <= SDL_USEREVENT + unsigned(Control::Busy)) {
+                    epoch = e.user.code;
+                    ownership(Control(e.type - SDL_USEREVENT));
+                } else if (shared && (e.type == SDL_KEYDOWN || e.type == SDL_KEYUP) &&
                            (e.key.keysym.sym == SDLK_F8 || e.key.keysym.sym == SDLK_F9)) {
-                    if (!announced || fleetHidden || minimized || SDL_GetKeyboardFocus() != window.get() ||
-                        e.type != SDL_KEYDOWN || e.key.repeat || owner == Control::Taking || owner == Control::Returning)
-                        continue;
-                    if (e.key.keysym.sym == SDLK_F8 && owner != Control::Yours) {
-                        ownership(Control::Taking);
-                        sf::Input::send(26, 0, 0, 1);
-                    } else if (e.key.keysym.sym == SDLK_F9 && (owner == Control::Yours || owner == Control::Paused)) {
-                        ownership(Control::Returning); // Release the seat before handing it back.
-                        sf::Input::send(26);
-                    }
+                    if (e.type == SDL_KEYDOWN && !e.key.repeat)
+                        changeControl(e.key.keysym.sym == SDLK_F8);
+                } else if (baton && chromeEvent(e)) {
+                    continue;
                 } else if (e.type == SDL_WINDOWEVENT) {
                     if (visibility) visibility->event(e.window);
                     switch (e.window.event) {
@@ -654,6 +740,7 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
                         case SDL_WINDOWEVENT_DISPLAY_CHANGED:
 #endif
                         case SDL_WINDOWEVENT_SIZE_CHANGED:
+                            strip.cancel();
                             viewer.invalidate();
                             input.interruptPaste();
                             redraw = true;
@@ -676,14 +763,21 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
                         case SDL_WINDOWEVENT_FOCUS_LOST:
                             viewer.invalidate();
                             input.focus(false);
+                            strip.cancel();
+                            redraw = baton || redraw;
+                            break;
+                        case SDL_WINDOWEVENT_LEAVE:
+                            strip.leave();
+                            redraw = baton || redraw;
                             break;
                     }
                 } else if (e.type == SDL_RENDER_DEVICE_RESET || e.type == SDL_RENDER_TARGETS_RESET) {
                     viewer.invalidate();
+                    strip.reset();
+                    redraw = true;
                 } else if (ready && SDL_GetKeyboardFocus() == window.get() &&
-                           ((watching && owner != Control::Yours && e.type == SDL_KEYDOWN &&
-                             !e.key.repeat && e.key.keysym.sym == SDLK_F11) ||
-                            input.handle(e, sf::Input::pointerEvent(e.type) ? picture.bounds(window.get()) : sf::PointerView{}))) {
+                           (canControl() ? input.handle(e, sf::Input::pointerEvent(e.type) ? picture.bounds() : sf::PointerView{})
+                                         : e.type == SDL_KEYDOWN && !e.key.repeat && e.key.keysym.sym == SDLK_F11)) {
                     bool fullscreen = SDL_GetWindowFlags(window.get()) & SDL_WINDOW_FULLSCREEN;
                     check(SDL_SetWindowFullscreen(window.get(), fullscreen ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP) == 0);
                 }
@@ -692,6 +786,7 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
 #endif
             } while (SDL_PollEvent(&e));
         }
+        if (baton && strip.tick()) redraw = true;
         const bool hidden = visibility && visibility->hidden();
         // A fleet lease is not a resumable SSH channel. Keep receiving
         // references, pings and revocations, but don't present or ACK frames
@@ -715,7 +810,7 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
             setStatus(status);
             stream.reset();
         }
-        if (pasteMode == sf::PasteMode::Kvm || (paste && *paste >= 0)) {
+        if (canControl() && (pasteMode == sf::PasteMode::Kvm || (paste && *paste >= 0))) {
             // Report retries even when the probe gets a reply in the same poll.
             if (input.pasteState() != shown) showPaste();
             showPaste(input.pollPaste(ready && announced && !fleetHidden && !minimized &&
@@ -731,7 +826,7 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
             }
             if (!reattach(control)) continue;
             reconnecting = false;
-            stream = std::make_unique<Stream>(dynamic, hevc, fleet, watching, nativeText);
+            stream = std::make_unique<Stream>(dynamic, hevc, fleet, controlMode, nativeText);
             stream->start();
         }
         Feedback report;
@@ -769,10 +864,15 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
             attachPaste(true);
             focus(SDL_GetKeyboardFocus() == window.get());
         }
-        if (ready && !announced && stream->authorized() && (!watching || owner != Control::Waiting)) {
+        if (ready && !announced && stream->authorized() && (!shared || owner != Control::Waiting)) {
+            announced = true;
+            if (baton) {
+                strip.control(owner);
+                setStatus(status);
+                if (!fleetHidden) picture.draw();
+            }
             focus(!fleetHidden && SDL_GetKeyboardFocus() == window.get());
             std::fputs("READY\n", stderr);
-            announced = true;
             viewer.ready();
             if (!fleetHidden) attachPaste(true);
         }
@@ -843,7 +943,9 @@ int main(int argc, char **argv) {
     const bool fleetVM = argc == 5 && !std::strcmp(argv[4], "--dynamic");
     const bool watching = argc == 5 && !std::strcmp(argv[4], "--show");
     if (watching && (std::strcmp(argv[2], "--fleet") || std::strcmp(argv[3], "3") || hasPasteFlag)) return 2;
-    const bool fleetWindow = watching || (argc == 5 && !std::strcmp(argv[4], "--window"));
+    const bool baton = argc == 5 && !std::strcmp(argv[4], "--baton");
+    if (baton && (std::strcmp(argv[2], "--fleet") || !std::strcmp(argv[3], "0"))) return 2;
+    const bool fleetWindow = watching || baton || (argc == 5 && !std::strcmp(argv[4], "--window"));
     const bool vm = sshVM || fleetVM || kvm;
     const bool fleetMode = (argc == 4 || fleetWindow || fleetVM) && !std::strcmp(argv[2], "--fleet");
     const bool fleetVideo = fleetMode && (fleetVM || fleetWindow);
@@ -853,7 +955,7 @@ int main(int argc, char **argv) {
         if (fleetMode) fleet = argv[3][0] - '0';
         else sshRoles = argv[3][0] - '0';
     } else if (argc != 2 && !(argc == 3 && sshVM)) {
-        std::fputs("Usage: screenferry-view --probe-hevc | --probe-text-clarity | TITLE [--native-text | --kvm MASK | --window MASK | --dynamic [MASK] [--text-clarity] | --fleet MASK [--dynamic | --window | --show] [--low-bandwidth | --text-clarity]]\n", stderr);
+        std::fputs("Usage: screenferry-view --probe-hevc | --probe-text-clarity | TITLE [--native-text | --kvm MASK | --window MASK | --dynamic [MASK] [--text-clarity] | --fleet MASK [--dynamic | --window | --show | --baton] [--low-bandwidth | --text-clarity]]\n", stderr);
         return 2;
     }
     std::signal(SIGPIPE, SIG_IGN);
@@ -882,6 +984,15 @@ int main(int argc, char **argv) {
         }
         if (hasPasteFlag && (!canPaste || !(fleet.value_or(sshRoles) & sf::input::keyboard)))
             throw std::runtime_error("Clipboard paste shortcut requires keyboard permission on a Windows display or window");
+        int actions = baton ? inheritedSocket("SCREENFERRY_ACTIONS_FD", false) : -1;
+        if (actions >= 0) {
+            sockaddr_storage peer{};
+            socklen_t length = sizeof peer;
+            if (actions == paste.value_or(-1) || actions == inheritedSocket("SCREENFERRY_CONTROL_FD", false) ||
+                actions == inheritedSocket("SCREENFERRY_VIEWER_FD", false) ||
+                getpeername(actions, reinterpret_cast<sockaddr *>(&peer), &length) || peer.ss_family != AF_UNIX)
+                actions = -1;
+        }
         int viewerFd = fleet && !fleetWindow ? inheritedSocket("SCREENFERRY_VIEWER_FD", false) : -1;
         if (viewerFd >= 0) {
             sockaddr_storage peer{};
@@ -905,7 +1016,8 @@ int main(int argc, char **argv) {
         SDL_StopTextInput(); // Local IME is selected only for opted-in desktop input.
         SDL_EnableScreenSaver();
         view(argv[1], window || fleetWindow, vm, control, paste, fleet, sshRoles, pasteMode, viewerFd,
-             lowBandwidth, textClarity, watching, nativeText);
+             lowBandwidth, textClarity, watching ? ControlMode::Show : baton ? ControlMode::Baton : ControlMode::Regular,
+             nativeText, actions);
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
         SDL_Quit();

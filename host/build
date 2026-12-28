@@ -31,7 +31,7 @@ else
 fi
 read -ra input_flags <<<"$(pkg-config --cflags --libs "${input_deps[@]}")"
 cc -O2 -Wall -Ibuild "${input[@]}" -o build/daylight-touch "${input_flags[@]}"
-if pkg-config --exists sdl2 libavcodec libavutil libswscale; then
+if pkg-config --exists sdl2 pangocairo libavcodec libavutil libswscale; then
     host/build-receiver
 else
     echo "To receive Linux desktops, install the viewer dependencies and run host/build-receiver." >&2

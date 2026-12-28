@@ -27,7 +27,7 @@ Before writing, name the target account, files, commands and any new reachabilit
 
 Run commands below from the reviewed checkout on the specified machine. Replace uppercase placeholders with confirmed values; they are not defaults.
 
-- **Linux receiver:** In a graphical login with Python 3, GTK 3 and PyGObject, build with a C++ compiler, `pkg-config`, SDL2 and FFmpeg (`libavcodec`, `libavutil`, `libswscale`) development files. OpenSSH is needed for SSH sources; fleet uses Tailscale. `--launcher-only` writes the current user’s Screenferry, Mediaferry and Clipferry app entries, not SSH helpers or services. Skip it if you only need `host/control` or the CLI. For Linux camera sending, see **Use a different device for the call** in [fleet setup](README.md#set-up-a-fleet-workspace) for GStreamer and FFmpeg requirements.
+- **Linux receiver:** In a graphical login with Python 3, GTK 3 and PyGObject, build with a C++ compiler, `pkg-config`, SDL2, PangoCairo and FFmpeg (`libavcodec`, `libavutil`, `libswscale`) development files. OpenSSH is needed for SSH sources; fleet uses Tailscale. `--launcher-only` writes the current user’s Screenferry, Mediaferry and Clipferry app entries, not SSH helpers or services. Skip it if you only need `host/control` or the CLI. For Linux camera sending, see **Use a different device for the call** in [fleet setup](README.md#set-up-a-fleet-workspace) for GStreamer and FFmpeg requirements.
 
   ```sh
   host/build-receiver
