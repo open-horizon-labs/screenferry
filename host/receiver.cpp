@@ -92,7 +92,9 @@ class Stream {
     }
 
     static bool vmSize(int w, int h) {
-        return w >= 2 && w <= 4096 && h >= 2 && h <= 2304 && !((w | h) & 1);
+        // Allow ultrawide scanouts without increasing the VM frame budget.
+        return w >= 2 && w <= 5120 && h >= 2 && h <= 2304 && !((w | h) & 1)
+            && w * h <= 4096 * 2304;
     }
 
     void decode() {

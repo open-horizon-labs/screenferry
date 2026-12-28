@@ -50,8 +50,8 @@ def private_desktop(case):
     return env
 
 
-def video_frame(env, color, tag=12345):
-    data = subprocess.check_output(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'color=' + color + ':s=640x360',
+def video_frame(env, color, tag=12345, *, size='640x360'):
+    data = subprocess.check_output(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'color=' + color + ':s=' + size,
                                     '-frames:v', '1', '-c:v', 'libx264', '-tune', 'zerolatency', '-f', 'h264', '-'],
                                    env=env, timeout=3)
     return struct.pack('>IQ', len(data), tag) + data
@@ -129,6 +129,34 @@ class FleetTests(unittest.TestCase):
             finally:
                 if view.poll() is None:
                     view.kill()
+
+    @unittest.skipUnless(receiver.VIEWER.is_file() and shutil.which('ffmpeg'), 'Needs host/build-receiver and ffmpeg')
+    def test_ultrawide_desktop_presents_after_each_resize_and_rejects_excess_pixels(self):
+        env = dict(os.environ, SDL_VIDEODRIVER='dummy', SCREENFERRY_HEVC='off')
+        wide = video_frame(env, 'blue', 2002, size='5120x1080')
+        normal = video_frame(env, 'red', 2001)
+        peer, child = socket.socketpair()
+        with peer, child, subprocess.Popen([receiver.VIEWER, 'VM', '--fleet', '0', '--dynamic'],
+                                           env=env, stdin=child, stdout=child, stderr=subprocess.PIPE) as view:
+            child.close()
+            self.addCleanup(view.kill)
+            peer.settimeout(4)
+            with peer.makefile('rb') as stream:
+                self.assertEqual(stream.read(5)[0], 6)
+                peer.sendall(struct.pack('>4sHHB', b'DCS6', 5120, 1080, 100))
+                self.assertEqual(stream.read(1), b'Y')
+                peer.sendall(wide)
+                self.assertEqual(stream.read(1), b'R')
+                peer.sendall(struct.pack('>IQ', 0, 0x5346460100))
+                self.assertEqual(stream.read(7)[0], 12)
+                for w, h, frame, tag in [(640, 360, normal, 2001), (5120, 1080, wide, 2002)]:
+                    peer.sendall(struct.pack('>IHHHH', 0, w, h, w, h) + frame)
+                    while (report := stream.read(7))[:1] == b'\\x06':
+                        pass  # periodic statistics are independent of presentation
+                    self.assertEqual(report[:5], struct.pack('>BI', 13, tag))
+                peer.sendall(struct.pack('>IHHHH', 0, 5120, 2160, 5120, 2160))
+                self.assertNotEqual(view.wait(timeout=3), 0)
+                self.assertIn(b'Invalid fleet VM display size', view.stderr.read())
 
     def test_direct_window_query_rejects_extra_output_failed_guest_and_overflow(self):
         entry = dict(id='a' * 32, app='Notes', title='Work')

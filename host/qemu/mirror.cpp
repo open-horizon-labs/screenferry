@@ -24,7 +24,6 @@ extern "C" {
 
 namespace {
 constexpr int padding = 64; // libswscale SIMD loads may run past the last pixel.
-constexpr int max_width = 4096, max_height = 2304; // fleet VM receiver limits
 
 GMappedFile *snapshot(int sync) {
     char token = 0;
@@ -33,7 +32,7 @@ GMappedFile *snapshot(int sync) {
     int fd = open("primary.ppm", O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     struct stat info{};
     if (fd < 0 || fstat(fd, &info) || !S_ISREG(info.st_mode) || info.st_uid != geteuid() ||
-        info.st_nlink != 1 || info.st_size < 11 || info.st_size > max_width * max_height * 3 + 64 ||
+        info.st_nlink != 1 || info.st_size < 11 || info.st_size > sf::desktop_max_pixels * 3 + 64 ||
         unlink("primary.ppm") || ftruncate(fd, info.st_size + padding)) {
         if (fd >= 0) close(fd);
         throw std::runtime_error("Invalid VM snapshot file");
@@ -61,9 +60,11 @@ sf::Image image(GMappedFile *file) {
         return value;
     };
     take("P6\n");
-    int width = dimension(max_width);
+    int width = dimension(sf::desktop_max_width);
     take(" ");
-    int height = dimension(max_height);
+    int height = dimension(sf::desktop_max_height);
+    if (width * height > sf::desktop_max_pixels)
+        throw std::runtime_error("Unsupported VM snapshot dimensions");
     take("\n255\n");
     if (data.size() != size_t(width) * height * 3) throw std::runtime_error("Invalid VM snapshot size");
     return {width, height, width * 3, DRM_FORMAT_BGR888, reinterpret_cast<const uint8_t *>(data.data())};

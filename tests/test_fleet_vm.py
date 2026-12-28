@@ -3,6 +3,7 @@ import io
 import os
 from pathlib import Path
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -32,6 +33,13 @@ def packet(frame, pts=1234):
     return struct.pack('>IQ', len(frame), pts) + frame
 
 
+def x264_picture(width, height):
+    return subprocess.check_output([
+        'ffmpeg', '-loglevel', 'error', '-f', 'lavfi', '-i', f'color=black:s={width}x{height}',
+        '-frames:v', '1', '-c:v', 'libx264', '-preset', 'ultrafast', '-tune', 'zerolatency',
+        '-threads', '2', '-f', 'h264', '-'])
+
+
 class DisplayModeTests(unittest.TestCase):
     def test_videotoolbox_reference_priority(self):
         # SPS/PPS from a 640x480 Mac guest frame, followed by an IDR marker.
@@ -42,7 +50,6 @@ class DisplayModeTests(unittest.TestCase):
                 vm._mode(parameters + invalid)
 
     def test_only_negotiated_progressive_444_uses_single_pixel_crop_units(self):
-        import subprocess
         for fmt in ('yuv444p', 'yuv422p'):
             frame = subprocess.check_output([
                 'ffmpeg', '-loglevel', 'error', '-f', 'lavfi',
@@ -58,7 +65,6 @@ class DisplayModeTests(unittest.TestCase):
 
     def test_high_and_main_profile_sps(self):
         # High profile (0x64) 1920x1200 and Main profile (0x4d) 1280x800 SPS/PPS + IDR.
-        import subprocess
         for profile, size in (('high', (1920, 1200)), ('main', (1280, 800))):
             raw = subprocess.check_output([
                 'ffmpeg', '-loglevel', 'error', '-f', 'lavfi',
@@ -215,7 +221,7 @@ while True:
         self.enterContext(patch.object(asyncio, 'create_subprocess_exec', substitute))
 
     async def start(self, roles=(), *, head=0, target='windows', presented=None, offer=6, selected=b'DCS6',
-                    remote=None):
+                    remote=None, size=(320, 240)):
         if remote is None:
             remote = receiver.vm_command('guest-user@fleet', 'win-1', head)
         self.task = asyncio.create_task(vm.serve_vm(SERIAL, remote, lambda: self.valid,
@@ -227,7 +233,7 @@ while True:
         if selected is None:
             await asyncio.wait_for(self.task, 2)
             self.fail('Rejected greeting should terminate the session')
-        await self.expect(selected + struct.pack('>HHB', 320, 240, 100))
+        await self.expect(selected + struct.pack('>HHB', *size, 100))
         self.writer.write(b'Y')
 
     async def cleanup(self):
@@ -537,8 +543,61 @@ while True:
             await asyncio.wait_for(self.task, 2)
         self.assertEqual(await self.reader.read(), b'')
 
+    async def test_ultrawide_initial_avc_after_hevc_offer(self):
+        self.enterContext(patch.dict(os.environ, SCREENFERRY_ENCODER='private', SCREENFERRY_HEVC_VM='guest-user@fleet'))
+        size = (5120, 1440)
+        first = packet(await asyncio.to_thread(x264_picture, *size))
+        self.output = struct.pack('>HHff', *size, 1, 1) + first
+        await self.start(offer=7, size=size)
+        await self.expect(first)
+
+    async def test_ultrawide_hevc_header_and_cropped_resize(self):
+        self.enterContext(patch.dict(os.environ, SCREENFERRY_ENCODER='private', SCREENFERRY_HEVC_VM='guest-user@fleet'))
+        size = (5120, 1440)
+        first = packet(test_hevc.picture(*size))
+        resized = packet(test_hevc.picture(5120, 1088, crop=(0, 0, 0, 4)), 1235)
+        self.output = struct.pack('>HHff', *size, -1, 1) + first + resized
+        await self.start(offer=7, selected=b'DCS7', size=size)
+        await self.expect(first)
+        self.writer.write(b'R')
+        await self.expect(packet(b'', 0x5346460100))
+        await self.expect(struct.pack('>IHHHH', 0, 5120, 1080, 5120, 1080) + resized)
+
+    async def test_over_budget_header_is_not_advertised(self):
+        self.output = struct.pack('>HHff', 5120, 1844, 1, 1)
+        with self.assertRaisesRegex(ValueError, 'Unsupported VM display size'):
+            await self.start(selected=None)
+        self.assertEqual(await self.reader.read(), b'')
+
+    async def test_hevc_to_ultrawide_avc_and_back_to_small_on_one_link(self):
+        self.enterContext(patch.dict(os.environ, SCREENFERRY_ENCODER='private', SCREENFERRY_HEVC_VM='guest-user@fleet'))
+        switch = packet(b'', 0x5346430100)
+        wide = await asyncio.to_thread(x264_picture, 5120, 1080)
+        with self.assertRaisesRegex(ValueError, 'Unsupported VM display size'):
+            vm._mode(wide)  # unrelated app windows and Mac displays
+        self.output = (struct.pack('>HHff', 320, 240, -1, 1) + packet(test_hevc.SMALL)
+                       + switch + packet(wide, 1235) + packet(SMALL, 1236))
+        await self.start(offer=7, selected=b'DCS7')
+        await self.expect(packet(test_hevc.SMALL))
+        self.writer.write(b'R')
+        await self.expect(packet(b'', 0x5346460100))
+        await self.expect(switch + struct.pack('>IHHHH', 0, 5120, 1080, 5120, 1080) + packet(wide, 1235))
+        await self.expect(struct.pack('>IHHHH', 0, 320, 240, 320, 240) + packet(SMALL, 1236))
+
+    async def test_invalid_ultrawide_fallback_never_forwards_the_switch(self):
+        # 1842 visible rows fit, but 1856 coded rows exceed the decode budget.
+        cropped = await asyncio.to_thread(x264_picture, 5120, 1842)
+        for record in (packet(cropped), struct.pack('>IQ', 8 * 1024 * 1024 + 1, 1234)):
+            source = asyncio.StreamReader()
+            source.feed_data(packet(b'', 0x5346430100) + record)
+            source.feed_eof()
+            sink = io.BytesIO()
+            with self.subTest(length=len(record)), self.assertRaises(ValueError):
+                await vm._frame(source, sink, lambda: True, (320, 240), True, qemu=True)
+            self.assertEqual(sink.getvalue(), b'')
+
     async def test_oversized_guest_change_is_not_forwarded(self):
-        oversized = bytes.fromhex('00000001 6742c02ada00404478897011000003000100000300328f1832a0 00000001 68ce0fc8 00000165')
+        oversized = await asyncio.to_thread(x264_picture, 5122, 1080)
         self.output += packet(oversized)
         await self.start()
         await self.expect(packet(SMALL))

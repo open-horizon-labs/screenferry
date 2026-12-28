@@ -9,6 +9,8 @@ struct AVFrame;
 struct SwsContext;
 
 namespace sf {
+constexpr int desktop_max_width = 5120, desktop_max_height = 2304;
+constexpr int desktop_max_pixels = 4096 * 2304;
 struct EncoderOptions {
     bool hevc = false, low_bandwidth = false, text_clarity = false;
     bool parse(int count, char **args);

@@ -59,6 +59,17 @@ class HevcModeTests(unittest.TestCase):
             with self.subTest(crop=crop), self.assertRaises(ValueError):
                 hevc.mode(picture(16, 16, crop=crop))
 
+    def test_only_qemu_accepts_ultrawide_within_coded_budget(self):
+        cropped = picture(5120, 1088, crop=(0, 0, 0, 4))
+        with self.assertRaises(ValueError):
+            hevc.mode(cropped)
+        self.assertEqual(hevc.mode(cropped, qemu=True), (5120, 1080))
+        self.assertEqual(hevc.mode(picture(5120, 1440), qemu=True), (5120, 1440))
+        for frame in (picture(5122, 1080), picture(5120, 1856, crop=(0, 0, 0, 8)),
+                      picture(5120, 1088, crop=(0, 2560, 0, 0)), picture(5119, 1080)):
+            with self.subTest(frame=frame), self.assertRaises(ValueError):
+                hevc.mode(frame, qemu=True)
+
     def test_unsupported_pixel_formats(self):
         for options in ({'chroma': 0}, {'chroma': 2}, {'chroma': 3},
                         {'luma_depth': 10}, {'chroma_depth': 10}):

@@ -7,6 +7,7 @@ import random
 import runpy
 import select
 import shutil
+import socket
 import struct
 import subprocess as sp
 import sys
@@ -54,6 +55,11 @@ def fixture():
                 return '{"error": {"desc":"private-raster"}}'
         elif case == 'blocked':
             path.write_bytes(b'P6\n1024 768\n255\n' + random.Random(1).randbytes(1024 * 768 * 3))
+        elif case == 'ultrawide':
+            w, h = {2: (5120, 1080), 3: (5120, 1440), 4: (5120, 1842)}.get(count, (320, 240))
+            with path.open('wb') as ppm:
+                ppm.write(f'P6\n{w} {h}\n255\n'.encode())
+                ppm.truncate(ppm.tell() + w * h * 3)
         elif count <= 2:
             path.write_bytes(b'P6\n64 48\n255\n' + b'\n\0\xff' * (64 * 48))
         else:
@@ -70,13 +76,13 @@ def fixture():
 @unittest.skipUnless((ROOT / 'build/screenferry-qemu-mirror').is_file() and Path('/dev/shm').is_dir(),
                      'requires host/build-vm mirror-0 and tmpfs')
 class MirrorTests(unittest.TestCase):
-    def launch(self, case='ok', domain='guest', mode='mirror-0', base='/dev/shm', options=()):
+    def launch(self, case='ok', domain='guest', mode='mirror-0', base='/dev/shm', options=(), encoder=''):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory(dir=base)))
         if case == 'public':
             self.root.chmod(0o755)
         proc = sp.Popen([sys.executable, '-c', 'from test_vm_mirror import fixture; fixture()',
                          ROOT / 'host/serve-vm', domain, mode, *options], cwd=ROOT / 'tests',
-                        env=dict(os.environ, XDG_RUNTIME_DIR=str(self.root), CASE=case),
+                        env=dict(os.environ, XDG_RUNTIME_DIR=str(self.root), CASE=case, SCREENFERRY_ENCODER=encoder),
                         stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.PIPE, bufsize=0)
         self.enterContext(proc)
         self.addCleanup(proc.kill)
@@ -97,6 +103,29 @@ class MirrorTests(unittest.TestCase):
         self.assertTrue(0 < size <= 8 * 1024 * 1024 and 10 < pts < 1 << 48)
         return self.read(proc, size)
 
+    def test_ultrawide_downgrades_live_hevc_once_and_resizes_back(self):
+        from test_hevc import SMALL
+
+        listener = self.enterContext(socket.create_server(('127.0.0.1', 0)))
+        listener.settimeout(3)
+        proc = self.launch('ultrawide', options=('--hevc',), encoder=f'lo:127.0.0.1:{listener.getsockname()[1]}')
+        with listener.accept()[0] as worker, worker.makefile('rb') as requests:
+            worker.settimeout(3)
+            request = requests.read(16)
+            self.assertEqual(request[:8], struct.pack('>4sHH', b'SFV1', 320, 240))
+            self.assertEqual(request[14], 1)
+            self.assertEqual(len(requests.read(320 * 240 * 3 // 2)), 320 * 240 * 3 // 2)
+            worker.sendall(struct.pack('>I', len(SMALL)) + SMALL)
+            self.assertEqual(struct.unpack('>HHff', self.read(proc, 12)), (320, 240, -1., 1.))
+            self.assertEqual(self.frame(proc), SMALL)
+            self.assertEqual(requests.read(1), b'')  # never send the wide scanout to SFV1
+        self.assertEqual(struct.unpack('>IQ', self.read(proc, 12)), (0, 0x5346430100))
+        # 5120x1842 fits before padding but not as 5120x1856 coded.
+        for w, h in ((5120, 1080), (5120, 1440), (5120, 1840), (320, 240)):
+            frame, = json.loads(sp.check_output(['ffprobe', '-v', 'error', '-f', 'h264', '-show_entries',
+                                                 'frame=width,height,key_frame', '-of', 'json', '-'],
+                                                input=self.frame(proc)))['frames']
+            self.assertEqual((frame['width'], frame['height'], frame['key_frame']), (w, h, 1))
     def test_text_clarity_preserves_full_chroma_on_resize(self):
         proc = self.launch(options=('--text-clarity',))
         self.assertEqual(struct.unpack('>HHff', self.read(proc, 12)), (64, 48, 1., 1.))

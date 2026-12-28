@@ -1,6 +1,7 @@
 #include "encoder.hpp"
 #include <algorithm>
 #include <cerrno>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <drm_fourcc.h>
@@ -201,8 +202,22 @@ void QemuEncoder::convert(const Image& image) {
 int QemuEncoder::frame(const Image& image, const QemuRate& rate) {
     if (!converted || image.width != source_width || image.height != source_height || image.fourcc != fourcc) {
         // The display protocol requires even dimensions, including for I444.
-        const int w = std::max(2, image.width & ~1);
-        const int h = std::max(2, image.height & ~1);
+        int w = std::max(2, image.width & ~1);
+        int h = std::max(2, image.height & ~1);
+        // QEMU can expose a larger surface than the wire supports. Fit the
+        // whole desktop, keeping pointer coordinates relative to the original.
+        if (w > desktop_max_width || h > desktop_max_height) {
+            const double scale = std::min(double(desktop_max_width) / w, double(desktop_max_height) / h);
+            w = std::max(2, int(w * scale) & ~1);
+            h = std::max(2, int(h * scale) & ~1);
+        }
+        // x264 pads to whole macroblocks before cropping. Only resample
+        // for that padding when the coded picture would exceed the budget.
+        if (((w + 15) & ~15) * ((h + 15) & ~15) > desktop_max_pixels) {
+            const double scale = std::min(1., std::sqrt(double(desktop_max_pixels) / (w * h)));
+            w = int(w * scale) & ~15;
+            h = int(h * scale) & ~15;
+        }
         open(image, w, h);
     }
     convert(image);

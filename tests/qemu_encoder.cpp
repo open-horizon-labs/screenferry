@@ -15,9 +15,10 @@ std::vector<uint8_t> reference;
 int width, height;
 unsigned checked = 0;
 
-void compare(sf::QemuEncoder& encoder, uint32_t fourcc, AVPixelFormat format, int w, int h) {
-    width = w & ~1;
-    height = h & ~1;
+void compare(sf::QemuEncoder& encoder, uint32_t fourcc, AVPixelFormat format, int w, int h,
+             int scaled_width = 0, int scaled_height = 0) {
+    width = scaled_width ? scaled_width : w & ~1;
+    height = scaled_height ? scaled_height : h & ~1;
     const int bytes = format == AV_PIX_FMT_RGB24 ? 3 : 4;
     auto *sws = sws_getContext(w, h, format, width, height, AV_PIX_FMT_NV12,
                                SWS_BILINEAR, nullptr, nullptr, nullptr);
@@ -87,6 +88,9 @@ int main() {
             // Reopen the previous mode after a failed resize.
         }
         compare(encoder, fourcc, format, 642, 256);
+        // Out-of-range guest surfaces still map the whole image to the viewer.
+        compare(encoder, fourcc, format, 6400, 100, 5120, 80);
+        compare(encoder, fourcc, format, 80, 2880, 64, 2304);
         compare(encoder, fourcc, format, 1920, 1082);
     }
     close(fd);
