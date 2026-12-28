@@ -268,6 +268,8 @@ Screenferry uses ScreenCaptureKit and VideoToolbox over SSH, not VNC. No changes
 
 Use the SSH account that owns the running VM in `qemu:///session`. The guest needs a VirtIO graphics adapter, a USB keyboard (`<input type='keyboard' bus='usb'/>`) and preferably an absolute USB tablet. Don’t rely on the default PS/2 keyboard: it shares a controller with the PS/2 mouse, and one unread mouse byte stops all typing. Configure its display as `<graphics type='dbus' p2p='yes'/>` in the libvirt domain XML. Changing graphics on an existing VM requires a cold start; keep a recovery console available until you’ve tested it.
 
+**Ultrawide desktops:** The Linux fleet viewer supports starting at 5120×1080 or 5120×1440 and switching resolutions while connected. Update both the viewer and the fleet host before switching. The VM stream accepts even dimensions up to 5120 pixels wide and 2304 high, within a 4096×2304 pixel budget. Above 4096 pixels wide, the sender uses software H.264 instead of GPU offload.
+
 **Two screens for one Windows session:** Give Windows two single-head VirtIO adapters named `ua-screenferry` and `ua-screenferry-aux`. Install the signed display drivers and choose **Extend these displays** in Windows. Pick one setup in the fleet host’s `[windows]` section:
 
 - **SSH laptop and one fleet screen:** use `head = 1`. The laptop takes the first screen over SSH. The fleet screen takes the second.
