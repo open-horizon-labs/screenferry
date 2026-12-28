@@ -98,12 +98,15 @@ void QemuInput::change(bool key, unsigned code, bool down) {
     }
 }
 
-void QemuInput::record(const uint8_t *p, unsigned width, unsigned height) {
+size_t QemuInput::record(const uint8_t *p, size_t bytes, unsigned width, unsigned height) {
     unsigned action = p[0];
-    if (action == 4) return release();
+    if (action == 4) {
+        release();
+        return record_size;
+    }
     if (action == 17 || action == 18) {
         if (unsigned code = qnum(word(p + 1))) change(true, code, action == 17);
-        return;
+        return record_size;
     }
     // QAPI InputButton: left, middle, right, wheel up/down, side, extra, wheel left/right.
     unsigned button;
@@ -112,11 +115,21 @@ void QemuInput::record(const uint8_t *p, unsigned width, unsigned height) {
         case 19: case 20: button = 1; break;
         case 8: case 9: button = 2; break;
         case 0: case 3: case 10: button = 0; break;
-        default: return;
+        default: return record_size;
     }
+    size_t consumed = record_size;
     if (width && height) {
+        const bool tablet = absolute();
+        // Only consecutive absolute moves supersede one another. Relative
+        // mode needs the first position as an anchor and every later delta.
+        if (tablet && !action) {
+            while (consumed + record_size <= bytes && p[record_size] == 0) {
+                p += record_size;
+                consumed += record_size;
+            }
+        }
         int x = pixel(word(p + 1), width), y = pixel(word(p + 3), height);
-        if (absolute()) {
+        if (tablet) {
             send(mouse, "SetAbsPosition", g_variant_new("(uu)", unsigned(x), unsigned(y)));
             last_width = 0;
         } else {
@@ -129,9 +142,9 @@ void QemuInput::record(const uint8_t *p, unsigned width, unsigned height) {
         }
     } else {
         last_width = 0;
-        if (action != 2 && action != 9 && action != 20) return;
+        if (action != 2 && action != 9 && action != 20) return record_size;
     }
-    if (!action) return;
+    if (!action) return consumed;
     if (action == 3 || action == 10) {
         int steps = int16_t(word(p + 5));
         button = (action == 3 ? 3 : 7) + (steps > 0);
@@ -143,6 +156,7 @@ void QemuInput::record(const uint8_t *p, unsigned width, unsigned height) {
     } else {
         change(false, button, action == 1 || action == 8 || action == 19);
     }
+    return record_size;
 }
 
 void QemuInput::release() {

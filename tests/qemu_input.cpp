@@ -39,12 +39,50 @@ int main() {
     auto record = [&](uint8_t action, unsigned x = 0, unsigned y = 0, int steps = 0, unsigned w = 101) {
         uint8_t msg[]{action, uint8_t(x >> 8), uint8_t(x), uint8_t(y >> 8), uint8_t(y),
                       uint8_t(steps >> 8), uint8_t(steps)};
-        input.record(msg, w, 51);
+        input.record(msg, sizeof msg, w, 51);
     };
     auto expect = [](std::vector<std::string> wanted) {
         assert(events == wanted);
         events.clear();
     };
+    // A queued tablet sweep costs one position call, but never crosses a
+    // button edge or consumes a partial record, feedback, key or scroll.
+    const uint8_t sweep[] = {
+        0, 0, 0, 0, 0, 0, 0,
+        0, 255, 255, 0, 0, 0, 0,
+        8, 255, 255, 0, 0, 0, 0,
+        0, 128, 0, 0, 0, 0, 0,
+        0, 0, 0, 255, 255, 0, 0,
+        9, 0, 0, 255, 255, 0, 0,
+    };
+    auto consume = [&](size_t index, size_t count) {
+        const auto offset = index * 7;
+        assert(input.record(sweep + offset, sizeof sweep - offset, 101, 51) == count * 7);
+    };
+    consume(0, 2);
+    consume(2, 1);
+    consume(3, 2);
+    consume(5, 1);
+    expect({"MouseSetAbsPosition(uint32 100, uint32 0)", "MouseSetAbsPosition(uint32 100, uint32 0)",
+            "MousePress(uint32 2,)", "MouseSetAbsPosition(uint32 0, uint32 50)",
+            "MouseSetAbsPosition(uint32 0, uint32 50)", "MouseRelease(uint32 2,)"});
+    for (uint8_t action : {1, 2, 3, 4, 8, 9, 10, 17, 18, 19, 20, 24, 25}) {
+        uint8_t records[21] = {0, 0, 0, 0, 0, 0, 0, action};
+        assert(input.record(records, sizeof records, 101, 51) == 7);
+        expect({"MouseSetAbsPosition(uint32 0, uint32 0)"});
+    }
+    assert(input.record(sweep, 13, 101, 51) == 7);
+    expect({"MouseSetAbsPosition(uint32 0, uint32 0)"});
+
+    // A relative mouse must see the initial anchor and both legs even
+    // when it goes out and back to the same spot in a single read.
+    tablet = false;
+    const uint8_t travel[21] = {0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 128, 0, 0, 0};
+    for (size_t offset = 0; offset < sizeof travel; offset += 7)
+        assert(input.record(travel + offset, sizeof travel - offset, 101, 51) == 7);
+    expect({"MouseRelMotion(100, 25)", "MouseRelMotion(-100, -25)"});
+    tablet = true;
+
     record(17, KEY_RIGHTCTRL);
     record(17, KEY_RIGHTCTRL);
     record(17, KEY_A);
@@ -81,11 +119,11 @@ int main() {
     const uint8_t shift_up[]{18, 0, KEY_LEFTSHIFT, 0, 0, 0, 0};
     record(17, KEY_RIGHTCTRL);
     record(1);
-    aux.record(ctrl, 101, 51);
-    aux.record(left, 101, 51);
-    aux.record(shift_down, 101, 51);
-    aux.record(letter, 101, 51);
-    aux.record(shift_up, 101, 51);
+    aux.record(ctrl, sizeof ctrl, 101, 51);
+    aux.record(left, sizeof left, 101, 51);
+    aux.record(shift_down, sizeof shift_down, 101, 51);
+    aux.record(letter, sizeof letter, 101, 51);
+    aux.record(shift_up, sizeof shift_up, 101, 51);
     record(17, KEY_A);
     input.release();
     expect({"KeyboardPress(uint32 157,)", "MousePress(uint32 0,)", "AuxKeyboardPress(uint32 42,)",

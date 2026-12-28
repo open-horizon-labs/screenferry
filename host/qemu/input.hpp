@@ -3,6 +3,7 @@
 #include <gio/gio.h>
 #include <array>
 #include <bitset>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 
@@ -39,7 +40,10 @@ public:
     QemuInput(const QemuInput &) = delete;
     QemuInput &operator=(const QemuInput &) = delete;
     ~QemuInput() noexcept;
-    void record(const uint8_t *seven, unsigned width, unsigned height);
+    static constexpr size_t record_size = 7;
+    // At least one complete record. Return bytes consumed, leaving the next
+    // action (including bridge feedback) for the next main-loop dispatch.
+    size_t record(const uint8_t *data, size_t bytes, unsigned width, unsigned height);
     void release();
 };
 

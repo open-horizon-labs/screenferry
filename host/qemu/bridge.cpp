@@ -157,8 +157,9 @@ class Stream {
     sf::QemuRate rate;
     sf::QemuFlight flight{rate.fps};
     std::unique_ptr<Client> client;
-    uint8_t record[7];
-    size_t used = 0;
+    static constexpr size_t record_size = sf::QemuInput::record_size;
+    uint8_t records[256 * record_size];
+    size_t cursor = 0, used = 0;
     guint reader = 0, monitor = 0;
     std::thread writer;
     std::mutex lock;
@@ -221,33 +222,52 @@ private:
         }
     }
 
+    size_t dispatch(const uint8_t *record, size_t bytes) {
+        if (rate.record(record)) return record_size;
+        if (record[0] == 25) {
+            if (!record[5] && !record[6]) {
+                uint32_t sequence;
+                memcpy(&sequence, record + 1, sizeof sequence);
+                std::lock_guard guard(lock);
+                flight.presented(GUINT32_FROM_BE(sequence), g_get_monotonic_time());
+                available.notify_one();
+            }
+            return record_size;
+        }
+        auto size = geometry.load();
+        if (!size || release_requested) return record_size;
+        return device.record(record, bytes, size >> 32, uint32_t(size));
+    }
+
+    void read_input(int fd) {
+        // Read only what's already queued. Never wait for a second motion
+        // or let a continuous producer keep us in this callback.
+        if (used - cursor < record_size) {
+            used -= cursor;
+            if (used && cursor) memmove(records, records + cursor, used);
+            cursor = 0;
+            auto count = read(fd, records + used, sizeof records - used);
+            if (count < 0 && (errno == EINTR || errno == EAGAIN)) return;
+            if (count <= 0) {
+                done = true;
+                return;
+            }
+            used += count;
+            if (used < record_size) return;
+        }
+        cursor += dispatch(records + cursor, used - cursor);
+        // Yield between actions for the other head, disconnects and scanout
+        // timers. Buffered records must run even if the fd is now silent.
+        g_source_set_ready_time(g_main_current_source(), used - cursor >= record_size ? 0 : -1);
+    }
+
     static gboolean input(int fd, GIOCondition, void *data) {
         auto& stream = *static_cast<Stream *>(data);
-        auto count = read(fd, stream.record + stream.used, sizeof stream.record - stream.used);
-        if (count < 0 && (errno == EINTR || errno == EAGAIN)) return G_SOURCE_CONTINUE;
-        if (count <= 0) {
+        try {
+            stream.read_input(fd);
+        } catch (const std::exception& e) {
+            stream.client->reply(e.what());
             stream.done = true;
-        } else if ((stream.used += count) == sizeof stream.record) {
-            stream.used = 0;
-            if (stream.rate.record(stream.record)) return G_SOURCE_CONTINUE;
-            if (stream.record[0] == 25) {
-                uint32_t sequence;
-                memcpy(&sequence, stream.record + 1, sizeof sequence);
-                if (!stream.record[5] && !stream.record[6]) {
-                    std::lock_guard guard(stream.lock);
-                    stream.flight.presented(GUINT32_FROM_BE(sequence), g_get_monotonic_time());
-                    stream.available.notify_one();
-                }
-                return G_SOURCE_CONTINUE;
-            }
-            try {
-                auto size = stream.geometry.load();
-                if (size && !stream.release_requested)
-                    stream.device.record(stream.record, size >> 32, uint32_t(size));
-            } catch (const std::exception& e) {
-                stream.client->reply(e.what());
-                stream.done = true;
-            }
         }
         return G_SOURCE_CONTINUE;
     }
