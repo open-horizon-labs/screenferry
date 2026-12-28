@@ -162,7 +162,7 @@ class _Graph:
         self.shared_nodes = set()
         self.links = set()
         self.activating = set()
-        self.retiring_audio = {}
+        self.retiring_links = {}
         self.defaults = {}
         self.unavailable = set()
         self.camera_modes = {}
@@ -199,7 +199,7 @@ class _Graph:
         return ports
 
     def release_stream(self, node, ports, pairs):
-        """Remove a standby camera stream cleanly before terminating its child."""
+        """Release this stream before its child exits and PipeWire removes its links."""
         self.nodes.discard(node)
         self.pinned.pop(node, None)
         for port in ports:
@@ -207,13 +207,12 @@ class _Graph:
         for pair in pairs:
             self.links.discard(pair)
             self.activating.discard(pair)
-        for key, (kind, info) in list(self.objects.items()):
-            if kind == 'Link' and (info['output-port-id'], info['input-port-id']) in pairs:
-                self.pinned.pop(key, None)
-
-    def retire_audio(self, node, ports, pairs):
-        self.retiring_audio[ports[0]] = pairs
-        self.release_stream(node, ports, pairs)
+        for key, (kind, info) in self.objects.items():
+            if kind != 'Link':
+                continue
+            pair = info['output-port-id'], info['input-port-id']
+            if pair in pairs and key in self.pinned:
+                self.retiring_links[key] = self.pinned.pop(key), pair
 
     def apply(self, rows):
         snapshot = False
@@ -224,7 +223,7 @@ class _Graph:
                     raise BrokenPipeError('Selected PipeWire node, port or link disappeared')
                 self.objects.pop(key, None)
                 self.camera_modes.pop(key, None)
-                self.retiring_audio.pop(key, None)
+                self.retiring_links.pop(key, None)
             elif row['type'] == 'PipeWire:Interface:Core' and key == 0:
                 cookie = info.get('cookie')
                 if (type(cookie) is not int or not 0 <= cookie < 1 << 32
@@ -309,10 +308,9 @@ class _Graph:
                 if info.get('state') == 'error':
                     raise PermissionError('Occupied or unexpected PipeWire route')
             elif touches_exclusive:
-                # The old link can still be in the registry while its pw-cat
-                # exits. Exempt only that stream's exact pairs until port removal.
-                if (pair not in self.retiring_audio.get(pair[0], ())
-                        and pair not in self.retiring_audio.get(pair[1], ())):
+                # Demand ended before the registry removal arrived. A new link
+                # on the same ports must never inherit this exemption.
+                if self.retiring_links.get(key) != (info.get('props', {}).get('object.serial'), pair):
                     raise PermissionError('Occupied or unexpected PipeWire route')
         return active == self.links
 
@@ -727,7 +725,7 @@ class _AudioLane:
                 port, = graph.select(*own)
                 pairs = {(port, p) if role == 'speaker' else (p, port) for p in self.target[1]}
                 graph.activating.update(pairs)
-                stack.callback(graph.retire_audio, *own, pairs)
+                stack.callback(graph.release_stream, *own, pairs)
                 for out, inp in pairs:
                     cmd = ['pw-link', link_option(), str(out), str(inp)]
                     proc = _child(stack, self.env, cmd, stdout=subprocess.DEVNULL)

@@ -39,6 +39,32 @@ class EndpointTests(unittest.TestCase):
                     None, endpoint._Graph(), {}, (1, [2]), 'old', True, CameraFormat(), ()))
             capture.assert_not_called()
 
+    def test_camera_standby_allows_only_the_original_link_until_removal(self):
+        graph = endpoint._Graph()
+        for key, kind in ((1, 'Node'), (2, 'Port'), (3, 'Node'), (4, 'Port')):
+            graph.apply([dict(id=key, type='PipeWire:Interface:' + kind,
+                              info={'props': {'object.serial': key + 10}})])
+        graph.select(1, [2])
+        graph.select(3, [4])
+        link = {'output-node-id': 1, 'output-port-id': 2, 'input-node-id': 3,
+                'input-port-id': 4, 'state': 'active', 'props': {'object.serial': 15}}
+        graph.apply([dict(id=5, type='PipeWire:Interface:Link', info=link)])
+        graph.links.add((2, 4))
+        self.assertTrue(graph.linked())
+        graph.release_stream(3, [4], [(2, 4)])
+        self.assertTrue(graph.linked())  # link removal trails demand-off
+        for key, change in ((6, {}), (5, {'input-port-id': 7}), (5, {'props': {'object.serial': 25}})):
+            with self.subTest(key=key, change=change):
+                graph.apply([dict(id=key, type='PipeWire:Interface:Link', info={**link, **change})])
+                with self.assertRaises(PermissionError):
+                    graph.linked()
+                if key != 5:
+                    graph.apply([{'id': key}])
+        graph.apply([{'id': 5}, {'id': 4}, {'id': 3}])
+        self.assertTrue(graph.linked())
+        with self.assertRaises(BrokenPipeError):
+            graph.apply([{'id': 1}])
+
     def test_reject_default_aliases_and_reusable_ids(self):
         for alias in ('', 'auto', 'Default', '@DEFAULT_AUDIO_SOURCE@', '23', '0', '*'):
             with self.subTest(alias=alias), self.assertRaises(ValueError):
