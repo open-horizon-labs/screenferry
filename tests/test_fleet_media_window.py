@@ -1,5 +1,6 @@
 """Drive the media picker on an isolated Wayland display with synthetic devices only."""
 
+import io
 import json
 import os
 from pathlib import Path
@@ -288,6 +289,87 @@ def exercise():
         GLib.timeout_add(10, inspect_scanned)
         mediaferry.main([client.host, 'saved-vdi', '--target', 'windows', '--scan'])
         assert scanned == [(dict(mic=other, camera=camera), True, False, True)]
+        # A namesake after the selected sensor must not steal its selection.
+        # A replacement alone must stay Off, even with the same name and label.
+        namesake = dict(camera, identity='graph:46')
+        for choices, selected in (([camera, namesake], dict(mic=other, camera=camera)),
+                                  ([namesake], dict(mic=other))):
+            inventory.return_value = dict(devices, camera=choices)
+            scanned.clear()
+            GLib.timeout_add(10, inspect_scanned)
+            mediaferry.main([client.host, 'saved-vdi', '--target', 'windows', '--scan'])
+            assert scanned == [(selected, True, False, True)]
+        # Fleet VDI passes only the pin, not the label or menu position. Even
+        # a failed preference must never reactivate a saved mic or namesake.
+        color = dict(camera, label='BRIO — Color')
+        gray = dict(namesake, label='BRIO — Grayscale')
+        inventory.return_value = dict(devices, camera=[gray, color])
+        with patch('sys.stdout', new_callable=io.StringIO) as stdout:
+            assert mediaferry.main(['--list-cameras']) == 0
+            assert json.loads(stdout.getvalue()) == [gray, color]
+        camera_args = [client.host, 'saved-vdi', '--target', 'windows', '--scan', '--camera-stdin']
+        for item in (color, gray):
+            pin = {key: item[key] for key in ('name', 'identity')}
+            scanned.clear()
+            with patch('sys.stdin', io.StringIO(json.dumps(pin))):
+                GLib.timeout_add(10, inspect_scanned)
+                assert mediaferry.main(camera_args) == 0
+            assert scanned == [(dict(camera=item), True, False, True)]
+
+        for invalid in ({}, {'name': gray['name']}, dict(pin, identity=''), dict(pin, label='BRIO')):
+            with patch('sys.stdin', io.StringIO(json.dumps(invalid))), patch('sys.stderr', io.StringIO()):
+                try:
+                    mediaferry.main(camera_args)
+                except SystemExit as exc:
+                    assert exc.code == 2
+                else:
+                    raise AssertionError('Invalid camera pin accepted')
+
+        # The generic Open / Connect path can leave the same picker idle.
+        # An exact request rescans it; another destination must not replace it.
+        replies = []
+        def send_camera():
+            for workspace in ('different', 'saved-vdi'):
+                with patch('sys.stdin', io.StringIO(json.dumps(pin))):
+                    replies.append(mediaferry.main([client.host, workspace, '--target', 'windows',
+                                                    '--scan', '--camera-stdin', '--show']))
+
+        def warm_picker():
+            picker = next(w for w in Gtk.Window.list_toplevels() if isinstance(w, MediaWindow) and w.get_visible())
+            if not replies and picker.phase == 'idle':
+                threading.Thread(target=send_camera, daemon=True).start()
+                GLib.timeout_add(10, check_warm)
+            return False
+
+        def check_warm():
+            if len(replies) != 2:
+                return True
+            return inspect_scanned()
+
+        scanned.clear()
+        inventory.reset_mock()
+        GLib.idle_add(warm_picker)
+        assert mediaferry.main([client.host, 'saved-vdi', '--target', 'windows']) == 0
+        assert replies == [1, 0] and scanned == [(dict(camera=gray), True, False, True)]
+        inventory.assert_called_once_with('pipewire-0')
+
+        control = Controller()
+        requested = MediaWindow(saved_client, control, available=lambda: True)
+        assert requested.request_camera(pin)
+        for missing in (dict(mic=[mic]), devices, dict(devices, camera=[dict(gray, name='replaced')]),
+                        dict(devices, camera=[gray, gray])):
+            control.done(missing)
+            assert not requested.selected() and not requested.action.get_sensitive()
+            assert 'unavailable' in requested.status.get_text()
+            requested.scan.clicked()
+        control.done(dict(devices, camera=[color, gray]))
+        assert requested.selected() == dict(camera=gray) and all(c[0] == 'scan' for c in control.calls)
+        requested.action.clicked()
+        assert control.calls[-1] == ('start', 'pipewire-0', dict(camera=gray))
+        assert not requested.request_camera(dict(pin, identity=color['identity']))
+        control.ended()
+        requested.destroy()
+        inventory.return_value = devices
         # Updating saved prefs with a role left Off persists Off.
         _save_prefs(saved_client, 'pipewire-0', dict(mic=other))
         scanned.clear()
@@ -465,6 +547,9 @@ def exercise():
             live_steps.append('showing')
             def trigger_show():
                 assert mediaferry.main([client.host, 'hide-ws', '--target', 'windows']) == 0
+                with patch('sys.stdin', io.StringIO(json.dumps(pin))):
+                    assert mediaferry.main([client.host, 'hide-ws', '--target', 'windows',
+                                            '--show', '--scan', '--camera-stdin']) == 1
                 live_steps.append('shown')
             threading.Thread(target=trigger_show, daemon=True).start()
             return True

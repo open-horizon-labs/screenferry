@@ -65,12 +65,15 @@ class _Nodes:
         self.ports = {}
         self.occupied = set()
         self.wireplumber = False
+        cameras = []
         for key, (kind, info) in graph.objects.items():
             props = info.get('props', {})
             if kind == 'Node':
                 name = props.get('node.name')
                 if isinstance(name, str):
                     self.named[name] = None if name in self.named else key
+                    if props.get('media.class') == 'Video/Source':
+                        cameras.append((name, key))
             elif kind == 'Port':
                 address = props.get('node.id'), props.get('port.direction')
                 self.ports.setdefault(address, []).append((key, props.get('audio.channel')))
@@ -79,10 +82,36 @@ class _Nodes:
             elif kind == 'Client' and props.get('wireplumber.daemon') is True:
                 self.wireplumber = True
 
-    def resolve(self, name, role, *, stream=False):
+        # A multi-sensor camera may publish several nodes with the same
+        # node.name. Index the exact pins before excluding occupied sources.
+        self.cameras = {}
+        for name, key in cameras:
+            ports = self.ports.get((key, 'out'), ())
+            if len(ports) != 1:
+                continue
+            try:
+                pin = name, graph.identity(key, [ports[0][0]])
+            except BrokenPipeError:
+                continue
+            self.cameras[pin] = None if pin in self.cameras else key
+
+    def devices(self):
+        for name, key in self.named.items():
+            if key is not None and self.graph.objects[key][1]['props'].get('media.class') != 'Video/Source':
+                yield name, key, None
+        for (name, identity), key in self.cameras.items():
+            if key is not None:
+                yield name, key, identity
+
+    def resolve(self, name, role, *, stream=False, expected=None):
         if stream and name not in self.named:
             return None
-        node = self.named.get(name)
+        if role == 'camera' and not stream and expected is not None:
+            node = self.cameras.get((name, expected))
+            if node is None:
+                raise PermissionError('Selected PipeWire device changed')
+        else:
+            node = self.named.get(name)
         if node is None:
             raise ValueError(f'Expected exactly one {role} node named {name}')
         props = self.graph.objects[node][1]['props']
@@ -96,6 +125,8 @@ class _Nodes:
                 raise PermissionError('PipeWire stream is not pinned')
         if props.get('media.class') != kind:
             raise ValueError(f'{name} is not a {kind}')
+        if role == 'camera' and not stream and self.graph.unplugged(props, role):
+            raise PermissionError('Selected PipeWire camera is unavailable')
         shared = not stream and role != 'camera' and self.wireplumber
         if node in self.occupied and not shared:
             raise PermissionError('Occupied or unexpected PipeWire route')
@@ -135,6 +166,12 @@ class _Graph:
         self.unavailable = set()
         self.camera_modes = {}
         self.changed = asyncio.Event()
+
+    def unplugged(self, props, role):
+        try:
+            return (int(props.get('device.id')), role, int(props.get('card.profile.device'))) in self.unavailable
+        except (TypeError, ValueError):
+            return False
 
     def serial(self, key):
         info = self.objects[key][1]
@@ -204,14 +241,15 @@ class _Graph:
                     direction = route.get('direction')
                     if direction not in ('Output', 'Input'):
                         continue
-                    role = 'speaker' if direction == 'Output' else 'mic'
                     avail = route.get('available')
                     for dev_idx in route.get('devices') or ():
-                        by_dev.setdefault((role, dev_idx), set()).add(avail)
+                        by_dev.setdefault((direction, dev_idx), set()).add(avail)
                 self.unavailable = {item for item in self.unavailable if item[0] != key}
-                for (role, dev_idx), states in by_dev.items():
+                for (direction, dev_idx), states in by_dev.items():
                     if states == {'no'}:
-                        self.unavailable.add((key, role, dev_idx))
+                        roles = ('speaker',) if direction == 'Output' else ('mic', 'camera')
+                        for role in roles:
+                            self.unavailable.add((key, role, dev_idx))
             elif row['type'] in ('PipeWire:Interface:Node', 'PipeWire:Interface:Port', 'PipeWire:Interface:Link',
                                  'PipeWire:Interface:Client'):
                 kind = row['type'].rsplit(':', 1)[1]
@@ -283,6 +321,22 @@ def inventory(remote):
     return choices
 
 
+def _sensor_label(info):
+    # Use advertised formats and paths for display only, never for routing.
+    formats = {fmt['format'] for fmt in (info.get('params') or {}).get('EnumFormat') or ()
+               if isinstance(fmt.get('format'), str)}
+    prefix = ''
+    if formats & {'NV12', 'YUY2', 'I420', 'UYVY', 'RGB', 'BGR'}:
+        prefix = 'Color · '
+    elif formats and all(fmt.startswith('GRAY') for fmt in formats):
+        prefix = 'Grayscale · '
+    props = info['props']
+    path = props.get('api.v4l2.path')
+    if not isinstance(path, str) or not re.fullmatch(r'/dev/video[0-9]+', path):
+        path = f"Node {props['object.serial']}"
+    return prefix + path
+
+
 def _inventory(remote):
     graph = _Graph()
     snapshot = subprocess.check_output(['pw-dump', '-N'], env=_environment(remote), timeout=2)
@@ -290,25 +344,23 @@ def _inventory(remote):
         raise BrokenPipeError('Missing PipeWire daemon identity')
     choices = {role: [] for role in _CLASSES}
     nodes = _Nodes(graph)
-    for name, key in nodes.named.items():
-        if key is None:
-            continue
-        props = graph.objects[key][1]['props']
+    for name, key, pin in nodes.devices():
+        info = graph.objects[key][1]
+        props = info['props']
         role = _ROLES.get(props.get('media.class'))
         if role is None:
             continue
         try:
-            identity = graph.identity(*nodes.resolve(_name(name), role))
+            target = nodes.resolve(_name(name), role, expected=pin)
+            identity = pin or graph.identity(*target)
         except (ValueError, PermissionError, BrokenPipeError):
             continue
         label = props.get('node.description')
         label = label.strip() if isinstance(label, str) else ''
-        dev_id, cpd = props.get('device.id'), props.get('card.profile.device')
-        try:
-            unplugged = (int(dev_id), role, int(cpd)) in graph.unavailable
-        except (TypeError, ValueError):
-            unplugged = False
+        unplugged = role != 'camera' and graph.unplugged(props, role)
         display = label or name
+        if role == 'camera' and nodes.named[name] is None:
+            display += ' — ' + _sensor_label(info)
         if unplugged:
             display += ' (unplugged)'
         choices[role].append(dict(name=name, label=display, identity=identity,
@@ -323,6 +375,22 @@ def _inventory(remote):
 def supports_camera_mode(modes, width, height):
     """True when a camera natively offers >= (width, height) at the exact aspect ratio."""
     return any(w >= width and h >= height and w * height == h * width for w, h in modes)
+
+
+def _camera_padding(graph, node, fmt, *, target, pinned):
+    """Allow only a pinned, fixed GRAY8 sensor to sit inside the Windows frame."""
+    modes = graph.camera_modes.get(node)
+    if not modes or supports_camera_mode(modes, fmt.width, fmt.height):
+        return ()
+    if target == 'windows' and pinned and len(modes) == 1:
+        width, height = modes[0]
+        info = graph.objects[node][1]
+        formats = (info.get('params') or {}).get('EnumFormat')
+        if (width <= fmt.width and height <= fmt.height and formats
+                and all(mode.get('format') == 'GRAY8' and mode.get('mediaSubtype', 'raw') == 'raw'
+                        and mode.get('size') == {'width': width, 'height': height} for mode in formats)):
+            return width, height
+    raise ValueError(f'Camera resolution unsupported for host {fmt.width}x{fmt.height}')
 
 
 def _local_blurcam(path):
@@ -353,6 +421,11 @@ def _blurcam(graph, cameras, register):
             or not _local_blurcam(path)):
         return False, 'Could not verify the local BlurCam device.'
     name = props.get('node.name')
+    # Registration is name-based. Never promote a namesake when the
+    # verified loopback itself is busy or missing from selectable devices.
+    if sum(kind == 'Node' and info.get('props', {}).get('node.name') == name
+           for kind, info in graph.objects.values()) != 1:
+        return False, 'The BlurCam PipeWire name is ambiguous.'
     camera = next((item for item in cameras if item['name'] == name), None)
 
     # The live lease removes a node from inventory, not from registration.
@@ -527,10 +600,10 @@ def _offer_hevc(env):
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL).returncode == 0)
 
 
-async def _camera_stream(stack, env, name, fmt):
+async def _camera_stream(stack, env, name, fmt, gray_size=()):
     child = _child(stack, env, [
         '/usr/bin/python3', '-B', str(Path(__file__).with_name('fleet_camera_sender.py')),
-        name, fmt.codec, str(fmt.width), str(fmt.height), str(fmt.fps)], stdin=subprocess.PIPE)
+        name, fmt.codec, str(fmt.width), str(fmt.height), str(fmt.fps), *map(str, gray_size)], stdin=subprocess.PIPE)
     return _CameraSource(await _reader(stack, child.stdout, 65536), child.stdin, fmt.codec)
 
 
@@ -671,7 +744,7 @@ async def _send_camera_frames(peer, source, *, check_demand=False):
             control.write(b'I')
 
 
-async def _send_camera_on_demand(peer, graph, env, cam_target, cam_identity, initial_demand, fmt):
+async def _send_camera_on_demand(peer, graph, env, cam_target, cam_identity, initial_demand, fmt, gray_size):
     """Own the pinned capture child only while the host reports DEMAND 1."""
     demanded = initial_demand
     while True:
@@ -685,7 +758,7 @@ async def _send_camera_on_demand(peer, graph, env, cam_target, cam_identity, ini
         name = f'fleet.{secrets.token_hex(12)}.camera'
         own_node = own_ports = pairs = None
         with ExitStack() as burst:
-            source = await _camera_stream(burst, env, name, fmt)
+            source = await _camera_stream(burst, env, name, fmt, gray_size)
             deadline = asyncio.get_running_loop().time() + STARTUP
             try:
                 async with asyncio.timeout_at(deadline):
@@ -955,10 +1028,11 @@ async def join(client, remote, *, expected=None, ready=None, **selection):
         nodes = _Nodes(graph)
         targets = {}
         cam_pin = None
-        kvm = getattr(client, 'target', None) == 'kvm'
+        target = getattr(client, 'target', None)
+        kvm = target == 'kvm'
         blurred = hevc = False
         for role, name in selection.items():
-            node, ports = nodes.resolve(name, role)
+            node, ports = nodes.resolve(name, role, expected=expected[role] if expected is not None else None)
             ident = graph.identity(node, ports)
             if expected is not None and expected[role] != ident:
                 raise PermissionError('Selected PipeWire device changed')
@@ -996,9 +1070,7 @@ async def join(client, remote, *, expected=None, ready=None, **selection):
             for role in sorted(selection, key=('camera', 'mic', 'speaker').index):
                 if role == 'camera':
                     peer, fmt = stack.enter_context(client.camera(generation, hevc=hevc, blurred=blurred))
-                    modes = graph.camera_modes.get(cam_pin[0][0])
-                    if modes and not supports_camera_mode(modes, fmt.width, fmt.height):
-                        raise ValueError(f'Camera resolution unsupported for host {fmt.width}x{fmt.height}')
+                    gray_size = _camera_padding(graph, cam_pin[0][0], fmt, target=target, pinned=expected is not None)
                     camera_demand = await asyncio.to_thread(_poll_demand, peer, 0.15)
                     opus = False
                 else:
@@ -1025,10 +1097,10 @@ async def join(client, remote, *, expected=None, ready=None, **selection):
             if camera_demand is not None:
                 cam_target, cam_identity = cam_pin
                 streams['camera'] = lambda peer: _send_camera_on_demand(
-                    peer, graph, env, cam_target, cam_identity, camera_demand, fmt)
+                    peer, graph, env, cam_target, cam_identity, camera_demand, fmt, gray_size)
             else:
                 cam_name = f'fleet.{secrets.token_hex(12)}.camera'
-                streams['camera'] = await _camera_stream(stack, env, cam_name, fmt)
+                streams['camera'] = await _camera_stream(stack, env, cam_name, fmt, gray_size)
                 await bind_streams(graph, targets, {'camera': cam_name}, deadline)
         await link_streams(graph, env, deadline)
         await _race(asyncio.to_thread(control.recv, 1),

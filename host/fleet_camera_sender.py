@@ -211,21 +211,30 @@ def adapt_bitrate(current, base, *, congested):
     return min(base, current + max(50_000, base // 10))
 
 
-def _capture(stack, name, width, height, fps, *, jpeg=False):
+def _capture(stack, name, width, height, fps, *, jpeg=False, gray_size=()):
     props = (f'props,node.name={name},node.autoconnect=false,node.dont-fallback=true,'
              'node.dont-reconnect=true,node.dont-move=true')
     # A USB webcam advertises a fixed frame size. Letterbox other aspect
     # ratios locally; never stretch the source or transcode on the appliance.
     encoder = 'jpegenc quality=80 ! ' if jpeg else ''
     source_caps = 'video/x-raw,pixel-aspect-ratio=1/1' if jpeg else 'video/x-raw'
+    transform = 'videoconvertscale'
+    if gray_size:
+        # Exact caps before conversion pin the sensor mode even on renegotiation.
+        # No scaler: videobox can only add black borders at these dimensions.
+        w, h = gray_size
+        if jpeg or not (0 < w <= width and 0 < h <= height):
+            raise ValueError('Invalid grayscale camera dimensions')
+        source_caps = f'video/x-raw,format=GRAY8,width={w},height={h},pixel-aspect-ratio=1/1'
+        transform = 'videoconvert ! video/x-raw,format=I420 ! videobox autocrop=true fill=black'
     pipeline = Gst.parse_launch(
         f'pipewiresrc name=camera autoconnect=false on-disconnect=error stream-properties="{props}" ! '
-        f'{source_caps} ! videorate drop-only=true skip-to-first=true max-rate={fps} ! videoconvertscale ! '
+        f'{source_caps} ! videorate drop-only=true skip-to-first=true max-rate={fps} ! {transform} ! '
         f'video/x-raw,format=I420,width={width},height={height},pixel-aspect-ratio=1/1 ! '
         f'{encoder}appsink name=raw sync=false max-buffers=1 drop=true enable-last-sample=false')
     stack.callback(pipeline.set_state, Gst.State.NULL)
     start = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
-    bad_mode = ['ok'] if jpeg else []
+    bad_mode = ['ok'] if jpeg or gray_size else []
 
     def ingress(pad, info):
         # Verify the camera's actual negotiated native mode once: never upscale
@@ -268,11 +277,11 @@ def _capture(stack, name, width, height, fps, *, jpeg=False):
     raise BrokenPipeError('PipeWire camera disconnected')
 
 
-def run(name, codec, width, height, fps):
+def run(name, codec, width, height, fps, *gray_size):
     Gst.init(None)
     if codec == 'mjpeg':
         with ExitStack() as stack:
-            for stamp, buffer in _capture(stack, name, width, height, fps, jpeg=True):
+            for stamp, buffer in _capture(stack, name, width, height, fps, jpeg=True, gray_size=gray_size):
                 size = buffer.get_size()
                 if size > 512 * 1024:
                     raise ValueError('USB camera frame exceeds negotiated size')
@@ -289,7 +298,7 @@ def run(name, codec, width, height, fps):
         encoder = None
         force = True
         previous = -1
-        for stamp, buffer in _capture(stack, name, width, height, fps):
+        for stamp, buffer in _capture(stack, name, width, height, fps, gray_size=gray_size):
             if stamp <= previous or time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1000 - stamp >= MAX_AGE_NS // 1000:
                 continue
             now = time.monotonic()

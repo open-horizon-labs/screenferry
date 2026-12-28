@@ -25,7 +25,7 @@ import fleet_endpoint as endpoint
 import fleet_media
 import fleet_pipewire
 from fleet_audio import FleetAudio
-from fleet_client import Tailnet
+from fleet_client import CameraFormat, Tailnet
 
 
 class EndpointTests(unittest.TestCase):
@@ -710,14 +710,58 @@ class EndpointIntegration(unittest.IsolatedAsyncioTestCase):
                     return service, client, wire, playback, mic, ports
                 await asyncio.sleep(.01)
 
-    @unittest.skipUnless(shutil.which('gst-launch-1.0') and shutil.which('ffmpeg'), 'requires video tools')
-    async def test_windows_endpoint_sends_selected_camera_without_audio(self):
+    async def windows_camera(self, width, height):
         pin, output = tailnet.loopback_camera(self)
-        pin = pin | {'width': 640, 'height': 360}
+        pin = pin | {'width': width, 'height': height}
         self.addAsyncCleanup(self.service.close)
         self.service = tailnet.Service(tailnet.Config(self.settings | {'camera': pin}, self.root))
         server = await self.enterAsyncContext(await self.service.listen(0))
         self.client = Tailnet(tailnet.NAME, 'desk', 'windows', port=server.sockets[0].getsockname()[1])
+        return output
+
+    @unittest.skipUnless(shutil.which('gst-launch-1.0') and shutil.which('ffmpeg'), 'requires video tools')
+    async def test_windows_fixed_gray_sensor_is_centered_without_scaling(self):
+        await self.windows_camera(1280, 720)
+        self.service.media._hevc = False
+        source = self.enterContext(subprocess.Popen([
+            'gst-launch-1.0', '-q', 'videotestsrc', 'is-live=true', 'pattern=white', '!',
+            'video/x-raw,format=GRAY8,width=340,height=340,framerate=30/1', '!',
+            'pipewiresink', 'mode=provide', 'sync=false', 'async=false', 'use-bufferpool=false',
+            'stream-properties=props,media.class=Video/Source,node.name=gray,node.virtual=true,node.autoconnect=false',
+        ], env=endpoint._environment(self.remote)))
+        self.addCleanup(source.terminate)
+        async with asyncio.timeout(2):
+            while not (choices := (await asyncio.to_thread(endpoint.inventory, self.remote))['camera']):
+                self.assertIsNone(source.poll())
+                await asyncio.sleep(.02)
+        camera, = choices
+        session = await self.launch(camera=camera['name'], expected={'camera': camera['identity']})
+        try:
+            # Decode the actual first access unit delivered to the Windows loopback fixture.
+            decode = fleet_camera._Decoder.return_value.decode
+            async with asyncio.timeout(3):
+                while not decode.called:
+                    if session.done():
+                        session.result()
+                    await asyncio.sleep(.02)
+            frame = await asyncio.to_thread(subprocess.check_output, [
+                'ffmpeg', '-v', 'error', '-xerror', '-f', 'h264', '-i', 'pipe:0',
+                '-pix_fmt', 'yuv420p', '-f', 'rawvideo', 'pipe:1',
+            ], input=decode.call_args_list[0].args[0], timeout=2)
+            self.assertEqual(len(frame), 1280 * 720 * 3 // 2)
+            for x, y in ((470, 190), (809, 529), (640, 360)):
+                self.assertGreater(frame[1280 * y + x], 200)
+            for x, y in ((469, 190), (470, 189), (810, 529), (809, 530), (0, 0)):
+                self.assertAlmostEqual(frame[1280 * y + x], 16, delta=5)
+        finally:
+            source.terminate()
+            with self.assertRaises((BrokenPipeError, EOFError)):
+                await asyncio.wait_for(session, 2)
+            await self.released()
+
+    @unittest.skipUnless(shutil.which('gst-launch-1.0') and shutil.which('ffmpeg'), 'requires video tools')
+    async def test_windows_endpoint_sends_selected_camera_without_audio(self):
+        output = await self.windows_camera(640, 360)
         source = await asyncio.to_thread(fleet_pipewire.VideoSource, 'synthetic', 640, 360)
         self.addCleanup(source.close)
         camera, = (await asyncio.to_thread(endpoint.inventory, self.remote))['camera']
@@ -1147,6 +1191,102 @@ class DesktopInventoryTests(unittest.TestCase):
             props={'object.serial': 204}))])
         with self.assertRaises(PermissionError):
             desk.linked()
+
+    def _sensors(self):
+        rows = [dict(id=0, type='PipeWire:Interface:Core', info=dict(cookie=42))]
+        for node, path, fmt in [(10, '/dev/video3', 'GRAY8'), (20, '/dev/video1', 'NV12')]:
+            rows.extend([
+                dict(id=node, type='PipeWire:Interface:Node', info=dict(
+                    props={'node.name': 'usb.brio', 'node.description': 'Logitech BRIO (V4L2)',
+                           'media.class': 'Video/Source', 'api.v4l2.path': path, 'object.serial': node + 100},
+                    params={'EnumFormat': [dict(format=fmt)]})),
+                dict(id=node + 1, type='PipeWire:Interface:Port', info=dict(
+                    props={'node.id': node, 'port.direction': 'out', 'object.serial': node + 101})),
+            ])
+        return rows
+
+    def test_same_name_sensors_are_routed_by_pin_not_order_name_or_availability(self):
+        rows = self._sensors()
+        with patch('subprocess.check_output', return_value=json.dumps(rows)):
+            cameras = endpoint.inventory('pipewire-0')['camera']
+        self.assertEqual({c['identity'] for c in cameras}, {'42:110:111', '42:120:121'})
+        color, = [c for c in cameras if 'Color' in c['label']]
+        self.assertIn('/dev/video1', color['label'])
+        gray, = [c for c in cameras if 'Grayscale' in c['label']]
+        self.assertIn('/dev/video3', gray['label'])
+
+        graph = endpoint._Graph()
+        graph.apply(reversed(rows))
+        nodes = endpoint._Nodes(graph)
+        with self.assertRaises(ValueError):
+            nodes.resolve('usb.brio', 'camera')
+        for camera, target in ((color, (20, [21])), (gray, (10, [11]))):
+            self.assertEqual(nodes.resolve(camera['name'], 'camera', expected=camera['identity']), target)
+
+        rows.append(dict(id=30, type='PipeWire:Interface:Link',
+                         info={'output-node-id': 20, 'input-node-id': 40}))
+        with patch('subprocess.check_output', return_value=json.dumps(rows)):
+            self.assertEqual(endpoint.inventory('pipewire-0')['camera'], [gray])
+        graph.apply(rows[-1:])
+        with self.assertRaises(PermissionError):
+            endpoint._Nodes(graph).resolve(color['name'], 'camera', expected=color['identity'])
+        with self.assertRaises(ValueError):
+            endpoint._Nodes(graph).resolve('usb.brio', 'camera')
+
+    def test_unplugged_camera_is_omitted_and_previous_selection_refused_at_start(self):
+        rows = self._sensors()
+        rows[1]['info']['props'].update({'device.id': 50, 'card.profile.device': 3})
+        with patch('subprocess.check_output', return_value=json.dumps(rows)):
+            choices = endpoint.inventory('private')['camera']
+        gray, = [c for c in choices if c['identity'] == '42:110:111']
+        rows.append(dict(id=50, type='PipeWire:Interface:Device', info=dict(
+            params={'EnumRoute': [dict(direction='Input', available='no', devices=[3])]})))
+        with patch('subprocess.check_output', return_value=json.dumps(rows)):
+            graph, inventory = endpoint._inventory('private')
+        self.assertEqual([c['identity'] for c in inventory['camera']], ['42:120:121'])
+        with self.assertRaises(PermissionError):
+            endpoint._Nodes(graph).resolve(gray['name'], 'camera', expected=gray['identity'])
+
+    def test_padding_requires_pinned_windows_camera_with_one_fixed_gray_mode(self):
+        rows = self._sensors()
+        mode = dict(format='GRAY8', size=dict(width=340, height=340))
+        fmt = CameraFormat(width=1280, height=720)
+
+        def padding(formats, *, target='windows', pinned=True):
+            rows[1]['info']['params']['EnumFormat'] = formats
+            graph = endpoint._Graph()
+            graph.apply(rows)
+            return endpoint._camera_padding(graph, 10, fmt, target=target, pinned=pinned)
+
+        self.assertEqual(padding([mode]), (340, 340))
+        self.assertEqual(padding([dict(format='GRAY8')]), ())  # unknown size: ordinary ingress checks only
+        for formats in ([mode | {'format': 'NV12'}], [mode, dict(format='NV12')], [mode, {}],
+                        [mode, dict(format='GRAY8')], [mode, mode | {'size': dict(width=320, height=320)}],
+                        [mode | {'size': dict(width=340, height=800)}]):
+            with self.subTest(formats=formats), self.assertRaisesRegex(ValueError, 'Camera resolution unsupported'):
+                padding(formats)
+        with self.assertRaises(ValueError):
+            padding([mode], target='linux')
+        with self.assertRaises(ValueError):
+            padding([mode], pinned=False)
+
+    def test_same_name_camera_pin_rejects_missing_sensor_and_reused_ids(self):
+        rows = self._sensors()
+        with patch('subprocess.check_output', return_value=json.dumps(rows)):
+            color, = [c for c in endpoint.inventory('private')['camera'] if '/dev/video1' in c['label']]
+        for change in ('missing', 'node', 'port', 'daemon'):
+            with self.subTest(change=change):
+                replaced = self._sensors()
+                if change == 'missing':
+                    del replaced[3:]
+                elif change == 'daemon':
+                    replaced[0]['info']['cookie'] += 1
+                else:
+                    replaced[3 if change == 'node' else 4]['info']['props']['object.serial'] += 100
+                graph = endpoint._Graph()
+                graph.apply(replaced)
+                with self.assertRaises(PermissionError):
+                    endpoint._Nodes(graph).resolve(color['name'], 'camera', expected=color['identity'])
 
     def test_camera_native_resolution_enforcement_allows_downscale_refuses_upscale_or_stretch(self):
         import fleet_camera_sender as sender

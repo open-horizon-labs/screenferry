@@ -1,9 +1,13 @@
 """Choose local devices for a workspace or physical computer without a viewer."""
 
 import argparse
+import json
+import subprocess
+import sys
 import threading
 import time
 
+import fleet_endpoint
 from fleet_client import Tailnet
 from fleet_media_control import MediaController
 from fleet_media_window import (
@@ -13,6 +17,7 @@ from fleet_media_window import (
     MediaWindow,
     Pango,
     TITLE,
+    read_live_status,
     send_instance_command,
 )
 from fleet_tether import fleet_offers
@@ -232,6 +237,12 @@ class DestinationWindow(Gtk.Window):
             window.discover()
 
 
+def _valid_camera(pin):
+    return (isinstance(pin, dict) and pin.keys() == {'name', 'identity'}
+            and all(isinstance(v, str) and 0 < len(v) <= 255 and v.isprintable() and v.strip() == v
+                    for v in pin.values()))
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('host', nargs='?', help='Full MagicDNS hostname')
@@ -243,10 +254,32 @@ def main(argv=None):
                         help='Bring an already-running Mediaferry window forward')
     parser.add_argument('--stop', action='store_true',
                         help='Stop active Mediaferry sharing in the running instance')
+    parser.add_argument('--list-cameras', action='store_true',
+                        help='Print local pipewire-0 camera choices as JSON without opening a stream')
+    parser.add_argument('--camera-stdin', action='store_true',
+                        help='Preselect only the Windows camera named by a JSON {name, identity} on stdin')
     args = parser.parse_args(argv)
+    if args.list_cameras:
+        if args.host or args.scan or args.camera_stdin or args.show or args.stop:
+            parser.error('--list-cameras takes no destination or action.')
+        try:
+            print(json.dumps(fleet_endpoint.inventory('pipewire-0')['camera']))
+        except (OSError, ValueError, subprocess.SubprocessError):
+            parser.exit(1, 'Cannot list local cameras.\n')
+        return 0
+    camera = None
+    if args.camera_stdin:
+        if args.stop or args.target != 'windows' or not args.scan:
+            parser.error('--camera-stdin requires --target windows and --scan, without --stop.')
+        try:
+            camera = json.loads(sys.stdin.read(2049))
+        except ValueError:
+            parser.error('Expected a JSON camera selection.')
+        if not _valid_camera(camera):
+            parser.error('Expected one camera name and identity.')
     if args.show and args.stop:
         parser.error('Choose either --show or --stop.')
-    if args.show:
+    if args.show and camera is None:
         return 0 if send_instance_command('SHOW') else 1
     if args.stop:
         return 0 if send_instance_command('STOP') else 1
@@ -261,7 +294,16 @@ def main(argv=None):
         client = _client(args.host, args.workspace, args.target) if args.host is not None else None
     except ValueError as error:
         parser.error(str(error))
-    if send_instance_command('SHOW'):
+    if camera is not None:
+        # Do not surface an unrelated idle picker with its saved selections,
+        # or replace a running instance that rejected or timed out on the request.
+        request = json.dumps([client.host, client.workspace, camera])
+        accepted = send_instance_command('CAMERA ' + request)
+        if accepted is not None:
+            return 0 if accepted else 1
+        if args.show or read_live_status():
+            return 1
+    elif send_instance_command('SHOW'):
         return 0
     if not Gtk.init_check()[0]:
         parser.exit(1, 'Mediaferry needs a local graphical session.\n')
@@ -287,7 +329,18 @@ def main(argv=None):
             target.stop_sharing()
         return False
 
-    server = InstanceServer(show_running, stop_running)
+    def request_camera(payload):
+        target = window.media_window if isinstance(window, DestinationWindow) else window
+        if not target:
+            return False
+        try:
+            host, workspace, pin = json.loads(payload)
+        except (TypeError, ValueError):
+            return False
+        return ((host, workspace) == (target.client.host, target.client.workspace)
+                and _valid_camera(pin) and target.request_camera(pin))
+
+    server = InstanceServer(show_running, stop_running, request_camera)
 
     def finished(*_):
         server.close()
@@ -295,7 +348,9 @@ def main(argv=None):
 
     window.connect('destroy', finished)
     window.show_all()
-    if client and args.scan:
+    if camera is not None:
+        window.request_camera(camera)
+    elif client and args.scan:
         GLib.idle_add(window.discover)
     Gtk.main()
     return 0

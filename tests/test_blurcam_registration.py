@@ -70,6 +70,16 @@ class BlurCamRegistrationTests(unittest.TestCase):
         self.rows.pop()
         self.assertEqual(endpoint.inventory('pipewire-0')['camera'][0]['name'], 'loopback')
 
+    def test_busy_registered_loopback_never_promotes_a_same_named_camera(self):
+        self.assertTrue(endpoint.blurcam_registration(True)[0])
+        self.add_camera(5, 'loopback')
+        self.rows.append({'id': 7, 'type': 'PipeWire:Interface:Link',
+                          'info': {'output-node-id': 3, 'input-node-id': 8}})
+        self.assertFalse(endpoint.blurcam_registration(True)[0])
+        choices = endpoint.inventory('pipewire-0')['camera']
+        self.assertIn('82:5:6', [item['identity'] for item in choices])
+        self.assertFalse(any('registered' in item['label'] for item in choices))
+
     def test_stale_pin_never_moves_to_another_device_or_name(self):
         self.assertTrue(endpoint.blurcam_registration(True)[0])
         for key, value in [('api.v4l2.path', '/dev/video43'), ('node.name', 'another')]:

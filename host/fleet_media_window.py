@@ -97,11 +97,15 @@ def read_live_status():
 
 
 def send_instance_command(command):
+    """Return None for no listener, False on refusal/timeout, True on acknowledgement."""
     path = control_socket_path()
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
             sock.settimeout(0.5)
-            sock.connect(str(path))
+            try:
+                sock.connect(str(path))
+            except (FileNotFoundError, ConnectionRefusedError):
+                return None
             sock.sendall((command + '\n').encode('ascii'))
             return sock.recv(16).strip() == b'OK'
     except OSError:
@@ -109,11 +113,12 @@ def send_instance_command(command):
 
 
 class InstanceServer:
-    """Single-instance local control socket for SHOW/STOP across standalone and Receive-hosted windows."""
+    """Show or stop a window; standalone pickers also accept camera requests while idle."""
 
-    def __init__(self, on_show, on_stop):
+    def __init__(self, on_show, on_stop, on_camera=None):
         self._on_show = on_show
         self._on_stop = on_stop
+        self._on_camera = on_camera
         self._path = control_socket_path()
         self._sock = None
         self._watch = None
@@ -143,8 +148,12 @@ class InstanceServer:
             with conn:
                 conn.settimeout(0.2)
                 try:
-                    cmd = conn.recv(32).decode('ascii', errors='ignore').strip()
-                except OSError:
+                    with conn.makefile('rb') as stream:
+                        line = stream.readline(4096)
+                    if not line.endswith(b'\n'):
+                        continue
+                    cmd = line[:-1].decode('ascii')
+                except (OSError, UnicodeError):
                     continue
                 try:
                     if cmd == 'SHOW':
@@ -153,6 +162,11 @@ class InstanceServer:
                     elif cmd == 'STOP':
                         GLib.idle_add(self._on_stop)
                         conn.sendall(b'OK\n')
+                    elif cmd.startswith('CAMERA ') and self._on_camera:
+                        # Run on the GTK thread and acknowledge only an accepted scan.
+                        if self._on_camera(cmd[7:]):
+                            GLib.idle_add(self._on_show)
+                            conn.sendall(b'OK\n')
                 except OSError:
                     pass
         return True
@@ -196,6 +210,14 @@ def _load_prefs(client, remote):
             if role in ROLES and isinstance(name, str) and name}
 
 
+def _preference(role, item):
+    # Camera names can refer to several sensors or be reused on reconnect.
+    # '@' cannot occur in a node name, so old name-only saves stay Off.
+    if role == 'camera':
+        return f"{item['name']}@{item['identity']}"
+    return item['name']
+
+
 def _save_prefs(client, remote, selected):
     file = _prefs_file()
     try:
@@ -205,7 +227,7 @@ def _save_prefs(client, remote, selected):
     except (FileNotFoundError, OSError, ValueError):
         existing = {}
     existing[_prefs_key(client, remote)] = {
-        role: item['name'] for role, item in selected.items() if role in ROLES
+        role: _preference(role, item) for role, item in selected.items() if role in ROLES
     }
     _write_json(file, existing)
 
@@ -223,6 +245,7 @@ class MediaWindow(Gtk.Window):
         windows = client.target == 'windows'
         self.phase = 'idle'
         self.devices = None
+        self._requested_camera = None
         self._active_roles = ()
         self._active_devices = {}
         self._hidden = False
@@ -330,9 +353,10 @@ class MediaWindow(Gtk.Window):
             for index, item in enumerate(items, 1):
                 label = item['label']
                 if labels[label] > 1 or label == 'Off':
-                    label = f"{label} — {item['name']}"
+                    detail = item['identity'] if role == 'camera' else item['name']
+                    label = f'{label} — {detail}'
                 choice.append_text(label)
-                if wanted and item['name'] == wanted:
+                if wanted and _preference(role, item) == wanted:
                     active = index
             choice.set_active(active)
             choice.set_tooltip_text(None)
@@ -373,6 +397,15 @@ class MediaWindow(Gtk.Window):
 
         self.controller.register_blurcam(done)
 
+    def request_camera(self, camera):
+        """Preselect one exact local camera, never start or alter a share."""
+        if (self.client.target != 'windows' or self.phase != 'idle' or not self.available()
+                or self.remote.get_text().strip() != 'pipewire-0'):
+            return False
+        self._requested_camera = camera
+        self.discover()
+        return True
+
     def discover(self, *_):
         if not self.scan.get_sensitive() or not self.available():
             return
@@ -398,7 +431,20 @@ class MediaWindow(Gtk.Window):
             if devices is None:
                 self.status.set_text('Could not scan PipeWire. Check the local graph and scan again.')
                 return
-            self.populate(devices, saved=_load_prefs(self.client, remote))
+            if self._requested_camera is not None:
+                # Keep this picker camera-only by default even on retries. Never
+                # restore saved devices when a requested sensor is unavailable.
+                pin = self._requested_camera
+                matches = [item for item in devices.get('camera', ())
+                           if (item['name'], item['identity']) == (pin['name'], pin['identity'])]
+                if remote != 'pipewire-0' or len(matches) != 1:
+                    self.status.set_text('The requested camera is busy or unavailable. '
+                                         'Refresh Fleet VDI and choose a camera again.')
+                    return
+                saved = {'camera': _preference('camera', pin)}
+            else:
+                saved = _load_prefs(self.client, remote)
+            self.populate(devices, saved=saved)
             if not devices:
                 self.status.set_text(f'{self.media_name} is unavailable. Check the workspace and scan again.')
             elif any(devices.values()):
@@ -422,8 +468,12 @@ class MediaWindow(Gtk.Window):
         if self.blurcam:
             self.blurcam.set_sensitive(not selected and self.remote.get_text().strip() == 'pipewire-0')
         self.action.get_style_context().add_class('suggested-action')
-        self.status.set_text('Sharing continues when you switch windows.'
-                             if selected else 'Choose at least one device. All others stay off.')
+        if self._requested_camera is not None and 'camera' in selected:
+            self.status.set_text(f"Camera to Windows: {selected['camera']['label']}. "
+                                 'Review your devices, then press Start sharing.')
+        else:
+            self.status.set_text('Sharing continues when you switch windows.'
+                                 if selected else 'Choose at least one device. All others stay off.')
 
     def _sync_live(self):
         live = self.phase in ('connecting', 'live')
