@@ -8,6 +8,16 @@ static void Check(bool condition, string scenario)
     if (!condition) throw new InvalidOperationException(scenario);
 }
 
+const string launcher = @"C:\Apps\Editor\start.exe";
+Check(WindowPolicy.SameApplication("editor", launcher, null, @"C:\apps\Editor\START.exe"), "Win32 image mismatch");
+Check(WindowPolicy.SameApplication("editor", launcher, "editor", @"C:\Apps\Editor\bin\view.exe"), "Launcher handoff lost");
+Check(!WindowPolicy.SameApplication("editor", launcher, "editor", @"C:\Apps\EditorOther\view.exe"), "False folder prefix");
+Check(!WindowPolicy.SameApplication("editor", launcher, "other", launcher), "Conflicting identity reused shared executable");
+Check(!WindowPolicy.SameApplication("editor", launcher, null, @"D:\Editor\start.exe"), "Matched only the executable name");
+Check(WindowPolicy.SameApplication("pack!app", null, "pack!app", null), "Packaged identity lost");
+Check(!WindowPolicy.SameApplication("pack!app", null, "pack!other", null), "Selected another packaged app");
+Check(!WindowPolicy.SameApplication(null, null, null, null), "Missing identities matched");
+
 static byte[] PackDesktops(params Guid[] ids)
 {
     var packed = new byte[ids.Length * 16];

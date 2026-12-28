@@ -48,9 +48,11 @@ internal sealed class WindowTarget : IDisposable
             "Progman" or "WorkerW" or "Shell_TrayWnd" or "Shell_SecondaryTrayWnd";
     }
 
-    private static bool Shareable(nint hwnd) => hwnd != 0 && hwnd != GetDesktopWindow() && hwnd != GetShellWindow()
+    private static bool Eligible(nint hwnd) => hwnd != 0 && hwnd != GetDesktopWindow() && hwnd != GetShellWindow()
         && GetWindow(hwnd, 4) == 0 && (GetWindowLongW(hwnd, -20) & 0x80) == 0 // no owner or WS_EX_TOOLWINDOW
-        && !IsIconic(hwnd) && GetWindowDisplayAffinity(hwnd, out uint affinity) && affinity == 0 && !DesktopSurface(hwnd);
+        && GetWindowDisplayAffinity(hwnd, out uint affinity) && affinity == 0 && !DesktopSurface(hwnd);
+
+    private static bool Shareable(nint hwnd) => !IsIconic(hwnd) && Eligible(hwnd);
 
     private bool Selected()
     {
@@ -89,7 +91,7 @@ internal sealed class WindowTarget : IDisposable
         throw new TimeoutException();
     }
 
-    private static string Label(string text, int limit)
+    internal static string Label(string text, int limit)
     {
         var label = new StringBuilder(Math.Min(text.Length, limit));
         foreach (var rune in text.EnumerateRunes())
@@ -101,7 +103,33 @@ internal sealed class WindowTarget : IDisposable
         return label.ToString().Trim();
     }
 
-    public static void List(Stream pipe, SecurityIdentifier user)
+    // A minimized match may be restored on an explicit launch, never listed or
+    // captured while minimized. Avoid choosing between multiple minimized windows.
+    internal static bool Reuse(StartApp app, SecurityIdentifier user)
+    {
+        nint restore = 0;
+        foreach (var hwnd in Desktop.Windows())
+        {
+            try
+            {
+                if (!Eligible(hwnd) || Desktop.AppCandidate(hwnd, user, out _) is not { } owner
+                    || !AppWindow.Matches(app, hwnd, owner.Pid, owner.Started)) continue;
+                if (!IsIconic(hwnd)) return true;
+                if (restore != 0) throw new InvalidOperationException("Restore the intended window in Windows.");
+                restore = hwnd;
+            }
+            catch (Exception e) when (e is ArgumentException or Win32Exception) { }
+        }
+        if (restore == 0) return false;
+        Desktop.RequireInteractive();
+        if (!Eligible(restore) || Desktop.AppCandidate(restore, user, out _) is not { } match
+            || !AppWindow.Matches(app, restore, match.Pid, match.Started))
+            throw new UnauthorizedAccessException();
+        if (IsIconic(restore)) ShowWindowAsync(restore, 9); // SW_RESTORE
+        return true;
+    }
+
+    public static void List(Stream pipe, SecurityIdentifier user, StartApp? filter = null)
     {
         Desktop.RequireInteractive();
         using var result = new MemoryStream();
@@ -115,6 +143,7 @@ internal sealed class WindowTarget : IDisposable
                 try
                 {
                     if (!Shareable(hwnd) || Desktop.AppCandidate(hwnd, user, out var location) is not { } owner) continue;
+                    if (filter != null && !AppWindow.Matches(filter, hwnd, owner.Pid, owner.Started)) continue;
                     string app = Label(owner.App, 160);
                     if (app.Length == 0) continue;
                     if (Listed.TryGetValue(hwnd, out var target)
@@ -216,5 +245,6 @@ internal sealed class WindowTarget : IDisposable
     [DllImport("user32.dll")] private static extern nint GetWindow(nint hwnd, int command);
     [DllImport("user32.dll")] private static extern int GetWindowLongW(nint hwnd, int index);
     [DllImport("user32.dll")] private static extern bool IsIconic(nint hwnd);
+    [DllImport("user32.dll")] private static extern bool ShowWindowAsync(nint hwnd, int command);
     [DllImport("user32.dll")] private static extern bool GetWindowDisplayAffinity(nint hwnd, out uint affinity);
 }

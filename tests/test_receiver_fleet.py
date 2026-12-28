@@ -142,6 +142,40 @@ class FleetTests(unittest.TestCase):
                     with self.assertRaises((ValueError, RuntimeError)):
                         receiver.app_windows('mac', None, 'macos')
 
+    def test_direct_start_menu_uses_catalog_id_and_returns_only_window_choices(self):
+        item = dict(id='d' * 32, name='Photo editor')
+        window = dict(id='e' * 32, app='Editor', title='New photo')
+        def guest(alias, token=None):
+            reply = json.dumps([item if token is None else window], separators=(',', ':'))
+            return [sys.executable, '-c', f'print({reply!r})']
+        with patch('fleet_apps.launch_command', side_effect=guest) as command:
+            self.assertEqual(receiver.installed_apps('guest', None, 'windows'), [item])
+            self.assertEqual(receiver.launch_app('guest', None, 'windows', item['id']), [window])
+            command.assert_called_with('guest', item['id'])
+            for brand, key in [('macos', item['id']), ('windows', 'Editor.exe'), ('windows', None)]:
+                with self.assertRaises(ValueError):
+                    receiver.launch_app('guest', None, brand, key)
+            self.assertEqual(command.call_count, 2)
+        with patch('fleet_apps.launch_command', return_value=guest('guest')):
+            with self.assertRaises(ValueError):
+                receiver.launch_app('guest', None, 'windows', item['id'])
+
+    def test_launch_is_explicit_and_never_grants_stream_or_control(self):
+        base = ['--fleet', HOST, 'desk', '--target', 'windows']
+        with patch('fleet_client.Tailnet') as client, patch.object(receiver, 'connect_app') as view, \
+                patch('sys.stdout') as output, patch('sys.stderr'):
+            for options in (['--launch-app', 'app.exe'], ['--list-apps', '--keyboard'],
+                            ['--launch-app', 'a' * 32, '--mouse'], ['--list-apps', '--low-bandwidth'],
+                            ['--list-apps', '--window', 'e' * 32], ['--list-apps', '--target', 'macos']):
+                with self.assertRaises(SystemExit):
+                    receiver.main(base + options)
+            client.assert_not_called()
+            client.return_value.launch_app.return_value = []
+            receiver.main(base + ['--launch-app', 'a' * 32])
+            client.return_value.launch_app.assert_called_once_with('a' * 32)
+            output.write.assert_any_call('[]')
+            view.assert_not_called()
+
     def test_fleet_windows_need_the_complete_reply_before_the_deadline(self):
         for target in ('windows', 'macos'):
             for reply, error in [(b'[]\n', None), (b'[]\n[]\n', ValueError), (b'', RuntimeError),

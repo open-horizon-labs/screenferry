@@ -26,12 +26,13 @@ internal static partial class Program
     [MTAThread]
     private static int Main(string[] args)
     {
-        bool windows = args is ["--list-windows" or "--window-codecs"] ||
+        bool windows = args is ["--list-windows" or "--window-codecs" or "--list-apps"] ||
+            args is ["--launch-app", var launchId] && WindowStream.ValidId(launchId) ||
             args is ["--window" or "--window-nv12" or "--window-bgra", var id, var mask] && WindowStream.Valid(id, mask);
         if (!windows && args is not ([] or ["--broker"] or ["--clipboard"] or ["--clipboard-check"] or
                 ["--clipboard-read"] or ["--clipboard-png"] or ["--clipboard-png-read"]))
         {
-            Console.Error.WriteLine("Usage: screenferry-accessibility [--broker | --clipboard | --clipboard-check | --clipboard-read | --clipboard-png | --clipboard-png-read | --list-windows | --window-codecs | --window ID MASK | --window-nv12 ID MASK | --window-bgra ID MASK]");
+            Console.Error.WriteLine("Usage: screenferry-accessibility [--broker | --clipboard | --clipboard-check | --clipboard-read | --clipboard-png | --clipboard-png-read | --list-apps | --launch-app ID | --list-windows | --window-codecs | --window ID MASK | --window-nv12 ID MASK | --window-bgra ID MASK]");
             return 2;
         }
         try
@@ -207,6 +208,8 @@ internal static partial class Program
             case WindowStream.CodecsMode:
                 connection.WriteByte(WindowStream.BgraMode);
                 return;
+            case WindowStream.AppsMode:
+            case WindowStream.LaunchMode:
             case WindowStream.BgraMode:
             case WindowStream.ListMode:
             case WindowStream.StreamMode:

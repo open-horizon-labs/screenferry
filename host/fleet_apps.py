@@ -10,7 +10,10 @@ import socket
 
 _TOKEN = re.compile('[0-9a-f]{32}')
 _CONTROL = re.compile(r'[\x00-\x1f\x7f-\x9f\ud800-\udfff]')
-_LIMIT = 65536
+WINDOW_LIMIT = 65536
+APP_LIMIT = 524288
+LIST_TIMEOUT = 12
+LAUNCH_TIMEOUT = 22
 _FILTER = Path(__file__).resolve().parents[1] / 'build/screenferry-window-filter'
 
 
@@ -55,6 +58,21 @@ class LiveControl:
             self.legacy -= 1
             if app:
                 self.legacy_apps -= 1
+
+    @contextmanager
+    def launch(self):
+        # Opening another app alongside ordinary viewers is allowed, but it
+        # can change focus. Never queue it behind an agent action or takeover.
+        if self.owner or self.writing:
+            raise PermissionError
+        self.writing = True
+        self.generation += 1
+        try:
+            yield
+        finally:
+            # Discard agent handles acquired during startup, too.
+            self.generation += 1
+            self.writing = False
 
     def continue_interrupted(self, device, token):
         # Closing the guest window itself can make reattaching impossible.
@@ -115,25 +133,56 @@ def _window(fields):
     return item
 
 
-def parse_windows(raw: bytes) -> list[dict]:
+def _app(fields):
+    item = dict(fields)
+    if len(fields) != 2 or item.keys() != {'id', 'name'}:
+        raise ValueError('Expected exactly one id and name')
+    token, name = item['id'], item['name']
+    if (not isinstance(token, str) or not _TOKEN.fullmatch(token)
+            or not isinstance(name, str) or not 1 <= len(name) <= 256 or _CONTROL.search(name)):
+        raise ValueError('Invalid guest application')
+    return item
+
+
+def _parse_list(raw, entry, limit, count):
     """Validate the entire guest response, including its single LF terminator."""
-    if not isinstance(raw, bytes) or len(raw) > _LIMIT or not raw.endswith(b']\n'):
-        raise ValueError('Expected a bounded window list')
+    if not isinstance(raw, bytes) or len(raw) > limit or not raw.endswith(b']\n'):
+        raise ValueError('Expected a bounded guest list')
     try:
         text = raw.decode('utf-8')
-        windows = json.loads(text, object_pairs_hook=_window)
+        items = json.loads(text, object_pairs_hook=entry)
     except RecursionError:
-        raise ValueError('Invalid window list') from None
-    if (not isinstance(windows, list) or len(windows) > 128
-            or not all(isinstance(w, dict) for w in windows)
-            or len({w['id'] for w in windows}) != len(windows)):
-        raise ValueError('Expected distinct guest windows')
+        raise ValueError('Invalid guest list') from None
+    if (not isinstance(items, list) or len(items) > count
+            or not all(isinstance(item, dict) for item in items)
+            or len({item['id'] for item in items}) != len(items)):
+        raise ValueError('Expected distinct guest IDs')
     # Allow different JSON string escapes from native serializers, but no
     # whitespace outside strings except the terminator (including extra lines).
     for match in re.finditer(r'"(?:[^"\\]++|\\.)*"|[ \t\r\n]', text):
         if text[match.start()] != '"' and match.end() != len(text):
-            raise ValueError('Expected compact window list')
-    return windows
+            raise ValueError('Expected compact guest list')
+    return items
+
+
+def parse_windows(raw: bytes) -> list[dict]:
+    return _parse_list(raw, _window, WINDOW_LIMIT, 128)
+
+
+def parse_apps(raw: bytes) -> list[dict]:
+    return _parse_list(raw, _app, APP_LIMIT, 2048)
+
+
+def launch_command(alias, token=None):
+    """An installed launcher is not a window, command line or input grant."""
+    from remote_shell import ssh
+
+    program = 'screenferry-accessibility.exe'
+    if token is None:
+        return ssh(alias, program, '--list-apps')
+    if not isinstance(token, str) or not _TOKEN.fullmatch(token):
+        raise ValueError('Expected a guest application ID')
+    return ssh(alias, program, '--launch-app', token)
 
 
 def guest_command(target, alias, args, *, nv12=False, bgra=False):
@@ -157,14 +206,51 @@ def guest_command(target, alias, args, *, nv12=False, bgra=False):
     return receiver.ssh(alias, program, mode, *args)
 
 
-async def _list(source, proc, writer, valid):
-    async with asyncio.timeout(12):
+async def _disconnected(valid):
+    while valid():
+        await asyncio.sleep(.1)
+
+
+async def _query(writer, command, valid, parse, limit, timeout):
+    """Forward one complete successful reply, never input or diagnostic output."""
+    import fleet_vm
+
+    async def reply():
         raw = await source.readline()
-        parse_windows(raw)
+        parse(raw)
         if await source.read(1) or await proc.wait() or not valid():
             return
         writer.write(raw)
         await writer.drain()
+
+    local, child = socket.socketpair()
+    proc = None
+    with child:
+        source, sink = await asyncio.open_unix_connection(sock=local, limit=limit)
+        try:
+            if not valid():
+                return
+            async with asyncio.timeout(timeout):
+                proc = await asyncio.create_subprocess_exec(*command, stdin=asyncio.subprocess.DEVNULL,
+                                                            stdout=child, stderr=asyncio.subprocess.DEVNULL)
+                child.close()  # EOF now depends only on the guest.
+                await fleet_vm._race(_disconnected(valid), reply())
+        finally:
+            sink.close()
+            if proc is not None:
+                await fleet_vm._stop(proc)
+
+
+async def serve_launch(writer, alias, valid, seat, token=None):
+    try:
+        command = launch_command(alias, token)
+    except ValueError:
+        raise PermissionError from None
+    if token is None:
+        await _query(writer, command, valid, parse_apps, APP_LIMIT, LIST_TIMEOUT)
+    else:
+        with seat.launch():
+            await _query(writer, command, valid, parse_windows, WINDOW_LIMIT, LAUNCH_TIMEOUT)
 
 
 async def serve(reader, writer, target, alias, args, valid, *, live=None):
@@ -180,34 +266,30 @@ async def serve(reader, writer, target, alias, args, valid, *, live=None):
         command = guest_command(target, alias, args, nv12=offload)
     except ValueError:
         raise PermissionError from None
-    if args:
-        flags = await fleet_vm._greeting(reader, target, eligible=offload)
-        if '--text-clarity' in flags:
-            # Only switch the wire when both the filter and the signed-in
-            # broker can carry the original RGB pixels. Never upsample NV12.
-            from remote_shell import ssh
-            if (pinned and valid() and await fleet_vm._supports([_FILTER, '--probe-text-clarity'], b'AVC444')
-                    and valid() and await fleet_vm._supports(
-                        ssh(alias, 'screenferry-accessibility.exe', '--window-codecs'), b'BGRA')):
-                command = guest_command(target, alias, args, bgra=True)
-            else:
-                flags.clear()
-
-    async def disconnected():
-        # A peer can leave while the guest is still starting or not drawing.
-        while valid():
-            await asyncio.sleep(.1)
+    if not args:
+        return await _query(writer, command, valid, parse_windows, WINDOW_LIMIT, LIST_TIMEOUT)
+    flags = await fleet_vm._greeting(reader, target, eligible=offload)
+    if '--text-clarity' in flags:
+        # Only switch the wire when both the filter and the signed-in
+        # broker can carry the original RGB pixels. Never upsample NV12.
+        from remote_shell import ssh
+        if (pinned and valid() and await fleet_vm._supports([_FILTER, '--probe-text-clarity'], b'AVC444')
+                and valid() and await fleet_vm._supports(
+                    ssh(alias, 'screenferry-accessibility.exe', '--window-codecs'), b'BGRA')):
+            command = guest_command(target, alias, args, bgra=True)
+        else:
+            flags.clear()
 
     if not valid():
         return
     # As in serve_vm, a socketpair lets us discard a flooding guest's output
     # and reap SSH without waiting on a paused subprocess stdout transport.
     local, child = socket.socketpair()
-    source, sink = await asyncio.open_unix_connection(sock=local, limit=_LIMIT)
+    source, sink = await asyncio.open_unix_connection(sock=local, limit=WINDOW_LIMIT)
     proc = encoder = None
     try:
         with child:
-            if offload or (args and '--text-clarity' in flags):
+            if offload or '--text-clarity' in flags:
                 # Input still goes straight to SSH. Never expose raw pixels to
                 # the viewer or buffer them in the asyncio event loop.
                 raw, capture = socket.socketpair()
@@ -218,22 +300,18 @@ async def serve(reader, writer, target, alias, args, valid, *, live=None):
             else:
                 proc = await asyncio.create_subprocess_exec(*command, stdin=child, stdout=child,
                                                             stderr=asyncio.subprocess.DEVNULL)
-        if args:
-            # SFI2 still requires explicit selection within the requested mask.
-            # No external input, QEMU feedback or display presentation callback.
-            job = fleet_vm._session(reader, writer, source, sink, valid, int(args[1]),
-                                    extra_input=None, adaptive=False, presented=None, allow_hevc='--hevc' in flags,
-                                    low_bandwidth='--low-bandwidth' in flags, allow_444='--text-clarity' in flags,
-                                    live=live)
-        else:
-            sink.write_eof()
-            job = _list(source, proc, writer, valid)
+        # SFI2 still requires explicit selection within the requested mask.
+        # No external input, QEMU feedback or display presentation callback.
+        job = fleet_vm._session(reader, writer, source, sink, valid, int(args[1]),
+                                extra_input=None, adaptive=False, presented=None, allow_hevc='--hevc' in flags,
+                                low_bandwidth='--low-bandwidth' in flags, allow_444='--text-clarity' in flags,
+                                live=live)
         # SSH also owns a copy of child for input, so the encoder exiting
         # won't necessarily produce EOF on source. Revoke both together.
         if encoder is not None:
-            await fleet_vm._race(disconnected(), job, encoder.wait())
+            await fleet_vm._race(_disconnected(valid), job, encoder.wait())
         else:
-            await fleet_vm._race(disconnected(), job)
+            await fleet_vm._race(_disconnected(valid), job)
     finally:
         # EOF ends this guest's input ownership even before its first frame.
         sink.close()

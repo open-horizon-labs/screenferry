@@ -13,6 +13,99 @@ import clipferry_windows
 import receiver
 
 
+class _InstalledApps(Gtk.Box):
+    """A searchable catalog, separate from the live window IDs."""
+    def __init__(self, selected):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.selected = selected
+        self.choice = None
+        self.search = Gtk.SearchEntry(placeholder_text='Search installed apps')
+        self.add(self.search)
+        self.scroll = Gtk.ScrolledWindow(shadow_type=Gtk.ShadowType.IN, min_content_height=124)
+        self.scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.add(self.scroll)
+        self.rows = Gtk.TreeView(headers_visible=False, enable_search=False, activate_on_single_click=True)
+        self.rows.get_accessible().set_name('Installed apps')
+        cell = Gtk.CellRendererText(ellipsize=Pango.EllipsizeMode.END, ypad=5)
+        self.rows.append_column(Gtk.TreeViewColumn('App', cell, text=0))
+        self.rows.set_has_tooltip(True)
+        self.rows.connect('query-tooltip', self._tooltip)
+        self.scroll.add(self.rows)
+        self.empty = Gtk.Label(label='No matching apps. Try another name.', xalign=0)
+        self.add(self.empty)
+        self.summary = Gtk.Box(spacing=8)
+        self.name = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END)
+        self.summary.pack_start(self.name, True, True, 0)
+        change = Gtk.Button.new_with_mnemonic('_Change app…')
+        change.connect('clicked', self._browse)
+        self.summary.add(change)
+        self.add(self.summary)
+        self.rows.connect('row-activated', self._choose)
+        self.search.connect('changed', self._filter)
+        self.search.connect('activate', self._choose_first)
+        self.show_all()
+        self.set_no_show_all(True)
+        self.hide()
+
+    def populate(self, apps):
+        store = Gtk.ListStore(str, str, str)
+        for app in apps:
+            store.append((app['name'], app['id'], app['name'].casefold()))
+        model = store.filter_new()
+        self.terms = []
+        model.set_visible_func(lambda m, it, _: all(term in m[it][2] for term in self.terms))
+        self.rows.set_model(model)
+        self.show()
+        self._browse()
+
+    def _browse(self, *_):
+        self.choice = None
+        self.summary.hide()
+        self.search.show()
+        self.scroll.show()
+        self.empty.hide()
+        self.search.grab_focus()
+        self.selected()
+
+    def _filter(self, entry):
+        model = self.rows.get_model()
+        if model is None:
+            return
+        self.terms = entry.get_text().casefold().split()
+        model.refilter()
+        self.rows.get_vadjustment().set_value(0)
+        empty = model.get_iter_first() is None
+        self.scroll.set_visible(not empty)
+        self.empty.set_visible(empty)
+
+    @staticmethod
+    def _tooltip(rows, x, y, keyboard, tooltip):
+        found, _, _, model, path, it = rows.get_tooltip_context(x, y, keyboard)
+        if found:
+            tooltip.set_text(model[it][0])
+            rows.set_tooltip_row(tooltip, path)
+        return found
+
+    def _choose_first(self, *_):
+        if self.rows.get_model().get_iter_first() is not None:
+            self._choose(self.rows, 0, None)
+
+    def _choose(self, rows, path, _column):
+        name, self.choice, _ = rows.get_model()[path]
+        self.name.set_text(name)
+        self.name.set_tooltip_text(name)
+        self.search.hide()
+        self.scroll.hide()
+        self.summary.show()
+        self.selected()
+
+    def clear(self):
+        self.choice = None
+        self.hide()
+        self.rows.set_model(None)
+        self.search.set_text('')
+
+
 class ReceivePanel(Gtk.Box):
     def __init__(self, *, open_app=None):
         super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=10)
@@ -108,6 +201,9 @@ class ReceivePanel(Gtk.Box):
         self.app_list.get_cells()[0].set_property('ellipsize', Pango.EllipsizeMode.END)
         self.app_row = self.field('Application _window', self.app_list)
         self.app_row.set_no_show_all(True)
+        self.catalog = _InstalledApps(self._app_selected)
+        self.settings.add(self.catalog)
+        self._launch_inputs = None
         self.watch = Gtk.CheckButton.new_with_mnemonic('_Watch an agent · F8 takes control, F9 returns it')
         self.watch.set_no_show_all(True)
         self.watch.connect('toggled', self._watch_changed)
@@ -205,6 +301,10 @@ class ReceivePanel(Gtk.Box):
         self.action.get_style_context().add_class('suggested-action')
         actions = Gtk.Box(spacing=8)
         actions.pack_start(self.action, True, True, 0)
+        self.find_apps = Gtk.Button.new_with_mnemonic('Find _apps')
+        self.find_apps.set_no_show_all(True)
+        self.find_apps.connect('clicked', self._switch_apps)
+        actions.add(self.find_apps)
         self.add_app = Gtk.Button.new_with_mnemonic('Open an _app window…')
         self.add_app.set_no_show_all(True)
         self.add_app.connect('clicked', self.choose_app)
@@ -279,6 +379,8 @@ class ReceivePanel(Gtk.Box):
             self.reset()
 
     def _cancel_discovery(self, *_):
+        if self.app_request is not None:
+            self.reset()
         self._request = self._renew_request = None
         self._renewed = None
         self.search.set_sensitive(True)
@@ -542,7 +644,8 @@ class ReceivePanel(Gtk.Box):
 
     def update_clipboard(self, *_):
         self.clip_request = None
-        windows_app = self.kind.get_active_id() == 'windows-app' and bool(self.app_list.get_active_id())
+        windows_app = self.kind.get_active_id() == 'windows-app' and bool(
+            self.app_list.get_active_id() or self.catalog.choice)
         supported = (self.windows or windows_app
                      or (self.kind.get_active_id() == 'fleet-windows'
                          and self.use.get_active_id() == 'display'))
@@ -661,9 +764,15 @@ class ReceivePanel(Gtk.Box):
 
     def reset(self, *_):
         self.output.remove_all()
-        self.app_request = None
+        if self.app_request is not None:
+            self.app_request = None
+            self.settings.set_sensitive(True)
+        self._launch_inputs = None
+        self.catalog.clear()
         self.app_row.hide()
         self.app_list.remove_all()
+        self.find_apps.set_visible(self.kind.get_active_id() == 'windows-app')
+        self.find_apps.set_label('Find _apps')
         self.watch.hide()
         self.watch.set_active(False)
         self.direct.set_visible(self.application)
@@ -709,12 +818,14 @@ class ReceivePanel(Gtk.Box):
             return
         if self.application:
             self.action.set_sensitive(self.has_destination() if self.fleet else bool(self._app_host()))
+            self.find_apps.set_sensitive(self.action.get_sensitive())
             self.action.set_label('_Find windows')
             if direct_windows and len(self.guest_aliases.get_model()) and not self._app_host():
                 self.status.set_text('Choose a known Windows guest or type its SSH address. Clipboard stays off.')
             else:
-                self.status.set_text('Choose a running window without taking over a display.' if self.fleet else
-                                     'Use the signed-in guest’s SSH address, not the hypervisor.')
+                self.status.set_text('Use the signed-in guest’s SSH address, not the hypervisor.' if not self.fleet else
+                                     'Find an open window or start an installed app.' if self.fleet_target == 'windows' else
+                                     'Choose a running window without taking over a display.')
             return
         if self.fleet:
             self.action.set_sensitive(self.has_destination())
@@ -980,18 +1091,29 @@ class ReceivePanel(Gtk.Box):
         if not self.application:
             return
         watching = self.watch.get_active()
-        selected = self.app_list.get_active_id() is not None and not watching
-        self.mouse.set_active(selected)
-        self.keyboard.set_active(selected)
+        installed = self.catalog.get_visible()
+        selected = bool(self.catalog.choice if installed else self.app_list.get_active_id()) and not watching
+        keyboard, mouse, clipboard, paste = self._launch_inputs or (True, True, self.fleet_target == 'windows', None)
+        self.mouse.set_active(selected and mouse)
+        self.keyboard.set_active(selected and keyboard)
         self.inputs.set_visible(selected)
-        self.clipboard.set_active(selected and self.fleet_target == 'windows')
-        self.clip_paste.set_active_id('standard')
+        self.clipboard.set_active(selected and clipboard)
+        self.clip_paste.set_active_id(paste or 'standard')
         self.update_clipboard()
-        self.action.set_label('_Watch window' if watching else '_Open window' if selected else '_Find windows')
+        if installed:
+            self.action.set_label('_Start or open app')
+            self.action.set_sensitive(selected)
+        else:
+            self.action.set_label('_Watch window' if watching else '_Open window' if selected else '_Find windows')
         if watching:
             self.status.set_text('Starts view only. Closing while in control leaves the agent paused.')
+        elif installed and selected:
+            self.status.set_text('Opens an existing window if available. Uncheck Keyboard and Mouse for view only.')
         elif selected:
-            self.status.set_text('Keyboard and mouse enabled for this window. Uncheck both for view only.')
+            self.status.set_text('Uncheck Keyboard and Mouse for view only.' if self._launch_inputs else
+                                 'Keyboard and mouse enabled for this window. Uncheck both for view only.')
+        elif installed:
+            self.status.set_text('Choose an app. This list expires after 2 minutes.')
 
     def _app_host(self):
         if self.fleet:
@@ -1009,59 +1131,109 @@ class ReceivePanel(Gtk.Box):
         self.text_clarity.set_active(False)
         return selected
 
-    def _application_action(self):
+    def _switch_apps(self, *_):
+        if self.app_request is not None:
+            self.reset()
+            self.status.set_text('Stopped waiting. Use Find windows to check what’s open.')
+        elif self.find_apps.is_sensitive():
+            self._query_apps(installed=not self.catalog.get_visible())
+
+    def _app_inputs(self):
+        keyboard = self.keyboard.get_active()
+        clipboard = self.fleet_target == 'windows' and keyboard and self.clipboard.get_active()
+        paste = (self.clip_paste.get_active_id() or 'standard') if clipboard else None
+        return keyboard, self.mouse.get_active(), clipboard, paste
+
+    def _query_apps(self, *, installed=False, launch=None):
         if self.fleet and not self.current_destination():
             return
         host = self._app_host()
         workspace = self.workspace.get_text().strip() if self.fleet else None
         target = self.fleet_target
-        token = self.app_list.get_active_id()
-        if not token:
-            request = self.app_request = object()
-            self.action.set_sensitive(False)
-            self.status.set_text('Looking for windows…')
+        grants = self._app_inputs() if launch else None
+        self.reset()
+        request = self.app_request = object()
+        self.action.set_sensitive(False)
+        self.find_apps.set_label('_Cancel')
+        if launch:
+            self.settings.set_sensitive(False)
+            self.status.set_text('Starting app… Cancel stops waiting, not the app.')
+        else:
+            self.status.set_text('Looking for installed apps…' if installed else 'Looking for windows…')
 
-            def listed(windows, error):
-                if self.app_request is not request:
-                    return
-                self.app_request = None
-                self.action.set_sensitive(True)
-                if self.fleet and not self.current_destination():
-                    return
-                self.app_list.remove_all()
-                if not windows:
-                    self.app_row.hide()
-                    self.status.set_text(error or 'No shareable windows. Check that the guest is unlocked.')
-                    return
+        def listed(items, error):
+            if self.app_request is not request:
+                return
+            self.app_request = None
+            self.settings.set_sensitive(True)
+            self.action.set_sensitive(True)
+            self.find_apps.set_label('Find _apps')
+            if self.fleet and not self.current_destination():
+                return
+            if error is not None:
+                self.status.set_text(f'{error} Use Find apps again to retry.' if launch else error)
+            elif installed and items:
+                self.catalog.populate(items)
+                self.find_apps.set_label('_Find windows')
+            elif installed:
+                self.status.set_text('No installed apps found. Try Find windows instead.')
+            elif not items:
+                self.status.set_text('App started. Use Find windows to refresh when its window appears.' if launch else
+                                     'No shareable windows. Check that the guest is unlocked.')
+            else:
+                self._launch_inputs = grants
                 self.app_list.append_text('Choose a window')
-                for item in windows:
+                for item in items:
                     label = item['app'] + (' — ' + item['title'] if item['title'] else '')
                     self.app_list.append(item['id'], label)
                 self.app_list.set_active(0)
                 self.app_row.show()
-                self.status.set_text('Choose a window, or find windows again to refresh.')
-
-            def lookup():
-                try:
-                    windows = receiver.app_windows(host, workspace, target)
-                except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
-                    GLib.idle_add(listed, None, str(exc))
+                if launch and len(items) == 1:
+                    self.app_list.set_active(1)
+                    self._application_action()
                 else:
-                    GLib.idle_add(listed, windows, None)
+                    self.status.set_text('App started. Choose which window to open.' if launch else
+                                         'Choose a window, or find windows again to refresh.')
 
-            threading.Thread(target=lookup, daemon=True).start()
+        def lookup():
+            if self.app_request is not request:
+                return
+            try:
+                if launch:
+                    items = receiver.launch_app(host, workspace, target, launch)
+                elif installed:
+                    items = receiver.installed_apps(host, workspace, target)
+                else:
+                    items = receiver.app_windows(host, workspace, target)
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+                GLib.idle_add(listed, None, str(exc))
+            else:
+                GLib.idle_add(listed, items, None)
+
+        threading.Thread(target=lookup, daemon=True).start()
+
+    def _application_action(self):
+        if self.fleet and not self.current_destination():
+            return
+        if self.catalog.get_visible():
+            if token := self.catalog.choice:
+                self._query_apps(launch=token)
+            return
+        token = self.app_list.get_active_id()
+        if not token:
+            self._query_apps()
             return
 
-        keyboard = self.keyboard.get_active()
-        clipboard = target == 'windows' and keyboard and self.clipboard.get_active()
-        paste_mode = (self.clip_paste.get_active_id() or 'standard') if clipboard else None
-        selection = (host, workspace, target, token, keyboard, self.mouse.get_active(),
+        keyboard, mouse, clipboard, paste_mode = self._app_inputs()
+        workspace = self.workspace.get_text().strip() if self.fleet else None
+        selection = (self._app_host(), workspace, self.fleet_target, token, keyboard, mouse,
                      self.app_list.get_active_text(), clipboard, paste_mode, *self._take_quality(),
                      self.watch.get_active())
         if self.open_app:
             self.open_app(*selection)
             self.get_toplevel().destroy()
             return
+        self._launch_inputs = None
         self.app_list.set_active(0)
         self.status.set_text('Choose another window or find windows again to refresh.')
         self._open_app(*selection)
@@ -1129,6 +1301,8 @@ class ReceivePanel(Gtk.Box):
         for cancel in self.app_views:
             cancel.set()
         self.app_views.clear()
+        if self.app_picker:
+            self.app_picker.destroy()
         if self.input_window:
             self.input_window.destroy()
         if self.media_window:
@@ -1140,7 +1314,7 @@ class ReceivePanel(Gtk.Box):
             self.cancel.set()
             self.cancel = None
 
-    def submit(self, *_):
+    def submit(self, sender=None):
         if not self.action.get_sensitive() or self.input_window:
             return
         if self.cancel:
@@ -1149,7 +1323,8 @@ class ReceivePanel(Gtk.Box):
             self.status.set_text('Disconnecting…')
             return
         if self.application:
-            self._application_action()
+            if not self.catalog.get_visible() or sender is self.action:
+                self._application_action()
             return
         windows, fleet, kvm = self.windows, self.fleet, self.kvm
         keyboard = not (fleet or windows or kvm) or self.keyboard.get_active()

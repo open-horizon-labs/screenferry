@@ -59,6 +59,19 @@ internal static class WindowPolicy
         return windowListed && currentListed;
     }
 
+    // Packaged apps may share a host. An unpackaged launcher may instead
+    // hand off to a native client with the same AUMID under its install root.
+    public static bool SameApplication(string? appId, string? executable, string? windowId, string? image)
+    {
+        bool sameId = !string.IsNullOrEmpty(appId) && string.Equals(appId, windowId, StringComparison.OrdinalIgnoreCase);
+        if (executable == null) return sameId;
+        if (image == null || (!string.IsNullOrEmpty(windowId) && appId != null && !sameId)) return false;
+        if (string.Equals(image, executable, StringComparison.OrdinalIgnoreCase)) return true;
+        int separator = executable.LastIndexOf('\\');
+        return sameId && separator > 2 && image.AsSpan().StartsWith(executable.AsSpan(0, separator + 1),
+            StringComparison.OrdinalIgnoreCase);
+    }
+
     public static bool SameWindow((int Pid, uint ThreadId, long Started, string App) expected,
         (int Pid, uint ThreadId, long Started, string App)? current, nint cookie, nint marker) =>
         current == expected && marker == cookie;

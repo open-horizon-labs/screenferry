@@ -453,35 +453,58 @@ FLEET_TARGETS = {'linux': 'Linux workspace', 'windows': 'Windows VM'}
 APP_TARGETS = {'windows': 'Windows', 'macos': 'macOS'}
 
 
+def _guest_reply(command, limit, timeout, action):
+    with sp.Popen(command, stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.DEVNULL, bufsize=0) as proc:
+        try:
+            raw = bytearray()
+            deadline = time.monotonic() + timeout
+            with selectors.DefaultSelector() as selector:
+                selector.register(proc.stdout, selectors.EVENT_READ)
+                while selector.select(max(0, deadline - time.monotonic())):
+                    chunk = proc.stdout.read(limit + 1 - len(raw))
+                    if not chunk:
+                        break
+                    raw.extend(chunk)
+                    if len(raw) > limit:
+                        raise ValueError('Guest reply too large.')
+                else:
+                    raise TimeoutError(f'Timed out trying to {action}.')
+            if proc.wait(timeout=2):
+                raise RuntimeError(f'Could not {action}. Check the guest host and signed-in session.')
+            return bytes(raw)
+        finally:
+            _stop(proc)
+
+
 def app_windows(host, workspace, target):
     """None means an explicit SSH guest. Never infer a guest from a hypervisor."""
-    from fleet_apps import guest_command, parse_windows
+    from fleet_apps import guest_command, parse_windows, WINDOW_LIMIT, LIST_TIMEOUT
     if target not in APP_TARGETS:
         raise ValueError('Choose a Windows or macOS window.')
     if workspace is None:
-        command = guest_command(target, host, [])
-        with sp.Popen(command, stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.DEVNULL, bufsize=0) as proc:
-            try:
-                raw = bytearray()
-                deadline = time.monotonic() + 12
-                with selectors.DefaultSelector() as selector:
-                    selector.register(proc.stdout, selectors.EVENT_READ)
-                    while selector.select(max(0, deadline - time.monotonic())):
-                        chunk = proc.stdout.read(65537 - len(raw))
-                        if not chunk:
-                            break
-                        raw.extend(chunk)
-                        if len(raw) > 65536:
-                            raise ValueError('Window list too large.')
-                    else:
-                        raise TimeoutError('Timed out listing guest windows.')
-                if proc.wait(timeout=2):
-                    raise RuntimeError('Could not list windows. Check the guest host and signed-in session.')
-            finally:
-                _stop(proc)
-        return parse_windows(bytes(raw))
+        return parse_windows(_guest_reply(guest_command(target, host, []), WINDOW_LIMIT, LIST_TIMEOUT, 'list windows'))
     from fleet_client import Tailnet
     return Tailnet(host, workspace, target).app_windows()
+
+
+def installed_apps(host, workspace, target):
+    from fleet_apps import launch_command, parse_apps, APP_LIMIT, LIST_TIMEOUT
+    if target != 'windows':
+        raise ValueError('Choose a Windows guest to list installed apps.')
+    if workspace is None:
+        return parse_apps(_guest_reply(launch_command(host), APP_LIMIT, LIST_TIMEOUT, 'list installed apps'))
+    from fleet_client import Tailnet
+    return Tailnet(host, workspace, target).installed_apps()
+
+
+def launch_app(host, workspace, target, token):
+    from fleet_apps import launch_command, parse_windows, WINDOW_LIMIT, LAUNCH_TIMEOUT
+    if target != 'windows' or not isinstance(token, str) or not re.fullmatch('[0-9a-f]{32}', token):
+        raise ValueError('Choose an installed Windows app from the list.')
+    if workspace is None:
+        return parse_windows(_guest_reply(launch_command(host, token), WINDOW_LIMIT, LAUNCH_TIMEOUT, 'open the app'))
+    from fleet_client import Tailnet
+    return Tailnet(host, workspace, target).launch_app(token)
 
 
 def connect_app(host, workspace, target, token, keyboard, mouse, cancel, ready, *,
@@ -744,6 +767,8 @@ def main(argv=None):
                         help='Platform for a fleet display or application window')
     apps = parser.add_mutually_exclusive_group()
     apps.add_argument('--list-windows', action='store_true', help='List Mac or Windows guest windows as JSON')
+    apps.add_argument('--list-apps', action='store_true', help='List installed Windows apps as JSON')
+    apps.add_argument('--launch-app', metavar='ID', help='Open a listed Windows app and print matching windows as JSON')
     apps.add_argument('--window', metavar='ID', help='Receive one listed guest window, not a display')
     apps.add_argument('--show', metavar='ID', help='Watch a fleet app. F8 takes control; F9 returns it to the agent.')
     apps.add_argument('--continue-show', metavar='ID', help='Return control after a disconnected takeover')
@@ -775,7 +800,12 @@ def main(argv=None):
     fleet_target = args.fleet_target or 'linux'
     show = args.show is not None
     handback = args.continue_show is not None
-    app = args.list_windows or args.window is not None or show or handback
+    catalog = args.list_apps or args.launch_app is not None
+    app = args.list_windows or args.window is not None or show or handback or catalog
+    if catalog and (fleet_target != 'windows' or args.keyboard or args.mouse or args.low_bandwidth or args.text_clarity):
+        parser.error('Installed apps require --target windows without input or video options')
+    if args.launch_app is not None and not re.fullmatch('[a-f0-9]{32}', args.launch_app):
+        parser.error('Choose an ID from --list-apps')
     if (show or handback) and (not args.fleet or args.keyboard or args.mouse or args.clipferry_ctrl_v or args.clipferry_paste):
         parser.error('Watching and returning control require --fleet without keyboard, mouse or clipboard flags')
     if handback and not re.fullmatch('[a-f0-9]{32}', args.continue_show):
@@ -842,6 +872,10 @@ def main(argv=None):
             connect_kvm(args.host, args.keyboard, args.mouse, cancel, ready)
         elif args.list_windows:
             print(json.dumps(app_windows(args.host, args.target, fleet_target), ensure_ascii=False))
+        elif args.list_apps:
+            print(json.dumps(installed_apps(args.host, args.target, fleet_target), ensure_ascii=False))
+        elif args.launch_app is not None:
+            print(json.dumps(launch_app(args.host, args.target, fleet_target, args.launch_app), ensure_ascii=False))
         elif handback:
             from fleet_client import Tailnet
             Tailnet(args.host, args.target, fleet_target).continue_show(args.continue_show)

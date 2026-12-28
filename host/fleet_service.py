@@ -286,6 +286,10 @@ class Service:
                     if route.viewer is viewer:
                         route.viewer = None
                     viewer.close()
+            elif (mode == 'LAUNCH1' and target == 'windows' and target in self.config.applications
+                  and len(args) <= 1):
+                from fleet_apps import serve_launch
+                await serve_launch(writer, self.config.applications[target], valid, self.live[target], *args)
             elif mode in ('APPS1', 'APPS2') and target in self.config.applications:
                 from fleet_apps import serve
                 seat = self.live[target]

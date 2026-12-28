@@ -13,13 +13,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_fleet_tailnet as tailnet
 import test_hevc
 from test_fleet_vm import HEADER, HELLO, SMALL, packet, record
-from fleet_apps import guest_command, parse_windows
+from fleet_apps import guest_command, launch_command, parse_apps, parse_windows
 from fleet_client import Tailnet
 from fleet_config import Config
 
 
 A, B = 'a' * 32, 'b' * 32
 ENTRY = dict(id=A, app='Text Editor', title='Über "docs"')
+APP = dict(id=B, name='Éditeur "文" & tools')
+LAUNCH = 'TAILNET LAUNCH1 desk windows'
 WIN = 'screenferry-accessibility.exe'
 MAC = '.local/bin/screenferry-serve'
 PREFIX = 'TAILNET APPS1 desk '
@@ -44,6 +46,34 @@ class WindowListTests(unittest.TestCase):
                                     ('windows', 'guest', ['document title', '2'])]:
             with self.subTest(args=args), self.assertRaises(ValueError):
                 guest_command(target, alias, args)
+
+    def test_launch_command_never_interprets_a_label_mask_or_command(self):
+        self.assertEqual(launch_command('user@guest')[-2:], ['user@guest', WIN + ' --list-apps'])
+        self.assertEqual(launch_command('guest', B)[-2:], ['guest', f'{WIN} --launch-app {B}'])
+        for token in ('', '--list-windows', APP['name'], B.upper(), B + ' 0', B + '\n', B + ';calc', 1):
+            with self.subTest(token=token), self.assertRaises(ValueError):
+                launch_command('guest', token)
+        with self.assertRaises(ValueError):
+            launch_command('-Jproxy', B)
+
+    def test_catalog_is_bounded_compact_and_not_a_window_list(self):
+        entries = [dict(id=f'{n:032x}', name='Editor') for n in range(2048)]
+        entries[0]['name'] = '文' * 256
+        self.assertEqual(parse_apps(listing(entries)), entries)
+        self.assertEqual(parse_apps(b'[]\n'), [])
+        raw = listing([APP])
+        for bad in (b'', b'[]', b'[]\r\n', b'[ ]\n', b'[]\n[]\n', b'[null]\n',
+                    raw.replace(b'{', b'{"name":"old",'), raw.replace(b'tools', b'\\ud800'),
+                    raw.replace(b'tools', b'\xff'), listing([ENTRY]), listing([APP, APP]),
+                    listing(entries + [APP]), listing([e | {'name': 'a' * 256} for e in entries])):
+            with self.subTest(bad=bad[:50]), self.assertRaises(ValueError):
+                parse_apps(bad)
+        for change in ({'id': A.upper()}, {'id': A[:-1]}, {'id': None}, {'name': ''}, {'name': None},
+                       {'name': 'a' * 257}, {'name': 'a\nb'}, {'name': '\u0080'}, {'path': 'cmd.exe'}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                parse_apps(listing([APP | change]))
+        with self.assertRaises(ValueError):
+            parse_windows(raw)
 
     def test_bounds_and_unicode(self):
         entries = [dict(id=f'{n:032x}', app='文' * 160, title='') for n in range(128)]
@@ -265,6 +295,7 @@ class ApplicationTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(PermissionError):
             await asyncio.to_thread(fleet.continue_show, B)
         self.assertEqual((await agent('control_status'))['state'], 'paused')
+        await self.denied(LAUNCH + ' ' + B, tailnet.IP)
         await asyncio.to_thread(fleet.continue_show, A)
         self.assertEqual((await agent('control_status'))['state'], 'agent')
         with self.assertRaises(PermissionError):
@@ -295,6 +326,7 @@ class ApplicationTests(unittest.IsolatedAsyncioTestCase):
         pending = asyncio.create_task(agent('click', **click))
         try:
             await asyncio.wait_for(started.wait(), 2)
+            await self.denied(LAUNCH + ' ' + B)
             owner.write(TAKE)
             await self.expect(view, state(3))
         finally:
@@ -349,6 +381,109 @@ class ApplicationTests(unittest.IsolatedAsyncioTestCase):
         await self.denied(PREFIX + 'windows')
         await self.denied(PREFIX + f'windows {A} 3')
         self.assertFalse(self.children)
+
+    def fleet(self):
+        self.enterContext(patch('socket.gethostbyname', return_value=tailnet.IP))
+        self.enterContext(patch.dict(os.environ, SSL_CERT_FILE=self.settings['cert_file']))
+        return Tailnet(tailnet.NAME, 'desk', 'windows', self.port)
+
+    async def test_launch_route_only_accepts_one_selection_on_a_configured_windows_guest(self):
+        for suffix in ('linux', 'macos', 'windows ', 'windows --list-windows', 'windows notepad.exe',
+                       'windows ' + A.upper(), f'windows {A} 0', f'windows {A} continue', f'windows {A};calc'):
+            await self.denied('TAILNET LAUNCH1 desk ' + suffix)
+        await self.denied('TAILNET LAUNCH1 other windows')
+        with patch.dict(self.nodes[tailnet.PAD], Expired=True):
+            await self.denied(LAUNCH + ' ' + B)
+        for target, args in (('linux', []), ('macos', [A]), ('windows', [A, '3']), ('windows', [None]),
+                             ('windows', [A.upper()]), ('windows', ['notepad.exe'])):
+            with self.assertRaises(ValueError), Tailnet(tailnet.NAME, 'desk', target).channel('LAUNCH1', *args):
+                self.fail('Invalid launch request opened a channel')
+        self.service.config = Config(self.settings | dict(accessibility={'windows': 'guest'}), self.root)
+        fleet = self.fleet()
+        with self.assertRaises(PermissionError):
+            await asyncio.to_thread(fleet.installed_apps)
+        with self.assertRaises(PermissionError):
+            await asyncio.to_thread(fleet.launch_app, B)
+        self.assertFalse(self.children)
+
+    async def test_catalog_and_launch_return_only_guest_selections_without_attaching(self):
+        fleet = self.fleet()
+        catalog = [dict(id=f'{n:032x}', name='Editor') for n in range(1200)] + [APP]
+        self.code = ('import json, sys\nassert sys.stdin.buffer.read() == b""\n'
+                     'items = [dict(id=f"{n:032x}", name="Editor") for n in range(1200)]\n'
+                     f'print(json.dumps(items + [{APP!r}], separators=(",", ":")))')
+        self.assertEqual(await asyncio.to_thread(fleet.installed_apps), catalog)
+        for result in ([], [ENTRY], [ENTRY, ENTRY | {'id': 'c' * 32}]):
+            self.code = ('import sys\nassert sys.stdin.buffer.read() == b""\n'
+                         f'sys.stdout.buffer.write({listing(result)!r})')
+            self.assertEqual(await asyncio.to_thread(fleet.launch_app, B), result)
+        self.assertEqual(set(self.children), {('windows-guest-ssh', WIN + ' --list-apps'),
+                                              ('windows-guest-ssh', f'{WIN} --launch-app {B}')})
+        self.assertFalse(self.service.roles.snapshot())
+        self.assertFalse(self.service.controls)
+
+    async def test_launch_never_falls_back_or_treats_failure_as_no_window(self):
+        fleet = self.fleet()
+        for self.code in ('pass', 'print("[]"); exit(1)', 'print("[]"); print("extra")',
+                          f'import sys; sys.stdout.buffer.write({listing([APP])!r})',
+                          'import os\nwhile True: os.write(1, b"x"*65536)'):
+            with self.assertRaises(RuntimeError):
+                await asyncio.to_thread(fleet.launch_app, B)
+        self.code = f'import sys; sys.stdout.buffer.write({listing([ENTRY])!r})'
+        with self.assertRaises(RuntimeError):
+            await asyncio.to_thread(fleet.installed_apps)
+        self.assertEqual(set(self.children), {('windows-guest-ssh', WIN + ' --list-apps'),
+                                              ('windows-guest-ssh', f'{WIN} --launch-app {B}')})
+
+    async def test_launch_invalidates_agent_handles_and_coexists_with_an_input_viewer(self):
+        self.code = _AGENT
+        agent = await self.agent(tailnet.PHONE)
+        await agent('inspect_window', window_id='w')
+        await agent('screenshot', window_id='w')
+        self.code = 'print("[]")'
+        launched, _ = await self.send(LAUNCH + ' ' + B)
+        self.assertEqual(await asyncio.wait_for(launched.read(), 2), b'[]\n')
+        self.assertIn('error', await agent('press', element_id='control'))
+        self.assertIn('error', await agent('click', window_id='w', screenshot_id='before', x=1, y=2))
+        await agent('inspect_window', window_id='w')
+        self.assertTrue((await agent('press', element_id='control'))['ok'])
+        self.code = _STREAM
+        view, keys = await self.send(PREFIX + f'windows {A} 3')
+        await self.handshake(view, keys, 'windows-guest-ssh', f'{WIN} --window {A} 3', 3)
+        self.code = 'print("[]")'
+        launched, _ = await self.send(LAUNCH + ' ' + B)
+        self.assertEqual(await asyncio.wait_for(launched.read(), 2), b'[]\n')
+        move = record(0, 42, 84, 0)
+        keys.write(SELECT + move)
+        await self.expect(view, packet(b'\0\0\1\x41' + move))
+
+    async def test_pending_launch_blocks_writers_until_peer_revocation(self):
+        self.code = _AGENT
+        agent = await self.agent(tailnet.TABLET)
+        # ACCESS1 opens its guest lazily. Establish it before stalling the launcher.
+        await agent('inspect_window', window_id='w')
+        view, owner = await self.show()
+        self.code = 'import signal; signal.pause()'
+        pending, _ = await self.send(LAUNCH + ' ' + B, tailnet.PHONE)
+        command = ('windows-guest-ssh', f'{WIN} --launch-app {B}')
+        async with asyncio.timeout(2):
+            while command not in self.children:
+                await asyncio.sleep(.01)
+        await agent('inspect_window', window_id='w')
+        self.assertIn('error', await agent('press', element_id='control'))
+        await self.denied(LAUNCH + ' ' + A)
+        owner.write(TAKE)
+        await self.expect(view, state(3))
+        del self.nodes[tailnet.PHONE]
+        self.assertEqual(await asyncio.wait_for(pending.read(), 2), b'')
+        await asyncio.wait_for(self.children[command].wait(), 2)
+        async with asyncio.timeout(2):
+            while self.service.live['windows'].writing:
+                await asyncio.sleep(.01)
+        self.assertIn('error', await agent('press', element_id='control'))
+        owner.write(TAKE)
+        await self.expect(view, state(1))
+        await self.denied(LAUNCH + ' ' + B)
 
     async def test_listing_requires_one_complete_successful_response(self):
         raw = listing([ENTRY])

@@ -115,6 +115,9 @@ class Tailnet:
                                 or args[1:] not in ((), ('continue',)) or not isinstance(args[0], str)
                                 or not re.fullmatch('[0-9a-f]{32}', args[0])):
             raise ValueError('Expected exactly one fleet application window')
+        if mode == 'LAUNCH1' and (self.target != 'windows' or len(args) > 1
+                                  or args and (not isinstance(args[0], str) or not re.fullmatch('[0-9a-f]{32}', args[0]))):
+            raise ValueError('Choose a Windows application by ID.')
         fields = ('TAILNET', mode, self.workspace, self.target, *args)
         if not all(re.fullmatch('[A-Za-z0-9_,.:-]{1,128}', field) for field in fields):
             raise ValueError('Invalid channel arguments')
@@ -216,11 +219,11 @@ class Tailnet:
             raise RuntimeError('Handback not confirmed. Check control status before continuing.')
 
     def app_windows(self):
-        from fleet_apps import parse_windows
+        from fleet_apps import LIST_TIMEOUT, WINDOW_LIMIT, parse_windows
         if self.target not in ('windows', 'macos'):
             raise ValueError('Choose a Windows or macOS window.')
         # Leave time for the guest's 12-second lookup and transit.
-        raw = self._discovery('APPS1', limit=65536, timeout=15)
+        raw = self._discovery('APPS1', limit=WINDOW_LIMIT, timeout=LIST_TIMEOUT + 3)
         if raw == b'DENIED\n':
             raise PermissionError('App windows not allowed for this workspace. It may offer only a desktop.')
         if not raw:
@@ -229,6 +232,27 @@ class Tailnet:
             return parse_windows(raw)
         except ValueError as exc:
             raise ValueError('Invalid window list. Check the guest host version and try again.') from exc
+
+    def installed_apps(self):
+        from fleet_apps import APP_LIMIT, LIST_TIMEOUT, parse_apps
+
+        raw = self._discovery('LAUNCH1', limit=APP_LIMIT, timeout=LIST_TIMEOUT + 3)
+        if raw == b'DENIED\n':
+            raise PermissionError('This workspace does not offer installed Windows apps.')
+        if not raw:
+            raise RuntimeError('Could not list installed apps. Check the Windows guest and signed-in session.')
+        return parse_apps(raw)
+
+    def launch_app(self, token):
+        """Never retry: a lost reply does not mean the guest failed to start the app."""
+        from fleet_apps import LAUNCH_TIMEOUT, WINDOW_LIMIT, parse_windows
+
+        raw = self._discovery('LAUNCH1', token, limit=WINDOW_LIMIT, timeout=LAUNCH_TIMEOUT + 3)
+        if raw == b'DENIED\n':
+            raise PermissionError('Cannot start this app. Check workspace support and who has control.')
+        if not raw:
+            raise RuntimeError('Windows did not confirm the launch. Check running windows before trying again.')
+        return parse_windows(raw)
 
     def probe(self):
         """Prove both legs without issuing REQUEST or starting any display."""

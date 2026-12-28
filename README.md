@@ -147,7 +147,9 @@ On Windows, **Find windows** lists running apps without switching virtual deskto
 
 Automatic switching is enabled on Windows 11 builds 26200 and 26300. On other builds, or if Windows can’t verify the destination, switch desktops inside Windows and refresh the list.
 
-Windows open view-only. Choose keyboard or mouse separately for each window. Start closed apps and restore minimized windows in Windows first. If a client replaces its sign-in window with a new session window, choose **Find windows** again. Protected apps may refuse capture. There’s no desktop fallback.
+**To start a Windows app**, choose **Find apps**, search the signed-in user’s Start menu, and choose **Start or open app**. No manual app list is needed. Screenferry reuses a matching window, restores a minimized one, or asks Windows to start the app. Opening an existing app can switch virtual desktops. If several windows match, choose one. If the app takes a while to appear or replaces its sign-in window, choose **Find windows** again.
+
+Choose keyboard and mouse separately for each window. Uncheck both for view only. Protected apps may refuse capture. There’s no desktop fallback.
 
 For fleet access the host needs an explicit route to each signed-in guest with an updated Screenferry host. Use the guest’s SSH alias, **not** its hypervisor. Set only the routes you use in the tailnet listener configuration:
 
@@ -158,6 +160,8 @@ macos = "mac-guest"
 ```
 
 From the terminal, `python3 host/receiver.py --fleet --target windows HOST WORKSPACE --list-windows` lists windows. Replace `--list-windows` with `--window ID` to open one. For direct SSH, omit `--fleet` and `WORKSPACE` and supply the guest as `HOST`.
+
+For installed Windows apps, use `--list-apps` instead. Pass a returned ID to `--launch-app ID` within two minutes. It prints matching windows; use a **window** ID with `--window` to connect. Launch IDs are single-use. Only the Windows guest resolves the installed entry; you cannot supply a path or command line. Update the Windows guest broker and relay together, and the fleet listener if using a fleet route. A restricted guest SSH dispatcher must permit `screenferry-accessibility.exe --list-apps` and `screenferry-accessibility.exe --launch-app` with one 32-character lowercase hexadecimal ID.
 
 A hidden **fleet** viewer keeps its selected display or app. It stops drawing and reporting pictures as shown, but still receives video and checks for disconnects. Returning shows the latest picture on the same connection. Close the viewer to stop the stream entirely.
 

@@ -16,8 +16,10 @@ internal static class WindowStream
 {
     public const byte CodecsMode = 0xf5, BgraMode = 0xf6, Nv12Mode = 0xf9, ListMode = 0xfc, StreamMode = 0xfd;
 
-    public static bool Valid(string id, string mask) => id.Length == 32 &&
-        !id.AsSpan().ContainsAnyExcept("0123456789abcdef") && mask is [>= '0' and <= '3'];
+    public const byte AppsMode = 0xf3, LaunchMode = 0xf4;
+
+    public static bool ValidId(string id) => id.Length == 32 && !id.AsSpan().ContainsAnyExcept("0123456789abcdef");
+    public static bool Valid(string id, string mask) => ValidId(id) && mask is [>= '0' and <= '3'];
 
     public static void Relay(NamedPipeClientStream pipe, string[] args)
     {
@@ -30,6 +32,8 @@ internal static class WindowStream
         }
         byte mode = args[0] switch
         {
+            "--list-apps" => AppsMode,
+            "--launch-app" => LaunchMode,
             "--list-windows" => ListMode,
             "--window-nv12" => Nv12Mode,
             "--window-bgra" => BgraMode,
@@ -39,8 +43,9 @@ internal static class WindowStream
         pipe.WriteByte(mode);
         if (pipe.ReadByte() != mode) throw new IOException();
         using var output = Console.OpenStandardOutput();
-        if (mode == ListMode)
+        if (mode is ListMode or AppsMode or LaunchMode)
         {
+            if (mode == LaunchMode) pipe.Write(Encoding.ASCII.GetBytes(args[1]));
             if (pipe.ReadByte() != '[') throw new IOException();
             output.WriteByte((byte)'[');
             pipe.CopyTo(output);
@@ -88,6 +93,19 @@ internal static class WindowStream
             if (mode == ListMode)
             {
                 WindowTarget.List(pipe, user);
+                return;
+            }
+            if (mode is AppsMode or LaunchMode)
+            {
+                string? selection = null;
+                if (mode == LaunchMode)
+                {
+                    Span<byte> key = stackalloc byte[32];
+                    pipe.ReadExactly(key);
+                    selection = Encoding.ASCII.GetString(key);
+                    if (!ValidId(selection)) throw new InvalidDataException();
+                }
+                AppLaunch.Serve(pipe, user, selection);
                 return;
             }
             Span<byte> request = stackalloc byte[33];
