@@ -50,9 +50,14 @@ int main(int argc, char **argv) {
         bool pending = false;
         auto emit = [&] {
             if (options.low_bandwidth) next = av_gettime_relative() + sf::low_interval_us;
-            if (options.text_clarity)
-                encoder.frame({width, height, width * 4, DRM_FORMAT_XRGB8888, pixels.get()}, rate);
-            else
+            if (options.text_clarity) {
+                // Like the VM bridge, pay for a large redraw before encoding
+                // another one. Keep applying raw deltas during that interval.
+                const auto start = av_gettime_relative();
+                const int bytes = encoder.frame({width, height, width * 4, DRM_FORMAT_XRGB8888, pixels.get()}, rate);
+                const auto cost = int64_t(bytes) * 8000 / rate.kbps();
+                if (cost > 1000000 / rate.fps) next = start + cost;
+            } else
                 encoder.frame_nv12(width, height, pixels.get(), rate);
             pending = false;
         };
@@ -97,7 +102,7 @@ int main(int argc, char **argv) {
                 for (size_t i = 0; i < bytes; ++i) pixels[i] ^= delta[i];
             width = w;
             height = h;
-            if (options.low_bandwidth) pending = true;
+            if (options.low_bandwidth || options.text_clarity) pending = true;
             else emit();
         }
         wait(true);

@@ -50,6 +50,29 @@ class WindowFilterTests(unittest.TestCase):
             self.assertGreater(rgb[start + 5 - channel], 220)
             self.assertLess(rgb[start + 3 + channel], 35)
 
+    def test_large_redraw_preserves_the_last_delta_even_at_eof(self):
+        # A busy first picture can leave the last two deltas pending together.
+        # Both must apply, even when only the final result is encoded.
+        w, h = 1920, 1080
+        row = bytes.fromhex('202020ff' * 2 + 'eeeeeeff' * 6) * (w // 8)
+        base = (row * 6 + b'\xff' * len(row) * 2) * (h // 8)
+        half = len(base) // 2
+        invert = bytes(range(255, -1, -1))
+        wire = (block(b'SFBG', w, h, base) +
+                block(b'SFBG', w, h, base[:half] + bytes(half)) +
+                block(b'SFBG', w, h, bytes(half) + base[half:].translate(invert)))
+        stream = io.BytesIO(sp.check_output([FILTER, '--text-clarity'], input=wire))
+        stream.read(12)
+        frames = []
+        while header := stream.read(12):
+            size, _ = struct.unpack('>IQ', header)
+            frames.append(stream.read(size))
+        gray = sp.check_output(['ffmpeg', '-v', 'error', '-f', 'h264', '-i', '-', '-pix_fmt', 'gray',
+                                '-f', 'rawvideo', '-'], input=b''.join(frames))
+        self.assertGreaterEqual(len(gray), 2 * w * h)
+        self.assertLess(gray[-w*h + w*100 + 100], 65)
+        self.assertGreater(gray[-w*100 + 96], 190)
+
     def test_raw_modes_never_reinterpret_each_other(self):
         legacy = block(b'SFNB', 320, 240, bytes(320 * 240 * 3 // 2))
         bgra = block(b'SFBG', 320, 240, bytes(320 * 240 * 4))

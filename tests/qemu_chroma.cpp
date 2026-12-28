@@ -1,4 +1,5 @@
 #include "../host/qemu/encoder.hpp"
+#include <algorithm>
 #include <cassert>
 #include <cstdlib>
 #include <drm_fourcc.h>
@@ -10,6 +11,78 @@ extern "C" {
 }
 
 namespace {
+void switch_back() {
+    const int fd = memfd_create("qemu-switch", MFD_CLOEXEC);
+    assert(fd >= 0);
+    const std::atomic<bool> stop{false};
+    sf::EncoderOptions options;
+    options.text_clarity = true;
+    sf::QemuEncoder encoder(fd, stop, options);
+    sf::QemuRate rate;
+    const auto *codec = avcodec_find_decoder(AV_CODEC_ID_H264);
+    auto *decoder = avcodec_alloc_context3(codec);
+    auto *frame = av_frame_alloc();
+    auto *packet = av_packet_alloc();
+    assert(codec && decoder && frame && packet && avcodec_open2(decoder, codec, nullptr) == 0);
+    constexpr int w = 1920, h = 1080;
+    std::vector<uint32_t> pixels(w * h + 16);
+    auto present = [&] {
+        const auto offset = lseek(fd, 0, SEEK_CUR);
+        int size = encoder.frame({w, h, w * 4, DRM_FORMAT_XRGB8888,
+                                  reinterpret_cast<const uint8_t *>(pixels.data())}, rate);
+        assert(size > 0 && size <= sf::Offload::max_packet);
+        assert(av_new_packet(packet, size) == 0);
+        assert(pread(fd, packet->data, size, offset + (offset ? 12 : 24)) == size);
+        assert(avcodec_send_packet(decoder, packet) == 0 && avcodec_receive_frame(decoder, frame) == 0);
+        assert(frame->width == w && frame->height == h);
+        av_packet_unref(packet);
+        return size;
+    };
+    present();
+    uint8_t request[7] = {24};
+    AV_WB32(request + 1, 4000000);
+    assert(rate.record(request));
+    // Full-color noise exceeds the protected frame's burst budget. The
+    // very next text picture must decode without the discarded reference.
+    uint32_t state = 42;
+    for (auto& pixel : pixels) {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        pixel = state;
+    }
+    const int noisy_bytes = present();
+    assert(noisy_bytes <= rate.kbps() * 125);
+    assert(frame->pict_type == AV_PICTURE_TYPE_I);
+    for (uint32_t bps : {4000000u, 500000u, 40000000u}) {
+        AV_WB32(request + 1, bps);
+        assert(rate.record(request));
+        std::fill(pixels.begin(), pixels.end(), 0xf4f4f4);
+        for (int y = 6; y < h - 16; y += 20)
+            for (int x = 6; x < w - 12; x += 12)
+                for (int j = 0; j < 14; ++j)
+                    for (int k = 0; k < 8; ++k)
+                        if (!k || !j || (j == 6 && (x + y) % 7))
+                            pixels[(y+j)*w+x+k] = 0x555555;
+        present();
+        // Measure each line on its first presentation, not an average
+        // across the whole screen or the eventual stationary picture.
+        for (int y = 10; y < h - 12; y += 20) {
+            auto *row = frame->data[0] + y * frame->linesize[0];
+            int readable = 0;
+            for (int x = 6; x < w - 12; x += 12)
+                readable += row[x+10] - row[x] > 90;
+            assert(readable > (w / 12) * 9 / 10);
+        }
+        std::fill(pixels.begin(), pixels.end(), 0x252525);
+        present();
+    }
+    av_packet_free(&packet);
+    av_frame_free(&frame);
+    avcodec_free_context(&decoder);
+    close(fd);
+}
+
 // Decode what a viewer gets, not the converter's intermediate planes. A
 // 4:2:0 round trip anywhere would average the one-pixel red/blue strokes.
 void check(bool text, uint32_t format) {
@@ -106,6 +179,7 @@ void check(bool text, uint32_t format) {
 
 int main() {
     unsetenv("SCREENFERRY_ENCODER");
+    switch_back();
     check(true, DRM_FORMAT_XRGB8888); // VM scanout and packed SFBG
     check(true, DRM_FORMAT_BGR888);   // PPM mirror
     check(false, DRM_FORMAT_XRGB8888);

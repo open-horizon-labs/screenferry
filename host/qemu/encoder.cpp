@@ -143,7 +143,7 @@ void QemuEncoder::open(const Image& image, int encoded_width, int encoded_height
     fourcc = image.fourcc;
 }
 
-static x264_t *open_software(int width, int height, int fps, bool text_clarity) {
+static x264_t *open_software(int width, int height, int fps, bool text_clarity, bool protect_text = true) {
     x264_param_t params;
     // Spend the extra time between pictures on compression, not a higher CRF.
     const char *preset = fps == low_fps ? "veryfast" : "ultrafast";
@@ -153,7 +153,10 @@ static x264_t *open_software(int width, int height, int fps, bool text_clarity) 
     params.i_width = width;
     params.i_height = height;
     params.i_csp = text_clarity ? X264_CSP_I444 : X264_CSP_NV12;
-    if (text_clarity) params.i_bitdepth = 8;
+    if (text_clarity) {
+        params.i_bitdepth = 8;
+        params.b_cabac = 1; // Compress repeated glyphs instead of spending the burst on them.
+    }
     params.vui.b_fullrange = 1;
     params.vui.i_colmatrix = AVCOL_SPC_SMPTE170M;
     params.i_fps_num = fps;
@@ -165,6 +168,10 @@ static x264_t *open_software(int width, int height, int fps, bool text_clarity) 
     params.b_annexb = 1;
     params.rc.i_rc_method = X264_RC_CRF;
     params.rc.f_rf_constant = 18;
+    // On a scene change, VBV can erase entire rows of strokes to fit a
+    // nominal frame interval. A static desktop may never send a repair.
+    // Prefer a larger, byte-paced picture to emergency quantization.
+    if (text_clarity && protect_text) params.rc.i_qp_max = 42;
     // Let x264 choose a level that also supports recovery after a resize.
     limit_rate(params, ceiling_kbps(fps));
     return x264_encoder_open(&params);
@@ -260,12 +267,13 @@ int QemuEncoder::encode(int w, int h, uint8_t *const planes[], const int strides
         size = offload.encode(w, h, worker_rate, worker_fps, picture.img);
     }
     const uint8_t *payload = offload.data();
-    if (!size) {
+    bool retry = false;
+    while (size == 0) {
         if (stopping) return 0;
         // Lazy open means a failed hardware request always re-encodes this
         // very frame as the first IDR of a fresh software stream.
         if (!codec) {
-            codec = open_software(w, h, rate.fps, text_clarity);
+            codec = open_software(w, h, rate.fps, text_clarity, !retry);
             if (!codec) throw std::runtime_error("Cannot open H.264 encoder");
             applied_kbps = ceiling_kbps(rate.fps);
         }
@@ -282,6 +290,19 @@ int QemuEncoder::encode(int w, int h, uint8_t *const planes[], const int strides
         x264_nal_t *nals;
         int count;
         size = x264_encoder_encode(codec, &nals, &count, &picture, &output);
+        // A quantizer ceiling makes VBV a soft limit. Allow one second
+        // of link credit, with half a second at the codec floor for text
+        // even during backoff. Flight and the relay still pace every byte.
+        // Replace pathological pictures with a VBV-only IDR. Restart again
+        // afterwards so no delta references the discarded picture.
+        const int burst_bytes = std::max(budget, kbps / 2) * 1000 / 8;
+        if (text_clarity && !retry && size > std::min(Offload::max_packet, burst_bytes)) {
+            x264_encoder_close(codec);
+            codec = nullptr;
+            retry = true;
+            size = 0;
+            continue;
+        }
         if (size <= 0 || size > Offload::max_packet)
             throw std::runtime_error("Invalid H.264 packet size");
         ++picture.i_pts;
@@ -307,6 +328,10 @@ int QemuEncoder::encode(int w, int h, uint8_t *const planes[], const int strides
     AV_WB64(header + 4, av_gettime_relative() & ((1LL << 48) - 1));
     send_bytes(header, sizeof header);
     send_bytes(payload, size);
+    if (retry) {
+        x264_encoder_close(codec);
+        codec = nullptr;
+    }
     return size;
 }
 }
