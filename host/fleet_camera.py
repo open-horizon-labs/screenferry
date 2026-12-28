@@ -287,11 +287,13 @@ class FleetCamera:
     workspace's private PipeWire graph with BlurCam. Never use a default.
     """
 
-    def __init__(self, workspace_id, *, authorize, width, height, acquire_fd=None, rdev=None,
+    def __init__(self, workspace_id, *, authorize, width, height, fps=15, acquire_fd=None, rdev=None,
                  blurcam=None, pipewire=False, trust_sender_blur=False):
         if any(type(n) is not int or n <= 0 or n % 2 or n > 1920 for n in (width, height)) \
                 or width * height > 1920 * 1080:
             raise ValueError('invalid NV12 dimensions')
+        if type(fps) is not int or not 1 <= fps <= 60:
+            raise ValueError('invalid camera fps')
         if blurcam is not None and not isinstance(blurcam, str):
             raise ValueError('invalid BlurCam adapter path')
         if type(pipewire) is not bool or (pipewire and (not blurcam or acquire_fd is not None
@@ -305,6 +307,7 @@ class FleetCamera:
         self._acquire = acquire_fd
         self._rdev = rdev
         self._dimensions = width, height
+        self._loopback_gap_ns = (500_000_000 + fps - 1) // fps
         self._blurcam = blurcam
         self._trust_sender_blur = trust_sender_blur is True
         self._prepared = None
@@ -409,6 +412,7 @@ class FleetCamera:
             self._latest[device_id] = generation
             self._timestamp = -1
             self._waiting = True
+            self._next_write_ns = 0
 
     def _stop(self):
         with self._publication:
@@ -454,7 +458,7 @@ class FleetCamera:
 
     def push(self, workspace_id, device_id, generation, role, timestamp_ns, payload, *,
              capture_ns=None):
-        """Return False while waiting for an IDR or dropping a late picture.
+        """Return False while waiting for an IDR or dropping a late or burst picture.
         capture_ns is the host's estimate, never a peer clock reading. Errors on
         active media revoke the route; wrong-scope packets cannot disturb it.
         """
@@ -486,13 +490,22 @@ class FleetCamera:
                 with self._publication:
                     if self._authorize(*scope) is not True:
                         raise PermissionError('camera consent expired during processing')
-                    if time.monotonic_ns() >= deadline:
+                    now = time.monotonic_ns()
+                    if now >= deadline:
                         self._blank()
                         return False
                     if self._pipewire:
                         self._output.write(frame, deadline_ns=deadline)
                     else:
+                        # Catch-up writes can lap a two-buffer loopback while the
+                        # guest scans one frame. Leave half a period after each
+                        # completed write; dropped deltas stay decoder references.
+                        if self.visible_until_ns is not None and now < self._next_write_ns:
+                            if now >= self.visible_until_ns:
+                                self._blank()
+                            return False
                         self._output.write(frame)
+                        self._next_write_ns = time.monotonic_ns() + self._loopback_gap_ns
                     self.visible_until_ns = deadline
                     return True
             except BaseException:

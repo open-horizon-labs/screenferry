@@ -82,8 +82,11 @@ class CameraTests(unittest.TestCase):
 
     def test_revoke_and_resume_require_new_generation_and_self_contained_idr(self):
         self.route.select(*SCOPE)
-        self.assertTrue(self.route.push(*SCOPE, 0, KEY))
-        self.assertTrue(self.route.push(*SCOPE, 1, DELTA))
+        with patch.object(cam, 'time') as clock:
+            clock.monotonic_ns.return_value = 0
+            self.assertTrue(self.route.push(*SCOPE, 0, KEY))
+            clock.monotonic_ns.return_value = 67_000_000
+            self.assertTrue(self.route.push(*SCOPE, 1, DELTA))
         self.assertTrue(self.route.disconnect(*SCOPE))
         self.decoder.close.assert_called_once()
         self.os.close.assert_called_once_with(99)
@@ -176,6 +179,81 @@ class CameraTests(unittest.TestCase):
             self.assertEqual(self.os.write.call_args_list,
                              [call(99, data) for data in (BLACK, blurred, BLACK, blurred, BLACK)])
             self.assertTrue(route.disconnect(*SCOPE))
+
+    def test_two_slot_reader_sees_one_picture_during_decoder_catch_up(self):
+        # Each luma row carries a frame tag and a different band level. The
+        # reader holds a slot, not a copy, while two more pictures decode.
+        pictures = [bytes([tag, 64]) * 2 + bytes([tag, 192]) * 2 + b'\x80' * 4
+                    for tag in range(40, 44)]
+        self.decoder.decode.side_effect = pictures
+        slots = [bytearray(12), bytearray(12)]
+
+        def write(fd, picture):
+            slot = slots.pop(0)
+            slot[:] = picture
+            slots.append(slot)
+            return len(picture)
+
+        self.os.write.side_effect = write
+        self.route.select(*SCOPE)
+        with patch.object(cam, 'time') as clock:
+            clock.monotonic_ns.return_value = 200_000_000
+            self.assertTrue(self.route.push(*SCOPE, 0, KEY, capture_ns=0))
+            reading = slots[-1]
+            top = reading[:4]
+            results = []
+            for capture, arrival in ((67, 210), (133, 230)):
+                clock.monotonic_ns.return_value = arrival * 1_000_000
+                stamp = capture * 1_000_000
+                results.append(self.route.push(*SCOPE, stamp, DELTA, capture_ns=stamp))
+            self.assertEqual(top + reading[4:], pictures[0])
+            self.assertEqual(results, [False, False])
+            self.assertEqual(self.route.visible_until_ns, 250_000_000)
+            clock.monotonic_ns.return_value = 234_000_000
+            self.assertTrue(self.route.push(*SCOPE, 200_000_000, DELTA, capture_ns=200_000_000))
+            self.assertEqual(slots[-1], pictures[3])
+            self.route.disconnect(*SCOPE)
+            self.assertEqual(slots[-1], BLACK)
+
+    def test_burst_does_not_extend_expiry_and_fresh_delta_recovers(self):
+        self.route.select(*SCOPE)
+        with patch.object(cam, 'time') as clock:
+            clock.monotonic_ns.return_value = 230_000_000
+            self.assertTrue(self.route.push(*SCOPE, 0, KEY, capture_ns=0))
+            clock.monotonic_ns.return_value = 240_000_000
+            self.assertFalse(self.route.push(*SCOPE, 1, DELTA))
+            clock.monotonic_ns.return_value = 250_000_000
+            self.route.expire_picture(*SCOPE)
+            self.assertIsNone(self.route.visible_until_ns)
+            self.os.write.assert_called_with(99, BLACK)
+            clock.monotonic_ns.return_value = 297_000_000
+            self.assertTrue(self.route.push(*SCOPE, 2, DELTA))
+            self.os.write.assert_called_with(99, FRAME)
+            self.route.disconnect(*SCOPE)
+
+    def test_loopback_gap_tracks_fps_but_pipewire_keeps_each_picture(self):
+        with patch.object(cam, 'time') as clock:
+            clock.monotonic_ns.return_value = 0
+            route = cam.FleetCamera('workspace', authorize=self.allowed, acquire_fd=self.acquire,
+                                    rdev=RDEV, width=4, height=2, fps=30)
+            route.select(*SCOPE)
+            self.assertTrue(route.push(*SCOPE, 0, KEY))
+            clock.monotonic_ns.return_value = 15_000_000
+            self.assertFalse(route.push(*SCOPE, 1, DELTA))
+            clock.monotonic_ns.return_value = 17_000_000
+            self.assertTrue(route.push(*SCOPE, 2, DELTA))
+            route.disconnect(*SCOPE)
+
+            with patch('fleet_pipewire.VideoSource') as source, patch('fleet_blurcam.BlurCam') as blur:
+                route = cam.FleetCamera('workspace', authorize=self.allowed, pipewire=True,
+                                        width=4, height=2, fps=30, blurcam='/pinned/blurcam-nv12.py')
+                blur.return_value.process.return_value = FRAME
+                route.select(*SCOPE)
+                self.assertTrue(route.push(*SCOPE, 0, KEY))
+                self.assertTrue(route.push(*SCOPE, 1, DELTA))
+                self.assertEqual(source.return_value.write.call_args_list,
+                                 [call(FRAME, deadline_ns=267_000_000)] * 2)
+                route.disconnect(*SCOPE)
 
     def test_worker_deadline_already_elapsed(self):
         with socket.socket() as sock, self.assertRaises(TimeoutError):

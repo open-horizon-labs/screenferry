@@ -333,8 +333,6 @@ class FleetMedia:
             raise ValueError('missing camera pin')
         pipewire = settings.get('pipewire', False)
         fps = settings.get('fps', 30 if pipewire else 15)
-        if type(fps) is not int or not 1 <= fps <= 60:
-            raise ValueError('invalid camera fps')
         acquire = None
         if pipewire is True:
             if 'path' in settings or 'rdev' in settings:
@@ -353,7 +351,7 @@ class FleetMedia:
 
         return FleetCamera(workspace, authorize=authorized, acquire_fd=acquire,
                            rdev=settings.get('rdev'), pipewire=pipewire,
-                           width=settings['width'], height=settings['height'],
+                           width=settings['width'], height=settings['height'], fps=fps,
                            blurcam=settings.get('blurcam'),
                            trust_sender_blur=settings.get('trust_sender_blur', False))
 
