@@ -321,6 +321,40 @@ class AudioTests(unittest.TestCase):
 
         asyncio.run(exercise())
 
+    def test_two_hda_edges_consume_one_mic_packet_and_no_half_survives_regrant(self):
+        self.duplex()
+
+        async def exercise():
+            half = FRAME_BYTES // 2
+            for replace in (False, True):
+                self.now += 20
+                self.assertTrue(self.bridge.submit(Frame(MIC, self.now, B)))
+                os.write(self.writer, A[:half])
+                first = asyncio.Event()
+                read = self.bridge._read_sink
+
+                def capture(now):
+                    data = read(now)
+                    first.set()
+                    return data
+
+                with patch.object(self.bridge, '_read_sink', capture):
+                    waiting = asyncio.create_task(self.bridge.wait_for_graph())
+                    await asyncio.wait_for(first.wait(), 1)
+                    self.assertFalse(waiting.done())
+                    with self.assertRaises(BlockingIOError):
+                        self.read_mic()
+                    if replace:
+                        self.bridge.revoke(SPEAKER)
+                        self.assertTrue(self.bridge.grant(Grant('session', 'new', 2, 'speaker')))
+                    os.write(self.writer, B if replace else B[half:])
+                    await waiting
+                expected = None if replace else Frame(SPEAKER, self.now, A[:half] + B[half:])
+                self.assertEqual(self.bridge.tick(), expected)
+                self.assertEqual(self.read_mic(), B if replace else SILENCE[:half] + B)
+
+        asyncio.run(exercise())
+
     def test_late_edge_keeps_duplex_together_but_stalled_graph_cannot_extend_a_grant(self):
         self.duplex()
 

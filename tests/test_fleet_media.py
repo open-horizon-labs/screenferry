@@ -606,7 +606,9 @@ class MediaTests(MediaHarness):
 
 @unittest.skipUnless(all(shutil.which(cmd) for cmd in ('pipewire', 'pw-cat', 'pw-link', 'stdbuf')),
                      'requires PipeWire utilities')
-class PrivateGraphTests(MediaHarness):
+class PrivateGraphHarness(MediaHarness):
+    windows_hda = False
+
     async def asyncSetUp(self):
         await super().asyncSetUp()
         self.pairs.clear()
@@ -622,13 +624,58 @@ class PrivateGraphTests(MediaHarness):
                                      XDG_RUNTIME_DIR=runtime, PIPEWIRE_RUNTIME_DIR=runtime,
                                      clear=True))
         self.remote = fleet_pipewire.remote_name('desk')
-        self.server = self.enterContext(subprocess.Popen([sys.executable, fleet_pipewire.__file__, 'desk']))
+        graph = [sys.executable, fleet_pipewire.__file__, 'desk']
+        if self.windows_hda:
+            graph.append('--windows-hda')
+        self.server = self.enterContext(subprocess.Popen(graph))
         self.addCleanup(self.server.terminate)
         async with asyncio.timeout(2):
             while not (Path(runtime) / self.remote).is_socket():
                 self.assertIsNone(self.server.poll())
                 await asyncio.sleep(.01)
 
+
+class WindowsGraphTests(PrivateGraphHarness):
+    windows_hda = True
+
+    async def test_hda_halves_each_audio_block_without_doubling_network_rate(self):
+        with FleetAudio('desk') as bridge:
+            # Inspect actual sink writes, not just the advertised graph settings.
+            sizes = []
+            read = bridge._read_sink
+
+            def observe(now):
+                data = read(now)
+                sizes.append(len(data))
+                return data
+
+            with patch.object(bridge, '_read_sink', observe):
+                async with asyncio.timeout(2):
+                    while not bridge.last_sink_ms:
+                        await bridge.wait_for_graph()
+                        bridge.tick()
+            self.assertIn(FRAME_BYTES // 2, sizes)
+            link = ['pw-link', '-r', self.remote, fleet_pipewire.link_option(),
+                    bridge.mic_node + ':capture_MONO', bridge.speaker_node + ':playback_MONO']
+            await asyncio.to_thread(subprocess.run, link, check=True, timeout=2)
+            mic, speaker = (Grant('desk', PHONE, 1, role) for role in ('mic', 'speaker'))
+            self.assertTrue(bridge.grant(mic))
+            self.assertTrue(bridge.grant(speaker))
+            samples = []
+            async with asyncio.timeout(1):
+                for i in range(22):
+                    await bridge.wait_for_graph()
+                    now = time.monotonic_ns() // 1_000_000
+                    self.assertTrue(bridge.submit(Frame(mic, now, bytes([i + 1]) * FRAME_BYTES)))
+                    frame = bridge.tick()
+                    if frame is not None:
+                        samples.extend(frame.payload[::FRAME_BYTES // 2])
+            # The sink may start half a packet out of phase. Either way every
+            # marker must span two adjacent hardware cycles, without silence.
+            self.assertIn(bytes(n for n in range(7, 16) for _ in range(2)), bytes(samples))
+
+
+class PrivateGraphTests(PrivateGraphHarness):
     async def link_video(self, width, height):
         camera, reader = self.remote + '.camera', self.remote + '.consumer'
         child = await asyncio.create_subprocess_exec(

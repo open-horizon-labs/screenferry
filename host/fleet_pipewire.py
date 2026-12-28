@@ -22,14 +22,15 @@ import tempfile
 import time
 
 
-# The graph runs in 20 ms PCM quanta, including while endpoints are muted.
+# Windows HDA can have two 448-frame capture descriptors at 44.1 kHz.
+# A 20 ms write starting mid-descriptor can overrun QEMU's descriptor walk.
 _CONFIG = '''context.properties = {
     core.daemon = true
     core.name = @REMOTE@
     default.clock.rate = 48000
-    default.clock.quantum = 960
-    default.clock.min-quantum = 960
-    default.clock.max-quantum = 960
+    default.clock.quantum = @QUANTUM@
+    default.clock.min-quantum = @QUANTUM@
+    default.clock.max-quantum = @QUANTUM@
     clock.power-of-two-quantum = false
 }
 context.spa-libs = {
@@ -212,7 +213,7 @@ class VideoSource:
         self._resources.close()
 
 
-def _run(workspace):
+def _run(workspace, *, windows_hda=False):
     name = remote_name(workspace)
     runtime = _runtime(f'{name}-portal')  # the longer of the two socket paths
     for endpoint in (runtime / name, runtime / f'{name}-portal'):
@@ -232,7 +233,8 @@ def _run(workspace):
         signal.signal(sig, stop)
     with tempfile.TemporaryDirectory(prefix='screenferry-pw-', dir=runtime) as home:
         config = Path(home) / 'fleet.conf'
-        config.write_text(_CONFIG.replace('@REMOTE@', name), encoding='ascii')
+        quantum = '480' if windows_hda else '960'
+        config.write_text(_CONFIG.replace('@REMOTE@', name).replace('@QUANTUM@', quantum), encoding='ascii')
         # Do not inherit per-user module overrides, config paths or bus addresses.
         env = dict(HOME=home, PATH=os.defpath, XDG_RUNTIME_DIR=str(runtime),
                    PIPEWIRE_RUNTIME_DIR=str(runtime))
@@ -245,8 +247,10 @@ def _run(workspace):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('workspace')
+    parser.add_argument('--windows-hda', action='store_true',
+                        help='feed QEMU Windows audio in 10 ms blocks without changing network packets')
     args = parser.parse_args()
     try:
-        raise SystemExit(_run(args.workspace))
+        raise SystemExit(_run(args.workspace, windows_hda=args.windows_hda))
     except (OSError, ValueError) as exc:
         parser.error(str(exc))

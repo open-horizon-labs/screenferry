@@ -217,6 +217,136 @@ class MicrophoneTests(unittest.IsolatedAsyncioTestCase):
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
 
+    async def test_live_voice_boost_switch_keeps_capture_and_discards_muted_history(self):
+        class Delay:
+            def __init__(self):
+                self.reset()
+
+            def reset(self):
+                self.previous = bytes(1920)
+
+            def process(self, data):
+                previous, self.previous = self.previous, data
+                return previous
+
+            def close(self):
+                self.reset()
+
+        mic = endpoint._Mic()
+        self.start(mic)
+        a, b, silence = b'a' * 1920, b'b' * 1920, bytes(1920)
+        self.feed(mic, 20, a)
+        await self.packet(20, a)
+        with patch.dict(sys.modules, {'call_memory.live.fleet_voice': None}):
+            self.assertFalse(mic.set_voice_boost(True))
+        self.feed(mic, 40, b)
+        await self.packet(40, b)
+        with patch.dict(sys.modules, {'call_memory.live.fleet_voice': type('Voice', (), {'VoiceBoost': Delay})}):
+            self.assertTrue(mic.set_voice_boost(True))
+            for ms, raw, sent in [(60, a, silence), (80, b, a), (100, silence, silence),
+                                  (120, a, silence), (140, b, a)]:
+                self.feed(mic, ms, raw)
+                await self.packet(ms, sent)
+            self.assertTrue(mic.set_voice_boost(False))
+            self.feed(mic, 160, a)
+            await self.packet(160, a)
+            self.assertTrue(mic.set_voice_boost(True))
+            self.feed(mic, 180, b)
+            await self.packet(180, silence)
+            mic.set_voice_boost(False)
+
+    async def test_pipewire_read_sizes_preserve_200_adjacent_microphone_packets(self):
+        markers = [bytes([i]) * endpoint.PCM_BYTES for i in range(1, 201)]
+        stream = b''.join(markers)
+
+        async def immediate(write, *args):
+            # Give every read an idle socket; only PipeWire batching varies.
+            write(*args)
+
+        for sizes in ((512,), (960,), (1024,), (512, 512, 512, 1536)):
+            with self.subTest(samples=sizes), patch.object(asyncio, 'to_thread', immediate):
+                self.clock.monotonic_ns.return_value = 0
+                mic = endpoint._Mic()
+                packets = []
+                with patch.object(self, 'sendall', packets.append):
+                    sender = asyncio.create_task(mic.send(self))
+                    try:
+                        pos = read = 0
+                        while pos < len(stream):
+                            end = min(pos + 2 * sizes[read % len(sizes)], len(stream))
+                            self.feed(mic, round(end / 96), stream[pos:end])
+                            await asyncio.sleep(0)
+                            pos, read = end, read + 1
+                    finally:
+                        sender.cancel()
+                        await asyncio.gather(sender, return_exceptions=True)
+                self.assertEqual(len(packets), len(markers))
+                previous = -1000
+                for packet, marker in zip(packets, markers):
+                    stamp, size = struct.unpack_from('!QI', packet)
+                    self.assertGreaterEqual(stamp - previous, 1000)
+                    self.assertEqual(size, len(marker))
+                    self.assertEqual(packet[12:], marker)
+                    previous = stamp
+
+    async def test_pair_excludes_pre_link_or_expired_first_fragment(self):
+        old, fresh = b'x' * 1920, b'f' * 1920
+        for pre_link in (True, False):
+            with self.subTest(pre_link=pre_link):
+                self.clock.monotonic_ns.return_value = 0
+                mic = endpoint._Mic()
+                self.feed(mic, 5, old[:1])
+                if pre_link:
+                    prime = asyncio.create_task(mic.prime())
+                    await asyncio.sleep(0)
+                self.feed(mic, 30, old[1:2])
+                ms = 40 if pre_link else 70
+                self.feed(mic, ms, old[2:] + fresh)
+                if pre_link:
+                    await asyncio.wait_for(prime, 1)
+                self.start(mic)
+                await self.packet(ms, fresh)
+
+    async def test_mute_supersedes_speech_in_same_read(self):
+        mic = endpoint._Mic()
+        self.feed(mic, 40, b'x' * 1920 + endpoint.SILENCE)
+        self.start(mic)
+        await self.packet(40, endpoint.SILENCE)
+
+    async def test_blocked_first_of_pair_resumes_only_at_latest_packet(self):
+        mic = endpoint._Mic()
+        a, b, c, d = (bytes([i]) * 1920 for i in range(1, 5))
+        self.resume.clear()
+        self.feed(mic, 40, a + b)
+        self.start(mic)
+        await self.packet(20, a)
+        self.feed(mic, 80, c + d)
+        self.resume.set()
+        await self.packet(80, d)
+
+    async def test_executor_rechecks_pair_identity_and_first_fragment_expiry(self):
+        old, fresh, replacement = (bytes([i]) * 1920 for i in range(1, 4))
+        for superseded in (True, False):
+            with self.subTest(superseded=superseded):
+                self.clock.monotonic_ns.return_value = 0
+                mic = endpoint._Mic()
+                self.feed(mic, 5, old[:1])
+                self.feed(mic, 40, old[1:] + fresh)
+
+                async def delayed(write, *args):
+                    if superseded and self.clock.monotonic_ns() == 40_000_000:
+                        self.feed(mic, 70, replacement)
+                    else:
+                        self.clock.monotonic_ns.return_value = 70_000_000
+                    write(*args)
+
+                with patch.object(asyncio, 'to_thread', delayed):
+                    self.start(mic)
+                    if superseded:
+                        await self.packet(70, replacement)
+                    else:
+                        await self.packet(40, fresh)
+
     async def test_send_stall_keeps_only_latest_whole_quantum_and_camera_runs(self):
         mic = endpoint._Mic()
         a, b, c, d, e, f = (bytes([i]) * 1920 for i in range(6))

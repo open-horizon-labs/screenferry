@@ -411,6 +411,10 @@ python3 host/fleet_endpoint.py machine.tailnet.ts.net desk --remote GRAPH \
     --mic SOURCE --speaker SINK --camera VIDEO_SOURCE
 ```
 
+**Voice Boost in Mediaferry:** Start sharing a microphone to Windows or Linux, then turn on **Voice Boost** to lift quiet speech. It runs locally, before audio compression, and starts off for each share. Switching it on or off doesn't restart the microphone, speaker or camera, or start recording. The sending computer needs the current Call Memory Python package and Linux Speex leveler (`leveler.so` with the mono S16LE interface). If unavailable, sharing continues unchanged. Use either this control or host-side leveling, not both.
+
+**Windows VMs with QEMU HD Audio:** Start the private graph with `python3 host/fleet_pipewire.py WORKSPACE --windows-hda` before starting the listener and VM. This feeds Windows in 10 ms blocks so its recording buffer doesn't lose parts of words. Network audio still uses 20 ms packets. Change an existing graph at the next planned VM shutdown, not during a call.
+
 The host passes microphone samples through unchanged by default. To process the selected mic, set `SCREENFERRY_FLEET_MIC_PROCESSING` before starting the listener:
 
 - `peak-limit` leaves about 3 dB of headroom for loud voices without adding delay. It cannot repair clipping at the microphone.

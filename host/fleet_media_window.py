@@ -296,14 +296,23 @@ class MediaWindow(Gtk.Window):
             field(row, directions[role], choice)
             grid.attach(choice, 1, row, 2, 1)
 
+        self._boost_enabled = False
+        self._boost_pending = None
+        self.voice_boost = Gtk.CheckButton.new_with_mnemonic('_Voice Boost')
+        self._boost_handler = self.voice_boost.connect('toggled', self._toggle_voice_boost)
+        grid.attach(self.voice_boost, 0, 4, 3, 1)
+        self.voice_boost_help = Gtk.Label(xalign=0, wrap=True, max_width_chars=50)
+        grid.attach(self.voice_boost_help, 0, 5, 3, 1)
+        self._update_voice_boost()
+
         self.blurcam = None
         if allow_registration:
             self.blurcam = Gtk.Button.new_with_mnemonic('Register local _BlurCam')
             self.blurcam.set_tooltip_text('List BlurCam first on pipewire-0. You still choose whether to share it.')
             self.blurcam.connect('clicked', self.register)
-            grid.attach(self.blurcam, 0, 4, 2, 1)
+            grid.attach(self.blurcam, 0, 6, 2, 1)
         self.blur_settings = settings_button()
-        grid.attach(self.blur_settings, 2, 4, 1, 1)
+        grid.attach(self.blur_settings, 2, 6, 1, 1)
 
         self.status = Gtk.Label(xalign=0, wrap=True, max_width_chars=50)
         self.status.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
@@ -502,6 +511,49 @@ class MediaWindow(Gtk.Window):
         self._sync_live()
         self.present()
 
+    def _can_boost(self):
+        return self.client.target != 'kvm' and self.phase == 'live' and 'mic' in self._active_roles
+
+    def _update_voice_boost(self, message=None):
+        available = self._can_boost()
+        self.voice_boost.handler_block(self._boost_handler)
+        self.voice_boost.set_active(self._boost_enabled)
+        self.voice_boost.handler_unblock(self._boost_handler)
+        self.voice_boost.set_sensitive(available and self._boost_pending is None)
+        if message is None:
+            if self.client.target == 'kvm':
+                message = 'Voice Boost is not available for physical computers.'
+            elif available:
+                message = 'Level your microphone on this computer before sending it. Nothing is recorded.'
+            else:
+                message = 'Available while sharing a selected microphone.'
+        self.voice_boost_help.set_text(message)
+
+    def _toggle_voice_boost(self, button):
+        if not self._can_boost() or self._boost_pending is not None:
+            return
+        enabled = button.get_active()
+
+        def done(ok):
+            if self._boost_pending is not done:
+                return
+            self._boost_pending = None
+            if ok:
+                self._boost_enabled = enabled
+            state = 'on' if self._boost_enabled else 'off'
+            self._update_voice_boost(None if ok else
+                                     f'Could not turn Voice Boost {"on" if enabled else "off"}. '
+                                     f'Voice Boost is still {state}. Sharing continues.')
+
+        self._boost_pending = done
+        self._update_voice_boost('Turning Voice Boost on…' if enabled else 'Turning Voice Boost off…')
+        self.controller.set_voice_boost(enabled, done)
+
+    def _reset_voice_boost(self):
+        self._boost_pending = None
+        self._boost_enabled = False
+        self._update_voice_boost()
+
     def stop_sharing(self, *_):
         if self.phase in ('connecting', 'live'):
             self.toggle()
@@ -517,6 +569,7 @@ class MediaWindow(Gtk.Window):
             return
         if self.phase in ('connecting', 'live'):
             self.phase = 'stopping'
+            self._reset_voice_boost()
             self.action.set_sensitive(False)
             self.hide_button.set_visible(False)
             self.status.set_text('Stopping sharing…')
@@ -548,6 +601,7 @@ class MediaWindow(Gtk.Window):
             if self.phase != 'connecting':
                 return
             self.phase = 'live'
+            self._update_voice_boost()
             _save_prefs(self.client, remote, selected)
             roles = ', '.join(ROLES[role].replace('_', '') for role in selected)
             self.set_title(f'Live: {roles} — {TITLE}')
@@ -569,6 +623,7 @@ class MediaWindow(Gtk.Window):
         self._active_roles = ()
         self._active_devices = {}
         self._hidden = False
+        self._reset_voice_boost()
         self.set_title(TITLE)
         self.action.set_label('_Start sharing')
         self.action.get_style_context().remove_class('destructive-action')
@@ -584,6 +639,7 @@ class MediaWindow(Gtk.Window):
                 self.present_window()
 
     def shutdown(self, *_):
+        self._boost_pending = None
         self._active_roles = ()
         self._active_devices = {}
         self._hidden = False

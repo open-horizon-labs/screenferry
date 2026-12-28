@@ -137,6 +137,9 @@ class FleetAudio:
         self._last_tick = None
         self.last_sink_ms = None
         self._edge = None
+        self._sink_head = b''
+        self._half_cycle = False
+        self._prime_mic = True
         self._partial = b''
         self._partial_since = 0
         self._discard = 0
@@ -185,7 +188,7 @@ class FleetAudio:
         self._wake_graph()
         self._active.clear()
         self._pending.clear()
-        self._partial = b''
+        self._sink_head = self._partial = b''
         if self._voice:
             self._voice.close()
         self._resources.close()
@@ -216,10 +219,11 @@ class FleetAudio:
         if role == 'mic':
             self._pending.clear()
             self._last_timestamp = -1
+            self._prime_mic = True
             self._reset_voice()
             self._flush_mic()
         else:
-            self._partial = b''
+            self._sink_head = self._partial = b''
 
     def _reset_voice(self):
         if self._voice_timestamp is not None:
@@ -228,7 +232,8 @@ class FleetAudio:
 
     def _flush_mic(self):
         try:
-            os.read(self._purge, self._mic_capacity)
+            if os.read(self._purge, self._mic_capacity):
+                self._prime_mic = True
         except BlockingIOError:
             pass
 
@@ -314,11 +319,26 @@ class FleetAudio:
             for _, expiry in self._active.values():
                 deadline = min(deadline, expiry)
             wait_ms = deadline - _now()
-        loop.add_reader(self._output, self._wake_graph)
-        self._edge = loop.create_future()
+        # QEMU needs 10 ms graph cycles, but each tick consumes and supplies
+        # 20 ms on both network lanes. Drain the first half to re-arm the fd;
+        # never burn a second mic packet or synthesize a missing speaker half.
         try:
             async with asyncio.timeout(wait_ms / 1000):
-                await self._edge
+                while not self._closed:
+                    loop.add_reader(self._output, self._wake_graph)
+                    self._edge = loop.create_future()
+                    await self._edge
+                    if self._closed:
+                        return
+                    ready = fcntl.ioctl(self._output, termios.FIONREAD, bytes(4))
+                    available = int.from_bytes(ready, 'little')
+                    if not available or len(self._sink_head) + available >= FRAME_BYTES:
+                        break
+                    self._sink_head += self._read_sink(_now())
+                    if len(self._sink_head) == FRAME_BYTES // 2:
+                        self._half_cycle = True
+                    if len(self._sink_head) >= FRAME_BYTES:
+                        break
         except TimeoutError:
             pass
         finally:
@@ -365,11 +385,19 @@ class FleetAudio:
         if (muted or gap > MAX_AGE_MS or int.from_bytes(
                 fcntl.ioctl(self._purge, termios.FIONREAD, bytes(4)), 'little') > FRAME_BYTES):
             self._flush_mic()
+        # pw-cat consumes the first half immediately. After a purge it needs
+        # one silent cycle of lead, otherwise every second 10 ms can underrun.
+        # Prime only on real audio: the standby silence itself can be purged.
+        if self._half_cycle and self._prime_mic and not muted:
+            self._prime_mic = False
+            block = SILENCE[:FRAME_BYTES // 2] + payload
+        else:
+            block = payload
         try:
-            os.write(self._input, payload)  # <= PIPE_BUF: atomic or EAGAIN
+            os.write(self._input, block)  # <= PIPE_BUF: atomic or EAGAIN
         except BlockingIOError:
             self._flush_mic()
-            os.write(self._input, payload)
+            os.write(self._input, block)
 
         speaker = self._speaker(now, gap)
         if observe is not None and 'mic' in self._active and 'speaker' in self._active:
@@ -379,6 +407,9 @@ class FleetAudio:
     def _speaker(self, now, gap):
         previous = self.last_sink_ms
         data = self._read_sink(now)
+        if self._sink_head:
+            data = self._sink_head + data
+            self._sink_head = b''
         if data and previous is not None:
             gap = max(gap, now - previous)
         current = self._active.get('speaker')

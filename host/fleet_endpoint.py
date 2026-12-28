@@ -30,7 +30,7 @@ from typing import NamedTuple
 
 import fleet_opus
 from aux_channels import _HEADER, _check_size, MAX_CAMERA, PCM_BYTES
-from fleet_audio import FRAME_MS, LEASE_MS, MAX_AGE_MS, pcm_options
+from fleet_audio import FRAME_MS, LEASE_MS, MAX_AGE_MS, SILENCE, pcm_options
 from fleet_camera import MAX_AGE_NS, _restart
 from fleet_client import Tailnet
 from fleet_media import AUDIO, _CaptureClock, STARTUP
@@ -506,14 +506,46 @@ class _Mic(asyncio.Protocol):
     def __init__(self):
         self.ready = asyncio.Event()
         self.closed = asyncio.Event()
-        self.latest = None
+        self.pending = ()
+        self.next_stamp = 0
         self.partial = b''
         self.skip = 0
         self.last_read = self.partial_since = _now_us()
+        self._voice = None
+        self._voice_stamp = None
+
+    def set_voice_boost(self, enabled):
+        """One leveler per live microphone. Never replace the media route."""
+        if enabled == (self._voice is not None):
+            return True
+        if enabled:
+            try:
+                from call_memory.live.fleet_voice import VoiceBoost
+                self._voice = VoiceBoost()
+            except (ImportError, OSError, RuntimeError):
+                return False
+        else:
+            self._voice.close()
+            self._voice = None
+        self._voice_stamp = None
+        return True
+
+    def _level(self, frame):
+        stamp, _, pcm = frame
+        if self._voice is None:
+            return pcm
+        # Do not carry lookahead over mute or a hole in captured audio.
+        muted = pcm == SILENCE
+        if self._voice_stamp is not None and (
+                muted or stamp - self._voice_stamp > MAX_AGE_MS * 1000):
+            self._voice.reset()
+            self._voice_stamp = None
+        if muted:
+            return pcm
+        self._voice_stamp = stamp
+        return self._voice.process(pcm)
 
     def data_received(self, data):
-        # One transport read can cover the entire pipe (one Linux page).
-        # Keep the last complete quantum and only the tail of the next one.
         now = _now_us()
         gap = now - self.last_read
         self.last_read = now
@@ -523,7 +555,7 @@ class _Mic(asyncio.Protocol):
             # our byte position even if the read split a sample.
             self.skip = PCM_BYTES + (self.skip - len(self.partial) - len(data)) % PCM_BYTES
             self.partial = b''
-            self.latest = None
+            self.pending = ()
             self.ready.clear()
             return
         if self.skip:
@@ -539,53 +571,73 @@ class _Mic(asyncio.Protocol):
         end = len(data) - len(data) % PCM_BYTES
         self.partial = data[end:]
         if end:
-            # Timestamp the completed quantum but expire it from the first
-            # fragment, including time spent waiting for the sender.
             since = self.partial_since if end == PCM_BYTES else now
-            self.latest = (now, since, data[end - PCM_BYTES:end])
+            latest = (now, since, data[end - PCM_BYTES:end])
+            # A 1024-sample read can finish two 960-sample packets. Preserve
+            # that pair, never a queue across reads or a backlog behind a
+            # blocked write. A mute supersedes speech even in the same read.
+            if end == 2 * PCM_BYTES and not self.ready.is_set() and latest[2] != SILENCE \
+                    and now >= self.next_stamp + 1000:
+                # The receiver compares whole milliseconds. Fit the earlier
+                # packet before this read without dating either in the future.
+                stamp = max(self.next_stamp, now - FRAME_MS * 1000)
+                earlier = (stamp, min(stamp, self.partial_since), data[:PCM_BYTES])
+                self.pending = (earlier, latest)
+            else:
+                self.pending = (latest,)
             self.ready.set()
             self.partial_since = now
 
     def connection_lost(self, exc):
-        self.latest = None
+        self.pending = ()
         self.closed.set()
         self.ready.set()
 
     async def prime(self):
         # Active PipeWire links can precede actual samples. Never announce
         # sharing on a pre-link fragment or during the stale-pipe drain.
-        linked = _now_us()
-        while True:
-            await self.ready.wait()
-            if self.closed.is_set():
-                raise BrokenPipeError('Microphone disconnected')
-            if self.latest is not None:
-                since = self.latest[1]
-                if since >= linked and _now_us() - since <= MAX_AGE_MS * 1000:
-                    return
+        self.pending = ()
+        if self.partial:
+            self.skip = PCM_BYTES - len(self.partial)
+            self.partial = b''
+        while not self.closed.is_set():
             self.ready.clear()
+            await self.ready.wait()
+            if self.pending and _now_us() - self.pending[-1][1] <= MAX_AGE_MS * 1000:
+                return
+        raise BrokenPipeError('Microphone disconnected')
 
     async def watch(self):
         await self.closed.wait()
         raise BrokenPipeError('Microphone disconnected')
 
-    def _write(self, peer, frame, payload):
+    def _write(self, peer, batch, frame, payload):
         # The executor itself can be busy. Don't send a superseded or expired
         # frame, and don't change its timestamp when the socket unblocks.
         stamp, since, _ = frame
-        if frame is self.latest and _now_us() - since <= MAX_AGE_MS * 1000:
+        if batch is self.pending and _now_us() - since <= MAX_AGE_MS * 1000:
             peer.sendall(_HEADER.pack(stamp, len(payload)) + payload)
 
     async def send(self, peer, encoder=None):
         while True:
             await self.ready.wait()
-            self.ready.clear()
-            frame = self.latest
-            if frame is not None:
+            batch = self.pending
+            for frame in batch:
+                if batch is not self.pending:
+                    break
+                stamp, since, _ = frame
+                if stamp < self.next_stamp or _now_us() - since > MAX_AGE_MS * 1000:
+                    continue
+                self.next_stamp = stamp + 1000
                 # Keep codec access on the loop: cancellation can't destroy
                 # native state while a socket worker is still using it.
-                payload = encoder.encode(frame[2]) if encoder is not None else frame[2]
-                await asyncio.to_thread(self._write, peer, frame, payload)
+                pcm = self._level(frame)
+                payload = encoder.encode(pcm) if encoder is not None else pcm
+                await asyncio.to_thread(self._write, peer, batch, frame, payload)
+            # Leave ready set throughout a write so a new read during a
+            # stall replaces this batch with just its newest packet.
+            if batch is self.pending:
+                self.ready.clear()
 
 
 class _CameraSource(NamedTuple):
@@ -627,6 +679,7 @@ async def _stream(stack, env, name, role, *, wireplumber=False):
     fcntl.fcntl(proc.stdout, fcntl.F_SETPIPE_SZ, 4096)
     transport, mic = await asyncio.get_running_loop().connect_read_pipe(_Mic, proc.stdout)
     stack.callback(transport.close)
+    stack.callback(mic.set_voice_boost, False)
     return mic
 
 
@@ -954,7 +1007,7 @@ async def guest_audio(media, workspace, guest, reader, writer, device, roles, va
         await _race(graph.watch(), media.session(reader, writer, device, roles, valid))
 
 
-async def _run(graph, peers, streams, workspace, generation, ready, speaker_opened):
+async def _run(graph, peers, streams, workspace, generation, ready, speaker_opened, voice_control=None):
     timeout = STARTUP
     if speaker_opened is not None:
         timeout = (speaker_opened + LEASE_MS * 1000 - _now_us()) / 1_000_000
@@ -977,6 +1030,8 @@ async def _run(graph, peers, streams, workspace, generation, ready, speaker_open
         else:
             ready()
         tasks = []
+        if voice_control is not None and 'mic' in streams:
+            tasks.append(voice_control(streams['mic'].set_voice_boost))
         for role, (peer, codec) in peers.items():
             if role == 'speaker':
                 tasks.append(_play(peer, streams[role], speaker_opened, codec))
@@ -1012,7 +1067,7 @@ async def link_streams(graph, env, deadline):
                            stdout=subprocess.DEVNULL, check=True)
 
 
-async def join(client, remote, *, expected=None, ready=None, **selection):
+async def join(client, remote, *, expected=None, ready=None, voice_control=None, **selection):
     """Recheck any inventory pins before requesting MEDIA1; own all resources until cancellation."""
     if not selection or not selection.keys() <= _CLASSES.keys() or sys.byteorder != 'little':
         raise ValueError('Select mic, speaker or camera on little-endian Linux')
@@ -1104,7 +1159,7 @@ async def join(client, remote, *, expected=None, ready=None, **selection):
                 await bind_streams(graph, targets, {'camera': cam_name}, deadline)
         await link_streams(graph, env, deadline)
         await _race(asyncio.to_thread(control.recv, 1),
-                    _run(graph, peers, streams, client.workspace, generation, ready, speaker_opened))
+                    _run(graph, peers, streams, client.workspace, generation, ready, speaker_opened, voice_control))
 
 
 def main():

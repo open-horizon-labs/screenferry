@@ -61,6 +61,10 @@ def exercise():
             self.calls.append(('start', remote, selected))
             self.ready, self.ended = ready, ended
 
+        def set_voice_boost(self, enabled, done):
+            self.calls.append(('boost', enabled))
+            self.boost_done = done
+
         def stop(self):
             self.calls.append('stop')
 
@@ -119,8 +123,10 @@ def exercise():
     controller.done(devices)
     choices['mic'].set_active(2)
     choices['speaker'].set_active(1)
+    assert not window.voice_boost.get_sensitive()
     window.action.clicked()
     assert controller.calls[-1] == ('start', 'private', dict(mic=other, speaker=speaker))
+    assert not window.voice_boost.get_sensitive()
     assert not window.scan.get_sensitive() and not window.remote.get_sensitive()
     assert not any(c.get_sensitive() for c in choices.values())
     assert 'Live' not in window.status.get_text()
@@ -128,11 +134,38 @@ def exercise():
     window.emit('focus-out-event', Gdk.Event.new(Gdk.EventType.FOCUS_CHANGE))
     assert 'Live' in window.get_title() and 'Live' in window.status.get_text()
     assert 'Camera' not in window.status.get_text() and 'Stop' in window.action.get_label()
+    boost = window.voice_boost
+    assert boost.get_sensitive() and not boost.get_active()
+    live = window.status.get_text()
+    boost.clicked()
+    assert controller.calls[-1] == ('boost', True)
+    assert not boost.get_sensitive() and not boost.get_active()
+    controller.boost_done(False)
+    assert boost.get_sensitive() and not boost.get_active()
+    assert 'Could not turn Voice Boost on' in window.voice_boost_help.get_text()
+    assert window.phase == 'live' and window.status.get_text() == live
+    boost.clicked()
+    controller.boost_done(True)
+    assert boost.get_sensitive() and boost.get_active()
+    boost.clicked()
+    assert controller.calls[-1] == ('boost', False)
+    assert not boost.get_sensitive() and boost.get_active()
+    controller.boost_done(False)
+    assert boost.get_sensitive() and boost.get_active()
+    assert 'still on' in window.voice_boost_help.get_text()
+    boost.clicked()
+    controller.boost_done(True)
+    assert boost.get_sensitive() and not boost.get_active()
+    boost.clicked()
+    stale_boost = controller.boost_done
     window.action.clicked()
     assert controller.calls[-1] == 'stop' and controller.calls.count('stop') == 1
     assert not window.scan.get_sensitive() and not window.action.get_sensitive()
+    assert not boost.get_sensitive() and not boost.get_active()
     controller.ended()
+    stale_boost(True)
     off()
+    assert not boost.get_sensitive() and not boost.get_active()
     assert window.status.get_text() == 'Sharing stopped. Scan again to choose devices.'
 
     # Saved devices from the live share restore on the next scan without auto-starting.
@@ -161,6 +194,7 @@ def exercise():
         elif outcome not in ('failure', 'unknown'):
             controller.ready()
             assert 'Camera' in window.status.get_text()
+            assert not boost.get_sensitive() and not boost.get_active()
         if outcome == 'destroy':
             window.destroy()
             assert controller.calls[-1] == 'close'

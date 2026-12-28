@@ -32,6 +32,34 @@ runpy.run_module('fleet_media_control', run_name='__main__')
 '''
 
 
+# One synthetic leveler is available. A second attempt to open one fails,
+# so the last acknowledgement also verifies the previous disable took effect.
+ONE_LEVELER = '''
+import types
+class Leveler:
+    available = True
+
+    def __init__(self):
+        if not self.available:
+            raise OSError('processor unavailable')
+        Leveler.available = False
+        self.reset()
+
+    def reset(self):
+        self.tail = bytes(480)
+
+    def process(self, pcm):
+        frame = self.tail + pcm[:-480]
+        self.tail = pcm[-480:]
+        return frame
+
+    def close(self):
+        self.reset()
+
+sys.modules['call_memory.live.fleet_voice'] = types.SimpleNamespace(VoiceBoost=Leveler)
+'''
+
+
 @unittest.skipUnless(GLib and all(shutil.which(t) for t in ('pipewire', 'pw-dump', 'pw-cat', 'pw-link',
                                                             'stdbuf', 'openssl')), 'needs GLib and PipeWire')
 class MediaControlTests(unittest.IsolatedAsyncioTestCase):
@@ -129,6 +157,66 @@ runpy.run_module('fleet_media_control', run_name='__main__')
                 self.assertNotIn('\n', reason)
                 self.assertLess(len(reason.encode()), 512)
 
+    async def test_live_boost_confirmed_by_sender_and_failure_keeps_duplex(self):
+        script = LOOPBACK.replace('runpy.run_module', ONE_LEVELER + 'runpy.run_module')
+        command = (sys.executable, '-B', '-c', script, str(Path(control.__file__).parent))
+        events, replies = [], []
+
+        def acknowledged(ok):
+            self.assertTrue(GLib.MainContext.default().is_owner())
+            replies.append(ok)
+
+        with patch.object(control, '_COMMAND', command), endpoint.FleetAudio('synthetic') as bridge:
+            await endpoint.trial.ready(bridge)
+            selected = await self.select('mic', 'speaker')
+            self.controller.start(self.remote, selected, lambda: events.append('live'), events.append)
+            self.controller.set_voice_boost(True, acknowledged)
+            await self.until(lambda: events and replies, bridge)
+            self.assertEqual(events, ['live'])
+            self.assertEqual(replies, [False])
+            roles = self.service.roles.snapshot()
+            self.assertEqual(set(roles), {('mic', None), ('speaker', None)})
+            for enabled, expected in ((True, True), (False, True), (True, False)):
+                replies.clear()
+                self.controller.set_voice_boost(enabled, acknowledged)
+                await self.until(lambda: replies, bridge)
+                self.assertEqual(replies, [expected])
+                self.assertEqual(self.service.roles.snapshot(), roles)
+            await asyncio.to_thread(subprocess.run, ['pw-link', '-r', self.host, fleet_pipewire.link_option(),
+                                    self.host + '.mic:capture_MONO', self.host + '.speaker:playback_MONO'],
+                                    timeout=1, check=True)
+            count, span, _ = await asyncio.wait_for(endpoint.trial.markers(bridge, 25), 2)
+            self.assertGreaterEqual(count, span * .8)
+            self.controller.stop()
+            await self.until(lambda: len(events) == 2)
+            self.assertEqual(events, ['live', None])
+            await self.released()
+
+    async def test_unresponsive_voice_control_times_out_without_stopping_share(self):
+        script = '''
+import asyncio, runpy, sys
+sys.path.insert(0, sys.argv.pop(1))
+import fleet_endpoint
+async def unresponsive(*args, ready, **kwargs):
+    ready()
+    await asyncio.Future()
+fleet_endpoint.join = unresponsive
+runpy.run_module('fleet_media_control', run_name='__main__')
+'''
+        command = (sys.executable, '-B', '-c', script, str(Path(control.__file__).parent))
+        events, replies = [], []
+        with patch.object(control, '_COMMAND', command), patch.object(control, '_VOICE_TIMEOUT_MS', 50):
+            selected = {'mic': dict(name='synthetic', identity='graph:port')}
+            self.controller.start(self.remote, selected, lambda: events.append('live'), events.append)
+            await self.until(lambda: events)
+            self.controller.set_voice_boost(True, replies.append)
+            await self.until(lambda: replies)
+            self.assertEqual(replies, [False])
+            self.assertEqual(events, ['live'])
+            self.controller.stop()
+            await self.until(lambda: len(events) == 2)
+            self.assertEqual(events, ['live', None])
+
     async def test_stop_then_rejoin_and_lose_node(self):
         events = []
         with endpoint.FleetAudio('synthetic') as bridge:
@@ -150,6 +238,10 @@ runpy.run_module('fleet_media_control', run_name='__main__')
             self.controller.start(self.remote, selected, lambda: events.append('speaker'), events.append)
             await self.until(lambda: len(events) == 3, bridge)
             self.assertEqual(set(self.service.roles.snapshot()), {('speaker', None)})
+            replies = []
+            self.controller.set_voice_boost(True, replies.append)
+            await self.until(lambda: replies, bridge)
+            self.assertEqual(replies, [False])
         await self.until(lambda: len(events) == 4)
         await self.released()
         self.assertEqual(events[2], 'speaker')

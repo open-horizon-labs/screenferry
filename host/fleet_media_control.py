@@ -8,6 +8,7 @@ import ssl
 import subprocess
 import sys
 import threading
+import time
 
 from gi.repository import GLib
 
@@ -17,8 +18,9 @@ from fleet_client import Tailnet
 
 
 _COMMAND = (sys.executable, '-B', os.path.abspath(__file__))
+_VOICE_TIMEOUT_MS = 1500
 
-# Only these codes cross the child status pipe. Never display a subprocess
+# Only these failures cross the child status pipe. Never display a subprocess
 # diagnostic, a remote reply, a command line or an exception's raw text.
 _FAILURES = {
     b'denied': 'The workspace denied the media request. Check permissions and available roles.',
@@ -68,6 +70,28 @@ def _failure(error):
     return b'invalid'
 
 
+async def _voice_control(set_enabled):
+    # After startup stdin carries only small private commands. A monotonic
+    # deadline doubles as the reply ID: never apply a queued, expired toggle.
+    reader = asyncio.StreamReader(limit=32)
+    loop = asyncio.get_running_loop()
+    try:
+        transport, _ = await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), sys.stdin.buffer)
+        try:
+            while line := await reader.readline():
+                deadline, _, value = line.partition(b':')
+                if not deadline.isdigit() or value not in (b'1\n', b'0\n'):
+                    break
+                ok = time.monotonic_ns() < int(deadline) and set_enabled(value == b'1\n')
+                os.write(1, b'V' + deadline + (b':1\n' if ok else b':0\n'))
+        finally:
+            transport.close()
+    except (OSError, ValueError):
+        pass
+    # Losing optional controls must not win the endpoint's task race.
+    await asyncio.Future()
+
+
 def _share(parent):
     # The GTK main thread starts this process. A crash or SIGKILL must also
     # revoke the endpoint, including during a blocking TLS handshake.
@@ -81,9 +105,10 @@ def _share(parent):
     if ctypes.CDLL(None).prctl(1, signal.SIGTERM, 0, 0, 0) or os.getppid() != parent:  # PR_SET_PDEATHSIG
         return
     try:
-        host, workspace, target, port, remote, selection, expected = json.load(sys.stdin)
+        host, workspace, target, port, remote, selection, expected = json.loads(sys.stdin.buffer.readline())
         client = kvm_media.Client(host) if target == 'kvm' else Tailnet(host, workspace, target, port)
-        asyncio.run(fleet_endpoint.join(client, remote, expected=expected,
+        voice = _voice_control if 'mic' in selection and target != 'kvm' else None
+        asyncio.run(fleet_endpoint.join(client, remote, expected=expected, voice_control=voice,
                                         ready=lambda: os.write(1, b'R\n'), **selection))
     except (OSError, ValueError, EOFError, asyncio.LimitOverrunError, subprocess.SubprocessError) as error:
         os.write(1, _failure(error) + b'\n')
@@ -96,6 +121,8 @@ class MediaController:
         self.client = client
         self._scan = None
         self._active = None
+        self._voice = None
+        self._pending = None
         self._stopping = False
         self._closed = False
 
@@ -141,6 +168,36 @@ class MediaController:
 
         self._query(register, done)
 
+    def set_voice_boost(self, enabled: bool, done):
+        """Request one change on the current live mic. Only the sender can confirm it."""
+        if self._closed:
+            return
+        if self._voice and not self._stopping and not self._pending:
+            deadline = str(time.monotonic_ns() + _VOICE_TIMEOUT_MS * 1_000_000).encode('ascii')
+            command = deadline + (b':1\n' if enabled else b':0\n')
+            try:
+                # A single nonblocking write below PIPE_BUF is all or nothing.
+                if self._voice.write(command) == len(command):
+                    timer = GLib.timeout_add(_VOICE_TIMEOUT_MS, self._voice_done, deadline, False)
+                    self._pending = deadline, timer, done
+                    return
+            except OSError:
+                pass
+
+        def rejected():
+            if not self._closed:
+                done(False)
+
+        GLib.idle_add(rejected)
+
+    def _voice_done(self, deadline, ok):
+        if self._pending and self._pending[0] == deadline:
+            _, timer, done = self._pending
+            self._pending = None
+            GLib.source_remove(timer)
+            if not self._closed:
+                done(ok and not self._stopping and self._active.poll() is None)
+
     def start(self, remote, selected, ready, ended):
         if self._closed or self._active:
             return
@@ -160,11 +217,22 @@ class MediaController:
         self._active = proc
         self._stopping = False
 
+        can_boost = 'mic' in selected and client.target != 'kvm'
+
         def connected():
             if not self._closed and not self._stopping and self._active is proc and proc.poll() is None:
+                if can_boost:
+                    self._voice = proc.stdin.raw
                 ready()
 
         def finished(reason):
+            self._voice = None
+            try:
+                proc.stdin.close()
+            except BrokenPipeError:
+                pass  # The child may have exited before the initial flush.
+            if self._pending:
+                self._voice_done(self._pending[0], False)
             self._active = None
             if not self._closed:
                 ended(None if self._stopping else reason)
@@ -172,17 +240,23 @@ class MediaController:
         def supervise():
             reason = None
             try:
-                with proc:
-                    with proc.stdin:
-                        proc.stdin.write(payload)
+                with proc.stdout:
+                    proc.stdin.write(payload + b'\n')
+                    proc.stdin.flush()
+                    os.set_blocking(proc.stdin.fileno(), False)
                     status = proc.stdout.readline(64)
                     if status == b'R\n':
                         GLib.idle_add(connected)
                         status = proc.stdout.readline(64)
+                        while status.startswith(b'V'):
+                            deadline, _, value = status[1:].partition(b':')
+                            GLib.idle_add(self._voice_done, deadline, value == b'1\n')
+                            status = proc.stdout.readline(64)
                     reason = _FAILURES.get(status.rstrip(b'\n'))
             except BrokenPipeError:
                 pass  # Stop or launcher teardown while Python was starting.
             finally:
+                proc.wait()
                 GLib.idle_add(finished, reason)
 
         threading.Thread(target=supervise, daemon=True).start()
