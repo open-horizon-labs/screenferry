@@ -215,9 +215,9 @@ class ApplicationTests(unittest.IsolatedAsyncioTestCase):
         down = record(17, 0, 0, 4)
         click = record(1, 120, 90, 0)
         move = record(0, 100, 200, 0)
-        # Neither a peer's activity, a fake acknowledgement, nor F8 while
-        # another controller owns the seat may steal it or queue any input.
-        peer.write(baton(1, 2) + SELECT + move + down + click + baton(1, 1))
+        # An observer's activity and a fake acknowledgement have no effect.
+        # Even its Release must not displace another device.
+        peer.write(baton(1, 2) + SELECT + move + down + click + baton(1, 0))
         await self.expect(other, grant(2, 3))
         keyboard.write(baton(1, 2) + record(19, 0, 0, 1) + click + down)
         mouse.write(baton(1, 2) + record(19, 0, 0, 2) + down + click)
@@ -240,30 +240,56 @@ class ApplicationTests(unittest.IsolatedAsyncioTestCase):
         await self.expect(second, grant(3, 3))
         peer.write(baton(1, 2) + SELECT + down + baton(4, 2) + move + SELECT + click)
         await self.expect(other, echoed(click))
+        # Explicit Take works at any time. It revokes the old device's
+        # held button and grants both windows of the new device together.
         keyboard.write(baton(1, 2) + SELECT + down + baton(3, 1))
-        await self.expect(first, grant(4, 3))
+        await self.expect(first, grant(4, 1))
+        await self.expect(second, grant(4, 1))
+        up = echoed(record(2, 120, 90, 0))
+        received = await asyncio.wait_for(other.readexactly(len(up) + 12), 2)
+        self.assertIn(received, (up + grant(5, 3), grant(5, 3) + up))
+        peer.write(baton(4, 1) + SELECT + down + click)
+        mouse.write(baton(4, 2) + record(19, 0, 0, 2) + click)
+        await self.expect(second, echoed(click))
+        peer.write(baton(5, 1))
+        await self.expect(other, grant(6, 1))
+        peer.write(baton(6, 2) + SELECT + click + record(2, 120, 90, 0))
+        await self.expect(other, echoed(click) + up)
 
-    async def test_new_device_after_last_viewer_closed_requires_explicit_take(self):
+    async def test_new_device_after_last_viewer_closed_claims_free_input(self):
         first, owner = await self.app_window(A, tailnet.PAD, 1)
         owner.write(record(5, 0, 0, 0))
         self.assertEqual(await asyncio.wait_for(first.read(), 2), b'')
-        other, peer = await self.app_window(B, tailnet.PHONE, 0)
-        peer.write(SELECT + record(17, 0, 0, 5) + baton(1, 1))
-        await self.expect(other, grant(2, 1))
+        other, peer = await self.app_window(B, tailnet.PHONE, 1)
+        click = record(1, 50, 40, 0)
+        peer.write(SELECT + record(17, 0, 0, 5) + baton(1, 2) + SELECT + click)
+        await self.expect(other, echoed(click))
 
-    async def test_disconnection_never_promotes_waiting_device_or_its_new_windows(self):
+    async def test_disconnect_does_not_promote_an_idle_peer_but_new_window_claims_free_seat(self):
         first, owner = await self.app_window(A, tailnet.PAD, 1)
         other, peer = await self.app_window(B, tailnet.PHONE, 3)
         del self.nodes[tailnet.PAD]
         self.assertEqual(await asyncio.wait_for(first.read(), 2), b'')
         await self.expect(other, grant(2, 0))
-        sibling, extra = await self.app_window('d' * 32, tailnet.PHONE, 0)
+        sibling, extra = await self.app_window('d' * 32, tailnet.PHONE, 1)
         click = record(1, 42, 39, 0)
         peer.write(SELECT + click + baton(2, 1))
         await self.expect(other, grant(3, 1))
-        await self.expect(sibling, grant(2, 1))
-        extra.write(baton(2, 2) + SELECT + click)
+        extra.write(baton(1, 2) + SELECT + click)
         await self.expect(sibling, echoed(click))
+
+    async def test_only_free_input_attachment_can_restore_a_listed_minimized_window(self):
+        seat = self.service.live['windows']
+        seat.inventory(listing([ENTRY | {'title': '[Desktop 2] [Minimized] Work'},
+                                dict(id=B, title='[Minimized] Notes', app='Notes')]))
+        view, keys = await self.send(BATON + A + ' 3', tailnet.PAD)
+        await self.handshake(view, keys, 'windows-guest-ssh', f'{WIN} --window {A} 3 --restore', 3, initial=1)
+        # Seeing the same inventory isn't permission to restore while another
+        # device owns the seat. Agent and passive requests remain non-mutating.
+        await self.app_window(B, tailnet.PHONE, 3)
+        passive, controls = await self.send(PREFIX + f'windows {B} 0', tailnet.PHONE)
+        await self.handshake(passive, controls, 'windows-guest-ssh', f'{WIN} --window {B} 0', 0)
+        await self.show(A, tailnet.PHONE, 3)
 
     async def test_agent_takeover_and_application_baton_are_mutually_exclusive(self):
         self.code = _AGENT

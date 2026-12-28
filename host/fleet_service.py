@@ -128,7 +128,8 @@ class Service:
             from call_memory.live.fleet_routes import Recording
             recording = Recording(self.workspace, **settings['recording'])
         self.recording = recording
-        self.media = FleetMedia(self.roles, self.pair, camera=settings.get('camera'), recording=recording)
+        camera = dict(settings['camera'], windows=config.windows_camera) if settings.get('camera') else None
+        self.media = FleetMedia(self.roles, self.pair, camera=camera, recording=recording)
         self.windows_media = set(AUDIO) if config.windows_audio else set()
         if config.windows_camera:
             self.windows_media.add('camera')
@@ -312,7 +313,13 @@ class Service:
                         raise PermissionError
                     node = device if target == 'windows' else None
                     with seat.legacy_input(node, app=True) if len(args) == 2 and args[1] != '0' else nullcontext():
-                        await serve(reader, writer, target, alias, args, valid)
+                        await serve(reader, writer, target, alias, args, valid,
+                                    inventory=seat.inventory if target == 'windows' and not args else None)
+            elif (mode == 'DEMAND1' and len(args) == 1 and re.fullmatch('[1-9][0-9]{0,19}', args[0])
+                  and (target == 'linux' or (target == 'windows' and self.config.windows_audio
+                                             and target in self.config.applications))):
+                await self.media.serve_demand(reader, writer, device, int(args[0]), valid,
+                                              windows=target == 'windows')
             elif mode == 'MEDIA1' and not args and target == 'linux':
                 roles = self.media.linux_roles(self.workspace, device)
                 writer.write(('ROLES ' + (','.join(roles) or '-') + '\n').encode('ascii'))
@@ -321,12 +328,18 @@ class Service:
                 roles = frozenset(args[0].split(',')) if args else frozenset()
                 if args and (not roles <= self.windows_media or len(roles) != args[0].count(',') + 1):
                     raise PermissionError
+                demand = None
+                if target in self.config.applications and (
+                        roles & AUDIO or ('camera' in roles and self.config.settings.get('camera', {}).get('demand'))):
+                    from fleet_windows_demand import WindowsDemand
+                    demand = WindowsDemand(self.config.applications[target])
                 if not roles or roles & AUDIO:
                     from fleet_endpoint import guest_audio
                     await guest_audio(self.media, self.workspace, self.config.windows_audio,
-                                      reader, writer, device, roles, valid, camera=self.config.windows_camera)
+                                      reader, writer, device, roles, valid, camera=self.config.windows_camera,
+                                      guest_demand=demand)
                 else:
-                    await self.media.session(reader, writer, device, roles, valid)
+                    await self.media.session(reader, writer, device, roles, valid, guest_demand=demand)
             elif mode in ('CONTROL', 'MEDIA1') and len(args) == 1:
                 roles = frozenset(args[0].split(','))
                 if len(roles) != args[0].count(',') + 1:
@@ -341,7 +354,7 @@ class Service:
                         raise PermissionError
                     roles = roles - {'resume'}
                 if mode == 'MEDIA1' and target == 'linux' and roles <= MEDIA:
-                    await self.media.session(reader, writer, device, roles, valid)
+                    await self.media.session(reader, writer, device, roles, valid, linux=True)
                 elif (mode == 'CONTROL' and 'display' in roles
                       and (roles <= INPUT | {'display'} or
                            (target == 'linux' and self.linux and valid_spatial_roles(roles)))):

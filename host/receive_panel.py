@@ -205,10 +205,6 @@ class ReceivePanel(Gtk.Box):
         self.catalog = _InstalledApps(self._app_selected)
         self.settings.add(self.catalog)
         self._launch_inputs = None
-        self.watch = Gtk.CheckButton.new_with_mnemonic('_Watch an agent · F8 takes control, F9 returns it')
-        self.watch.set_no_show_all(True)
-        self.watch.connect('toggled', self._watch_changed)
-        self.settings.add(self.watch)
         self.low_bandwidth = Gtk.CheckButton.new_with_mnemonic('Low _bandwidth')
         self.low_bandwidth.set_tooltip_text(
             'For this session only. Keeps text at native resolution, but motion may be less smooth. '
@@ -650,7 +646,7 @@ class ReceivePanel(Gtk.Box):
         supported = (self.windows or windows_app
                      or (self.kind.get_active_id() == 'fleet-windows'
                          and self.use.get_active_id() == 'display'))
-        self.clip_box.set_visible(supported and not (windows_app and self.watch.get_active()))
+        self.clip_box.set_visible(supported)
         enabled = supported and self.keyboard.get_active()
         self.clipboard.set_sensitive(enabled)
         if not enabled:
@@ -774,8 +770,6 @@ class ReceivePanel(Gtk.Box):
         self.app_list.remove_all()
         self.find_apps.set_visible(self.kind.get_active_id() == 'windows-app')
         self.find_apps.set_label('Find _apps')
-        self.watch.hide()
-        self.watch.set_active(False)
         self.direct.set_visible(self.application)
         self.use_row.set_visible(not self.application)
         self.physical.set_visible(self.kvm)
@@ -1107,17 +1101,8 @@ class ReceivePanel(Gtk.Box):
     def _app_selected(self, *_):
         if not self.application:
             return
-        selected = self.app_list.get_active_id() is not None
-        self.watch.set_visible(selected and self.fleet)
-        self.watch.set_active(False)
-        self._watch_changed()
-
-    def _watch_changed(self, *_):
-        if not self.application:
-            return
-        watching = self.watch.get_active()
         installed = self.catalog.get_visible()
-        selected = bool(self.catalog.choice if installed else self.app_list.get_active_id()) and not watching
+        selected = bool(self.catalog.choice if installed else self.app_list.get_active_id())
         keyboard, mouse, clipboard, paste = self._launch_inputs or (True, True, self.fleet_target == 'windows', None)
         self.mouse.set_active(selected and mouse)
         self.keyboard.set_active(selected and keyboard)
@@ -1129,10 +1114,8 @@ class ReceivePanel(Gtk.Box):
             self.action.set_label('_Start or open app')
             self.action.set_sensitive(selected)
         else:
-            self.action.set_label('_Watch window' if watching else '_Open window' if selected else '_Find windows')
-        if watching:
-            self.status.set_text('Starts view only. Closing while in control leaves the agent paused.')
-        elif installed and selected:
+            self.action.set_label('_Open window' if selected else '_Find windows')
+        if installed and selected:
             self.status.set_text('Opens an existing window if available. Uncheck Keyboard and Mouse for view only.')
         elif selected:
             self.status.set_text('Uncheck Keyboard and Mouse for view only.' if self._launch_inputs else
@@ -1252,8 +1235,7 @@ class ReceivePanel(Gtk.Box):
         keyboard, mouse, clipboard, paste_mode = self._app_inputs()
         workspace = self.workspace.get_text().strip() if self.fleet else None
         selection = (self._app_host(), workspace, self.fleet_target, token, keyboard, mouse,
-                     self.app_list.get_active_text(), clipboard, paste_mode, *self._take_quality(),
-                     self.watch.get_active())
+                     self.app_list.get_active_text(), clipboard, paste_mode, *self._take_quality())
         if self.open_app:
             self.open_app(*selection)
             self.get_toplevel().destroy()
@@ -1264,7 +1246,7 @@ class ReceivePanel(Gtk.Box):
         self._open_app(*selection)
 
     def _open_app(self, host, workspace, target, token, keyboard, mouse, label,
-                  clipboard=False, paste_mode=None, low_bandwidth=False, text_clarity=False, show=False):
+                  clipboard=False, paste_mode=None, low_bandwidth=False, text_clarity=False):
         cancel = threading.Event()
         row = Gtk.Box(spacing=8)
         state = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END, max_width_chars=38)
@@ -1285,8 +1267,7 @@ class ReceivePanel(Gtk.Box):
 
         def ready():
             if not cancel.is_set():
-                state.set_text(f'F8 take · F9 return · {label} on {host}' if show else
-                               receiver.app_label(label, host, keyboard, mouse))
+                state.set_text(receiver.app_label(label, host, keyboard, mouse))
                 state.set_tooltip_text(state.get_text())
                 stop.set_label('Disconnect')
 
@@ -1313,7 +1294,7 @@ class ReceivePanel(Gtk.Box):
                 receiver.connect_app(host, workspace, target, token, keyboard, mouse, cancel,
                                      lambda: GLib.idle_add(ready),
                                      clipboard=clipboard, on_paste=on_paste, paste_mode=paste_mode,
-                                     low_bandwidth=low_bandwidth, text_clarity=text_clarity, show=show)
+                                     low_bandwidth=low_bandwidth, text_clarity=text_clarity)
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
                 error = str(exc)
             GLib.idle_add(finished, error)

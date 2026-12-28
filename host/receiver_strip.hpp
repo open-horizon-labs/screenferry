@@ -158,7 +158,7 @@ public:
                 cancel();
             } else if (hit == pressed) {
                 if (hit == BarAction::Pin) pinned = !pinned;
-                else if (hit == BarAction::Baton && (state == Control::Watching || state == Control::Yours))
+                else if (hit == BarAction::Baton && ControlBar::batonEnabled(state))
                     action = hit;
                 else if (hit == BarAction::Clipboard || hit == BarAction::Media) action = hit;
             }

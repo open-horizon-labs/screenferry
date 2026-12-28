@@ -162,6 +162,7 @@ class _Graph:
         self.shared_nodes = set()
         self.links = set()
         self.activating = set()
+        self.retiring_audio = {}
         self.defaults = {}
         self.unavailable = set()
         self.camera_modes = {}
@@ -210,6 +211,10 @@ class _Graph:
             if kind == 'Link' and (info['output-port-id'], info['input-port-id']) in pairs:
                 self.pinned.pop(key, None)
 
+    def retire_audio(self, node, ports, pairs):
+        self.retiring_audio[ports[0]] = pairs
+        self.release_stream(node, ports, pairs)
+
     def apply(self, rows):
         snapshot = False
         for row in rows:
@@ -219,6 +224,7 @@ class _Graph:
                     raise BrokenPipeError('Selected PipeWire node, port or link disappeared')
                 self.objects.pop(key, None)
                 self.camera_modes.pop(key, None)
+                self.retiring_audio.pop(key, None)
             elif row['type'] == 'PipeWire:Interface:Core' and key == 0:
                 cookie = info.get('cookie')
                 if (type(cookie) is not int or not 0 <= cookie < 1 << 32
@@ -303,7 +309,11 @@ class _Graph:
                 if info.get('state') == 'error':
                     raise PermissionError('Occupied or unexpected PipeWire route')
             elif touches_exclusive:
-                raise PermissionError('Occupied or unexpected PipeWire route')
+                # The old link can still be in the registry while its pw-cat
+                # exits. Exempt only that stream's exact pairs until port removal.
+                if (pair not in self.retiring_audio.get(pair[0], ())
+                        and pair not in self.retiring_audio.get(pair[1], ())):
+                    raise PermissionError('Occupied or unexpected PipeWire route')
         return active == self.links
 
     async def watch(self):
@@ -587,9 +597,11 @@ class _Mic(asyncio.Protocol):
             return True
         return False
 
-    async def send(self, peer, encoder=None, captions=None):
+    async def send(self, peer, encoder=None, captions=None, *, lane=None):
         while True:
             await self.ready.wait()
+            if lane is not None and lane.stream is not self:
+                return
             batch = self.pending
             for frame in batch:
                 if batch is not self.pending:
@@ -603,7 +615,7 @@ class _Mic(asyncio.Protocol):
                 pcm = frame[2]
                 payload = encoder.encode(pcm) if encoder is not None else pcm
                 sent = await asyncio.to_thread(self._write, peer, batch, frame, payload)
-                if sent and captions is not None:
+                if sent and captions is not None and (lane is None or lane.stream is self):
                     captions.send('mic', since, pcm)
             # Leave ready set throughout a write so a new read during a
             # stall replaces this batch with just its newest packet.
@@ -651,6 +663,141 @@ async def _stream(stack, env, name, role, *, wireplumber=False):
     transport, mic = await asyncio.get_running_loop().connect_read_pipe(_Mic, proc.stdout)
     stack.callback(transport.close)
     return mic
+
+
+class _AudioLane:
+    """A persistent AUX1 lane, with a fresh pinned pw-cat for each active interval."""
+
+    def __init__(self, graph, env, role, pin, wireplumber):
+        self.graph, self.env, self.role = graph, env, role
+        self.target, self.identity = pin
+        self.wireplumber = wireplumber
+        self.wanted = asyncio.Event()
+        self.settled = asyncio.Event()
+        self.burst = None
+        self.stream = None
+        self.opened_us = None
+
+    def demand(self, active):
+        if active:
+            if not self.wanted.is_set():
+                self.settled.clear()
+                self.wanted.set()
+            return
+        self.revoke()
+        self.settled.set()
+
+    def revoke(self):
+        self.wanted.clear()
+        self.settled.clear()
+        stream, self.stream = self.stream, None
+        if self.role == 'mic' and stream is not None:
+            # Invalidate even a write queued in the executor. Wake the single
+            # socket writer so it can return to silence without concurrent sends.
+            stream.pending = ()
+            stream.ready.set()
+        if self.burst is not None:
+            self.burst.cancel()
+
+    async def follow(self):
+        while True:
+            await self.wanted.wait()
+            self.burst = asyncio.create_task(self._open())
+            try:
+                await self.burst
+            except asyncio.CancelledError:
+                if asyncio.current_task().cancelling():
+                    raise
+            finally:
+                self.burst = None
+                self.stream = None
+
+    async def _open(self):
+        graph, role = self.graph, self.role
+        if graph.identity(*self.target) != self.identity:
+            raise PermissionError('Selected PipeWire device changed')
+        name = f'fleet.{secrets.token_hex(12)}.{role}'
+        with ExitStack() as stack:
+            async with asyncio.timeout(STARTUP):
+                stream = await _stream(stack, self.env, name, role, wireplumber=self.wireplumber)
+                # graph.watch() is the only registry reader after admission.
+                while not (own := _Nodes(graph).resolve(name, role, stream=True)):
+                    graph.changed.clear()
+                    await graph.changed.wait()
+                port, = graph.select(*own)
+                pairs = {(port, p) if role == 'speaker' else (p, port) for p in self.target[1]}
+                graph.activating.update(pairs)
+                stack.callback(graph.retire_audio, *own, pairs)
+                for out, inp in pairs:
+                    cmd = ['pw-link', link_option(), str(out), str(inp)]
+                    proc = _child(stack, self.env, cmd, stdout=subprocess.DEVNULL)
+                    if code := await asyncio.to_thread(proc.wait, 1):
+                        raise subprocess.CalledProcessError(code, cmd)
+                while True:
+                    active = {(info['output-port-id'], info['input-port-id'])
+                              for kind, info in graph.objects.values()
+                              if kind == 'Link' and info.get('state') == 'active'}
+                    if pairs <= active:
+                        break
+                    graph.changed.clear()
+                    await graph.changed.wait()
+                graph.activating.difference_update(pairs)
+                graph.links.update(pairs)
+                if not graph.linked():
+                    raise BrokenPipeError('Selected PipeWire link stopped')
+                if role == 'mic':
+                    await stream.prime()
+            self.opened_us = _now_us()
+            self.stream = stream
+            self.settled.set()
+            if role == 'mic':
+                await stream.watch()
+            else:
+                await asyncio.Future()  # graph.watch owns link and process loss.
+
+    async def send_mic(self, peer, encoder, captions):
+        next_stamp = 0
+        while True:
+            source = self.stream
+            if source is not None:
+                source.next_stamp = max(source.next_stamp, next_stamp)
+                # Do not carry Opus lookahead across standby or into an idle packet.
+                with ExitStack() as stack:
+                    active = stack.enter_context(fleet_opus.OpusEncoder()) if encoder else None
+                    await source.send(peer, active, captions, lane=self)
+                next_stamp = source.next_stamp
+                continue
+            stamp = _now_us()
+            if stamp >= next_stamp:
+                payload = encoder.encode(SILENCE) if encoder else SILENCE
+                await asyncio.to_thread(self._heartbeat, peer, stamp, payload)
+                next_stamp = stamp + 1000
+            await asyncio.sleep(max(0, (stamp + FRAME_MS * 1000 - _now_us()) / 1_000_000))
+
+    @staticmethod
+    def _heartbeat(peer, stamp, payload):
+        if _now_us() - stamp <= MAX_AGE_MS * 1000:
+            peer.sendall(_HEADER.pack(stamp, len(payload)) + payload)
+
+
+def _set_audio_demand(lanes, mask):
+    if (mask & 1 and 'mic' not in lanes) or (mask & 2 and 'speaker' not in lanes):
+        raise PermissionError('Audio demand for an unselected role')
+    for role, lane in lanes.items():
+        lane.demand(mask & (1 if role == 'mic' else 2))
+
+
+async def _watch_audio_demand(peer, lanes):
+    try:
+        while data := await asyncio.to_thread(peer.recv, 64):
+            for value in data:
+                if not ord('0') <= value <= ord('3'):
+                    raise ValueError('Invalid audio demand signal')
+                _set_audio_demand(lanes, value - ord('0'))
+        raise BrokenPipeError('Audio demand channel closed')
+    finally:
+        for lane in lanes.values():
+            lane.revoke()
 
 
 def _poll_demand(peer, wait=0.0):
@@ -769,7 +916,9 @@ async def _send_camera_frames(peer, source, *, check_demand=False):
 
 async def _send_camera_on_demand(peer, graph, env, cam_target, cam_identity, initial_demand, fmt, gray_size):
     """Own the pinned capture child only while the host reports DEMAND 1."""
-    demanded = initial_demand
+    # Other AUX lanes may have taken time to join since the first reply.
+    changed = await asyncio.to_thread(_poll_demand, peer)
+    demanded = initial_demand if changed is None else changed
     while True:
         while demanded is False:
             changed = await asyncio.to_thread(_poll_demand, peer, 0.25)
@@ -790,6 +939,12 @@ async def _send_camera_on_demand(peer, graph, env, cam_target, cam_identity, ini
                         await graph.changed.wait()
                     own_node, own_ports = stream
                     own, = graph.select(own_node, own_ports)
+                    # Demand can be withdrawn during encoder startup. Check
+                    # again before linking the selected physical sensor.
+                    if await asyncio.to_thread(_poll_demand, peer) is False:
+                        graph.release_stream(own_node, own_ports, ())
+                        demanded = False
+                        continue
                     pairs = [(target, own) for target in cam_ports]
                     for pair in pairs:
                         graph.activating.add(pair)
@@ -860,14 +1015,18 @@ class _SpeakerBoost:
         self.last = None
         return True
 
+    def reset(self):
+        if self.last is not None:
+            self.leveler.reset()
+            self.last = None
+
     def process(self, stamp, pcm):
         if self.leveler is None:
             return pcm
         # Never play buffered speech across a mute or a dropped playback packet.
         silent = pcm == SILENCE
         if self.last is not None and (silent or stamp - self.last > FRAME_MS * 1500):
-            self.leveler.reset()
-            self.last = None
+            self.reset()
         if silent:
             return pcm
         self.last = stamp
@@ -875,6 +1034,8 @@ class _SpeakerBoost:
 
 
 async def _play(stream, fd, opened_us, decoder=None, captions=None, boost=None):
+    lane = fd if isinstance(fd, _AudioLane) else None
+    playing_since = None
     previous = -1
     quantum = FRAME_MS * 1000
     # The source starts at AUX1 OK, not when local links finally activate.
@@ -913,7 +1074,20 @@ async def _play(stream, fd, opened_us, decoder=None, captions=None, boost=None):
         if now >= deadline:
             raise TimeoutError('Speaker stalled')
         if now - captured > MAX_AGE_MS * 1000:
+            if boost:
+                boost.reset()
             continue
+        if lane is not None:
+            fd = lane.stream
+            if fd is None or captured < lane.opened_us + quantum:
+                # Drain the authenticated lane and keep its clock, never queue
+                # idle audio or play a packet spanning the activation boundary.
+                deadline = now + LEASE_MS * 1000
+                continue
+            if playing_since != lane.opened_us:
+                if boost:
+                    boost.reset()
+                playing_since = lane.opened_us
         # Linux pipes round up to a page (sometimes 64 KiB). Limit by actual
         # bytes queued instead, and never retry a full playback pipe.
         if int.from_bytes(fcntl.ioctl(fd, termios.FIONREAD, bytes(4)), 'little') <= PCM_BYTES:
@@ -924,6 +1098,11 @@ async def _play(stream, fd, opened_us, decoder=None, captions=None, boost=None):
                 deadline = now + LEASE_MS * 1000
                 if captions is not None:
                     captions.send('speaker', captured, payload)
+                continue
+        # A full queue or EAGAIN skipped a packet. Bunched sender timestamps
+        # can hide that gap from the leveler's timestamp check.
+        if boost:
+            boost.reset()
 
 
 def _shutdown(peer):
@@ -979,7 +1158,7 @@ def _guest_links(graph, remote, guest, pids):
     return {role: link for role, link in result.items() if shared.isdisjoint(link[1:3])}
 
 
-async def guest_audio(media, workspace, guest, reader, writer, device, roles, valid, *, camera):
+async def guest_audio(media, workspace, guest, reader, writer, device, roles, valid, *, camera, guest_demand=None):
     """Observe the same graph from admission to disconnect. Never wire a guest here."""
     from fleet_pipewire import listening, remote_name
     remote = remote_name(workspace)
@@ -1014,10 +1193,11 @@ async def guest_audio(media, workspace, guest, reader, writer, device, roles, va
             graph.links.add((out, into))
         if not graph.linked():
             raise PermissionError
-        await _race(graph.watch(), media.session(reader, writer, device, roles, valid))
+        await _race(graph.watch(), media.session(reader, writer, device, roles, valid, guest_demand=guest_demand))
 
 
-async def _run(graph, peers, streams, workspace, generation, ready, speaker_opened, voice_control=None, captions=None):
+async def _run(graph, peers, streams, workspace, generation, ready, speaker_opened, voice_control=None, captions=None,
+               demand=None):
     timeout = STARTUP
     if speaker_opened is not None:
         timeout = (speaker_opened + LEASE_MS * 1000 - _now_us()) / 1_000_000
@@ -1028,24 +1208,44 @@ async def _run(graph, peers, streams, workspace, generation, ready, speaker_open
         while not graph.linked(starting=True):
             await graph.update()
 
-    async def forward():
-        if 'mic' in streams:
-            async with asyncio.timeout_at(deadline):
-                await streams['mic'].prime()
-        if speaker_opened is not None and _now_us() >= speaker_opened + LEASE_MS * 1000:
-            raise TimeoutError('Speaker stalled')
+    def joined():
         if ready is None:
             print(f"Joined {workspace}: {','.join(streams)} (generation {generation}). Ctrl-C to leave.",
                   file=sys.stderr, flush=True)
         else:
             ready()
+
+    async def announce(lanes):
+        # Idle is ready immediately. Already-demanded inputs must still prove
+        # a whole post-link quantum while both AUX1 lanes keep their clocks.
+        while not all(lane.settled.is_set() for lane in lanes.values()):
+            for lane in lanes.values():
+                await lane.settled.wait()
+        joined()
+        await asyncio.Future()
+
+    async def forward():
+        if demand is None and 'mic' in streams:
+            async with asyncio.timeout_at(deadline):
+                await streams['mic'].prime()
+        if speaker_opened is not None and _now_us() >= speaker_opened + LEASE_MS * 1000:
+            raise TimeoutError('Speaker stalled')
         tasks = []
+        if demand is not None:
+            lanes = {role: streams[role] for role in AUDIO.intersection(streams)}
+            tasks.append(_watch_audio_demand(demand, lanes))
+            tasks.extend(lane.follow() for lane in lanes.values())
+            tasks.append(announce(lanes))
+        else:
+            joined()
         boost = _SpeakerBoost() if voice_control is not None and 'speaker' in streams else None
         if boost:
             tasks.append(voice_control(boost.enable))
         for role, (peer, codec) in peers.items():
             if role == 'speaker':
                 tasks.append(_play(peer, streams[role], speaker_opened, codec, captions, boost))
+            elif role == 'mic' and demand is not None:
+                tasks.append(streams[role].send_mic(peer, codec, captions))
             elif role == 'camera' and callable(streams[role]):
                 tasks.append(streams[role](peer))
             else:
@@ -1097,6 +1297,7 @@ async def join(client, remote, *, expected=None, ready=None, voice_control=None,
         await asyncio.wait_for(graph.initial(), 2)
         nodes = _Nodes(graph)
         targets = {}
+        audio_pins = {}
         cam_pin = None
         target = getattr(client, 'target', None)
         kvm = target == 'kvm'
@@ -1108,6 +1309,8 @@ async def join(client, remote, *, expected=None, ready=None, voice_control=None,
                 raise PermissionError('Selected PipeWire device changed')
             shared = role != 'camera' and nodes.wireplumber
             targets[role] = graph.select(node, ports, shared=shared)
+            if role in AUDIO:
+                audio_pins[role] = (node, ports), ident
             if role == 'camera' and not kvm:
                 cam_pin = (node, list(ports)), ident
                 # Resolve registration against this same live registry and the
@@ -1127,12 +1330,23 @@ async def join(client, remote, *, expected=None, ready=None, voice_control=None,
             raise ValueError('Invalid media generation')
         control.settimeout(None)
         stack.callback(_shutdown, control)
-        audio_roles = [role for role in selection if role != 'camera']
-        names = {role: f'fleet.{secrets.token_hex(12)}.{role}' for role in audio_roles}
-        streams = {r: await _stream(stack, env, names[r], r, wireplumber=nodes.wireplumber)
-                   for r in audio_roles}
+        demand = None
+        negotiate = getattr(client, 'audio_demand', None)
+        if audio_pins and target in ('linux', 'windows') and negotiate is not None:
+            demand = stack.enter_context(negotiate(generation))
+        if demand is not None:
+            demand, mask = demand
+            stack.callback(_shutdown, demand)
+            streams = {role: _AudioLane(graph, env, role, pin, nodes.wireplumber)
+                       for role, pin in audio_pins.items()}
+            _set_audio_demand(streams, mask)
+        else:
+            names = {role: f'fleet.{secrets.token_hex(12)}.{role}' for role in audio_pins}
+            streams = {r: await _stream(stack, env, names[r], r, wireplumber=nodes.wireplumber)
+                       for r in audio_pins}
         deadline = asyncio.get_running_loop().time() + STARTUP
-        await bind_streams(graph, targets, names, deadline)
+        if demand is None:
+            await bind_streams(graph, targets, names, deadline)
         async with asyncio.timeout_at(deadline):
             peers = {}
             speaker_opened = None
@@ -1175,7 +1389,7 @@ async def join(client, remote, *, expected=None, ready=None, voice_control=None,
         await link_streams(graph, env, deadline)
         await _race(asyncio.to_thread(control.recv, 1),
                     _run(graph, peers, streams, client.workspace, generation, ready, speaker_opened,
-                         voice_control, captions))
+                         voice_control, captions, demand))
 
 
 def main():

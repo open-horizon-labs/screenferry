@@ -176,50 +176,48 @@ def _matches_pin(info, rdev):
     return stat.S_ISCHR(info.st_mode) and info.st_rdev == rdev and os.major(rdev) == 81
 
 
-def loopback_demanded(path):
-    """Return True/False when a QEMU guest owns the loopback; None otherwise.
+def loopback_demanded(path, *, windows=False):
+    """Require positive evidence on the pinned loopback, never just a VM boot.
 
-    QEMU's V4L2 usb-video backend keeps the loopback open from VM boot, and
-    mmaps its buffers only between VIDIOC_STREAMON and VIDIOC_STREAMOFF.
+    The usb-video backend maps capture buffers on stream-on and unmaps on
+    stream-off. Native Linux read() clients need not map buffers, so there
+    a readable open is the best evidence available from procfs.
     """
     if not isinstance(path, str) or not path:
-        return None
+        return False
     own = str(os.getpid())
-    qemu_found = False
     try:
         entries = os.listdir('/proc')
     except OSError:
-        return None
+        return False
     for pid in entries:
         if not pid.isdecimal() or pid == own:
             continue
         try:
-            with os.scandir(f'/proc/{pid}/fd') as descriptors:
-                opened = False
-                for entry in descriptors:
-                    try:
-                        if os.readlink(entry.path) == path:
-                            opened = True
-                            break
-                    except OSError:
-                        continue
-            if not opened:
-                continue
             with open(f'/proc/{pid}/comm', encoding='utf-8', errors='replace') as fh:
-                comm = fh.read().strip()
-        except OSError:
-            continue
-        if comm.startswith('qemu-system-'):
-            qemu_found = True
-            try:
+                qemu = fh.read().startswith('qemu-system-')
+            if qemu:
                 with open(f'/proc/{pid}/maps', encoding='utf-8', errors='replace') as fh:
                     if any(line.rstrip().endswith(' ' + path) for line in fh):
                         return True
-            except OSError:
-                return True
-        else:
-            return True
-    return False if qemu_found else None
+            elif not windows:
+                with os.scandir(f'/proc/{pid}/fd') as descriptors:
+                    for entry in descriptors:
+                        try:
+                            if os.readlink(entry.path) != path:
+                                continue
+                            with open(f'/proc/{pid}/fdinfo/{entry.name}', encoding='ascii') as fh:
+                                for line in fh:
+                                    if line.startswith('flags:'):
+                                        flags = int(line.split(':', 1)[1], 8)
+                                        if not flags & os.O_PATH and flags & os.O_ACCMODE != os.O_WRONLY:
+                                            return True
+                                        break
+                        except (OSError, ValueError):
+                            continue
+        except OSError:
+            continue
+    return False
 
 
 class _Loopback:
@@ -254,14 +252,20 @@ class _Loopback:
                     self.size, (self.size + mmap.PAGESIZE - 1) & -mmap.PAGESIZE):
                 raise OSError('loopback rejected packed NV12')
             self.black = b'\x10' * pixels + b'\x80' * (pixels // 2)
+            self._blanked = False
             self.write(self.black)
         except BaseException:
             os.close(fd)
             raise
 
     def write(self, frame):
+        if self._blanked and frame is self.black:
+            return
+        # A failed or partial publication still needs a full blank on close.
+        self._blanked = False
         if len(frame) != self.size or os.write(self.fd, frame) != self.size:
             raise OSError('incomplete NV12 frame')
+        self._blanked = frame is self.black
 
     def close(self):
         try:
@@ -307,7 +311,7 @@ class FleetCamera:
         self._acquire = acquire_fd
         self._rdev = rdev
         self._dimensions = width, height
-        self._loopback_gap_ns = (500_000_000 + fps - 1) // fps
+        self._period_ns = (1_000_000_000 + fps - 1) // fps
         self._blurcam = blurcam
         self._trust_sender_blur = trust_sender_blur is True
         self._prepared = None
@@ -317,6 +321,7 @@ class FleetCamera:
         # Expire the previous picture even if a new one is still in inference.
         self._publication = threading.Lock()
         self.visible_until_ns = None
+        self._pending = None
 
     @staticmethod
     def decoder_available(codec='h264'):
@@ -408,15 +413,17 @@ class FleetCamera:
                 if self._authorize(*scope) is not True:
                     raise PermissionError('camera consent expired during publication setup')
                 self._resources = stack.pop_all()
-            self._active = scope
             self._latest[device_id] = generation
             self._timestamp = -1
             self._waiting = True
+            self._paused_ns = None
             self._next_write_ns = 0
+            self._active = scope
 
     def _stop(self):
         with self._publication:
             self._active = None
+            self._pending = None
             self.visible_until_ns = None
         self._resources.close()
 
@@ -438,31 +445,85 @@ class FleetCamera:
             return True
 
     def _blank(self):
+        self._pending = None
         if self.visible_until_ns is not None:
             self._output.write(self._output.black)
             self.visible_until_ns = None
 
-    def expire_picture(self, *scope):
-        """A wake-up can race a newer frame or a later selection."""
-        with self._publication:
-            if (self._active == scope and self.visible_until_ns is not None
-                    and time.monotonic_ns() >= self.visible_until_ns):
+    @property
+    def next_action_ns(self):
+        """Wake for a paced replacement or the visible picture's original expiry."""
+        until = self.visible_until_ns
+        if until is not None and self._pending is not None:
+            return min(until, self._next_write_ns)
+        return until
+
+    def _advance(self, scope, frame=None, deadline=None):
+        """Under _publication, write at most one picture, never a catch-up burst."""
+        if frame is not None or self._pending is not None:
+            if self._authorize(*scope) is not True:
                 self._blank()
+                raise PermissionError('camera consent expired before publication')
+        now = time.monotonic_ns()
+        if self.visible_until_ns is not None and now < self.visible_until_ns:
+            if frame is not None and deadline < self.visible_until_ns:
+                frame = None
+            if not self._pipewire and now < self._next_write_ns:
+                # QEMU can still be reading a mapped slot when several deltas
+                # decode at once. Hold only the newest complete processed image.
+                if frame is not None and (self._pending is None or deadline >= self._pending[1]):
+                    self._pending = frame, deadline
+                return False
+
+        # Never stretch an expiring picture to the next tick. Replace it
+        # directly if possible, rather than emitting black between two frames.
+        if self._pending is not None:
+            if frame is None or deadline < self._pending[1]:
+                frame, deadline = self._pending
+            self._pending = None
+        if frame is not None and now < deadline:
+            if self._pipewire:
+                self._output.write(frame, deadline_ns=deadline)
+            else:
+                self._output.write(frame)
+            self.visible_until_ns = deadline
+            now = time.monotonic_ns()
+            if not self._pipewire:
+                self._next_write_ns = now + self._period_ns
+            if now < deadline:
+                return True
+        if self.visible_until_ns is not None and now >= self.visible_until_ns:
+            self._blank()
+        return False
+
+    def expire_picture(self, *scope):
+        """Return True only for a fresh publication, not a blank or stale wake-up."""
+        try:
+            with self._publication:
+                if self._active != scope:
+                    return False
+                return self._advance(scope)
+        except BaseException:
+            self.disconnect(*scope)
+            raise
 
     def blank(self, *scope):
-        """Blank the active loopback immediately when no consumer is streaming."""
-        with self._lock:
-            with self._publication:
-                if self._active == scope:
-                    self._blank()
+        """Stop publication even if a pre-standby picture is still in inference."""
+        with self._publication:
+            if self._active == scope:
+                self._paused_ns = time.monotonic_ns()
+                self._waiting = True
+                self._blank()
 
     def push(self, workspace_id, device_id, generation, role, timestamp_ns, payload, *,
              capture_ns=None):
-        """Return False while waiting for an IDR or dropping a late or burst picture.
+        """Return True only on publication. Re-arm next_action_ns even if deferred.
         capture_ns is the host's estimate, never a peer clock reading. Errors on
         active media revoke the route; wrong-scope packets cannot disturb it.
         """
-        deadline = (time.monotonic_ns() if capture_ns is None else capture_ns) + MAX_AGE_NS
+        if capture_ns is None:
+            capture_ns = time.monotonic_ns()
+        deadline = capture_ns + MAX_AGE_NS
         scope = _scope(workspace_id, device_id, generation, role)
         with self._lock:
             if scope != self._active:
@@ -473,41 +534,26 @@ class FleetCamera:
                 if type(timestamp_ns) is not int or not self._timestamp < timestamp_ns < 2**64:
                     raise ValueError('invalid or replayed camera timestamp')
                 self._timestamp = timestamp_ns
-                if not _restart(payload, self._codec) and self._waiting:
-                    return False
+                restart = _restart(payload, self._codec)
+                with self._publication:
+                    if ((self._paused_ns is not None and capture_ns < self._paused_ns)
+                            or (self._waiting and not restart)):
+                        return False
+                    self._waiting = False
                 # Decode even late deltas to preserve the reference chain, but
                 # do not spend a blur pass on them or renew the live lease.
                 frame = self._decoder.decode(payload)
-                self._waiting = False
                 if self._authorize(*scope) is not True:
                     raise PermissionError('camera consent expired during decode')
                 if self._blur is not None:
                     if time.monotonic_ns() >= deadline:
                         with self._publication:
-                            self._blank()
-                        return False
+                            return self._advance(scope)
                     frame = self._blur.process(frame)
                 with self._publication:
-                    if self._authorize(*scope) is not True:
-                        raise PermissionError('camera consent expired during processing')
-                    now = time.monotonic_ns()
-                    if now >= deadline:
-                        self._blank()
+                    if self._waiting:  # Demand stopped during decode or processing.
                         return False
-                    if self._pipewire:
-                        self._output.write(frame, deadline_ns=deadline)
-                    else:
-                        # Catch-up writes can lap a two-buffer loopback while the
-                        # guest scans one frame. Leave half a period after each
-                        # completed write; dropped deltas stay decoder references.
-                        if self.visible_until_ns is not None and now < self._next_write_ns:
-                            if now >= self.visible_until_ns:
-                                self._blank()
-                            return False
-                        self._output.write(frame)
-                        self._next_write_ns = time.monotonic_ns() + self._loopback_gap_ns
-                    self.visible_until_ns = deadline
-                    return True
+                    return self._advance(scope, frame, deadline)
             except BaseException:
                 self._stop()
                 raise

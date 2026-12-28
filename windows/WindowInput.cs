@@ -32,7 +32,7 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable, 
     private readonly SafeProcessHandle? process = mask == 0 ? null : target.PinOwner();
     private SafeProcessHandle? renderer;
     private int rendererPid;
-    private bool captured;
+    private bool captured, activating;
     internal CancellationToken Cancellation { private get; set; }
 
     public void Consume(ReadOnlySpan<byte> record)
@@ -158,8 +158,8 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable, 
     bool IInputSeat.Validate() => !Cancellation.IsCancellationRequested && !target.Validate().Inactive;
     bool IInputSeat.Live() => !Cancellation.IsCancellationRequested && target.LiveInput(process!);
 
-    // A desktop switch can put the app in front before its renderer receives
-    // focus. Wait only on acquisition. Never open a new process at dispatch.
+    // Windows can foreground the owner before its renderer gets the queue.
+    // Wait only for a deliberate acquisition, never for hover or dispatch.
     InputFocus? IInputSeat.Observe(bool keyboard, bool acquiring)
     {
         if (acquiring && renderer != null)
@@ -168,7 +168,7 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable, 
             renderer = null;
         }
         var gui = new GuiThreadInfo { Size = Marshal.SizeOf<GuiThreadInfo>() };
-        long until = keyboard && acquiring ? Environment.TickCount64 + 250 : 0;
+        long until = acquiring && (keyboard || activating) ? Environment.TickCount64 + (keyboard ? 250 : 75) : 0;
         while (!Cancellation.IsCancellationRequested)
         {
             nint fg = GetForegroundWindow();
@@ -237,7 +237,13 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable, 
         bool deliberate = WindowPolicy.TakesPointerFocus(action, steps);
         if (!deliberate && (action != 0 || (active != null && active != this))) return;
         int press = action == 1 ? 1 : action == 8 ? 2 : 0;
-        if ((buttons & press) != 0 || !route.Prepare(this, deliberate, keyboard: false)) return;
+        if ((buttons & press) != 0) return;
+        activating = deliberate;
+        try
+        {
+            if (!route.Prepare(this, deliberate, keyboard: false)) return;
+        }
+        finally { activating = false; }
         // A first hover can use an already foreground app, never displace a holder.
         active ??= this;
         if (DwmGetWindowAttribute(target.Handle, 9, out var rect, Marshal.SizeOf<Rect>()) != 0

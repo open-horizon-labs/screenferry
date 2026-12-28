@@ -17,6 +17,10 @@ class ControlBar {
 public:
     static constexpr int height = 44, tabHeight = 14, minWidth = 760;
 
+    static bool batonEnabled(Control state) {
+        return state == Control::Watching || state == Control::Busy || state == Control::Yours;
+    }
+
     void reset() { texture.reset(); }
 
     static BarAction hit(int width, int x, int y, bool collapsed) {
@@ -190,7 +194,7 @@ private:
                 case BarAction::Media: text = "Mediaferry"; enabled = canMedia; break;
                 case BarAction::Pin: text = pinned ? "Unpin" : "Pin"; break;
                 case BarAction::Baton:
-                    enabled = state == Control::Watching || state == Control::Yours || state == Control::Paused;
+                    enabled = batonEnabled(state);
                     text = state == Control::Yours || state == Control::Returning ? "Release control" : "Take control";
                     break;
                 default: continue;

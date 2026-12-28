@@ -121,7 +121,7 @@ class Channels(unittest.IsolatedAsyncioTestCase):
         demanded = False
         media._camera = dict(width=1280, height=720, fps=15, demand_check=lambda: demanded)
         route = SimpleNamespace(camera=Mock(), scope=('desk', 'phone', 7, 'camera'),
-                                matches=CAMERA.__eq__, camera_demanded=None, deadlines={}, clocks={})
+                                matches=CAMERA.__eq__, camera_demanded=None, guest_demand=None, deadlines={}, clocks={})
         media._owners['camera'] = route
         self.host.camera_start = media._camera_start
         self.host.camera_demand = media._camera_demand
@@ -161,7 +161,8 @@ int main(int argc, char **argv) {
                 peer, client, task = await self.connect(line)
                 reply = await asyncio.wait_for(peer.readline(), 1)
                 route.camera.select.assert_called_with(*route.scope, codec=codec, skip_blur=False)
-                for demanded in (False, True, False):
+                # A lost probe must send standby rather than leave capture on.
+                for demanded in (False, True, None):
                     reply += await asyncio.wait_for(peer.readline(), 1)
                     if demanded:
                         nal = b'\0\0\0\1\x26\x01\x80' if media._hevc else b'\0\0\1\x65\x80'

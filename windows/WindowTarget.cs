@@ -24,11 +24,12 @@ internal sealed class WindowTarget : IDisposable
     private readonly SecurityIdentifier user;
     private readonly (int Pid, uint ThreadId, long Started, string App) owner;
     private readonly Guid desktopId;
-    private long deadline;
+    private WindowSelection selection;
     private volatile bool connected, revoked, inputBlocked;
     private int desktopEpoch;
-    private bool Expired => !connected && deadline <= Environment.TickCount64;
+    private bool Expired => !connected && selection.Expired(Environment.TickCount64);
     public nint Handle { get; }
+    internal bool Minimized => IsIconic(Handle);
     public int Pid => owner.Pid;
     internal Microsoft.Win32.SafeHandles.SafeProcessHandle? OpenRenderer(int pid) =>
         Desktop.OpenRenderer(pid, user, owner.Pid, owner.Started);
@@ -40,7 +41,7 @@ internal sealed class WindowTarget : IDisposable
     internal bool Pinned(Microsoft.Win32.SafeHandles.SafeProcessHandle process)
     {
         uint thread = WindowInput.GetWindowThreadProcessId(Handle, out int pid);
-        return WindowPolicy.PinnedOwner(owner, connected && !revoked && !inputBlocked,
+        return WindowPolicy.PinnedOwner(owner, connected && !revoked && !inputBlocked && !Minimized,
             Desktop.Alive(process), pid, thread, cookie, GetProp(Handle, Marker));
     }
 
@@ -53,13 +54,15 @@ internal sealed class WindowTarget : IDisposable
             if (Validate().Inactive) return false;
         }
         else if (current != desktopId) return false;
-        return Desktop.InputReady() && Desktop.Uncloaked(Handle) && Shareable(Handle)
+        return Desktop.InputReady() && Desktop.Uncloaked(Handle) && Eligible(Handle)
             && Desktop.GetAncestor(Handle, 2) == Handle && Pinned(process);
     }
 
-    private WindowTarget(nint hwnd, SecurityIdentifier user, (int, uint, long, string) owner, VirtualDesktop destination)
+    private WindowTarget(nint hwnd, SecurityIdentifier user, (int, uint, long, string) owner,
+        VirtualDesktop destination, bool minimized)
     {
         desktopId = destination.Id;
+        selection = new WindowSelection(minimized);
         Handle = hwnd;
         this.user = user;
         this.owner = owner;
@@ -77,8 +80,6 @@ internal sealed class WindowTarget : IDisposable
         && GetWindow(hwnd, 4) == 0 && (GetWindowLongW(hwnd, -20) & 0x80) == 0 // no owner or WS_EX_TOOLWINDOW
         && GetWindowDisplayAffinity(hwnd, out uint affinity) && affinity == 0 && !DesktopSurface(hwnd);
 
-    private static bool Shareable(nint hwnd) => !IsIconic(hwnd) && Eligible(hwnd);
-
     internal static bool VisiblePopup(nint hwnd) => !IsIconic(hwnd) && Desktop.Uncloaked(hwnd)
         && GetWindowDisplayAffinity(hwnd, out uint affinity) && affinity == 0;
 
@@ -88,7 +89,7 @@ internal sealed class WindowTarget : IDisposable
     {
         location = default;
         switching = false;
-        if (revoked || !Shareable(Handle)) return false;
+        if (revoked || !Eligible(Handle)) return false;
         var current = Desktop.AppCandidate(Handle, user, out location, out switching);
         return WindowPolicy.SameSelection(desktopId, location.Id, owner, current, cookie, GetProp(Handle, Marker));
     }
@@ -101,6 +102,7 @@ internal sealed class WindowTarget : IDisposable
             if (revoked || !Desktop.Unlocked()) break;
             if (Selected(out var location, out bool switching))
             {
+                if (Minimized) break;
                 if (location.Inactive) Interlocked.Increment(ref desktopEpoch);
                 return location;
             }
@@ -139,30 +141,56 @@ internal sealed class WindowTarget : IDisposable
         return label.ToString().Trim();
     }
 
-    // A minimized match may be restored on an explicit launch, never listed or
-    // captured while minimized. Avoid choosing between multiple minimized windows.
+    // Caller holds Listed. A newly minimized window needs a new token, not
+    // an upgrade of a token already held by a viewer that might reconnect.
+    private static WindowTarget? Track(nint hwnd, SecurityIdentifier user,
+        (int Pid, uint ThreadId, long Started, string App) owner, VirtualDesktop location, bool minimized)
+    {
+        if (Listed.TryGetValue(hwnd, out var target))
+        {
+            if (!target.Expired && WindowPolicy.SameSelection(target.desktopId, location.Id,
+                target.owner, owner, target.cookie, GetProp(hwnd, Marker)) && target.selection.Retain(minimized))
+                return target;
+            target.Invalidate();
+        }
+        if (Listed.Count >= 512) return null;
+        target = new WindowTarget(hwnd, user, owner, location, minimized);
+        if (!SetProp(hwnd, Marker, target.cookie)) return null;
+        Listed.Add(hwnd, target);
+        if (Listed.Count == 1) Expiry.Change(1000, 1000);
+        return target;
+    }
+
+    // The explicit Start launch route can reuse a unique minimized match.
+    // Never choose between multiple minimized windows on the user's behalf.
     internal static bool Reuse(StartApp app, SecurityIdentifier user)
     {
-        nint restore = 0;
+        WindowTarget? restore = null;
         foreach (var hwnd in Desktop.Windows())
         {
             try
             {
-                if (!Eligible(hwnd) || Desktop.AppCandidate(hwnd, user, out _) is not { } owner
+                if (!Eligible(hwnd) || Desktop.AppCandidate(hwnd, user, out var location) is not { } owner
                     || !AppWindow.Matches(app, hwnd, owner.Pid, owner.Started)) continue;
                 if (!IsIconic(hwnd)) return true;
-                if (restore != 0) throw new InvalidOperationException("Restore the intended window in Windows.");
-                restore = hwnd;
+                if (restore != null) throw new InvalidOperationException("Restore the intended window in Windows.");
+                lock (Listed)
+                {
+                    restore = Track(hwnd, user, owner, location, true) ?? throw new UnauthorizedAccessException();
+                    restore.selection.Listed(Environment.TickCount64);
+                }
             }
             catch (Exception e) when (e is ArgumentException or Win32Exception) { }
         }
-        if (restore == 0) return false;
-        Desktop.RequireInteractive();
-        if (!Eligible(restore) || Desktop.AppCandidate(restore, user, out _) is not { } match
-            || !AppWindow.Matches(app, restore, match.Pid, match.Started))
-            throw new UnauthorizedAccessException();
-        if (IsIconic(restore)) ShowWindowAsync(restore, 9); // SW_RESTORE
-        return true;
+        if (restore == null) return false;
+        lock (Listed)
+        {
+            if (restore.connected || restore.Expired
+                || !AppWindow.Matches(app, restore.Handle, restore.owner.Pid, restore.owner.Started))
+                throw new UnauthorizedAccessException();
+            restore.Prepare(restore: true);
+            return true;
+        }
     }
 
     public static void List(Stream pipe, SecurityIdentifier user, StartApp? filter = null)
@@ -178,25 +206,13 @@ internal sealed class WindowTarget : IDisposable
             {
                 try
                 {
-                    if (!Shareable(hwnd) || Desktop.AppCandidate(hwnd, user, out var location) is not { } owner) continue;
-                    if (filter != null && !AppWindow.Matches(filter, hwnd, owner.Pid, owner.Started)) continue;
+                    if (!Eligible(hwnd) || Desktop.AppCandidate(hwnd, user, out var location) is not { } owner) continue;
+                    bool minimized = IsIconic(hwnd);
+                    if (filter != null && (minimized || !AppWindow.Matches(filter, hwnd, owner.Pid, owner.Started))) continue;
                     string app = Label(owner.App, 160);
                     if (app.Length == 0) continue;
-                    if (Listed.TryGetValue(hwnd, out var target)
-                        && (target.Expired || !WindowPolicy.SameSelection(target.desktopId, location.Id,
-                            target.owner, owner, target.cookie, GetProp(hwnd, Marker))))
-                    {
-                        target.Invalidate();
-                        target = null;
-                    }
-                    if (target == null)
-                    {
-                        if (Listed.Count >= 512) break;
-                        target = new WindowTarget(hwnd, user, owner, location);
-                        if (!SetProp(hwnd, Marker, target.cookie)) continue;
-                        Listed.Add(hwnd, target);
-                        if (Listed.Count == 1) Expiry.Change(1000, 1000);
-                    }
+                    var target = Track(hwnd, user, owner, location, minimized);
+                    if (target == null) continue;
                     GetWindowText(hwnd, title.Clear(), title.Capacity);
                     // The HWND may have changed hands before SetProp attached our marker.
                     if (!target.Selected(out location, out bool switching))
@@ -204,11 +220,17 @@ internal sealed class WindowTarget : IDisposable
                         if (!switching) target.Invalidate();
                         continue;
                     }
+                    minimized = target.Minimized;
+                    if (!target.selection.Retain(minimized))
+                    {
+                        target.Invalidate();
+                        continue;
+                    }
                     // Keep the strict three-field inventory readable by existing receivers.
-                    if (location.Inactive) title.Insert(0, $"[Desktop {location.Number}] ");
+                    WindowPolicy.PrefixTitle(title, location.Number, minimized);
                     var item = JsonSerializer.SerializeToUtf8Bytes(new { target.id, app, title = Label(title.ToString(), 512) });
                     if (result.Length + item.Length + 3 > 65536) break;
-                    if (target.deadline != long.MaxValue) target.deadline = Environment.TickCount64 + 120000;
+                    target.selection.Listed(Environment.TickCount64);
                     if (count != 0) result.WriteByte((byte)',');
                     result.Write(item);
                     if (++count == 128) break;
@@ -222,14 +244,38 @@ internal sealed class WindowTarget : IDisposable
         pipe.Write(result.GetBuffer(), 0, (int)result.Length);
     }
 
-    public static WindowTarget Acquire(string id)
+    // Only an explicit first selection can request this one asynchronous
+    // restore. Capture and input always go through the strict Validate path.
+    private void Prepare(bool restore)
+    {
+        if (selection.TakeRestore(Minimized, restore))
+        {
+            const int swShowNoActivate = 4;
+            Desktop.RequireInteractive();
+            if (desktopId == Guid.Empty || !Selected(out _, out _) || Expired)
+                throw new UnauthorizedAccessException();
+            if (Minimized && !ShowWindowAsync(Handle, swShowNoActivate))
+                throw new Win32Exception();
+            long until = Environment.TickCount64 + 1000;
+            while (Minimized)
+            {
+                if (Environment.TickCount64 >= until || Expired || !Desktop.Unlocked() || GetProp(Handle, Marker) != cookie)
+                    throw new UnauthorizedAccessException();
+                Thread.Sleep(15);
+            }
+        }
+        Validate();
+        if (Expired) throw new UnauthorizedAccessException();
+    }
+
+    public static WindowTarget Acquire(string id, bool restore)
     {
         lock (Listed)
         {
             foreach (var target in Listed.Values)
             {
                 if (target.id != id || target.connected || target.Expired) continue;
-                target.Validate();
+                target.Prepare(restore);
                 target.inputBlocked = false;
                 target.connected = true;
                 return target;
@@ -245,7 +291,9 @@ internal sealed class WindowTarget : IDisposable
             bool available = Desktop.Unlocked();
             foreach (var target in Listed.Values)
                 if (!available || target.Expired
-                    || GetProp(target.Handle, Marker) != target.cookie || !Shareable(target.Handle))
+                    || GetProp(target.Handle, Marker) != target.cookie || !Eligible(target.Handle)
+                    || WindowInput.GetWindowThreadProcessId(target.Handle, out int pid) != target.ThreadId || pid != target.Pid
+                    || !target.selection.Retain(target.Minimized))
                     target.Invalidate();
         }
     }
@@ -262,7 +310,7 @@ internal sealed class WindowTarget : IDisposable
     // not a capture session, until the original HWND or unlocked desktop dies.
     public void Presented()
     {
-        lock (Listed) deadline = long.MaxValue;
+        lock (Listed) selection.Presented();
     }
 
     public void Dispose()

@@ -49,7 +49,7 @@ const char *controlNotice(Control state, bool baton) {
         case Control::Yours: return baton ? "You have control · F9 to release all shared Windows apps"
                                           : "You have control · F9 to let the agent continue";
         case Control::Paused: return "Agent paused · F8 to take control · F9 to continue";
-        case Control::Busy: return baton ? "Watching · Another device has control · F8 to request control"
+        case Control::Busy: return baton ? "Watching · Another device has control · Take control with F8"
                                          : "Another viewer has control · F8 to try again";
         case Control::Taking: return "Requesting control…";
         case Control::Returning: return baton ? "Releasing control…" : "Returning control…";
@@ -705,12 +705,30 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
         sf::BarAction action = sf::BarAction::Idle;
         if (!strip.pointer(window.get(), e, action, redraw)) return false;
         if (!announced || fleetHidden || minimized || SDL_GetKeyboardFocus() != window.get()) return true;
-        if (action == sf::BarAction::Baton) changeControl(owner == Control::Watching);
+        if (action == sf::BarAction::Baton) changeControl(owner != Control::Yours);
         else if (action == sf::BarAction::Media || (action == sf::BarAction::Clipboard && canControl())) {
             input.interruptPaste();
             strip.request(action);
         }
         return true;
+    };
+    auto contentEvent = [&](const SDL_Event &e) {
+        if (canControl()) {
+            if (baton) {
+                if (fleetHidden || minimized) return false;
+                // Restore and focus events can arrive in either order. The
+                // focused viewer must select its roles before the first press.
+                if (e.type == SDL_MOUSEBUTTONDOWN || e.type == SDL_KEYDOWN) input.focus(true);
+            }
+            return input.handle(e, sf::Input::pointerEvent(e.type) ? picture.bounds() : sf::PointerView{});
+        }
+        if (e.type == SDL_KEYDOWN && !e.key.repeat && e.key.keysym.sym == SDLK_F11) return true;
+        // A free seat can be claimed by use, but preemption always requires
+        // F8 or the strip. Consume the initiating press; never replay input.
+        if (baton && owner == Control::Watching &&
+            input.claimGesture(e, e.type == SDL_MOUSEBUTTONDOWN ? picture.bounds() : sf::PointerView{}))
+            changeControl(true);
+        return false;
     };
     Uint64 resumeStarted = 0;
     for (;;) {
@@ -775,9 +793,7 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
                     viewer.invalidate();
                     strip.reset();
                     redraw = true;
-                } else if (ready && SDL_GetKeyboardFocus() == window.get() &&
-                           (canControl() ? input.handle(e, sf::Input::pointerEvent(e.type) ? picture.bounds() : sf::PointerView{})
-                                         : e.type == SDL_KEYDOWN && !e.key.repeat && e.key.keysym.sym == SDLK_F11)) {
+                } else if (ready && SDL_GetKeyboardFocus() == window.get() && contentEvent(e)) {
                     bool fullscreen = SDL_GetWindowFlags(window.get()) & SDL_WINDOW_FULLSCREEN;
                     check(SDL_SetWindowFullscreen(window.get(), fullscreen ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP) == 0);
                 }
@@ -1006,6 +1022,7 @@ int main(int argc, char **argv) {
         // the lock that blanks the panel). Override any environment default
         // before SDL_Init so no transient inhibitor is ever registered.
         SDL_SetHintWithPriority(SDL_HINT_VIDEO_ALLOW_SCREENSAVER, "1", SDL_HINT_OVERRIDE);
+        if (baton) SDL_SetHint(SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH, "1");
         if (nativeText) {
             SDL_SetHint(SDL_HINT_IME_SHOW_UI, "1");
 #if SDL_VERSION_ATLEAST(2,0,22)

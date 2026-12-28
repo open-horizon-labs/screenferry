@@ -147,6 +147,7 @@ internal sealed unsafe class WindowCapture : IDisposable
 
     private bool Poll()
     {
+        if (target.Minimized) throw new UnauthorizedAccessException();
         nint frame = NextFrame();
         if (frame == 0) return false;
         Size current;

@@ -54,7 +54,6 @@ def exercise():
         panel.catalog.search.set_text('EDIt pho')
         panel.catalog.search.emit('activate')
         assert panel.action.get_sensitive() and panel.inputs.get_visible()
-        assert not panel.watch.get_visible()
 
     with (patch.object(fleet_tether, 'fleet_offers', return_value=[]),
           patch.object(receiver, 'installed_apps', side_effect=installed) as listing,
@@ -94,7 +93,7 @@ def exercise():
         assert connect.call_args.args[:6] == (HOST, 'desk', 'windows', windows[0]['id'], True, False)
         options = connect.call_args.kwargs
         assert options['clipboard'] and options['paste_mode'] == 'ctrl-v' and options['text_clarity']
-        assert not options['show'] and not panel.text_clarity.get_active()
+        assert not options.get('show', False) and not panel.text_clarity.get_active()
         connect.reset_mock()
 
         launch.return_value = windows
@@ -122,10 +121,14 @@ def exercise():
         until(panel.app_row.get_visible)
         running.assert_called_once_with(HOST, 'desk', 'windows')
         panel.app_list.set_active(1)
-        panel.watch.set_active(True)
+        assert panel.inputs.get_visible() and panel.clip_box.get_visible()
+        assert panel.keyboard.get_active() and panel.mouse.get_active()
+        panel.clipboard.set_active(False)
         panel.action.clicked()
         until(lambda: connect.call_count == 2 and not panel.app_views)
-        assert connect.call_args.kwargs['show'] and launch.call_count == 3
+        assert connect.call_args.args[3:6] == (windows[0]['id'], True, True)
+        assert not connect.call_args.kwargs['clipboard'] and not connect.call_args.kwargs.get('show', False)
+        assert launch.call_count == 3
         connect.reset_mock()
 
         panel.direct.set_active(True)
@@ -192,8 +195,7 @@ def exercise():
         choose(picker)
         picker.action.clicked()
         until(lambda: opened.called and not window.get_visible())
-        assert opened.call_args.args[:4] == ('guest', None, 'windows', windows[0]['id'])
-        assert not opened.call_args.args[-1]
+        assert opened.call_args.args[:6] == ('guest', None, 'windows', windows[0]['id'], True, True)
 
 
 if __name__ == '__main__':

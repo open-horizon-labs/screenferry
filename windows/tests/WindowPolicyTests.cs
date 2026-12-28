@@ -69,6 +69,52 @@ for (int i = 2; i < oversizedIds.Length; i++)
 Check(!WindowPolicy.InactiveDesktop(2, false, inactiveDesktop, currentDesktop, PackDesktops(oversizedIds)),
     "Oversized desktop list accepted");
 
+var title = new System.Text.StringBuilder("Work");
+WindowPolicy.PrefixTitle(title, 0, true);
+Check(title.ToString() == "[Minimized] Work", "Current desktop minimized label missing");
+WindowPolicy.PrefixTitle(title.Clear().Append("Work"), 2, true);
+Check(title.ToString() == "[Desktop 2] [Minimized] Work", "Inactive minimized label broke desktop prefix");
+WindowPolicy.PrefixTitle(title.Clear().Append("Work"), 2, false);
+Check(title.ToString() == "[Desktop 2] Work", "Inactive normal window appears minimized");
+
+foreach (int roles in new[] { 0, 1, 2, 3 })
+{
+    Check(WindowPolicy.DecodeMask((byte)('0' + roles), out var mask, out var restore)
+        && mask == roles && !restore, "Ordinary or agent request gained restore authority");
+    bool valid = WindowPolicy.DecodeMask((byte)('0' + roles + WindowPolicy.RestoreFlag), out mask, out restore);
+    Check(valid == (roles != 0) && (!valid || (mask == roles && restore)),
+        "Explicit restore widened input or admitted view-only");
+}
+foreach (byte invalid in new byte[] { 0, 3, (byte)'/', (byte)'8', (byte)'9', 255 })
+    Check(!WindowPolicy.DecodeMask(invalid, out _, out _), "Malformed restore request accepted");
+
+static void DenyRestore(ref WindowSelection selection, bool requested, string scenario)
+{
+    try { selection.TakeRestore(true, requested); }
+    catch (UnauthorizedAccessException) { return; }
+    throw new InvalidOperationException(scenario);
+}
+
+var minimized = new WindowSelection(true);
+minimized.Listed(100);
+Check(minimized.Retain(true) && !minimized.Expired(120099) && minimized.Expired(120100),
+    "Minimized selection expired at the timer tick or outlived its listing");
+DenyRestore(ref minimized, false, "A passive attach restored the window");
+Check(minimized.TakeRestore(true, true), "First explicit minimized selection did not restore");
+DenyRestore(ref minimized, true, "A failed first capture granted a second restore");
+minimized.Presented();
+minimized.Listed(200);
+Check(!minimized.Expired(200000) && minimized.Retain(false) && !minimized.Retain(true),
+    "Listing lost a live reconnect or retained its token after a later minimize");
+DenyRestore(ref minimized, true, "Reconnect restored a subsequently minimized window");
+var visible = new WindowSelection(false);
+visible.Listed(100);
+DenyRestore(ref visible, true, "A window minimized after listing was restored");
+var reopened = new WindowSelection(true);
+reopened.Listed(100);
+Check(reopened.Retain(false) && !reopened.TakeRestore(false, true), "Manual restoration triggered another restore");
+DenyRestore(ref reopened, true, "A manually reopened window was restored again");
+
 var owner = (Pid: 42, ThreadId: 8u, Started: 1234L, App: "editor");
 Check(WindowPolicy.SameSelection(inactiveDesktop, inactiveDesktop, owner, owner, 17, 17),
     "Switching desktop revoked the same selected window");

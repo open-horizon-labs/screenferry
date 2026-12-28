@@ -33,7 +33,7 @@ class LiveControl:
         self.legacy_apps = 0
         self.legacy_device = None
         self.controller = None
-        self.last_device = None
+        self.minimized = set()
         self.batons = set()
         self.generation = 0
 
@@ -47,7 +47,7 @@ class LiveControl:
         return result
 
     def _compatible(self, device):
-        return self.controller in (None, device) and self.legacy_device in (None, device)
+        return self.controller in (None, device) and (not self.legacy or self.legacy_device == device)
 
     def _notify(self):
         for window in self.batons:
@@ -56,10 +56,18 @@ class LiveControl:
     def control(self, device):
         if device != self.controller:
             self.controller = device
-            if device is not None:
-                self.last_device = device
             self.generation += 1
-            self._notify()
+            # A third observer still sees Busy, but a delayed Take aimed at
+            # the previous controller must not preempt the new one.
+            for window in self.batons:
+                window.update(reply=True)
+
+    def inventory(self, raw):
+        # Older brokers don't accept --restore. Only send it for a capability
+        # the guest advertised as minimized; the guest rechecks the actual HWND.
+        items = parse_windows(raw)
+        self.minimized = {w['id'] for w in items if re.match(r'^(?:\[Desktop \d+\] )?\[Minimized\] ', w['title'])}
+        return items
 
     @contextmanager
     def legacy_input(self, device=None, *, app=False):
@@ -68,8 +76,6 @@ class LiveControl:
         if self.owner or (app and self.writing) or not self._compatible(device):
             raise PermissionError
         self.legacy_device = device
-        if device is not None:
-            self.last_device = device
         self.legacy += 1
         self._notify()
         if app:
@@ -129,8 +135,8 @@ class LiveControl:
 class WindowBaton:
     """An APPS3 channel on a verified node. All mutations run on the service loop.
 
-    Membership starts after first paint. A second node watches until an
-    explicit take; neither input, focus, elapsed time nor EOF transfers control.
+    A new viewer can claim a free seat after first paint. A different owner
+    is displaced only by an explicit, current-epoch Take command.
     """
 
     def __init__(self, seat, device):
@@ -144,9 +150,7 @@ class WindowBaton:
     @contextmanager
     def join(self, release):
         seat = self.seat
-        # A new, explicitly input-enabled session can start an empty seat.
-        # Reopening another window while viewers are waiting is NOT a take.
-        if not seat.batons and seat.last_device in (None, self.device) and self.available():
+        if seat.controller is None and self.available():
             seat.control(self.device)
         self.release = release
         seat.batons.add(self)
@@ -184,7 +188,8 @@ class WindowBaton:
             # flight on the same stream before this barrier cannot be replayed.
             if self.state == 1:
                 self.armed = True
-        elif action == 1 and self.state != 1 and self.available():
+        elif (action == 1 and self.state != 1 and not self.seat.owner
+              and not self.seat.writing and (not self.seat.legacy or self.seat.legacy_device == self.device)):
             self.seat.control(self.device)
         elif action == 0 and self.state == 1:
             self.seat.control(None)
@@ -209,7 +214,6 @@ class _LiveWindow:
             if seat.writing or seat.legacy or seat.controller or seat.owner not in (None, self.key):
                 return 3
             if seat.owner is None:
-                seat.last_device = self.key[0]
                 seat.generation += 1
                 seat.owner = self.key
             self.controlling = True
@@ -316,9 +320,9 @@ async def _query(writer, command, valid, parse, limit, timeout):
 
     async def reply():
         raw = await source.readline()
-        parse(raw)
         if await source.read(1) or await proc.wait() or not valid():
             return
+        parse(raw)
         writer.write(raw)
         await writer.drain()
 
@@ -352,7 +356,7 @@ async def serve_launch(writer, alias, valid, seat, device, token=None):
             await _query(writer, command, valid, parse_windows, WINDOW_LIMIT, LAUNCH_TIMEOUT)
 
 
-async def serve(reader, writer, target, alias, args, valid, *, live=None, baton=None):
+async def serve(reader, writer, target, alias, args, valid, *, live=None, baton=None, inventory=None):
     # Keep the shared parser independent of host and platform dependencies.
     import fleet_vm
 
@@ -366,7 +370,7 @@ async def serve(reader, writer, target, alias, args, valid, *, live=None, baton=
     except ValueError:
         raise PermissionError from None
     if not args:
-        return await _query(writer, command, valid, parse_windows, WINDOW_LIMIT, LIST_TIMEOUT)
+        return await _query(writer, command, valid, inventory or parse_windows, WINDOW_LIMIT, LIST_TIMEOUT)
     flags = await fleet_vm._greeting(reader, target, eligible=offload)
     if '--text-clarity' in flags:
         # Only switch the wire when both the filter and the signed-in
@@ -378,6 +382,8 @@ async def serve(reader, writer, target, alias, args, valid, *, live=None, baton=
             command = guest_command(target, alias, args, bgra=True)
         else:
             flags.clear()
+    if baton and baton.available() and args[0] in baton.seat.minimized:
+        command[-1] += ' --restore'
 
     if not valid():
         return

@@ -188,12 +188,15 @@ class AuxChannels:
             async with asyncio.timeout(remaining()):
                 reply = await self.camera_start(binding)
         async with asyncio.timeout(min(IO_TIMEOUT, remaining())):
-            writer.write(reply)
             if binding.role == 'camera' and self.camera_demand is not None:
-                demanded = self.camera_demand(binding)
+                demanded = await self.camera_demand(binding)
+                remaining()
                 if demanded is not None:
                     standby = [not demanded]
-                    writer.write(b'DEMAND 1\n' if demanded else b'DEMAND 0\n')
+                    # One TLS write: a slow probe or separate record must not
+                    # make a standby host look like a legacy eager sender.
+                    reply += b'DEMAND 1\n' if demanded else b'DEMAND 0\n'
+            writer.write(reply)
             await writer.drain()
         tasks = {asyncio.create_task(self._media(binding, reader, writer, remaining, standby, codec))}
         if binding.role == 'speaker':
@@ -209,7 +212,7 @@ class AuxChannels:
                         task.result()
                     return
                 if binding.role == 'camera' and self.camera_demand is not None:
-                    current = self.camera_demand(binding)
+                    current = await self.camera_demand(binding)
                     if current is not None and current != demanded:
                         demanded = current
                         if standby is not None:

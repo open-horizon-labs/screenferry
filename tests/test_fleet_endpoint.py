@@ -31,6 +31,14 @@ from fleet_client import CameraFormat, Tailnet
 
 
 class EndpointTests(unittest.TestCase):
+    def test_camera_standby_queued_during_other_lane_setup_prevents_capture(self):
+        with (patch.object(endpoint, '_poll_demand', side_effect=[False, BrokenPipeError]),
+              patch.object(endpoint, '_camera_stream') as capture):
+            with self.assertRaises(BrokenPipeError):
+                asyncio.run(endpoint._send_camera_on_demand(
+                    None, endpoint._Graph(), {}, (1, [2]), 'old', True, CameraFormat(), ()))
+            capture.assert_not_called()
+
     def test_reject_default_aliases_and_reusable_ids(self):
         for alias in ('', 'auto', 'Default', '@DEFAULT_AUDIO_SOURCE@', '23', '0', '*'):
             with self.subTest(alias=alias), self.assertRaises(ValueError):
@@ -315,28 +323,66 @@ class MicrophoneTests(unittest.IsolatedAsyncioTestCase):
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
 
+    class DelayedVoice:
+        def __init__(self):
+            self.reset()
+
+        def reset(self):
+            self.previous = endpoint.SILENCE
+
+        def process(self, data):
+            previous, self.previous = self.previous, data
+            return previous
+
+        def close(self):
+            self.reset()
+
+    async def test_speaker_boost_drops_lookahead_when_bunched_packets_hide_a_local_skip(self):
+        for failure in ('stale', 'full', 'blocked'):
+            with self.subTest(failure=failure), ExitStack() as stack:
+                reader, writer = os.pipe()
+                stack.callback(os.close, reader)
+                stack.callback(os.close, writer)
+                os.set_blocking(reader, False)
+                boost = endpoint._SpeakerBoost()
+                boost.leveler = self.DelayedVoice()
+                # Only 28 ms between surviving packets: the timestamps alone
+                # cannot tell the leveler that the middle packet was lost.
+                stamps = iter((20, 34, 48))
+
+                def receive(_, opus):
+                    ms = next(stamps, None)
+                    if ms is None:
+                        raise BrokenPipeError
+                    arrival = 99 if failure == 'stale' and ms > 20 else ms
+                    self.clock.monotonic_ns.return_value = arrival * 1_000_000
+                    if failure == 'full':
+                        if ms == 34:
+                            os.write(writer, endpoint.SILENCE)
+                        elif ms == 48:
+                            self.assertEqual(os.read(reader, 4096), endpoint.SILENCE * 2)
+                    return ms * 1000, bytes([ms]) * endpoint.PCM_BYTES
+
+                if failure == 'blocked':
+                    def write(fd, data):
+                        if self.clock.monotonic_ns() == 34_000_000:
+                            raise BlockingIOError
+                        return os.write(fd, data)
+                    stack.enter_context(patch.object(endpoint, 'os')).write = write
+
+                self.clock.monotonic_ns.return_value = 0
+                with patch.object(endpoint, '_speaker_packet', receive), self.assertRaises(BrokenPipeError):
+                    await endpoint._play(None, writer, 0, boost=boost)
+                self.assertEqual(os.read(reader, 4096), endpoint.SILENCE * (1 if failure == 'full' else 2))
+
     async def test_speaker_boost_clears_lookahead_on_mute_gaps_and_disable(self):
-        class Delay:
-            def __init__(self):
-                self.reset()
-
-            def reset(self):
-                self.previous = bytes(1920)
-
-            def process(self, data):
-                previous, self.previous = self.previous, data
-                return previous
-
-            def close(self):
-                self.reset()
-
         boost = endpoint._SpeakerBoost()
         a, b, silence = b'a' * 1920, b'b' * 1920, bytes(1920)
         self.assertEqual(boost.process(20_000, a), a)
         with patch.dict(sys.modules, {'call_memory.live.fleet_voice': None}):
             self.assertFalse(boost.enable(True))
         self.assertEqual(boost.process(40_000, b), b)
-        with patch.dict(sys.modules, {'call_memory.live.fleet_voice': type('Voice', (), {'VoiceBoost': Delay})}):
+        with patch.dict(sys.modules, {'call_memory.live.fleet_voice': type('Voice', (), {'VoiceBoost': self.DelayedVoice})}):
             self.assertTrue(boost.enable(True))
             for ms, raw, heard in [(60, a, silence), (80, b, a), (100, silence, silence),
                                    (120, a, silence), (140, b, a), (180, b, silence)]:
@@ -639,6 +685,9 @@ class EndpointIntegration(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch('socket.gethostbyname', return_value=tailnet.IP))
         self.enterContext(patch.dict(os.environ, SSL_CERT_FILE=self.settings['cert_file']))
         self.client = Tailnet(tailnet.NAME, 'desk', port=self.port)
+        # Transport tests loop the virtual devices directly, without meeting
+        # applications. Exercise the legacy listener for this synthetic loop.
+        self.enterContext(patch.object(self.service.media, 'serve_demand', side_effect=PermissionError))
         self.host = await self.enterAsyncContext(trial.graph('desk'))
         self.remote = await self.enterAsyncContext(trial.graph('synthetic'))
 
@@ -1122,7 +1171,7 @@ class EndpointIntegration(unittest.IsolatedAsyncioTestCase):
         case = self
 
         class Receiver:
-            visible_until_ns = None  # Collect compressed packets; no camera surface to expire.
+            next_action_ns = None  # Collect compressed packets; no camera surface to expire.
 
             def __init__(self, workspace, *, authorize, **kwargs):
                 self.authorize = authorize
@@ -1196,7 +1245,7 @@ class EndpointIntegration(unittest.IsolatedAsyncioTestCase):
         class Receiver:
             def __init__(self, workspace, *, authorize, width, height, **_):
                 self.authorize = authorize
-                self.visible_until_ns = None
+                self.next_action_ns = None
 
             def check_installation(self, _):
                 pass

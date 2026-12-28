@@ -427,8 +427,11 @@ class FleetTests(unittest.IsolatedAsyncioTestCase):
     async def test_windows_heads_stay_reserved_until_their_own_display_detaches(self):
         settings = dict(self.config.settings, windows=dict(host='fleet', domain='guest', heads=[1, 0]))
         self.config = Config(settings, self.root)
-        first, second, third = [self.enroll(name, 'windows', ['display', 'keyboard'])
-                                for name in ('first', 'second', 'third')]
+        # The independent head may watch while the first controller is
+        # connected. A second legacy keyboard cannot preempt the first.
+        first = self.enroll('first', 'windows', ['display', 'keyboard'])
+        second = self.enroll('second', 'windows', ['display'])
+        third = self.enroll('third', 'windows', ['display', 'keyboard'])
         await self.start_service()
         _, one = await self.ready(first)
         _, two = await self.ready(second)
@@ -505,7 +508,7 @@ class FleetTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue((await asyncio.wait_for(reply.readline(), 1)).startswith(b'ERROR '))
             self.assertEqual(set(self.service.screens), {first['key']})
 
-    async def test_two_sources_share_vm_but_not_authority_and_drop_independently(self):
+    async def test_vm_pointer_clients_require_release_and_separate_grants(self):
         trackpad = self.enroll('trackpad', 'windows', ['trackpad'])
         self.service.grants = self.config.grants()
         target = '1' * 16
@@ -522,9 +525,12 @@ class FleetTests(unittest.IsolatedAsyncioTestCase):
             generation, event = await asyncio.wait_for(queue.get(), 1)
             self.assertEqual(event, down)
             sources.append((generation, writer))
+            if profile is self.mouse:
+                denied, _ = await self.send(trackpad, 'POINTER1', 'desk trackpad ' + target)
+                self.assertEqual(await asyncio.wait_for(denied.read(), 1), b'DENIED\n')
+                writer.close()
+                self.assertEqual(await asyncio.wait_for(queue.get(), 1), (generation, None))
         self.assertNotEqual(sources[0][0], sources[1][0])
-        sources[0][1].close()
-        self.assertEqual(await asyncio.wait_for(queue.get(), 1), (sources[0][0], None))
         move = struct.pack('!BHHh', 0, 9, 8, 0)
         sources[1][1].write(move)
         self.assertEqual(await asyncio.wait_for(queue.get(), 1), (sources[1][0], move))

@@ -366,6 +366,11 @@ class MediaTests(MediaHarness):
         self.assertEqual([(role, pcm) for role, _, pcm in writes], [('mic', UP), ('speaker', DOWN)])
         self.assertEqual(writes[0][1], writes[1][1])
         self.roles.revoke(phone.session, 'mic')
+        # Revocation runs on the next graph edge. Supply it as a real sink
+        # would: waiting for the stalled-graph watchdog here nearly exhausts
+        # the independent speaker's 60 ms freshness budget before the test
+        # supplies its next quantum.
+        os.write(self.speaker, SILENCE)
         await asyncio.wait_for(asyncio.gather(mic.task, phone.task), 1)
         sink.close.assert_called_once()
         self.adapter.retire.assert_not_called()

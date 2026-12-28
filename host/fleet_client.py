@@ -138,6 +138,28 @@ class Tailnet:
             return reply
 
     @contextmanager
+    def audio_demand(self, generation):
+        """Negotiate once per granted share. Only an old host may omit the first byte."""
+        if (self.target not in ('linux', 'windows') or not re.fullmatch('[1-9][0-9]{0,19}', generation)
+                or int(generation) >= 1 << 64):
+            raise ValueError('Expected a granted audio generation')
+        with self.channel('DEMAND1', generation) as peer:
+            try:
+                first = peer.recv(1)
+            except (ConnectionResetError, ssl.SSLEOFError):
+                first = b''
+            if first == b'D':
+                with peer.makefile('rb', buffering=0) as stream:
+                    first += stream.readline(7)
+            if first not in (b'', b'DENIED\n'):
+                if first not in (b'0', b'1', b'2', b'3'):
+                    raise ValueError('Invalid audio demand signal')
+                peer.settimeout(None)  # Idle is an explicit state, not a timeout.
+                yield peer, int(first)
+                return
+        yield None
+
+    @contextmanager
     def aux(self, generation, role):
         """Offer compression only on audio. Never retry an established lane."""
         if role in ('mic', 'speaker') and fleet_opus.available():

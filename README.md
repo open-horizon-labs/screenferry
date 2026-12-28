@@ -149,9 +149,9 @@ On Windows, you can keep viewers open for apps on different virtual desktops. **
 
 Choose keyboard and mouse separately for each window. With the corresponding control enabled, pressing a key, clicking or scrolling switches to that app’s desktop if needed, without moving the app. Hovering or releasing a key or mouse button doesn’t switch desktops. Anyone viewing the full Windows desktop sees the switch. Windows still has only one foreground app at a time: Screenferry sends input only when Windows is unlocked and it can verify that the selected app is in the foreground.
 
-**Passing control between devices.** In the Linux viewer, the bar above a Windows fleet app shows who controls it. Click **Release control** (F9) on the current device, then **Take control** (F8) on the other device. This switches all authorized app windows together. Each window keeps its own keyboard and mouse permissions. Switching between your windows needs no handoff.
+**Passing control between devices.** Open a Windows fleet app with keyboard or mouse enabled. If nobody else has control, you get it automatically. Switch between your apps without a handoff. Each window keeps its own keyboard and mouse permissions. **Find windows** includes minimized windows; choosing one for interactive use restores it without switching desktops. Listing alone never restores a window.
 
-Another device can watch, but typing, clicking in the video or waiting won’t give it control. If the controller disconnects, the next device still has to choose **Take control**. A full desktop or older viewer with input must disconnect or reconnect view-only before a different device can take over. Update both the fleet listener and viewer for the control bar. Direct SSH connections don’t use the fleet gateway.
+If another device controls the apps, clicks and typing won’t take control away. Use **Take control** (F8) on the floating strip at any time. The other device can keep watching and need not release first. **Release control** (F9) leaves the seat free until someone opens or uses a window. Full desktops and older viewers with input can’t be preempted; disconnect them or reconnect view-only first. Direct SSH connections don’t use this gateway.
 
 Drag the grip to the top or bottom edge, or click it to switch edges. **Unpin** hides the bar when you move away. Hover over the small handle to bring it back, or choose **Pin** to keep it visible.
 
@@ -180,7 +180,7 @@ A hidden **fleet** viewer keeps its selected display or app. It stops drawing an
 
 Use this when an [agent connected through Screenferry](#give-an-agent-its-own-connection) is working in a Windows or Mac app. You need a fleet connection, not direct SSH. The handoff applies to that guest’s Screenferry controls, not other ways of accessing the computer.
 
-1. **Watch.** In Linux **Receive**, pick the app window and select **Watch an agent**, or use `--show ID` instead of `--window ID`. The viewer starts without clipboard, keyboard or mouse access. An older host won’t silently switch to ordinary sharing.
+1. **Watch.** For an agent session, use `--show ID` instead of `--window ID` on the command line. The viewer starts without clipboard, keyboard or mouse access. An older host won’t silently switch to ordinary sharing.
 2. **Take control.** Press **F8** in the viewer. Wait for **You have control** before typing. Screenferry pauses the agent’s input.
 3. **Hand back.** Press **F9** to release input and let the agent continue. Switching focus disarms your input but doesn’t hand back control.
 
@@ -190,7 +190,7 @@ If the guest window itself closed, use the original command with `--continue-sho
 
 ### Keep fine colored text sharp
 
-In Linux **Receive**, select **Text clarity** before opening a Windows VM desktop (fleet or SSH) or a Windows app through a fleet host. It applies to the next viewer, including **Watch an agent**. For example:
+In Linux **Receive**, select **Text clarity** before opening a Windows VM desktop (fleet or SSH) or a Windows app through a fleet host. It applies to the next viewer. For example:
 
 ```sh
 python3 host/receiver.py --fleet machine.tailnet.ts.net desk --target windows --text-clarity
@@ -408,6 +408,10 @@ For an existing private LAN without Tailscale, keep `admission = "profile"` and 
 <summary>Use a different device for the call</summary>
 
 Select sound and camera independently of the screens. On a Linux endpoint use the exact `node.name` values from `pw-dump -r GRAPH`. Omit any role you don't want. An occupied or missing device stops the selection rather than switching to a default.
+
+On updated Linux senders and fleet hosts, **Start sharing** grants the selected devices. Mediaferry opens the microphone and speaker independently as applications use them, then returns them to standby. Linux hosts check active application links; Windows guests with the signed-in application broker check active audio sessions. Unsupported routes can keep devices open while shared. **Stop sharing** ends the grant.
+
+For a dedicated Windows loopback camera with `demand = true`, starting the VM or opening the picker isn't enough to start capture. QEMU must be streaming from the selected camera. Where Windows reports current camera use, that must be active too. Standby drops queued images, blanks the output and releases the sender camera without changing the selection.
 
 For a Linux camera sender, install PyGObject with GStreamer (GstApp, GstVideo, PipeWire, video converters and parsers) for `/usr/bin/python3`, plus FFmpeg libraries with `libx264` and `libx265`. One process captures and encodes, using V4L2 hardware such as Apple AVE when available. Older hosts receive H.264. After a stall the sender requests a fresh keyframe rather than replaying the backlog.
 

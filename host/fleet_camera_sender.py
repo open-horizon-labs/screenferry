@@ -131,15 +131,33 @@ class Software(_FFmpeg):
         frame = self.frame.contents
         frame.width, frame.height, frame.format = width, height, 0  # AV_PIX_FMT_YUV420P
         frame.pts = 0
+        self.layout = GstVideo.VideoInfo.new()
+        self.layout.set_format(GstVideo.VideoFormat.I420, width, height)
+        chroma = ((width + 1) // 2, (height + 1) // 2)
+        self.plane_sizes = ((width, height), chroma, chroma)
 
     def encode(self, buffer, force):
         frame = self.frame.contents
-        # PyGObject's immutable map is a copy. Keep it alive through send_frame.
-        raw = buffer.extract_dup(0, buffer.get_size())
-        size = _check(self.lib.av_image_fill_arrays(frame.data, frame.stride, raw, frame.format,
-                                                    frame.width, frame.height, 4))
-        if size != len(raw):
+        layout = GstVideo.buffer_get_video_meta(buffer)
+        if layout is None:
+            layout = self.layout
+        elif (layout.format != GstVideo.VideoFormat.I420 or layout.n_planes != 3
+              or (layout.width, layout.height) != (frame.width, frame.height)):
             raise ValueError('Unexpected I420 camera layout')
+
+        # Caps describe the pixels, not the allocation. A pass-through
+        # converter may leave the input's padded or nonstandard plane layout.
+        raw = buffer.extract_dup(0, buffer.get_size())
+        base = C.cast(raw, _P).value
+        offsets, strides = layout.offset, layout.stride
+        for i, (width, height) in enumerate(self.plane_sizes):
+            offset, stride = offsets[i], strides[i]
+            last = offset + (height - 1) * stride
+            if abs(stride) < width or min(offset, last) < 0 or max(offset, last) + width > len(raw):
+                raise ValueError('Invalid I420 camera plane')
+            frame.data[i], frame.stride[i] = base + offset, stride
+        # Keep the Python bytes alive through send_frame. This AVFrame is
+        # not refcounted, so libav takes its own copy if it needs to keep it.
         frame.pict_type = 1 if force else 0
         _check(self.lib.avcodec_send_frame(self.ctx, self.frame))
         frame.pts += 1
@@ -211,6 +229,27 @@ def adapt_bitrate(current, base, *, congested):
     return min(base, current + max(50_000, base // 10))
 
 
+def _limit_capture_rate(pad, fps):
+    period = Gst.SECOND // fps
+    earliest = None
+
+    def limit(_pad, info):
+        nonlocal earliest
+        stamp = info.get_buffer().pts
+        if earliest is not None and stamp < earliest:
+            return Gst.PadProbeReturn.DROP
+        if earliest is None or stamp >= earliest + period:
+            # Start fresh. An input gap doesn't earn a burst of future frames.
+            earliest = stamp + period * 3 // 4
+        else:
+            # Allow early arrivals without accumulating drift or back-to-back
+            # frames. Keep videorate's native rate negotiation separate.
+            earliest = max(earliest + period, stamp + period // 2)
+        return Gst.PadProbeReturn.OK
+
+    pad.add_probe(Gst.PadProbeType.BUFFER, limit)
+
+
 def _capture(stack, name, width, height, fps, *, jpeg=False, gray_size=()):
     props = (f'props,node.name={name},node.autoconnect=false,node.dont-fallback=true,'
              'node.dont-reconnect=true,node.dont-move=true')
@@ -229,7 +268,7 @@ def _capture(stack, name, width, height, fps, *, jpeg=False, gray_size=()):
         transform = 'videoconvert ! video/x-raw,format=I420 ! videobox autocrop=true fill=black'
     pipeline = Gst.parse_launch(
         f'pipewiresrc name=camera autoconnect=false on-disconnect=error stream-properties="{props}" ! '
-        f'{source_caps} ! videorate drop-only=true skip-to-first=true max-rate={fps} ! {transform} ! '
+        f'{source_caps} ! videorate name=rate drop-only=true skip-to-first=true max-rate={fps} ! {transform} ! '
         f'video/x-raw,format=I420,width={width},height={height},pixel-aspect-ratio=1/1 ! '
         f'{encoder}appsink name=raw sync=false max-buffers=1 drop=true enable-last-sample=false')
     stack.callback(pipeline.set_state, Gst.State.NULL)
@@ -255,10 +294,13 @@ def _capture(stack, name, width, height, fps, *, jpeg=False, gray_size=()):
         # A source may stamp a nominal 30 Hz even across pauses. Use real
         # ingress time so videorate doesn't drop the first picture after one.
         buffer = info.get_buffer()
+        if buffer.get_flags() & (Gst.BufferFlags.CORRUPTED | Gst.BufferFlags.GAP):
+            return Gst.PadProbeReturn.DROP
         buffer.pts = buffer.dts = time.clock_gettime_ns(time.CLOCK_BOOTTIME) - start
         return Gst.PadProbeReturn.OK
 
     pipeline.get_by_name('camera').get_static_pad('src').add_probe(Gst.PadProbeType.BUFFER, ingress)
+    _limit_capture_rate(pipeline.get_by_name('rate').get_static_pad('src'), fps)
     sink = pipeline.get_by_name('raw')
     if pipeline.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
         raise OSError('Cannot start PipeWire camera')
@@ -277,11 +319,17 @@ def _capture(stack, name, width, height, fps, *, jpeg=False, gray_size=()):
     raise BrokenPipeError('PipeWire camera disconnected')
 
 
+def _fresh(stamp):
+    return 0 <= time.clock_gettime_ns(time.CLOCK_BOOTTIME) - stamp * 1000 < MAX_AGE_NS
+
+
 def run(name, codec, width, height, fps, *gray_size):
     Gst.init(None)
     if codec == 'mjpeg':
         with ExitStack() as stack:
             for stamp, buffer in _capture(stack, name, width, height, fps, jpeg=True, gray_size=gray_size):
+                if not _fresh(stamp):
+                    continue
                 size = buffer.get_size()
                 if size > 512 * 1024:
                     raise ValueError('USB camera frame exceeds negotiated size')
@@ -299,7 +347,7 @@ def run(name, codec, width, height, fps, *gray_size):
         force = True
         previous = -1
         for stamp, buffer in _capture(stack, name, width, height, fps, gray_size=gray_size):
-            if stamp <= previous or time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1000 - stamp >= MAX_AGE_NS // 1000:
+            if stamp <= previous or not _fresh(stamp):
                 continue
             now = time.monotonic()
             if select.select([0], [], [], 0)[0]:
@@ -332,9 +380,17 @@ def run(name, codec, width, height, fps, *gray_size):
                 resources.close()
                 encoder = Software(resources, *options)
                 print(f'Camera: {error}; using {encoder.name}', file=sys.stderr)
+                force = True
+                if not _fresh(stamp):
+                    continue
                 unit = encoder.encode(buffer, True)
                 if not _restart(unit, codec):
                     raise ValueError('Missing software camera restart')
+            if not _fresh(stamp):
+                # The encoder may reference the discarded picture. Do not
+                # publish any dependent picture before a fresh restart.
+                force = True
+                continue
             previous, force = stamp, False
             sys.stdout.buffer.write(f'{stamp} {len(unit)}\n'.encode('ascii'))
             sys.stdout.buffer.write(unit)

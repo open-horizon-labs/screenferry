@@ -671,8 +671,20 @@ class FleetTests(unittest.TestCase):
         key('F8')
         peer.sendall(baton_state(epoch + 4, 0))
         title('F8 to take control')
-        key('F8')
+        key('a')
         self.assertEqual(record(), (26, epoch + 4, 1))
+        key('b')  # Still pending; the host rejects our stale request.
+        peer.sendall(baton_state(epoch + 5, 3))
+        title('Another device')
+        key('c')
+        key('F8')
+        self.assertEqual(record(), (26, epoch + 5, 1))
+        peer.sendall(baton_state(epoch + 6, 1))
+        self.assertEqual(record(), (26, epoch + 6, 2))
+        self.assertEqual(record(), (19, 0, 1))
+        key('d')
+        self.assertEqual(record(), (17, 0, 7))
+        self.assertEqual(record(), (18, 0, 7))
 
     @unittest.skipUnless(shutil.which('wayland-scanner') and shutil.which('cc'), 'Needs Wayland seat tools')
     def test_baton_toolbar_takes_and_releases_without_sending_guest_clicks(self):
@@ -701,10 +713,13 @@ class FleetTests(unittest.TestCase):
         click()  # No duplicate while the first request is pending.
         peer.sendall(baton_state(2, 3))
         title('Another device has control')
-        click()
-        self.assertEqual(record(include_reports=True)[0], 6, 'Busy cannot take control by click')
+        click(*content)
+        self.assertEqual(record(include_reports=True)[0], 6, 'Content must not preempt another device')
         busy = status()
         self.assertTrue(busy not in (waiting, watching), 'Busy status must be visible on the toolbar')
+        click()
+        self.assertEqual(record(), (26, 2, 1))
+        title('Requesting control')
         peer.sendall(baton_state(3, 0))
         title('F8 to take control')
         eventually(lambda: status() == watching)
@@ -731,9 +746,61 @@ class FleetTests(unittest.TestCase):
         title('Releasing control')
         peer.sendall(baton_state(5, 0))
         title('F8 to take control')
+        click(*content, hover=True)
+        self.assertEqual(record(include_reports=True)[0], 6, 'Release and hover must not reclaim')
         click(*content)
+        self.assertEqual(record(), (26, 5, 1))
+        title('Requesting control')
+        click(*content)
+        self.assertEqual(record(include_reports=True)[0], 6, 'Pending clicks must not reach the guest')
+        peer.sendall(baton_state(6, 1))
+        self.assertEqual(record(), (26, 6, 2))
+        self.assertEqual(record(), (19, 0, 3))
         click()
-        self.assertEqual(record(), (26, 5, 1))  # No guest release or click after handoff.
+        self.assertEqual(record(), (19, 0, 0))  # No speculative or replayed click.
+        self.assertEqual(record(), (26, 6, 0))
+
+    @unittest.skipUnless(shutil.which('wayland-scanner') and shutil.which('cc'), 'Needs Wayland seat tools')
+    def test_baton_first_click_after_focus_return_and_toolbar_retake(self):
+        peer, _, workspace, _, record, title, _, click = self.controlled_window('--baton', 3, pointer=True)
+        peer.sendall(baton_state(1, 1) + struct.pack('>IQ', 0, 0x5346490203))
+        self.assertEqual(record(), (26, 1, 2))
+        self.assertEqual(record(), (19, 0, 3))
+        client = title('You have control')['window_rect']
+        content = client['width'] // 2, (client['height'] + 44) // 2
+
+        def guest_click():
+            click(*content)
+            event = record()
+            while event[0] == 0:
+                event = record()
+            action, coords, value = event
+            self.assertEqual((action, value), (1, 0))
+            for axis in (coords >> 16, coords & 0xffff):
+                self.assertAlmostEqual(axis, 32768, delta=256)
+            self.assertEqual(record(), (2, coords, 0))
+
+        guest_click()
+        workspace(2)
+        self.assertEqual(record(), (19, 0, 0))
+        workspace(1)
+        self.assertEqual(record(), (19, 0, 3))
+        guest_click()
+        peer.sendall(baton_state(2, 3))
+        self.assertEqual(record(), (19, 0, 0))
+        title('Another device has control')
+        click()
+        self.assertEqual(record(), (26, 2, 1))
+        title('Requesting control')
+        peer.sendall(baton_state(3, 3))  # A different owner won the race.
+        title('Another device has control')
+        click()
+        self.assertEqual(record(), (26, 3, 1))
+        peer.sendall(baton_state(4, 1))
+        self.assertEqual(record(), (26, 4, 2))
+        self.assertEqual(record(), (19, 0, 3))
+        title('You have control')
+        guest_click()
 
     def controlled_toolbar(self, mask):
         actions, child = (self.enterContext(sock) for sock in socket.socketpair())
@@ -1102,17 +1169,17 @@ def exercise_low_bandwidth(panel, pump):
             eventually(lambda: not panel.app_views, pump)
             assert connect.call_args.kwargs['low_bandwidth'] is expected
         panel.app_list.set_active(1)
-        assert panel.watch.get_visible()
-        panel.watch.set_active(True)
+        assert panel.inputs.get_visible() and panel.clip_box.get_visible()
+        panel.clipboard.set_active(False)
+        panel.keyboard.set_active(False)
+        panel.mouse.set_active(False)
         assert panel.text_clarity.get_visible()
         panel.text_clarity.clicked()
-        assert not panel.inputs.get_visible() and not panel.clip_box.get_visible()
         panel.action.clicked()
         eventually(lambda: not panel.app_views, pump)
-        assert connect.call_args.kwargs['show'] and not connect.call_args.kwargs['clipboard']
+        assert not connect.call_args.kwargs.get('show') and not connect.call_args.kwargs['clipboard']
         assert connect.call_args.kwargs['text_clarity'] and not panel.text_clarity.get_active()
         assert connect.call_args.args[4:6] == (False, False)
-        assert not panel.watch.get_active()
 
     panel.text_clarity.clicked()
     panel.direct.set_active(True)

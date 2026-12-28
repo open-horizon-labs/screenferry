@@ -63,9 +63,58 @@ internal sealed class InputRoute
     }
 }
 
+// A token can restore only the minimized window it advertised. Once the
+// window is seen open, even an interrupted first attach cannot restore it again.
+internal struct WindowSelection(bool minimized)
+{
+    private bool restorePending = minimized;
+    private long deadline;
+
+    public readonly bool Expired(long now) => deadline <= now;
+
+    public void Listed(long now)
+    {
+        if (deadline != long.MaxValue) deadline = now + 120000;
+    }
+
+    public void Presented() => deadline = long.MaxValue;
+
+    public bool Retain(bool iconic)
+    {
+        if (!iconic) restorePending = false;
+        return !iconic || restorePending;
+    }
+
+    public bool TakeRestore(bool iconic, bool requested)
+    {
+        if (iconic && (!requested || !restorePending || deadline == long.MaxValue))
+            throw new UnauthorizedAccessException();
+        restorePending = false;
+        return iconic;
+    }
+}
+
 // Decisions over snapshots, independent of Win32 and the interactive desktop.
 internal static class WindowPolicy
 {
+    // The private pipe still carries one ASCII digit. An older broker will
+    // reject the flagged masks rather than silently accepting a different role.
+    public const int RestoreFlag = 4;
+
+    public static bool DecodeMask(byte encoded, out int mask, out bool restore)
+    {
+        int value = encoded - '0';
+        mask = value & 3;
+        restore = (value & RestoreFlag) != 0;
+        return value is >= 0 and <= 7 and not RestoreFlag;
+    }
+
+    public static void PrefixTitle(System.Text.StringBuilder title, int desktop, bool minimized)
+    {
+        if (minimized) title.Insert(0, "[Minimized] ");
+        if (desktop != 0) title.Insert(0, $"[Desktop {desktop}] ");
+    }
+
     public static bool InactiveDesktop(int cloak, bool onCurrent, Guid windowDesktop,
         Guid currentDesktop, ReadOnlySpan<byte> desktopIds)
     {

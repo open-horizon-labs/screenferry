@@ -19,7 +19,10 @@ internal static class WindowStream
     public const byte AppsMode = 0xf3, LaunchMode = 0xf4;
 
     public static bool ValidId(string id) => id.Length == 32 && !id.AsSpan().ContainsAnyExcept("0123456789abcdef");
-    public static bool Valid(string id, string mask) => ValidId(id) && mask is [>= '0' and <= '3'];
+    public static bool Valid(string[] args) =>
+        args is ["--window" or "--window-nv12" or "--window-bgra", var id, var mask, ..]
+        && ValidId(id) && mask is [>= '0' and <= '3']
+        && (args.Length == 3 || (args.Length == 4 && args[3] == "--restore" && mask != "0"));
 
     public static void Relay(NamedPipeClientStream pipe, string[] args)
     {
@@ -51,7 +54,10 @@ internal static class WindowStream
             pipe.CopyTo(output);
             return;
         }
-        pipe.Write(Encoding.ASCII.GetBytes(args[1] + args[2]));
+        Span<byte> request = stackalloc byte[33];
+        Encoding.ASCII.GetBytes(args[1], request);
+        request[32] = (byte)(args[2][0] | (args.Length == 4 ? WindowPolicy.RestoreFlag : 0));
+        pipe.Write(request);
         // Both ends use overlapped handles; a static window with no outstanding
         // video must not prevent a key, button release or EOF reaching the broker.
         using var end = new CancellationTokenSource();
@@ -110,10 +116,10 @@ internal static class WindowStream
             }
             Span<byte> request = stackalloc byte[33];
             pipe.ReadExactly(request);
-            string id = Encoding.ASCII.GetString(request[..32]), mask = Encoding.ASCII.GetString(request[32..]);
-            if (!Valid(id, mask)) return;
-            using var target = WindowTarget.Acquire(id);
-            using var input = new WindowInput(target, mask[0] - '0');
+            string id = Encoding.ASCII.GetString(request[..32]);
+            if (!ValidId(id) || !WindowPolicy.DecodeMask(request[32], out int mask, out bool restore)) return;
+            using var target = WindowTarget.Acquire(id, restore);
+            using var input = new WindowInput(target, mask);
             using var capture = new WindowCapture(target);
             target.Validate();
             Pump(pipe, target, input, capture, mode);

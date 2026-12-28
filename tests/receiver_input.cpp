@@ -259,6 +259,41 @@ int main() {
         e.key.repeat = repeat;
         input.handle(e, {});
     };
+    // A free seat is not an invitation to forward input. Ignore local
+    // shortcuts, mirrored modifiers, hover, wheel, and the letterbox.
+    for (unsigned roles : {0u, 1u, 2u, 3u}) {
+        sf::Input fleet(-1, nullptr, roles);
+        sf::PointerView view({20, 10, 160, 80}, 100, 50, 200, 100);
+        SDL_Event e{};
+        e.type = SDL_KEYDOWN;
+        for (auto key : {SDL_SCANCODE_F8, SDL_SCANCODE_F9, SDL_SCANCODE_F11, SDL_SCANCODE_F24,
+                         SDL_SCANCODE_LSHIFT, SDL_SCANCODE_RGUI}) {
+            e.key.keysym.scancode = key;
+            assert(!fleet.claimGesture(e, view));
+        }
+        e.key.keysym.scancode = SDL_SCANCODE_A;
+        assert(fleet.claimGesture(e, view) == bool(roles & 1));
+        e.key.repeat = 1;
+        assert(!fleet.claimGesture(e, view));
+        e = {};
+        e.button.x = 10;
+        e.button.y = 5;
+        e.button.button = SDL_BUTTON_LEFT;
+        for (auto type : {SDL_MOUSEBUTTONUP, SDL_MOUSEWHEEL, SDL_MOUSEMOTION, SDL_KEYUP}) {
+            e.type = type;
+            assert(!fleet.claimGesture(e, view));
+        }
+        e.type = SDL_MOUSEBUTTONDOWN;
+        assert(fleet.claimGesture(e, view) == bool(roles & 2));
+        e.button.button = SDL_BUTTON_RIGHT;
+        assert(fleet.claimGesture(e, view) == bool(roles & 2));
+        e.button.x = 9;
+        assert(!fleet.claimGesture(e, view));
+        e.button.x = 10;
+        e.button.button = SDL_BUTTON_MIDDLE;
+        assert(!fleet.claimGesture(e, view));
+        quiet();
+    }
     // The same physical events must never leak SSH evdev or its middle
     // button action (19, the capability selector on SFI2) to a fleet seat.
     for (unsigned roles : {0u, 1u, 2u, 3u}) {

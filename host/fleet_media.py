@@ -55,6 +55,9 @@ class _Route:
         self.finished = asyncio.Event()
         self.deadlines = {}
         self.grants = {}
+        self.linux_audio = False
+        self.guest_demand = None
+        self.audio_demand = None  # Legacy shares never open DEMAND1.
         self.waiter = None
         self.clocks = {role: _CaptureClock() for role in leases if role in ('mic', 'camera')}
         self.camera = None
@@ -157,7 +160,7 @@ class FleetMedia:
         fps = settings.get('fps', 30 if settings.get('pipewire') else 15)
         return f"AUX1 OK{options} cam={settings['width']}x{settings['height']}@{fps}\n".encode('ascii')
 
-    def _camera_demand(self, binding):
+    async def _camera_demand(self, binding):
         if binding.role != 'camera' or not self._camera or self._camera.get('pipewire'):
             return None
         probe = self._camera.get('demand_check')
@@ -166,12 +169,16 @@ class FleetMedia:
         route = self._owners.get('camera')
         if not route or not route.matches(binding):
             return None
-        demanded = probe() if callable(probe) else loopback_demanded(self._camera.get('path'))
-        if demanded is None:
+        # Procfs can be slow on a busy VM host. Never stall the audio loop
+        # or interpret an unavailable probe as permission to start/keep filming.
+        demanded = (route.guest_demand is None or route.guest_demand.camera) and (
+            probe() if callable(probe) else await asyncio.to_thread(
+                loopback_demanded, self._camera.get('path'), windows=self._camera.get('windows', False)))
+        if self._owners.get('camera') is not route:
             return None
         previous = route.camera_demanded
-        route.camera_demanded = bool(demanded)
-        if not demanded:
+        route.camera_demanded = demanded is True
+        if not route.camera_demanded:
             route.deadlines['camera'] = time.monotonic() + STARTUP
             if previous is True and route.camera is not None:
                 route.camera.blank(*route.scope)
@@ -189,6 +196,53 @@ class FleetMedia:
         """The listener derives the binding from verified tailnet membership."""
         with suppress(EOFError, subprocess.SubprocessError, RuntimeError):
             await self._aux.serve_verified(reader, writer, binding)
+
+    async def serve_demand(self, reader, writer, device_id, generation, valid, *, windows=False):
+        """One read-only demand subscription per granted audio generation."""
+        route = self._routes.get(device_id)
+        if (not route or not route.deadlines or route.session.generation != generation
+                or route.audio_demand is not None or not valid() or not self._live(route)
+                or (route.guest_demand is None if windows else not route.linux_audio)):
+            raise PermissionError
+        selected = (1 if 'mic' in route.leases else 0) | (2 if 'speaker' in route.leases else 0)
+        if not selected:
+            raise PermissionError
+
+        route.audio_demand = 0
+        announced = False
+
+        async def publish(mask):
+            nonlocal announced
+            if (not valid() or self._routes.get(device_id) is not route or not self._live(route)
+                    or self.endpoint_pids() != pids):
+                raise BrokenPipeError('Audio demand authorization ended')
+            if type(mask) is not int or not 0 <= mask <= 3:
+                raise ValueError('Invalid audio demand mask')
+            mask &= selected
+            if announced and mask == route.audio_demand:
+                return
+            route.audio_demand = mask
+            writer.write(bytes((ord('0') + mask,)))
+            announced = True
+            async with asyncio.timeout(1):
+                await writer.drain()
+
+        try:
+            pids = self.endpoint_pids()
+            if windows:
+                await route.guest_demand.serve(reader, route.done, publish)
+            else:
+                from fleet_audio_demand import serve
+                await serve(reader, route.done, route.session.workspace_id, AUDIO.intersection(route.leases),
+                            pids, publish)
+        except PermissionError as exc:
+            # DENIED means unsupported to a legacy-compatible sender. Never
+            # send it for a failure after admitting this subscription.
+            raise BrokenPipeError('Audio demand monitor denied') from exc
+        finally:
+            self._stop(route)
+            if not announced and not writer.is_closing():
+                writer.write(b'!')
 
     def _live(self, route):
         return (not route.done.is_set() and route.valid() and
@@ -244,9 +298,15 @@ class FleetMedia:
             if await asyncio.to_thread(route.camera.push, *route.scope, us * 1000, payload,
                                        capture_ns=capture_us * 1000):
                 route.deadlines['camera'] = time.monotonic() + 1.5
-                route.picture.set()
+            # A newer picture can be pending its pacing slot without having
+            # been published. Re-evaluate the wakeup, not the live lease.
+            route.picture.set()
             return
         grant = self._audio_grant(route, 'mic')
+        # Idle quanta renew the lane, but Opus history must not feed the mic
+        # or keep the voice leveler live across a mute.
+        if route.audio_demand is not None and not route.audio_demand & 1:
+            payload = SILENCE
         if self._audio.submit(Frame(grant, capture_us // 1000, payload)):
             route.deadlines['mic'] = time.monotonic() + LEASE_MS / 1000
 
@@ -277,7 +337,8 @@ class FleetMedia:
         if sending:
             if frame and frame.grant != route.grants['speaker']:
                 raise PermissionError('stale speaker frame')
-            waiter.set_result((time.monotonic_ns() // 1000, frame.payload if frame else SILENCE))
+            demanded = route.audio_demand is None or route.audio_demand & 2
+            waiter.set_result((time.monotonic_ns() // 1000, frame.payload if frame and demanded else SILENCE))
 
     async def _pump(self):
         # Keep the isolated pair alive and muted even while unselected. Removing
@@ -430,18 +491,18 @@ class FleetMedia:
         # A quiet lane sends no late packet to black out the previous frame.
         # Keep this separate from the audio clock and the longer camera lease.
         while not route.done.is_set():
-            until = route.camera.visible_until_ns
+            route.picture.clear()
+            until = route.camera.next_action_ns
             if until is None:
-                route.picture.clear()
                 await route.picture.wait()
                 continue
             delay = until - time.monotonic_ns()
             if delay <= 0:
-                await asyncio.to_thread(route.camera.expire_picture, *route.scope)
+                if await asyncio.to_thread(route.camera.expire_picture, *route.scope):
+                    route.deadlines['camera'] = time.monotonic() + 1.5
                 continue
-            # Never use asyncio.timeout() here: it cancels the MEDIA1 owner task
-            # briefly on expiry, which makes valid() observe owner.cancelling().
-            waiter = asyncio.create_task(route.done.wait())
+            # Only cancel the waiter, never the owner of the active MEDIA1 lease.
+            waiter = asyncio.create_task(route.picture.wait())
             try:
                 await asyncio.wait((waiter,), timeout=delay / 1e9)
             finally:
@@ -449,15 +510,20 @@ class FleetMedia:
                     waiter.cancel()
                     await asyncio.gather(waiter, return_exceptions=True)
 
-    async def session(self, reader, writer, device_id, requested, valid):
-        route = eof = None
+    async def session(self, reader, writer, device_id, requested, valid, *, linux=False, guest_demand=None):
+        route = eof = monitor = None
         try:
             try:
                 route = self._select(device_id, requested, valid)
+                route.guest_demand = guest_demand
                 eof = asyncio.create_task(reader.read(1))
                 eof.add_done_callback(lambda _: self._stop(route))
                 async with asyncio.timeout(STARTUP):
                     await self._prepare(route)
+                    if guest_demand is not None:
+                        monitor = asyncio.create_task(guest_demand.monitor())
+                        monitor.add_done_callback(lambda task: self._stop(route)
+                                                  if not task.cancelled() and task.exception() else None)
             except _FAILURES:
                 if route:
                     self._stop(route)
@@ -466,6 +532,7 @@ class FleetMedia:
                     await writer.drain()
                 return
             route.deadlines = dict.fromkeys(requested, time.monotonic() + STARTUP)
+            route.linux_audio = linux and not AUDIO.isdisjoint(requested)
             writer.write(f'GRANTED {route.session.generation}\n'.encode('ascii'))
             async with asyncio.timeout(STARTUP):
                 await writer.drain()
@@ -479,6 +546,9 @@ class FleetMedia:
                 try:
                     eof.cancel()
                     await asyncio.gather(eof, return_exceptions=True)
+                    if monitor:
+                        monitor.cancel()
+                        await asyncio.gather(monitor, return_exceptions=True)
                     if route.camera:
                         await asyncio.to_thread(route.camera.disconnect, *route.scope)
                 finally:

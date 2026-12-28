@@ -661,6 +661,20 @@ public:
                type == SDL_MOUSEBUTTONUP || type == SDL_MOUSEWHEEL;
     }
 
+    // Only a new, supported content press can claim a free APPS3 seat.
+    // Focus changes can synthesize modifier presses; never claim on those.
+    bool claimGesture(const SDL_Event& e, PointerView view) const {
+        if (e.type == SDL_KEYDOWN) {
+            auto key = e.key.keysym.scancode;
+            return (allowed & input::keyboard) && !e.key.repeat && key < SDL_SCANCODE_LCTRL &&
+                   key != SDL_SCANCODE_F8 && key != SDL_SCANCODE_F9 && key != SDL_SCANCODE_F11 &&
+                   input::keyCode(key);
+        }
+        if (e.type != SDL_MOUSEBUTTONDOWN || !(allowed & input::mouse) ||
+            (e.button.button != SDL_BUTTON_LEFT && e.button.button != SDL_BUTTON_RIGHT)) return false;
+        auto point = view.point(e.button.x, e.button.y);
+        return point && point->inside;
+    }
     bool canClick() const {
         return focused && (allowed & input::mouse) && !buttons && keys.none() && !pasting();
     }

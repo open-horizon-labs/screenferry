@@ -19,6 +19,7 @@ internal static partial class Program
     private const int MaxClipboardBytes = 1 << 20;
     // Mode bytes aren't valid UTF-8. Old brokers must reject the handshake
     // before receiving any clipboard or window input data.
+    private const byte MediaDemandMode = 0xf2;
     private const byte ClipboardReadMode = 0xfa, ClipboardCheckMode = 0xfb, AccessibilityMode = 0xfe, ClipboardMode = 0xff;
     private const int ClipboardTimeout = 3000;
     private static readonly SemaphoreSlim ClipboardWriter = new(1, 1);
@@ -28,11 +29,11 @@ internal static partial class Program
     {
         bool windows = args is ["--list-windows" or "--window-codecs" or "--list-apps"] ||
             args is ["--launch-app", var launchId] && WindowStream.ValidId(launchId) ||
-            args is ["--window" or "--window-nv12" or "--window-bgra", var id, var mask] && WindowStream.Valid(id, mask);
+            WindowStream.Valid(args);
         if (!windows && args is not ([] or ["--broker"] or ["--clipboard"] or ["--clipboard-check"] or
-                ["--clipboard-read"] or ["--clipboard-png"] or ["--clipboard-png-read"]))
+                ["--clipboard-read"] or ["--clipboard-png"] or ["--clipboard-png-read"] or ["--media-demand"]))
         {
-            Console.Error.WriteLine("Usage: screenferry-accessibility [--broker | --clipboard | --clipboard-check | --clipboard-read | --clipboard-png | --clipboard-png-read | --list-apps | --launch-app ID | --list-windows | --window-codecs | --window ID MASK | --window-nv12 ID MASK | --window-bgra ID MASK]");
+            Console.Error.WriteLine("Usage: screenferry-accessibility [--broker | --media-demand | --clipboard | --clipboard-check | --clipboard-read | --clipboard-png | --clipboard-png-read | --list-apps | --launch-app ID | --list-windows | --window-codecs | --window ID MASK [--restore] | --window-nv12 ID MASK [--restore] | --window-bgra ID MASK [--restore]]");
             return 2;
         }
         try
@@ -48,12 +49,13 @@ internal static partial class Program
                 return ReadClipboard(name, user).GetAwaiter().GetResult();
             else if (args is ["--clipboard-png"] or ["--clipboard-png-read"])
                 return RelayClipboardPng(name, user, args[0] == "--clipboard-png-read").GetAwaiter().GetResult();
-            else if (windows)
+            else if (windows || args is ["--media-demand"])
             {
                 using var pipe = new NamedPipeClientStream(".", name, PipeDirection.InOut, PipeOptions.Asynchronous,
                     TokenImpersonationLevel.Identification);
                 Connect(pipe, user);
-                WindowStream.Relay(pipe, args);
+                if (windows) WindowStream.Relay(pipe, args);
+                else RelayMediaDemand(pipe);
             }
             else
                 Serve(name, user);
@@ -171,6 +173,57 @@ internal static partial class Program
         }
     }
 
+    private static void RelayMediaDemand(NamedPipeClientStream pipe)
+    {
+        using var end = new CancellationTokenSource();
+        // SSH keeps stdin open for exactly the lifetime of this share. There
+        // are no commands on this channel, and no input is sent to Windows.
+        new Thread(() =>
+        {
+            try
+            {
+                using var input = Console.OpenStandardInput();
+                input.CopyTo(Stream.Null, 256);
+            }
+            catch (IOException) { }
+            finally
+            {
+                try { end.Cancel(); } catch (ObjectDisposedException) { }
+            }
+        }) { IsBackground = true }.Start();
+
+        using var output = Console.OpenStandardOutput();
+        var status = new byte[1];
+        pipe.WriteByte(MediaDemandMode);
+        try
+        {
+            pipe.ReadExactlyAsync(status, end.Token).AsTask().GetAwaiter().GetResult();
+            if (status[0] != MediaDemandMode) throw new IOException();
+            while (pipe.ReadAsync(status, end.Token).AsTask().GetAwaiter().GetResult() != 0)
+            {
+                if ((char)status[0] is not ('?' or >= '0' and <= '7' or >= 'A' and <= 'H' or >= 'a' and <= 'h'))
+                    throw new IOException();
+                output.WriteByte(status[0]);
+            }
+        }
+        catch (OperationCanceledException) when (end.IsCancellationRequested) { }
+    }
+
+    private static bool OwnsAudioSession(int pid, SecurityIdentifier user)
+    {
+        try
+        {
+            using var process = System.Diagnostics.Process.GetProcessById(pid);
+            using var owner = Desktop.PinOwner(pid, process.StartTime.ToFileTimeUtc(), user);
+            return true;
+        }
+        catch (Exception e) when (e is ArgumentException or InvalidOperationException or
+            UnauthorizedAccessException or System.ComponentModel.Win32Exception)
+        {
+            return false;
+        }
+    }
+
     private static void Serve(string name, SecurityIdentifier user)
     {
         Desktop.RequireInteractive();
@@ -205,6 +258,15 @@ internal static partial class Program
         int mode = connection.ReadByte();
         switch (mode)
         {
+            case MediaDemandMode:
+                try
+                {
+                    Desktop.RequireInteractive();
+                    connection.WriteByte(MediaDemandMode);
+                    MediaDemand.Serve(connection, Desktop.Unlocked, pid => OwnsAudioSession(pid, user));
+                }
+                catch (UnauthorizedAccessException) { } // No interactive user.
+                return;
             case WindowStream.CodecsMode:
                 connection.WriteByte(WindowStream.BgraMode);
                 return;
