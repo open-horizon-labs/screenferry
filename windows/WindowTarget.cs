@@ -23,6 +23,7 @@ internal sealed class WindowTarget : IDisposable
     private readonly nint cookie = RandomNumberGenerator.GetInt32(1, int.MaxValue);
     private readonly SecurityIdentifier user;
     private readonly (int Pid, uint ThreadId, long Started, string App) owner;
+    private VirtualDesktop destination;
     private long deadline;
     private bool connected;
     private volatile bool revoked;
@@ -31,8 +32,9 @@ internal sealed class WindowTarget : IDisposable
     public int Pid => owner.Pid;
     public uint ThreadId => owner.ThreadId;
 
-    private WindowTarget(nint hwnd, SecurityIdentifier user, (int, uint, long, string) owner)
+    private WindowTarget(nint hwnd, SecurityIdentifier user, (int, uint, long, string) owner, VirtualDesktop destination)
     {
+        this.destination = destination;
         Handle = hwnd;
         this.user = user;
         this.owner = owner;
@@ -50,12 +52,41 @@ internal sealed class WindowTarget : IDisposable
         && GetWindow(hwnd, 4) == 0 && (GetWindowLongW(hwnd, -20) & 0x80) == 0 // no owner or WS_EX_TOOLWINDOW
         && !IsIconic(hwnd) && GetWindowDisplayAffinity(hwnd, out uint affinity) && affinity == 0 && !DesktopSurface(hwnd);
 
-    private bool Current() => Shareable(Handle)
-        && WindowPolicy.SameWindow(owner, Desktop.Owner(Handle, user), cookie, GetProp(Handle, Marker)) && !revoked;
+    private bool Selected()
+    {
+        if (revoked || !Shareable(Handle)) return false;
+        var current = Desktop.AppCandidate(Handle, user, out var location);
+        return destination == location && WindowPolicy.SameWindow(owner, current, cookie, GetProp(Handle, Marker));
+    }
 
     public void Validate()
     {
-        if (!Desktop.Unlocked() || !Current()) throw new UnauthorizedAccessException();
+        if (revoked || !Desktop.Unlocked() || !Shareable(Handle)
+            || !WindowPolicy.SameWindow(owner, Desktop.Owner(Handle, user), cookie, GetProp(Handle, Marker)))
+            throw new UnauthorizedAccessException();
+    }
+
+    // A selection issued for an active window must never start switching desktops
+    // on reconnect. An inactive selection authorizes only the advertised destination.
+    private void Activate()
+    {
+        if (destination == default) return;
+        if (!Desktop.Unlocked() || !Selected() || !VirtualDesktopSwitch.TrySwitch(destination.Id))
+            throw new UnauthorizedAccessException();
+
+        long until = Environment.TickCount64 + 2000;
+        do
+        {
+            if (!Desktop.Unlocked() || !Shareable(Handle) || GetProp(Handle, Marker) != cookie)
+                throw new UnauthorizedAccessException();
+            if (destination.IsCurrent(Handle) && Desktop.Owner(Handle, user) != null)
+            {
+                destination = default;
+                return;
+            }
+            Thread.Sleep(25);
+        } while (Environment.TickCount64 < until);
+        throw new TimeoutException();
     }
 
     private static string Label(string text, int limit)
@@ -83,11 +114,12 @@ internal sealed class WindowTarget : IDisposable
             {
                 try
                 {
-                    if (!Shareable(hwnd) || Desktop.Owner(hwnd, user) is not { } owner) continue;
+                    if (!Shareable(hwnd) || Desktop.AppCandidate(hwnd, user, out var location) is not { } owner) continue;
                     string app = Label(owner.App, 160);
                     if (app.Length == 0) continue;
-                    if (Listed.TryGetValue(hwnd, out var target) &&
-                        (target.Expired || !WindowPolicy.SameWindow(target.owner, owner, target.cookie, GetProp(hwnd, Marker))))
+                    if (Listed.TryGetValue(hwnd, out var target)
+                        && (target.Expired || target.destination != location
+                            || !WindowPolicy.SameWindow(target.owner, owner, target.cookie, GetProp(hwnd, Marker))))
                     {
                         target.Invalidate();
                         target = null;
@@ -95,18 +127,20 @@ internal sealed class WindowTarget : IDisposable
                     if (target == null)
                     {
                         if (Listed.Count >= 512) break;
-                        target = new WindowTarget(hwnd, user, owner);
+                        target = new WindowTarget(hwnd, user, owner, location);
                         if (!SetProp(hwnd, Marker, target.cookie)) continue;
                         Listed.Add(hwnd, target);
                         if (Listed.Count == 1) Expiry.Change(1000, 1000);
                     }
                     GetWindowText(hwnd, title.Clear(), title.Capacity);
                     // The HWND may have changed hands before SetProp attached our marker.
-                    if (!target.Current())
+                    if (!target.Selected())
                     {
                         target.Invalidate();
                         continue;
                     }
+                    // Keep the strict three-field inventory readable by existing receivers.
+                    if (location != default) title.Insert(0, $"[Switch to desktop {location.Number}] ");
                     var item = JsonSerializer.SerializeToUtf8Bytes(new { target.id, app, title = Label(title.ToString(), 512) });
                     if (result.Length + item.Length + 3 > 65536) break;
                     if (target.deadline != long.MaxValue) target.deadline = Environment.TickCount64 + 120000;
@@ -130,6 +164,7 @@ internal sealed class WindowTarget : IDisposable
             foreach (var target in Listed.Values)
             {
                 if (target.id != id || target.connected || target.Expired) continue;
+                target.Activate();
                 target.Validate();
                 target.connected = true;
                 return target;

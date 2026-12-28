@@ -143,7 +143,11 @@ Use **Hide controls** to get the launcher out of the way without stopping your v
 
 If a Windows workspace only offers a desktop, choose **Connect directly to the guest over SSH**. In **SSH guest**, type the Windows alias or select one from your local Clipferry mappings. Selecting a name doesn’t connect or share your clipboard. **Find windows** contacts that guest.
 
-Windows open view-only. Choose keyboard or mouse separately for each window. Screenferry won’t activate a background app for you. Keep the intended window focused on the guest for input. If a window closes or its selection expires, find it again. Protected apps may refuse capture. There’s no desktop fallback.
+On Windows, **Find windows** lists running apps without switching virtual desktops. **[Switch to desktop 2]** means **Open window** will switch the signed-in Windows session to desktop 2, even for view-only access. The app stays on its own desktop. Anyone viewing the full desktop sees the switch, and app streams on the previous desktop can disconnect. To switch back, find and open the other app again.
+
+Automatic switching is enabled on Windows 11 builds 26200 and 26300. On other builds, or if Windows can’t verify the destination, switch desktops inside Windows and refresh the list.
+
+Windows open view-only. Choose keyboard or mouse separately for each window. Start closed apps and restore minimized windows in Windows first. If a client replaces its sign-in window with a new session window, choose **Find windows** again. Protected apps may refuse capture. There’s no desktop fallback.
 
 For fleet access the host needs an explicit route to each signed-in guest with an updated Screenferry host. Use the guest’s SSH alias, **not** its hypervisor. Set only the routes you use in the tailnet listener configuration:
 

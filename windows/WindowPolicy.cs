@@ -30,6 +30,35 @@ internal sealed class ScreenshotTicket
 // Decisions over snapshots, independent of Win32 and the interactive desktop.
 internal static class WindowPolicy
 {
+    public static bool InactiveDesktop(int cloak, bool onCurrent, Guid windowDesktop,
+        Guid currentDesktop, ReadOnlySpan<byte> desktopIds)
+    {
+        const int DwmCloakedShell = 2;
+        const int GuidBytes = 16;
+        const int MaxDesktops = 256; // Bound the duplicate scan over Explorer's packed GUIDs.
+
+        if (cloak != DwmCloakedShell || onCurrent || windowDesktop == Guid.Empty
+            || currentDesktop == Guid.Empty || windowDesktop == currentDesktop
+            || desktopIds.Length < 2 * GuidBytes || desktopIds.Length > MaxDesktops * GuidBytes
+            || desktopIds.Length % GuidBytes != 0)
+            return false;
+
+        bool windowListed = false, currentListed = false;
+        for (int offset = 0; offset < desktopIds.Length; offset += GuidBytes)
+        {
+            var entry = desktopIds.Slice(offset, GuidBytes);
+            var id = new Guid(entry);
+            if (id == Guid.Empty) return false;
+
+            for (int previous = 0; previous < offset; previous += GuidBytes)
+                if (entry.SequenceEqual(desktopIds.Slice(previous, GuidBytes))) return false;
+
+            windowListed |= id == windowDesktop;
+            currentListed |= id == currentDesktop;
+        }
+        return windowListed && currentListed;
+    }
+
     public static bool SameWindow((int Pid, uint ThreadId, long Started, string App) expected,
         (int Pid, uint ThreadId, long Started, string App)? current, nint cookie, nint marker) =>
         current == expected && marker == cookie;

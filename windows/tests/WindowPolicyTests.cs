@@ -8,6 +8,57 @@ static void Check(bool condition, string scenario)
     if (!condition) throw new InvalidOperationException(scenario);
 }
 
+static byte[] PackDesktops(params Guid[] ids)
+{
+    var packed = new byte[ids.Length * 16];
+    for (int i = 0; i < ids.Length; i++)
+        ids[i].TryWriteBytes(packed.AsSpan(i * 16, 16));
+    return packed;
+}
+
+var currentDesktop = new Guid("01234567-89ab-cdef-0123-456789abcdef");
+var inactiveDesktop = new Guid("abcdef01-2345-6789-abcd-ef0123456789");
+var otherDesktop = new Guid("89012345-6789-abcd-ef01-23456789abcd");
+var unlistedDesktop = new Guid("789abcde-f012-3456-789a-bcdef0123456");
+var desktopIds = PackDesktops(otherDesktop, inactiveDesktop, currentDesktop);
+Check(WindowPolicy.InactiveDesktop(2, false, inactiveDesktop, currentDesktop, desktopIds),
+    "Shell-cloaked window on a different listed desktop rejected");
+Check(WindowPolicy.InactiveDesktop(2, false, otherDesktop, inactiveDesktop, desktopIds),
+    "Inactive desktop check depended on the order of listed desktops");
+foreach (int cloak in new[] { 0, 1, 3, 4, 5, 6, 7, 8, 10, -1 })
+    Check(!WindowPolicy.InactiveDesktop(cloak, false, inactiveDesktop, currentDesktop, desktopIds),
+        $"Non-shell-only cloak {cloak} accepted");
+Check(!WindowPolicy.InactiveDesktop(2, true, inactiveDesktop, currentDesktop, desktopIds),
+    "Window reported on the current desktop accepted as inactive");
+Check(!WindowPolicy.InactiveDesktop(2, false, currentDesktop, currentDesktop, desktopIds),
+    "Identical desktop IDs accepted as inactive");
+Check(!WindowPolicy.InactiveDesktop(2, false, unlistedDesktop, currentDesktop, desktopIds),
+    "Unlisted window desktop accepted");
+Check(!WindowPolicy.InactiveDesktop(2, false, inactiveDesktop, unlistedDesktop, desktopIds),
+    "Unlisted current desktop accepted");
+Check(!WindowPolicy.InactiveDesktop(2, false, Guid.Empty, currentDesktop,
+    PackDesktops(Guid.Empty, currentDesktop)), "Unknown window desktop accepted");
+Check(!WindowPolicy.InactiveDesktop(2, false, inactiveDesktop, Guid.Empty,
+    PackDesktops(inactiveDesktop, Guid.Empty)), "Unknown current desktop accepted");
+Check(!WindowPolicy.InactiveDesktop(2, false, inactiveDesktop, currentDesktop, ReadOnlySpan<byte>.Empty),
+    "Missing desktop list accepted");
+Check(!WindowPolicy.InactiveDesktop(2, false, inactiveDesktop, currentDesktop, PackDesktops(inactiveDesktop)),
+    "Single-desktop list accepted");
+Check(!WindowPolicy.InactiveDesktop(2, false, inactiveDesktop, currentDesktop,
+    desktopIds.AsSpan(0, desktopIds.Length - 1)), "Partial desktop entry accepted");
+Check(!WindowPolicy.InactiveDesktop(2, false, inactiveDesktop, currentDesktop,
+    PackDesktops(inactiveDesktop, currentDesktop, Guid.Empty)), "Trailing empty desktop ID accepted");
+Check(!WindowPolicy.InactiveDesktop(2, false, inactiveDesktop, currentDesktop,
+    PackDesktops(inactiveDesktop, currentDesktop, otherDesktop, otherDesktop)), "Duplicate unrelated desktop ID accepted");
+
+var oversizedIds = new Guid[257];
+oversizedIds[0] = inactiveDesktop;
+oversizedIds[1] = currentDesktop;
+for (int i = 2; i < oversizedIds.Length; i++)
+    oversizedIds[i] = new Guid(i, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+Check(!WindowPolicy.InactiveDesktop(2, false, inactiveDesktop, currentDesktop, PackDesktops(oversizedIds)),
+    "Oversized desktop list accepted");
+
 var owner = (Pid: 42, ThreadId: 8u, Started: 1234L, App: "editor");
 Check(WindowPolicy.SameWindow(owner, owner, 17, 17), "Original selection rejected");
 Check(!WindowPolicy.SameWindow(owner, null, 17, 17), "Owner lookup failed");
