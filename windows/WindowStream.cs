@@ -112,13 +112,8 @@ internal static class WindowStream
             pipe.ReadExactly(request);
             string id = Encoding.ASCII.GetString(request[..32]), mask = Encoding.ASCII.GetString(request[32..]);
             if (!Valid(id, mask)) return;
-            using var target = WindowTarget.Acquire(id, out bool switched);
+            using var target = WindowTarget.Acquire(id);
             using var input = new WindowInput(target, mask[0] - '0');
-            // A shell switch can leave the previous, now cloaked window holding
-            // keyboard focus indefinitely. Transfer focus before publishing the
-            // first frame, only for an explicit interactive desktop switch.
-            // Every actual gesture still rechecks the target and its ownership.
-            if (switched && mask[0] != '0') input.EnsureForeground();
             using var capture = new WindowCapture(target);
             target.Validate();
             Pump(pipe, target, input, capture, mode);

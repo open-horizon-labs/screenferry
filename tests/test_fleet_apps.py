@@ -606,6 +606,39 @@ class ApplicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.service.roles.snapshot(), roles)
         self.assertEqual(self.service.screens, screens)
 
+    async def test_concurrent_windows_keep_interleaved_keys_and_clicks_on_their_own_streams(self):
+        async def open_window(token):
+            view, controls = await self.send(PREFIX + f'windows {token} 3')
+            await self.handshake(view, controls, 'windows-guest-ssh', f'{WIN} --window {token} 3', 3)
+            controls.write(SELECT)
+            return view, controls
+
+        async def relay(window, event, expected=None):
+            view, controls = window
+            controls.write(event)
+            await self.expect(view, packet(b'\0\0\1\x41' + (expected or event)))
+
+        first = await open_window(A)
+        second = await open_window(B)
+        await relay(first, record(17, 0, 0, 4), record(17, 30, 0, 0))
+        await relay(second, record(1, 120, 90, 0))
+        await relay(first, record(18, 0, 0, 4), record(18, 30, 0, 0))
+        await relay(first, record(0, 42, 84, 0))
+        await relay(first, record(1, 42, 84, 0))
+
+        # A delayed focus loss must release only the second viewer's button
+        # at its own position, even though the first is holding the same button.
+        await relay(second, record(19, 0, 0, 0), record(2, 120, 90, 0))
+        await relay(second, SELECT + record(17, 0, 0, 5), record(17, 48, 0, 0))
+        await relay(first, record(2, 42, 84, 0))
+        await relay(second, record(0, 100, 200, 0))
+        await relay(first, record(10, 50, 900, 65535))
+        await relay(second, record(18, 0, 0, 5), record(18, 48, 0, 0))
+
+        for view, controls in (first, second):
+            controls.write(record(5, 0, 0, 0))
+            self.assertEqual(await asyncio.wait_for(view.read(), 2), b'')
+
     async def test_macos_view_only_and_revocation_do_not_affect_another_client(self):
         view, viewer = await self.send(PREFIX + f'macos {A} 0')
         await self.handshake(view, viewer, 'mac-guest', f'{MAC} --window {A} 0', 0)

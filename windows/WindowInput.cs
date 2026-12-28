@@ -21,6 +21,10 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable
     private const int SmXVirtualScreen = 76, SmYVirtualScreen = 77, SmCxVirtualScreen = 78, SmCyVirtualScreen = 79;
     private static readonly int InputSize = Marshal.SizeOf<Input>();
 
+    // Windows has one foreground input queue for these streams. Serialize the
+    // whole switch / verify / inject operation, not video or transport reads.
+    private static readonly Lock Seat = new();
+    private static WindowInput? active;
     private readonly Dictionary<int, int> held = new();
     private int buttons;
     private Microsoft.Win32.SafeHandles.SafeProcessHandle? renderer;
@@ -32,6 +36,7 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable
         int action = record[0], x = BinaryPrimitives.ReadUInt16BigEndian(record[1..]),
             y = BinaryPrimitives.ReadUInt16BigEndian(record[3..]),
             steps = BinaryPrimitives.ReadInt16BigEndian(record[5..]);
+        using var seat = Seat.EnterScope();
         switch (action)
         {
             case 4:
@@ -48,9 +53,11 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable
         }
     }
 
-    public void Release()
+    private void Release()
     {
-        foreach (int scan in new List<int>(held.Values)) SendKey(scan, false);
+        if (active != this) return;
+        active = null;
+        foreach (int scan in held.Values) SendKey(scan, false);
         held.Clear();
         if ((buttons & 1) != 0) { buttons &= ~1; SendMouse(MouseLeftUp, 0, 0, 0); }
         if ((buttons & 2) != 0) { buttons &= ~2; SendMouse(MouseRightUp, 0, 0, 0); }
@@ -58,7 +65,7 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable
 
     public void Dispose()
     {
-        try { Release(); }
+        try { lock (Seat) Release(); }
         finally { renderer?.Dispose(); }
     }
 
@@ -82,9 +89,16 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable
             && WindowPolicy.OwnsWindow(target.Handle, target.Pid, Desktop.GetAncestor(hwnd, root), 0, pid, true);
     }
 
-    internal bool EnsureForeground()
+    private bool EnsureForeground()
     {
-        target.Validate();
+        if (active != this)
+        {
+            // A late focus-loss packet from the old viewer must not release
+            // a modifier or button already pressed by the new viewer.
+            active?.Release();
+            active = this;
+        }
+        if (!target.Activate()) return false;
         nint fg = GetForegroundWindow();
         if (OwnsWindow(fg)) return true;
         if (SetForegroundWindow(target.Handle) && OwnsWindow(GetForegroundWindow())) return true;
@@ -142,10 +156,9 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable
             if (GetGUIThreadInfo(0, ref gui) && OwnsWindow(gui.Active) && OwnsWindow(gui.Focus)) break;
             if (Environment.TickCount64 >= until) return;
             Thread.Sleep(5);
-            target.Validate();
         }
-        held[code] = scan;
-        SendKey(scan, true);
+        if (target.Validate().Inactive || !OwnsWindow(GetForegroundWindow())) return;
+        if (SendKey(scan, true)) held[code] = scan;
     }
 
     private void Pointer(int action, int x, int y, int steps)
@@ -159,11 +172,25 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable
 
     private void RoutePointer(int action, int x, int y, int steps)
     {
-        target.Validate();
+        if (action is 2 or 9)
+        {
+            int bit = action == 2 ? 1 : 2;
+            if (!WindowPolicy.AllowPointer(action, buttons, false, false)) return;
+            buttons &= ~bit;
+            // Release at the current cursor, never warp onto another desktop.
+            SendMouse(action == 2 ? MouseLeftUp : MouseRightUp, 0, 0, 0);
+            return;
+        }
+        if (WindowPolicy.TakesPointerFocus(action, steps))
+        {
+            if (!EnsureForeground()) return;
+        }
+        else if (action != 0 || !OwnsWindow(GetForegroundWindow())) return;
+        if (target.Validate().Inactive) return;
         if (DwmGetWindowAttribute(target.Handle, 9, out var rect, Marshal.SizeOf<Rect>()) != 0
             || rect.Right <= rect.Left || rect.Bottom <= rect.Top) return;
         var (px, py) = WindowPolicy.TargetPoint(rect.Left, rect.Top, rect.Right, rect.Bottom, x, y);
-        bool fgOwned = action is 1 or 8 or 3 or 10 ? EnsureForeground() : OwnsWindow(GetForegroundWindow());
+        bool fgOwned = OwnsWindow(GetForegroundWindow());
         bool pointOwned = OwnsWindow(WindowFromPoint(new Point { X = px, Y = py }));
         if (!WindowPolicy.AllowPointer(action, buttons, fgOwned, pointOwned)) return;
 
@@ -183,18 +210,10 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable
                 buttons |= 1;
                 flags |= MouseLeftDown;
                 break;
-            case 2:
-                buttons &= ~1;
-                flags |= MouseLeftUp;
-                break;
             case 8:
                 if ((buttons & 2) != 0) return;
                 buttons |= 2;
                 flags |= MouseRightDown;
-                break;
-            case 9:
-                buttons &= ~2;
-                flags |= MouseRightUp;
                 break;
             case 3 or 10:
                 int delta = Math.Clamp(steps, -16, 16) * (action == 3 ? -120 : 120);
@@ -207,7 +226,7 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable
         SendMouse(flags, nx, ny, data);
     }
 
-    private static void SendKey(int scan, bool down)
+    private static bool SendKey(int scan, bool down)
     {
         uint flags = KeyScancode | (scan > 0xff ? KeyExtended : 0u) | (down ? 0u : KeyUp);
         var input = new Input
@@ -215,7 +234,7 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable
             Type = InputKeyboard,
             Data = new InputUnion { Keyboard = new KeybdInput { Scan = (ushort)(scan & 0xff), Flags = flags } },
         };
-        SendInput(1, ref input, InputSize);
+        return SendInput(1, ref input, InputSize) == 1;
     }
 
     private static void SendMouse(uint flags, int dx, int dy, uint data)

@@ -72,6 +72,16 @@ internal static class WindowPolicy
             StringComparison.OrdinalIgnoreCase);
     }
 
+    // Visibility and ordinal are not part of a window's identity. Moving a
+    // window to a different desktop, however, requires a fresh selection.
+    public static bool SameSelection(Guid selected, Guid observed,
+        (int Pid, uint ThreadId, long Started, string App) expected,
+        (int Pid, uint ThreadId, long Started, string App)? current, nint cookie, nint marker) =>
+        selected == observed && SameWindow(expected, current, cookie, marker);
+
+    public static bool TakesPointerFocus(int action, int steps) =>
+        action is 1 or 8 || (action is 3 or 10 && steps != 0);
+
     public static bool SameWindow((int Pid, uint ThreadId, long Started, string App) expected,
         (int Pid, uint ThreadId, long Started, string App)? current, nint cookie, nint marker) =>
         current == expected && marker == cookie;

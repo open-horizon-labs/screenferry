@@ -23,7 +23,7 @@ internal sealed class WindowTarget : IDisposable
     private readonly nint cookie = RandomNumberGenerator.GetInt32(1, int.MaxValue);
     private readonly SecurityIdentifier user;
     private readonly (int Pid, uint ThreadId, long Started, string App) owner;
-    private VirtualDesktop destination;
+    private readonly Guid desktopId;
     private long deadline;
     private bool connected;
     private volatile bool revoked;
@@ -36,7 +36,7 @@ internal sealed class WindowTarget : IDisposable
 
     private WindowTarget(nint hwnd, SecurityIdentifier user, (int, uint, long, string) owner, VirtualDesktop destination)
     {
-        this.destination = destination;
+        desktopId = destination.Id;
         Handle = hwnd;
         this.user = user;
         this.owner = owner;
@@ -56,41 +56,43 @@ internal sealed class WindowTarget : IDisposable
 
     private static bool Shareable(nint hwnd) => !IsIconic(hwnd) && Eligible(hwnd);
 
-    private bool Selected()
+    // Explorer, DWM and IVirtualDesktopManager publish a switch independently.
+    // During disagreement wait without sending a frame or admitting input.
+    private bool Selected(out VirtualDesktop location, out bool switching)
     {
+        location = default;
+        switching = false;
         if (revoked || !Shareable(Handle)) return false;
-        var current = Desktop.AppCandidate(Handle, user, out var location);
-        return destination == location && WindowPolicy.SameWindow(owner, current, cookie, GetProp(Handle, Marker));
+        var current = Desktop.AppCandidate(Handle, user, out location, out switching);
+        return WindowPolicy.SameSelection(desktopId, location.Id, owner, current, cookie, GetProp(Handle, Marker));
     }
 
-    public void Validate()
+    public VirtualDesktop Validate()
     {
-        if (revoked || !Desktop.Unlocked() || !Shareable(Handle)
-            || !WindowPolicy.SameWindow(owner, Desktop.Owner(Handle, user), cookie, GetProp(Handle, Marker)))
-            throw new UnauthorizedAccessException();
+        long until = Environment.TickCount64 + 1000;
+        do
+        {
+            if (revoked || !Desktop.Unlocked()) break;
+            if (Selected(out var location, out bool switching)) return location;
+            if (!switching || desktopId == Guid.Empty || GetProp(Handle, Marker) != cookie) break;
+            Thread.Sleep(15);
+        } while (Environment.TickCount64 < until);
+        throw new UnauthorizedAccessException();
     }
 
-    // A selection issued for an active window must never start switching desktops
-    // on reconnect. An inactive selection authorizes only the advertised destination.
-    private void Activate()
+    // Called only with the shared input seat held, never on open or reconnect.
+    public bool Activate()
     {
-        if (destination == default) return;
-        if (!Desktop.Unlocked() || !Selected() || !VirtualDesktopSwitch.TrySwitch(destination.Id))
-            throw new UnauthorizedAccessException();
-
+        var location = Validate();
+        if (!location.Inactive) return true;
+        if (!VirtualDesktopSwitch.TrySwitch(desktopId)) return false;
         long until = Environment.TickCount64 + 2000;
         do
         {
-            if (!Desktop.Unlocked() || !Shareable(Handle) || GetProp(Handle, Marker) != cookie)
-                throw new UnauthorizedAccessException();
-            if (destination.IsCurrent(Handle) && Desktop.Owner(Handle, user) != null)
-            {
-                destination = default;
-                return;
-            }
-            Thread.Sleep(25);
+            if (!Validate().Inactive) return true;
+            Thread.Sleep(15);
         } while (Environment.TickCount64 < until);
-        throw new TimeoutException();
+        return false;
     }
 
     internal static string Label(string text, int limit)
@@ -149,8 +151,8 @@ internal sealed class WindowTarget : IDisposable
                     string app = Label(owner.App, 160);
                     if (app.Length == 0) continue;
                     if (Listed.TryGetValue(hwnd, out var target)
-                        && (target.Expired || target.destination != location
-                            || !WindowPolicy.SameWindow(target.owner, owner, target.cookie, GetProp(hwnd, Marker))))
+                        && (target.Expired || !WindowPolicy.SameSelection(target.desktopId, location.Id,
+                            target.owner, owner, target.cookie, GetProp(hwnd, Marker))))
                     {
                         target.Invalidate();
                         target = null;
@@ -165,13 +167,13 @@ internal sealed class WindowTarget : IDisposable
                     }
                     GetWindowText(hwnd, title.Clear(), title.Capacity);
                     // The HWND may have changed hands before SetProp attached our marker.
-                    if (!target.Selected())
+                    if (!target.Selected(out location, out bool switching))
                     {
-                        target.Invalidate();
+                        if (!switching) target.Invalidate();
                         continue;
                     }
                     // Keep the strict three-field inventory readable by existing receivers.
-                    if (location != default) title.Insert(0, $"[Switch to desktop {location.Number}] ");
+                    if (location.Inactive) title.Insert(0, $"[Desktop {location.Number}] ");
                     var item = JsonSerializer.SerializeToUtf8Bytes(new { target.id, app, title = Label(title.ToString(), 512) });
                     if (result.Length + item.Length + 3 > 65536) break;
                     if (target.deadline != long.MaxValue) target.deadline = Environment.TickCount64 + 120000;
@@ -188,15 +190,13 @@ internal sealed class WindowTarget : IDisposable
         pipe.Write(result.GetBuffer(), 0, (int)result.Length);
     }
 
-    public static WindowTarget Acquire(string id, out bool switched)
+    public static WindowTarget Acquire(string id)
     {
         lock (Listed)
         {
             foreach (var target in Listed.Values)
             {
                 if (target.id != id || target.connected || target.Expired) continue;
-                switched = target.destination != default;
-                target.Activate();
                 target.Validate();
                 target.connected = true;
                 return target;

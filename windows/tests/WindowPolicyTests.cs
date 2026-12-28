@@ -70,6 +70,25 @@ Check(!WindowPolicy.InactiveDesktop(2, false, inactiveDesktop, currentDesktop, P
     "Oversized desktop list accepted");
 
 var owner = (Pid: 42, ThreadId: 8u, Started: 1234L, App: "editor");
+Check(WindowPolicy.SameSelection(inactiveDesktop, inactiveDesktop, owner, owner, 17, 17),
+    "Switching desktop revoked the same selected window");
+Check(!WindowPolicy.SameSelection(inactiveDesktop, currentDesktop, owner, owner, 17, 17),
+    "A moved window inherited input on a different desktop");
+Check(!WindowPolicy.SameSelection(Guid.Empty, inactiveDesktop, owner, owner, 17, 17),
+    "Unidentified current window gained an inactive desktop grant");
+Check(!WindowPolicy.SameSelection(inactiveDesktop, Guid.Empty, owner, owner, 17, 17),
+    "Lost desktop identity accepted");
+Check(!WindowPolicy.SameSelection(inactiveDesktop, inactiveDesktop, owner, owner, 17, 0),
+    "Recycled HWND on same desktop retained the stream");
+Check(!WindowPolicy.SameSelection(inactiveDesktop, inactiveDesktop, owner, null, 17, 17),
+    "Desktop identity bypassed owner protection");
+foreach (int action in new[] { 0, 2, 4, 9, 18 })
+    Check(!WindowPolicy.TakesPointerFocus(action, 0), "Passive input switched desktops");
+foreach (int action in new[] { 1, 8 })
+    Check(WindowPolicy.TakesPointerFocus(action, 0), "First click did not activate desktop");
+foreach (int action in new[] { 3, 10 })
+    Check(!WindowPolicy.TakesPointerFocus(action, 0) && WindowPolicy.TakesPointerFocus(action, -1)
+        && WindowPolicy.TakesPointerFocus(action, 1), "Scroll focus did not require actual movement");
 Check(WindowPolicy.SameWindow(owner, owner, 17, 17), "Original selection rejected");
 Check(!WindowPolicy.SameWindow(owner, null, 17, 17), "Owner lookup failed");
 Check(!WindowPolicy.SameWindow(owner, owner, 17, 0), "HWND reused on the same thread");

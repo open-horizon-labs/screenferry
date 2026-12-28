@@ -145,13 +145,13 @@ Use **Hide controls** to get the launcher out of the way without stopping your v
 
 If a Windows workspace only offers a desktop, choose **Connect directly to the guest over SSH**. In **SSH guest**, type the Windows alias or select one from your local Clipferry mappings. Selecting a name doesn’t connect or share your clipboard. **Find windows** contacts that guest.
 
-On Windows, **Find windows** lists running apps without switching virtual desktops. **[Switch to desktop 2]** means **Open window** will switch the signed-in Windows session to desktop 2, even for view-only access. The app stays on its own desktop. Anyone viewing the full desktop sees the switch, and app streams on the previous desktop can disconnect. To switch back, find and open the other app again.
+On Windows, you can keep viewers open for apps on different virtual desktops. **Find windows** labels a window **[Desktop 2]** when Screenferry verifies it’s on that inactive desktop. Listing windows, opening or reconnecting a viewer, and viewing without control don’t switch desktops. Both viewers stay connected across a desktop switch, though an app may stop drawing while it’s in the background.
 
-Automatic switching is enabled on Windows 11 builds 26200 and 26300. On other builds, or if Windows can’t verify the destination, switch desktops inside Windows and refresh the list.
+Choose keyboard and mouse separately for each window. With the corresponding control enabled, pressing a key, clicking or scrolling switches to that app’s desktop if needed, without moving the app. Hovering or releasing a key or mouse button doesn’t switch desktops. Anyone viewing the full Windows desktop sees the switch. Windows still has only one foreground app at a time: Screenferry sends input only when Windows is unlocked and it can verify that the selected app is in the foreground.
 
-**To start a Windows app**, choose **Find apps**, search the signed-in user’s Start menu, and choose **Start or open app**. No manual app list is needed. Screenferry reuses a matching window, restores a minimized one, or asks Windows to start the app. Opening an existing app can switch virtual desktops. If several windows match, choose one. If the app takes a while to appear or replaces its sign-in window, choose **Find windows** again.
+Automatic switching is enabled on Windows 11 builds 26200 and 26300. On other builds, or if Screenferry can’t verify the destination, switch desktops inside Windows before controlling the app. Uncheck both keyboard and mouse for view only. Protected apps may refuse capture. There’s no desktop fallback.
 
-Choose keyboard and mouse separately for each window. Uncheck both for view only. Protected apps may refuse capture. There’s no desktop fallback.
+**To start a Windows app**, choose **Find apps**, search the signed-in user’s Start menu, and choose **Start or open app**. No manual app list is needed. Screenferry reuses a matching window, restores a minimized one, or asks Windows to start the app. If several windows match, choose one. If the app takes a while to appear or replaces its sign-in window, choose **Find windows** again.
 
 For fleet access the host needs an explicit route to each signed-in guest with an updated Screenferry host. Use the guest’s SSH alias, **not** its hypervisor. Set only the routes you use in the tailnet listener configuration:
 

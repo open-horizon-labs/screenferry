@@ -60,24 +60,29 @@ internal static class Desktop
     // Check the real HWND, not an app-supplied UIA ProcessId or window title. A process
     // must belong to this desktop user and must not have an elevated access token.
     public static (int Pid, uint ThreadId, long Started, string App)? Owner(IntPtr hwnd, SecurityIdentifier user) =>
-        Owner(hwnd, user, false, out _);
+        Owner(hwnd, user, false, out _, out _);
 
-    // Only app discovery and pre-attach selection can consider a shell-cloaked window.
-    // Accessibility, live capture and input must still require an uncloaked HWND.
+    // App inventory and HWND-only capture may use a verified inactive desktop.
+    // Accessibility still requires an uncloaked HWND. Input requires activation.
     public static (int Pid, uint ThreadId, long Started, string App)? AppCandidate(
         IntPtr hwnd, SecurityIdentifier user, out VirtualDesktop destination) =>
-        Owner(hwnd, user, true, out destination);
+        Owner(hwnd, user, true, out destination, out _);
+
+    public static (int Pid, uint ThreadId, long Started, string App)? AppCandidate(
+        IntPtr hwnd, SecurityIdentifier user, out VirtualDesktop destination, out bool switching) =>
+        Owner(hwnd, user, true, out destination, out switching);
 
     private static (int Pid, uint ThreadId, long Started, string App)? Owner(
-        IntPtr hwnd, SecurityIdentifier user, bool discovery, out VirtualDesktop destination)
+        IntPtr hwnd, SecurityIdentifier user, bool appWindow, out VirtualDesktop destination, out bool switching)
     {
         destination = default;
+        switching = false;
         const int root = 2, cloaked = 14, queryLimitedInformation = 0x1000;
         var threadId = GetWindowThreadProcessId(hwnd, out var pid);
         if (threadId == 0 || pid == Environment.ProcessId || GetAncestor(hwnd, root) != hwnd
             || !IsWindowVisible(hwnd) || IsHungAppWindow(hwnd)
             || DwmGetWindowAttribute(hwnd, cloaked, out var hidden, sizeof(int)) != 0
-            || (hidden != 0 && (!discovery || hidden != VirtualDesktop.ShellCloak)))
+            || (hidden != 0 && (!appWindow || hidden != VirtualDesktop.ShellCloak)))
             return null;
         using var handle = OpenProcess(queryLimitedInformation, false, pid);
         if (!SameUser(handle, user)) return null;
@@ -88,8 +93,12 @@ internal static class Desktop
         if (process.SessionId != SessionId || process.StartTime.ToFileTimeUtc() != started)
             return null;
         string app = process.ProcessName;
-        if (hidden != 0 && !VirtualDesktop.TryInactive(hwnd, hidden, out destination))
-            return null;
+        if (appWindow)
+        {
+            switching = hidden == 0 ? !VirtualDesktop.TryVisible(hwnd, out destination)
+                : !VirtualDesktop.TryInactive(hwnd, hidden, out destination);
+            if (switching) return null;
+        }
         if (GetWindowThreadProcessId(hwnd, out var currentPid) != threadId || currentPid != pid)
             return null;
         return (pid, threadId, started, app);

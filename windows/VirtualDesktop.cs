@@ -5,11 +5,22 @@ using Microsoft.Win32;
 
 namespace Screenferry;
 
-// A number is only for display. Select by GUID and reject stale or reordered listings.
+// A number is only for display. The GUID stays fixed as desktops change order
+// or become current. An unidentifiable visible window is current-only.
 internal readonly record struct VirtualDesktop(Guid Id, int Number)
 {
     public const int ShellCloak = 2;
     private const string Desktops = @"Software\Microsoft\Windows\CurrentVersion\Explorer\VirtualDesktops";
+
+    public bool Inactive => Number != 0;
+
+    public static bool TryVisible(nint hwnd, out VirtualDesktop location)
+    {
+        // Preserve current-only sharing on systems without the COM service.
+        bool known = Location(hwnd, out var id, out bool current);
+        location = known ? new(id, 0) : default;
+        return !known || current;
+    }
 
     public static bool TryInactive(nint hwnd, int cloak, out VirtualDesktop destination)
     {
@@ -29,8 +40,6 @@ internal readonly record struct VirtualDesktop(Guid Id, int Number)
             return false;
         }
     }
-
-    public bool IsCurrent(nint hwnd) => Location(hwnd, out var id, out bool current) && current && id == Id;
 
     private static bool Location(nint hwnd, out Guid id, out bool current)
     {
