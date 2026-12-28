@@ -12,6 +12,7 @@ import socket
 import ssl
 import subprocess as sp
 import sys
+import syslog
 import tempfile
 import threading
 import time
@@ -676,6 +677,7 @@ def _fleet_view(control, data, command, cancel, ready, paste=None, on_paste=None
                     if mode and protocol in (DISPLAY_ALPN, LOW_DISPLAY_ALPN, TEXT_DISPLAY_ALPN):
                         options['env']['SCREENFERRY_HEVC'] = mode
             view = sp.Popen(command, stdin=child, stdout=sp.PIPE, stderr=sp.PIPE, bufsize=0, **options)
+        stage = 'start'
         try:
             video.settimeout(1)
             if control is not None:
@@ -686,6 +688,7 @@ def _fleet_view(control, data, command, cancel, ready, paste=None, on_paste=None
             deadline = last_video + 25_000_000_000
             errors = b''
             while not cancel.is_set():
+                stage = 'wait for video'
                 pending = data.pending() or (control is not None and control.pending())
                 events = selector.select(0 if pending else .1)
                 # Check before draining either direction. A buffered heartbeat
@@ -714,6 +717,7 @@ def _fleet_view(control, data, command, cancel, ready, paste=None, on_paste=None
                         deadline = None
                         ready()
                 if view.stdout in sources:
+                    stage = 'viewer output'
                     packet = view.stdout.read(4096)
                     if not packet:
                         if view.wait(timeout=1) == 0:
@@ -723,10 +727,12 @@ def _fleet_view(control, data, command, cancel, ready, paste=None, on_paste=None
                         if view.returncode < 0:
                             detail = f'{_viewer_stopped(command)}\n{detail}'.rstrip()
                         raise RuntimeError(detail or 'Fleet viewer stopped.')
+                    stage = 'send controls'
                     data.settimeout(1)
                     data.sendall(packet)
                     data.setblocking(False)
                 if data in sources or data.pending():
+                    stage = 'receive video'
                     try:
                         packet = data.recv(65536)
                     except ssl.SSLWantReadError:
@@ -737,7 +743,15 @@ def _fleet_view(control, data, command, cancel, ready, paste=None, on_paste=None
                                 raise RuntimeError('Window unavailable or closed. Find windows again.')
                             raise FleetDisplayLost('Fleet display disconnected. Reconnect to try again.')
                         last_video = now
+                        stage = 'deliver video'
                         video.sendall(packet)
+        except (OSError, RuntimeError, sp.SubprocessError) as exc:
+            # Detached launchers discard stderr. Correlate the viewer's Fit
+            # and decode events by PID without logging its title or data.
+            if '--baton' in command and not cancel.is_set():
+                syslog.syslog(syslog.LOG_WARNING, f'Screenferry app viewer={view.pid} stage={stage} '
+                             f'error={type(exc).__name__} exit={view.poll()}')
+            raise
         finally:
             _stop(view)
             view.stdout.close()

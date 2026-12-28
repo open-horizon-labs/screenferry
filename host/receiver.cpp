@@ -13,6 +13,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <sys/socket.h>
+#include <syslog.h>
 #include <sys/mman.h>
 #include <fcntl.h>
 #include <memory>
@@ -391,6 +392,8 @@ public:
         if (!frame) throw std::runtime_error("Cannot allocate video frame");
         if (!stream.take(frame, report, suspended)) return false;
         if (mode != report.mode) viewer.invalidate();
+        if (baton && (frame->width != texture.width() || frame->height != texture.height()))
+            syslog(LOG_INFO, "Screenferry app decoded %dx%d", frame->width, frame->height);
         mode = report.mode;
         texture.update(frame);
         if (!viewer.enabled()) av_frame_unref(frame);
@@ -698,6 +701,7 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
         // X marks an explicit fit rather than a passive DCS size hint.
         // Y allows off-screen bounds only for this particular click.
         sf::Input::send(5, 0x8000 | fitTarget.x, (strip.oversize() ? 0x8000 : 0) | fitTarget.y, 2);
+        syslog(LOG_INFO, "Screenferry app Fit %dx%d oversize=%d", fitTarget.x, fitTarget.y, strip.oversize());
         strip.message("Fitting window…");
         fitDeadline = SDL_GetTicks64() + 5500;
     };
@@ -885,9 +889,9 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
             bool matched = size.x == fitTarget.x && size.y == fitTarget.y;
             bool changed = size.x != beforeFit.x || size.y != beforeFit.y;
             // Restoring a maximized app can produce an intermediate frame.
-            if (matched || SDL_GetTicks64() >= fitDeadline) {
+            if ((matched && changed) || SDL_GetTicks64() >= fitDeadline) {
                 std::snprintf(fitNotice, sizeof fitNotice, "%s · %d×%d",
-                              matched ? "Fits viewer" : changed ? "App size" : "Size unchanged", size.x, size.y);
+                              !changed ? "Size unchanged" : matched ? "Fits viewer" : "App size", size.x, size.y);
                 strip.message(fitNotice);
                 fitDeadline = 0;
                 redraw = true;

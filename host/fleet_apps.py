@@ -2,6 +2,7 @@
 import asyncio
 from contextlib import contextmanager
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -420,8 +421,16 @@ async def serve(reader, writer, target, alias, args, valid, *, live=None, baton=
         # won't necessarily produce EOF on source. Revoke both together.
         if encoder is not None:
             await fleet_vm._race(_disconnected(valid), job, encoder.wait())
+            if baton and valid() and encoder.returncode is not None:
+                logging.warning('Window filter ended: exit=%s guest=%s', encoder.returncode, proc.returncode)
         else:
             await fleet_vm._race(_disconnected(valid), job)
+    except (ValueError, OSError, asyncio.IncompleteReadError) as exc:
+        if baton and valid():
+            logging.warning('App stream ended: error=%s guest=%s filter=%s eof=%s',
+                            type(exc).__name__, proc.returncode if proc else None,
+                            encoder.returncode if encoder else None, source.at_eof())
+        raise
     finally:
         # EOF ends this guest's input ownership even before its first frame.
         sink.close()

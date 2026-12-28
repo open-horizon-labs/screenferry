@@ -430,6 +430,21 @@ class FleetTests(unittest.TestCase):
         self.assertIn('Find the window again', str(result.exception).splitlines()[0])
         self.assertIn('Renderer warning', str(result.exception))
 
+    def test_detached_app_failure_identifies_viewer_without_recording_its_output(self):
+        class Data(socket.socket):
+            def pending(self):
+                return 0
+
+        viewer = [sys.executable, '-c', "import sys; sys.stderr.write('private title'); sys.exit(7)", '--baton']
+        left, right = socket.socketpair()
+        with right, Data(fileno=left.detach()) as data, patch('receiver.syslog.syslog') as log:
+            with self.assertRaisesRegex(RuntimeError, 'private title'):
+                receiver._fleet_view(None, data, viewer, threading.Event(), self.fail)
+        message = log.call_args.args[1]
+        self.assertIn('stage=viewer output', message)
+        self.assertIn('exit=7', message)
+        self.assertNotIn('private title', message)
+
     def test_buffered_video_after_sleep_cannot_revive_input(self):
         class Data(socket.socket):
             def pending(self):
