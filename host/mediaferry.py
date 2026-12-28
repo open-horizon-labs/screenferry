@@ -13,10 +13,13 @@ from fleet_media_control import MediaController
 from fleet_media_window import (
     GLib,
     Gtk,
+    INSTANCE_ERROR,
     InstanceServer,
     MediaWindow,
     Pango,
     TITLE,
+    destination,
+    present_instance,
     read_live_status,
     send_instance_command,
 )
@@ -279,9 +282,11 @@ def main(argv=None):
             parser.error('Expected one camera name and identity.')
     if args.show and args.stop:
         parser.error('Choose either --show or --stop.')
-    if args.show and camera is None:
+    if args.show and camera is None and args.host is None:
         return 0 if send_instance_command('SHOW') else 1
     if args.stop:
+        if args.host or args.workspace:
+            parser.error('--stop takes no destination.')
         return 0 if send_instance_command('STOP') else 1
     if args.target == 'kvm':
         if args.workspace is not None:
@@ -303,8 +308,13 @@ def main(argv=None):
             return 0 if accepted else 1
         if args.show or read_live_status():
             return 1
-    elif send_instance_command('SHOW'):
-        return 0
+    else:
+        opened = present_instance(client)
+        if opened:
+            return 0
+        if opened is False or args.show:
+            print(INSTANCE_ERROR, file=sys.stderr)
+            return 1
     if not Gtk.init_check()[0]:
         parser.exit(1, 'Mediaferry needs a local graphical session.\n')
     GLib.set_application_name(TITLE)
@@ -340,7 +350,36 @@ def main(argv=None):
         return ((host, workspace) == (target.client.host, target.client.workspace)
                 and _valid_camera(pin) and target.request_camera(pin))
 
-    server = InstanceServer(show_running, stop_running, request_camera)
+    def open_requested(requested):
+        target = window.media_window if isinstance(window, DestinationWindow) else window
+        if target is not None:
+            return requested == destination(target.client)
+        # Prefill only an empty launcher. Rewriting an existing suggestion
+        # would turn it into a typed destination without an expiry.
+        if not isinstance(requested, list) or len(requested) != 3:
+            return False
+        host, workspace, kind = requested
+        if not all(isinstance(value, str) for value in requested) or kind not in ('linux', 'windows', 'kvm'):
+            return False
+        try:
+            client = _client(host, workspace, kind)
+        except ValueError:
+            return False
+        if window.host.get_text() or window.workspace.get_text():
+            return (window.available() and window.target.get_active_id() == kind
+                    and window.host.get_text() == client.host
+                    and (kind == 'kvm' or window.workspace.get_text() == client.workspace))
+        window.target.set_active_id(kind)
+        window.host.set_text(client.host)
+        if kind != 'kvm':
+            window.workspace.set_text(client.workspace)
+        return True
+
+    server = InstanceServer(show_running, stop_running, request_camera, on_open=open_requested)
+    if not server.listening:
+        window.destroy()
+        print(INSTANCE_ERROR, file=sys.stderr)
+        return 1
 
     def finished(*_):
         server.close()

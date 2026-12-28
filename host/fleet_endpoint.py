@@ -511,39 +511,6 @@ class _Mic(asyncio.Protocol):
         self.partial = b''
         self.skip = 0
         self.last_read = self.partial_since = _now_us()
-        self._voice = None
-        self._voice_stamp = None
-
-    def set_voice_boost(self, enabled):
-        """One leveler per live microphone. Never replace the media route."""
-        if enabled == (self._voice is not None):
-            return True
-        if enabled:
-            try:
-                from call_memory.live.fleet_voice import VoiceBoost
-                self._voice = VoiceBoost()
-            except (ImportError, OSError, RuntimeError):
-                return False
-        else:
-            self._voice.close()
-            self._voice = None
-        self._voice_stamp = None
-        return True
-
-    def _level(self, frame):
-        stamp, _, pcm = frame
-        if self._voice is None:
-            return pcm
-        # Do not carry lookahead over mute or a hole in captured audio.
-        muted = pcm == SILENCE
-        if self._voice_stamp is not None and (
-                muted or stamp - self._voice_stamp > MAX_AGE_MS * 1000):
-            self._voice.reset()
-            self._voice_stamp = None
-        if muted:
-            return pcm
-        self._voice_stamp = stamp
-        return self._voice.process(pcm)
 
     def data_received(self, data):
         now = _now_us()
@@ -617,8 +584,10 @@ class _Mic(asyncio.Protocol):
         stamp, since, _ = frame
         if batch is self.pending and _now_us() - since <= MAX_AGE_MS * 1000:
             peer.sendall(_HEADER.pack(stamp, len(payload)) + payload)
+            return True
+        return False
 
-    async def send(self, peer, encoder=None):
+    async def send(self, peer, encoder=None, captions=None):
         while True:
             await self.ready.wait()
             batch = self.pending
@@ -631,9 +600,11 @@ class _Mic(asyncio.Protocol):
                 self.next_stamp = stamp + 1000
                 # Keep codec access on the loop: cancellation can't destroy
                 # native state while a socket worker is still using it.
-                pcm = self._level(frame)
+                pcm = frame[2]
                 payload = encoder.encode(pcm) if encoder is not None else pcm
-                await asyncio.to_thread(self._write, peer, batch, frame, payload)
+                sent = await asyncio.to_thread(self._write, peer, batch, frame, payload)
+                if sent and captions is not None:
+                    captions.send('mic', since, pcm)
             # Leave ready set throughout a write so a new read during a
             # stall replaces this batch with just its newest packet.
             if batch is self.pending:
@@ -679,7 +650,6 @@ async def _stream(stack, env, name, role, *, wireplumber=False):
     fcntl.fcntl(proc.stdout, fcntl.F_SETPIPE_SZ, 4096)
     transport, mic = await asyncio.get_running_loop().connect_read_pipe(_Mic, proc.stdout)
     stack.callback(transport.close)
-    stack.callback(mic.set_voice_boost, False)
     return mic
 
 
@@ -850,9 +820,9 @@ async def _send_camera_on_demand(peer, graph, env, cam_target, cam_identity, ini
                 graph.release_stream(own_node, own_ports, pairs or ())
 
 
-async def _send(peer, source, role, encoder=None):
+async def _send(peer, source, role, encoder=None, captions=None):
     if role == 'mic':
-        return await _race(source.watch(), source.send(peer, encoder))
+        return await _race(source.watch(), source.send(peer, encoder, captions))
     return await _send_camera_frames(peer, source)
 
 
@@ -868,7 +838,43 @@ def _speaker_packet(stream, opus=False):
     return stamp, payload
 
 
-async def _play(stream, fd, opened_us, decoder=None):
+class _SpeakerBoost:
+    """Local playback only. One leveler per share, owned by the audio event loop."""
+
+    def __init__(self):
+        self.leveler = None
+        self.last = None
+
+    def enable(self, enabled):
+        if enabled == (self.leveler is not None):
+            return True
+        if enabled:
+            try:
+                from call_memory.live.fleet_voice import VoiceBoost
+                self.leveler = VoiceBoost()
+            except (ImportError, OSError, RuntimeError):
+                return False
+        else:
+            self.leveler.close()
+            self.leveler = None
+        self.last = None
+        return True
+
+    def process(self, stamp, pcm):
+        if self.leveler is None:
+            return pcm
+        # Never play buffered speech across a mute or a dropped playback packet.
+        silent = pcm == SILENCE
+        if self.last is not None and (silent or stamp - self.last > FRAME_MS * 1500):
+            self.leveler.reset()
+            self.last = None
+        if silent:
+            return pcm
+        self.last = stamp
+        return self.leveler.process(pcm)
+
+
+async def _play(stream, fd, opened_us, decoder=None, captions=None, boost=None):
     previous = -1
     quantum = FRAME_MS * 1000
     # The source starts at AUX1 OK, not when local links finally activate.
@@ -912,8 +918,12 @@ async def _play(stream, fd, opened_us, decoder=None):
         # bytes queued instead, and never retry a full playback pipe.
         if int.from_bytes(fcntl.ioctl(fd, termios.FIONREAD, bytes(4)), 'little') <= PCM_BYTES:
             with suppress(BlockingIOError):
-                os.write(fd, payload)
+                # Apply the effect after decode and admission, only to the local
+                # speaker. Captions use the current packet, not delayed history.
+                os.write(fd, boost.process(stamp, payload) if boost else payload)
                 deadline = now + LEASE_MS * 1000
+                if captions is not None:
+                    captions.send('speaker', captured, payload)
 
 
 def _shutdown(peer):
@@ -1007,7 +1017,7 @@ async def guest_audio(media, workspace, guest, reader, writer, device, roles, va
         await _race(graph.watch(), media.session(reader, writer, device, roles, valid))
 
 
-async def _run(graph, peers, streams, workspace, generation, ready, speaker_opened, voice_control=None):
+async def _run(graph, peers, streams, workspace, generation, ready, speaker_opened, voice_control=None, captions=None):
     timeout = STARTUP
     if speaker_opened is not None:
         timeout = (speaker_opened + LEASE_MS * 1000 - _now_us()) / 1_000_000
@@ -1030,16 +1040,21 @@ async def _run(graph, peers, streams, workspace, generation, ready, speaker_open
         else:
             ready()
         tasks = []
-        if voice_control is not None and 'mic' in streams:
-            tasks.append(voice_control(streams['mic'].set_voice_boost))
+        boost = _SpeakerBoost() if voice_control is not None and 'speaker' in streams else None
+        if boost:
+            tasks.append(voice_control(boost.enable))
         for role, (peer, codec) in peers.items():
             if role == 'speaker':
-                tasks.append(_play(peer, streams[role], speaker_opened, codec))
+                tasks.append(_play(peer, streams[role], speaker_opened, codec, captions, boost))
             elif role == 'camera' and callable(streams[role]):
                 tasks.append(streams[role](peer))
             else:
-                tasks.append(_send(peer, streams[role], role, codec))
-        await _race(*tasks)
+                tasks.append(_send(peer, streams[role], role, codec, captions))
+        try:
+            await _race(*tasks)
+        finally:
+            if boost:
+                boost.enable(False)
 
     await _race(graph.watch(), forward())
 
@@ -1067,7 +1082,7 @@ async def link_streams(graph, env, deadline):
                            stdout=subprocess.DEVNULL, check=True)
 
 
-async def join(client, remote, *, expected=None, ready=None, voice_control=None, **selection):
+async def join(client, remote, *, expected=None, ready=None, voice_control=None, captions=None, **selection):
     """Recheck any inventory pins before requesting MEDIA1; own all resources until cancellation."""
     if not selection or not selection.keys() <= _CLASSES.keys() or sys.byteorder != 'little':
         raise ValueError('Select mic, speaker or camera on little-endian Linux')
@@ -1159,7 +1174,8 @@ async def join(client, remote, *, expected=None, ready=None, voice_control=None,
                 await bind_streams(graph, targets, {'camera': cam_name}, deadline)
         await link_streams(graph, env, deadline)
         await _race(asyncio.to_thread(control.recv, 1),
-                    _run(graph, peers, streams, client.workspace, generation, ready, speaker_opened, voice_control))
+                    _run(graph, peers, streams, client.workspace, generation, ready, speaker_opened,
+                         voice_control, captions))
 
 
 def main():

@@ -189,6 +189,7 @@ class ReceivePanel(Gtk.Box):
         self.fleet_settings.add(self.resume)
         self.input_window = None
         self.media_window = None
+        self._displayed_media = None
         self.keyboard = Gtk.CheckButton.new_with_mnemonic('_Keyboard')
         self.mouse = Gtk.CheckButton.new_with_mnemonic('M_ouse')
         self.inputs = Gtk.Box(spacing=14)
@@ -888,12 +889,18 @@ class ReceivePanel(Gtk.Box):
         return status
 
     def _stop_media(self, *_):
-        if self.media_window:
-            self.media_window.action.clicked()
+        if self.media_window and self.media_window.phase in ('connecting', 'live'):
+            self.media_window.stop_sharing()
             return
         from fleet_media_window import send_instance_command
-        if send_instance_command('STOP'):
+        current = self._external_media()
+        if (current and self._displayed_media
+                and all(current[k] == self._displayed_media[k] for k in ('pid', 'host', 'workspace', 'target', 'roles'))
+                and send_instance_command('STOP', owner_pid=current['pid'])):
             GLib.timeout_add(150, self._refresh_media_later)
+        else:
+            self.update_media()
+            self.status.set_text('Could not confirm Stop. Check the current share in Mediaferry.')
 
     def _refresh_media_later(self):
         if not self.in_destruction():
@@ -902,7 +909,10 @@ class ReceivePanel(Gtk.Box):
 
     def update_media(self, *_):
         window = self.media_window
-        external = None if window else self._external_media()
+        external = None if window and window.phase not in ('idle', 'scanning') else self._external_media()
+        self._displayed_media = external
+        if external:
+            window = None
         kvm = self.kvm_list.get_selected_row() if self.kvm else None
         visible = bool(window or external or kvm or (self.fleet and not self.application))
         self.media.set_visible(visible)
@@ -977,19 +987,21 @@ class ReceivePanel(Gtk.Box):
         return False
 
     def open_media(self, _button=None, role='mic'):
-        if self.media_window:
+        from fleet_media_window import INSTANCE_ERROR, MediaWindow, present_instance
+        external = self._external_media()
+        if self.media_window and (not external or self.media_window.phase not in ('idle', 'scanning')):
             self.media_window.present_window()
             self.media_window.focus_role(role)
             return
-        if self._external_media():
-            from fleet_media_window import send_instance_command
-            if send_instance_command('SHOW'):
-                return
+        if external and not (self.kvm or (self.fleet and self.has_destination())):
+            self.update_media()
+            if not present_instance():
+                self.status.set_text(INSTANCE_ERROR)
+            return
         if not self._media_destination():
             return
         from fleet_client import Tailnet
         from fleet_media_control import MediaController
-        from fleet_media_window import MediaWindow
         try:
             if self.kvm:
                 from kvm_media import Client
@@ -1005,11 +1017,24 @@ class ReceivePanel(Gtk.Box):
             if not self.in_destruction():
                 self.update_media()
 
+        opened = present_instance(client)
+        if opened is not None:
+            self.update_media()
+            if not opened:
+                self.status.set_text(INSTANCE_ERROR)
+            elif self.media_window:
+                self.media_window.destroy()
+            return
+
         # Independent toplevel: hiding the launcher for a viewer must not
         # hide the live capture indicator or block access to Stop.
         self.media_window = window = MediaWindow(client, MediaController(client),
                                                  available=self._media_destination, on_end=self._discard_stale_picker)
         window.connect('destroy', closed)
+        if not window.owns_controls():
+            window.destroy()
+            self.status.set_text(INSTANCE_ERROR)
+            return
         window.status.connect('notify::label', self.update_media)
         for choice in window.choices.values():
             choice.connect('changed', self.update_media)

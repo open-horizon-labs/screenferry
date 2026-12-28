@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import struct
 import subprocess
 import sys
@@ -21,6 +22,7 @@ import test_fleet_tailnet as tailnet
 import aux_channels
 import fleet_opus
 import fleet_camera
+import fleet_caption_tap as captions
 import fleet_endpoint as endpoint
 import fleet_media
 import fleet_pipewire
@@ -169,6 +171,102 @@ class EndpointTests(unittest.TestCase):
         self.assertEqual(os.read(reader, 16384), packets[0][12:] + packets[1][12:])
 
 
+class CaptionTapTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.now = 1_000_000
+        for module in (captions, endpoint):
+            self.enterContext(patch.object(module, '_now_us', lambda: self.now))
+        self.control, child = socket.socketpair(type=socket.SOCK_SEQPACKET)
+        self.addCleanup(self.control.close)
+        self.tap = captions.CaptionTap(child.detach(), ('mic', 'speaker'))
+        self.addCleanup(self.tap.close)
+        self.pcm = b'a' * endpoint.PCM_BYTES
+
+    def open(self, *roles):
+        reader = self.enterContext(captions.request(self.control, roles))
+        reader.setblocking(False)
+        self.tap._receive()
+        self.now += 20_000
+        return reader
+
+    async def read(self, reader):
+        return await asyncio.wait_for(asyncio.get_running_loop().sock_recv(reader, 2048), 1)
+
+    async def test_only_fresh_whole_frames_from_the_current_consent(self):
+        self.tap.send('speaker', self.now, self.pcm)
+        first = self.open('speaker')
+        self.tap.send('mic', self.now, self.pcm)
+        self.tap.send('speaker', self.now - 30_000, self.pcm)
+        self.tap.send('speaker', self.now - 1, self.pcm)  # Straddles consent.
+        self.now += 80_000
+        self.tap.send('speaker', self.now - 80_000, self.pcm)
+        with self.assertRaises(BlockingIOError):
+            first.recv(2048)
+        self.tap.send('speaker', self.now, self.pcm)
+        self.assertEqual(await self.read(first), b'S' + self.pcm)
+
+        second = self.open('mic')
+        self.assertEqual(await self.read(first), b'')
+        self.tap.send('speaker', self.now, self.pcm)
+        self.tap.send('mic', self.now, self.pcm)
+        self.assertEqual(await self.read(second), b'M' + self.pcm)
+        second.shutdown(socket.SHUT_WR)
+        self.assertEqual(await self.read(second), b'')  # EOF disarms even in silence.
+
+    async def test_suspend_expires_consent_and_control_loss_closes_replacement(self):
+        start = self.now
+        reader = self.open('speaker', 'mic')
+        self.now = start + 1_800_000_000
+        self.tap.send('speaker', self.now, self.pcm)
+        self.assertEqual(await self.read(reader), b'')
+        replacement = self.open('mic')
+        self.tap.send('mic', self.now, self.pcm)
+        self.assertEqual(await self.read(replacement), b'M' + self.pcm)
+        self.control.close()
+        self.assertEqual(await self.read(replacement), b'')
+
+    async def test_full_socket_ends_only_the_slow_subscriber_without_replay(self):
+        reader = self.open('mic')
+        for _ in range(256):
+            self.tap.send('mic', self.now, self.pcm)
+        count = 0
+        while reader.recv(2048):
+            count += 1
+        self.assertGreater(count, 0)
+        self.assertLess(count, 256)
+        replacement = self.open('mic')
+        fresh = b'b' * endpoint.PCM_BYTES
+        self.tap.send('mic', self.now, fresh)
+        self.assertEqual(await self.read(replacement), b'M' + fresh)
+
+    async def test_boost_only_changes_decoded_local_playback_not_mic_or_captions(self):
+        reader = self.open('mic', 'speaker')
+        mic = endpoint._Mic()
+        sent = []
+        peer = type('Peer', (), {'sendall': staticmethod(sent.append)})()
+        mic.data_received(self.pcm)
+        task = asyncio.create_task(endpoint._send(peer, mic, 'mic', captions=self.tap))
+        try:
+            self.assertEqual(await self.read(reader), b'M' + self.pcm)
+            self.assertEqual(sent[0][12:], self.pcm)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+        source, sink = os.pipe()
+        self.addCleanup(os.close, source)
+        self.addCleanup(os.close, sink)
+        decoder = type('Decoder', (), {'decode': lambda _, data: data * endpoint.PCM_BYTES})()
+        stream = io.BytesIO(struct.pack('!QI', 1, 1) + b's')
+        boost = endpoint._SpeakerBoost()
+        louder = b'h' * endpoint.PCM_BYTES
+        with patch.object(boost, 'process', return_value=louder) as process, self.assertRaises(BrokenPipeError):
+            await endpoint._play(stream, sink, self.now, decoder, self.tap, boost)
+        process.assert_called_once_with(1, b's' * endpoint.PCM_BYTES)
+        self.assertEqual(os.read(source, endpoint.PCM_BYTES), louder)
+        self.assertEqual(await self.read(reader), b'S' + b's' * endpoint.PCM_BYTES)
+
+
 class MicrophoneTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.clock = self.enterContext(patch.object(endpoint, 'time'))
@@ -217,7 +315,7 @@ class MicrophoneTests(unittest.IsolatedAsyncioTestCase):
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
 
-    async def test_live_voice_boost_switch_keeps_capture_and_discards_muted_history(self):
+    async def test_speaker_boost_clears_lookahead_on_mute_gaps_and_disable(self):
         class Delay:
             def __init__(self):
                 self.reset()
@@ -232,28 +330,22 @@ class MicrophoneTests(unittest.IsolatedAsyncioTestCase):
             def close(self):
                 self.reset()
 
-        mic = endpoint._Mic()
-        self.start(mic)
+        boost = endpoint._SpeakerBoost()
         a, b, silence = b'a' * 1920, b'b' * 1920, bytes(1920)
-        self.feed(mic, 20, a)
-        await self.packet(20, a)
+        self.assertEqual(boost.process(20_000, a), a)
         with patch.dict(sys.modules, {'call_memory.live.fleet_voice': None}):
-            self.assertFalse(mic.set_voice_boost(True))
-        self.feed(mic, 40, b)
-        await self.packet(40, b)
+            self.assertFalse(boost.enable(True))
+        self.assertEqual(boost.process(40_000, b), b)
         with patch.dict(sys.modules, {'call_memory.live.fleet_voice': type('Voice', (), {'VoiceBoost': Delay})}):
-            self.assertTrue(mic.set_voice_boost(True))
-            for ms, raw, sent in [(60, a, silence), (80, b, a), (100, silence, silence),
-                                  (120, a, silence), (140, b, a)]:
-                self.feed(mic, ms, raw)
-                await self.packet(ms, sent)
-            self.assertTrue(mic.set_voice_boost(False))
-            self.feed(mic, 160, a)
-            await self.packet(160, a)
-            self.assertTrue(mic.set_voice_boost(True))
-            self.feed(mic, 180, b)
-            await self.packet(180, silence)
-            mic.set_voice_boost(False)
+            self.assertTrue(boost.enable(True))
+            for ms, raw, heard in [(60, a, silence), (80, b, a), (100, silence, silence),
+                                   (120, a, silence), (140, b, a), (180, b, silence)]:
+                self.assertEqual(boost.process(ms * 1000, raw), heard)
+            self.assertTrue(boost.enable(False))
+            self.assertEqual(boost.process(200_000, a), a)
+            self.assertTrue(boost.enable(True))
+            self.assertEqual(boost.process(220_000, b), silence)
+            boost.enable(False)
 
     async def test_pipewire_read_sizes_preserve_200_adjacent_microphone_packets(self):
         markers = [bytes([i]) * endpoint.PCM_BYTES for i in range(1, 201)]

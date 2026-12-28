@@ -59,6 +59,63 @@ class Leveler:
 sys.modules['call_memory.live.fleet_voice'] = types.SimpleNamespace(VoiceBoost=Leveler)
 '''
 
+WITH_LEVELER = LOOPBACK.replace('runpy.run_module', ONE_LEVELER + 'runpy.run_module')
+
+
+@unittest.skipUnless(GLib, 'requires GLib')
+class CaptionControlTests(unittest.IsolatedAsyncioTestCase):
+    async def test_private_child_handoff_bound_to_live_selected_audio(self):
+        script = '''
+import asyncio, runpy, sys
+sys.path.insert(0, sys.argv.pop(1))
+import fleet_endpoint
+async def synthetic(*args, ready, captions, **kwargs):
+    ready()
+    while True:
+        captions.send('mic', fleet_endpoint._now_us(), b'm' * 1920)
+        await asyncio.sleep(.02)
+fleet_endpoint.join = synthetic
+runpy.run_module('fleet_media_control', run_name='__main__')
+'''
+        command = (sys.executable, '-B', '-c', script, str(Path(control.__file__).parent))
+        self.enterContext(patch.object(control, '_COMMAND', command))
+        client = control.Tailnet(endpoint.tailnet.NAME, 'desk', 'windows')
+        controller = control.MediaController(client)
+        self.addCleanup(controller.close)
+        events = []
+
+        async def wait_for(count):
+            async with asyncio.timeout(3):
+                while len(events) < count:
+                    GLib.MainContext.default().iteration(False)
+                    await asyncio.sleep(.01)
+
+        selected = {'mic': dict(name='synthetic', identity='graph:port')}
+        controller.start('synthetic', selected, lambda: events.append('live'), events.append)
+        with self.assertRaises(RuntimeError):
+            controller.open_captions(('mic',))
+        await wait_for(1)
+        self.assertEqual(events, ['live'])
+        for roles in ((), ('camera',), ('speaker',), ('speaker', 'mic'), ('mic', 'mic')):
+            with self.subTest(roles=roles), self.assertRaises(RuntimeError):
+                controller.open_captions(roles)
+        for _ in range(2):
+            with controller.open_captions(('mic',)) as reader:
+                self.assertTrue(reader.getblocking())
+                self.assertEqual(reader.type, socket.SOCK_SEQPACKET)
+                reader.settimeout(2)
+                self.assertEqual(await asyncio.to_thread(reader.recv, 2048), b'M' + b'm' * 1920)
+        with controller.open_captions(('mic',)) as pending:
+            controller.stop()
+            with self.assertRaises(RuntimeError):
+                controller.open_captions(('mic',))
+            await wait_for(2)
+            self.assertEqual(events, ['live', None])
+            pending.setblocking(False)
+            # A packet may have crossed before stop. The reaped child must leave EOF.
+            while packet := pending.recv(2048):
+                self.assertEqual(packet, b'M' + b'm' * 1920)
+
 
 @unittest.skipUnless(GLib and all(shutil.which(t) for t in ('pipewire', 'pw-dump', 'pw-cat', 'pw-link',
                                                             'stdbuf', 'openssl')), 'needs GLib and PipeWire')
@@ -157,9 +214,14 @@ runpy.run_module('fleet_media_control', run_name='__main__')
                 self.assertNotIn('\n', reason)
                 self.assertLess(len(reason.encode()), 512)
 
-    async def test_live_boost_confirmed_by_sender_and_failure_keeps_duplex(self):
-        script = LOOPBACK.replace('runpy.run_module', ONE_LEVELER + 'runpy.run_module')
-        command = (sys.executable, '-B', '-c', script, str(Path(control.__file__).parent))
+    async def test_live_boost_confirmation_and_failure_keep_speaker_share(self):
+        await self.check_live_boost('speaker')
+
+    async def test_live_boost_failure_keeps_duplex_audio(self):
+        await self.check_live_boost('mic', 'speaker')
+
+    async def check_live_boost(self, *selected_roles):
+        command = (sys.executable, '-B', '-c', WITH_LEVELER, str(Path(control.__file__).parent))
         events, replies = [], []
 
         def acknowledged(ok):
@@ -168,25 +230,49 @@ runpy.run_module('fleet_media_control', run_name='__main__')
 
         with patch.object(control, '_COMMAND', command), endpoint.FleetAudio('synthetic') as bridge:
             await endpoint.trial.ready(bridge)
-            selected = await self.select('mic', 'speaker')
+            selected = await self.select(*selected_roles)
             self.controller.start(self.remote, selected, lambda: events.append('live'), events.append)
             self.controller.set_voice_boost(True, acknowledged)
             await self.until(lambda: events and replies, bridge)
             self.assertEqual(events, ['live'])
             self.assertEqual(replies, [False])
             roles = self.service.roles.snapshot()
-            self.assertEqual(set(roles), {('mic', None), ('speaker', None)})
+            self.assertEqual(set(roles), {(role, None) for role in selected_roles})
             for enabled, expected in ((True, True), (False, True), (True, False)):
                 replies.clear()
                 self.controller.set_voice_boost(enabled, acknowledged)
                 await self.until(lambda: replies, bridge)
                 self.assertEqual(replies, [expected])
                 self.assertEqual(self.service.roles.snapshot(), roles)
-            await asyncio.to_thread(subprocess.run, ['pw-link', '-r', self.host, fleet_pipewire.link_option(),
-                                    self.host + '.mic:capture_MONO', self.host + '.speaker:playback_MONO'],
-                                    timeout=1, check=True)
-            count, span, _ = await asyncio.wait_for(endpoint.trial.markers(bridge, 25), 2)
-            self.assertGreaterEqual(count, span * .8)
+                self.assertEqual(events, ['live'])
+            if 'mic' in selected:
+                await asyncio.to_thread(subprocess.run, ['pw-link', '-r', self.host, fleet_pipewire.link_option(),
+                                        self.host + '.mic:capture_MONO', self.host + '.speaker:playback_MONO'],
+                                        timeout=1, check=True)
+                count, span, _ = await asyncio.wait_for(endpoint.trial.markers(bridge, 25), 2)
+                self.assertGreaterEqual(count, span * .8)
+            self.controller.stop()
+            await self.until(lambda: len(events) == 2)
+            self.assertEqual(events, ['live', None])
+            await self.released()
+
+    async def test_mic_only_explicitly_refuses_live_boost(self):
+        command = (sys.executable, '-B', '-c', WITH_LEVELER, str(Path(control.__file__).parent))
+        events, replies = [], []
+        # Refusal must arrive without waiting for an unanswered subprocess command.
+        with patch.object(control, '_COMMAND', command), patch.object(control, '_VOICE_TIMEOUT_MS', 10_000), \
+                endpoint.FleetAudio('synthetic') as bridge:
+            await endpoint.trial.ready(bridge)
+            selected = await self.select('mic')
+            self.controller.start(self.remote, selected, lambda: events.append('live'), events.append)
+            await self.until(lambda: events, bridge)
+            roles = self.service.roles.snapshot()
+            self.assertEqual(set(roles), {('mic', None)})
+            self.controller.set_voice_boost(True, replies.append)
+            await self.until(lambda: replies, bridge)
+            self.assertEqual(replies, [False])
+            self.assertEqual(events, ['live'])
+            self.assertEqual(self.service.roles.snapshot(), roles)
             self.controller.stop()
             await self.until(lambda: len(events) == 2)
             self.assertEqual(events, ['live', None])
@@ -206,7 +292,7 @@ runpy.run_module('fleet_media_control', run_name='__main__')
         command = (sys.executable, '-B', '-c', script, str(Path(control.__file__).parent))
         events, replies = [], []
         with patch.object(control, '_COMMAND', command), patch.object(control, '_VOICE_TIMEOUT_MS', 50):
-            selected = {'mic': dict(name='synthetic', identity='graph:port')}
+            selected = {'speaker': dict(name='synthetic', identity='graph:port')}
             self.controller.start(self.remote, selected, lambda: events.append('live'), events.append)
             await self.until(lambda: events)
             self.controller.set_voice_boost(True, replies.append)
@@ -238,10 +324,6 @@ runpy.run_module('fleet_media_control', run_name='__main__')
             self.controller.start(self.remote, selected, lambda: events.append('speaker'), events.append)
             await self.until(lambda: len(events) == 3, bridge)
             self.assertEqual(set(self.service.roles.snapshot()), {('speaker', None)})
-            replies = []
-            self.controller.set_voice_boost(True, replies.append)
-            await self.until(lambda: replies, bridge)
-            self.assertEqual(replies, [False])
         await self.until(lambda: len(events) == 4)
         await self.released()
         self.assertEqual(events[2], 'speaker')

@@ -4,6 +4,7 @@ import ctypes
 import json
 import os
 import signal
+import socket
 import ssl
 import subprocess
 import sys
@@ -12,6 +13,7 @@ import time
 
 from gi.repository import GLib
 
+import fleet_caption_tap
 import fleet_endpoint
 import kvm_media
 from fleet_client import Tailnet
@@ -92,7 +94,7 @@ async def _voice_control(set_enabled):
     await asyncio.Future()
 
 
-def _share(parent):
+def _share(parent, caption_fd=None):
     # The GTK main thread starts this process. A crash or SIGKILL must also
     # revoke the endpoint, including during a blocking TLS handshake.
     def revoke(signum, _frame):
@@ -107,9 +109,18 @@ def _share(parent):
     try:
         host, workspace, target, port, remote, selection, expected = json.loads(sys.stdin.buffer.readline())
         client = kvm_media.Client(host) if target == 'kvm' else Tailnet(host, workspace, target, port)
-        voice = _voice_control if 'mic' in selection and target != 'kvm' else None
-        asyncio.run(fleet_endpoint.join(client, remote, expected=expected, voice_control=voice,
-                                        ready=lambda: os.write(1, b'R\n'), **selection))
+        voice = _voice_control if 'speaker' in selection and target != 'kvm' else None
+
+        async def forward():
+            tap = fleet_caption_tap.CaptionTap(caption_fd, selection) if caption_fd is not None else None
+            try:
+                await fleet_endpoint.join(client, remote, expected=expected, voice_control=voice, captions=tap,
+                                          ready=lambda: os.write(1, b'R\n'), **selection)
+            finally:
+                if tap is not None:
+                    tap.close()
+
+        asyncio.run(forward())
     except (OSError, ValueError, EOFError, asyncio.LimitOverrunError, subprocess.SubprocessError) as error:
         os.write(1, _failure(error) + b'\n')
 
@@ -121,6 +132,8 @@ class MediaController:
         self.client = client
         self._scan = None
         self._active = None
+        self._caption_control = None
+        self._caption_roles = frozenset()
         self._voice = None
         self._pending = None
         self._stopping = False
@@ -168,8 +181,25 @@ class MediaController:
 
         self._query(register, done)
 
+    def open_captions(self, roles: tuple[str, ...]) -> socket.socket:
+        """After local confirmation only. Closing the returned reader revokes this request."""
+        if (self._caption_control is None or self._closed or self._stopping or self._active.poll() is not None
+                or not isinstance(roles, tuple) or not roles or not self._caption_roles.issuperset(roles)
+                or len(set(roles)) != len(roles)):
+            raise RuntimeError('Captions require the selected audio to be shared by this window.')
+        try:
+            return fleet_caption_tap.request(self._caption_control, roles)
+        except OSError as error:
+            raise RuntimeError('Local captions are unavailable for this share.') from error
+
+    def _close_captions(self):
+        self._caption_roles = frozenset()
+        if self._caption_control is not None:
+            self._caption_control.close()
+            self._caption_control = None
+
     def set_voice_boost(self, enabled: bool, done):
-        """Request one change on the current live mic. Only the sender can confirm it."""
+        """Request one change on the live speaker. Only the media worker can confirm it."""
         if self._closed:
             return
         if self._voice and not self._stopping and not self._pending:
@@ -208,24 +238,41 @@ class MediaController:
         payload = json.dumps([client.host, client.workspace, client.target, client.port, remote,
                               {role: item['name'] for role, item in selected.items()},
                               {role: item['identity'] for role, item in selected.items()}]).encode('ascii')
+        audio = fleet_endpoint.AUDIO.intersection(selected) if client.target != 'kvm' else frozenset()
+        child = None
+        if audio:
+            try:
+                self._caption_control, child = socket.socketpair(type=socket.SOCK_SEQPACKET)
+            except OSError:
+                # Optional local captions must not prevent an ordinary media share.
+                audio = frozenset()
         try:
-            proc = subprocess.Popen([*_COMMAND, str(os.getpid())], stdin=subprocess.PIPE,
-                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            if child is not None:
+                self._caption_control.setblocking(False)
+            fds = (child.fileno(),) if child is not None else ()
+            proc = subprocess.Popen([*_COMMAND, str(os.getpid()), *map(str, fds)], pass_fds=fds,
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         except OSError:
+            self._close_captions()
             ended('Could not start Mediaferry. Check the local installation.')
             return
+        finally:
+            if child is not None:
+                child.close()
         self._active = proc
         self._stopping = False
 
-        can_boost = 'mic' in selected and client.target != 'kvm'
+        can_boost = 'speaker' in selected and client.target != 'kvm'
 
         def connected():
             if not self._closed and not self._stopping and self._active is proc and proc.poll() is None:
                 if can_boost:
                     self._voice = proc.stdin.raw
+                self._caption_roles = audio
                 ready()
 
         def finished(reason):
+            self._close_captions()
             self._voice = None
             try:
                 proc.stdin.close()
@@ -264,6 +311,7 @@ class MediaController:
     def stop(self):
         if self._active and not self._stopping:
             self._stopping = True
+            self._close_captions()
             self._active.terminate()
 
     def close(self):
@@ -274,6 +322,6 @@ class MediaController:
 
 if __name__ == '__main__':
     try:
-        _share(int(sys.argv[1]))
+        _share(*map(int, sys.argv[1:]))
     except KeyboardInterrupt:
         pass

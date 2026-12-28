@@ -84,6 +84,7 @@ def exercise():
         Gtk.main_iteration_do(False)
     assert window.get_mapped() and not controller.calls
     choices = window.choices
+    boost = window.voice_boost
 
     def off():
         assert all(choice.get_active() == 0 for choice in choices.values())
@@ -91,6 +92,7 @@ def exercise():
         assert 'Live' not in window.get_title()
 
     off()
+    assert not boost.get_sensitive() and 'Select a speaker' in window.voice_boost_help.get_text()
     window.scan.clicked()
     assert controller.calls == [('scan', 'pipewire-0')]
     assert not window.scan.get_sensitive()
@@ -98,9 +100,23 @@ def exercise():
     off()
     choices['mic'].set_active(2)
     assert 'usb.2' in choices['mic'].get_active_text()
+    assert not boost.get_sensitive()
+    choices['speaker'].set_active(1)
+    assert boost.get_sensitive()
+    boost.clicked()
+    assert boost.get_active()
+    choices['mic'].set_active(1)
+    assert boost.get_active()
+    choices['mic'].set_active(0)
+    assert boost.get_active() and boost.get_sensitive()
+    choices['speaker'].set_active(0)
+    assert not boost.get_sensitive() and not boost.get_active() and not window.selected()
+    choices['speaker'].set_active(1)
+    boost.clicked()
     assert window.action.get_sensitive() and len(controller.calls) == 1
     window.remote.set_text('')
     off()
+    assert not boost.get_active() and not boost.get_sensitive()
     assert not window.scan.get_sensitive()
     window.remote.set_text('private')
     off()
@@ -123,7 +139,7 @@ def exercise():
     controller.done(devices)
     choices['mic'].set_active(2)
     choices['speaker'].set_active(1)
-    assert not window.voice_boost.get_sensitive()
+    assert boost.get_sensitive() and not boost.get_active()
     window.action.clicked()
     assert controller.calls[-1] == ('start', 'private', dict(mic=other, speaker=speaker))
     assert not window.voice_boost.get_sensitive()
@@ -134,7 +150,6 @@ def exercise():
     window.emit('focus-out-event', Gdk.Event.new(Gdk.EventType.FOCUS_CHANGE))
     assert 'Live' in window.get_title() and 'Live' in window.status.get_text()
     assert 'Camera' not in window.status.get_text() and 'Stop' in window.action.get_label()
-    boost = window.voice_boost
     assert boost.get_sensitive() and not boost.get_active()
     live = window.status.get_text()
     boost.clicked()
@@ -174,6 +189,34 @@ def exercise():
     assert window.selected() == dict(mic=other, speaker=speaker)
     assert window.action.get_sensitive() and 'Live' not in window.get_title()
     assert not any(call[0] == 'start' for call in controller.calls[-1:])
+
+    # Selecting boost is not a grant. Only the confirmed speaker may turn
+    # it on, once, and no choice survives cancellation, loss or a rescan.
+    for outcome in ('cancel', 'reject', 'accept'):
+        assert boost.get_sensitive() and not boost.get_active()
+        before = len(controller.calls)
+        boost.clicked()
+        choices['mic'].set_active(0)
+        assert boost.get_active() and len(controller.calls) == before
+        window.action.clicked()
+        assert controller.calls[before:] == [('start', 'private', dict(speaker=speaker))]
+        assert not boost.get_sensitive()
+        if outcome == 'cancel':
+            window.action.clicked()
+            controller.ready()
+            assert controller.calls[before + 1:] == ['stop']
+        else:
+            controller.ready()
+            assert controller.calls[before + 1:] == [('boost', True)]
+            assert not boost.get_sensitive() and not boost.get_active()
+            controller.boost_done(outcome == 'accept')
+            assert boost.get_sensitive() and boost.get_active() == (outcome == 'accept')
+            if outcome == 'reject':
+                assert 'still off' in window.voice_boost_help.get_text()
+        controller.ended()
+        assert not boost.get_sensitive() and not boost.get_active()
+        window.scan.clicked()
+        controller.done(devices)
 
     for outcome in ('cancel', 'failure', 'unknown', 'loss', 'destroy'):
         window.scan.clicked()
@@ -359,6 +402,31 @@ def exercise():
                 else:
                     raise AssertionError('Invalid camera pin accepted')
 
+        # An open destination chooser has no live status. A targeted launch
+        # should reach it without scanning, starting a share or silently
+        # changing its destination on the next request.
+        launched = []
+        def address_launcher():
+            with patch('sys.stderr', io.StringIO()):
+                for ws in ('first', 'second'):
+                    launched.append(mediaferry.main([client.host, ws, '--target', 'windows']))
+
+        def check_launcher():
+            if len(launched) != 2:
+                return True
+            launcher = next(w for w in Gtk.Window.list_toplevels() if isinstance(w, mediaferry.DestinationWindow))
+            launched.append((launcher.host.get_text(), launcher.workspace.get_text(), launcher.target.get_active_id(),
+                             launcher.media_window))
+            launcher.destroy()
+            return False
+
+        inventory.reset_mock()
+        GLib.idle_add(threading.Thread(target=address_launcher, daemon=True).start)
+        GLib.timeout_add(10, check_launcher)
+        assert mediaferry.main([]) == 0
+        assert launched == [0, 1, (client.host, 'first', 'windows', None)]
+        inventory.assert_not_called()
+
         # The generic Open / Connect path can leave the same picker idle.
         # An exact request rescans it; another destination must not replace it.
         replies = []
@@ -486,6 +554,7 @@ def exercise():
         window = destination.media_window
         until(lambda: window.phase == 'idle')
         assert window.client.host == client.host and window.client.target == 'kvm'
+        assert window.call_panel is None and not window.voice_boost.get_sensitive()
         assert window.status.get_text() == 'Connect the USB cable.'
         inventory.assert_not_called()
         window.destroy()
@@ -528,6 +597,7 @@ def exercise():
                 clock.return_value = 110
                 destination.refresh()
                 assert destination.media_window is window and window.phase == 'live'
+                assert not window.voice_boost.get_sensitive()
                 window.action.clicked()
                 assert control.calls[-1] == 'stop'
                 control.ended()
@@ -557,21 +627,21 @@ def exercise():
             assert picker._on_delete() is False
             picker.scan.clicked()
             live_ctrl.done(dict(mic=[mic], speaker=[speaker], camera=[camera]))
-            picker.choices['mic'].set_active(1)
+            picker.choices['speaker'].set_active(1)
             picker.choices['camera'].set_active(1)
             picker.action.clicked()
             assert picker.hide_button.get_visible()
             live_ctrl.ready()
             status = json.loads(live_status_file().read_text())
-            assert status['phase'] == 'live' and status['roles'] == ['mic', 'camera'] and status['hidden'] is False
-            assert status['devices'] == {'mic': mic['label'], 'camera': camera['label']}
+            assert status['phase'] == 'live' and status['roles'] == ['speaker', 'camera'] and status['hidden'] is False
+            assert status['devices'] == {'speaker': speaker['label'], 'camera': camera['label']}
             live_read = read_live_status()
-            assert live_read['devices'] == {'mic': mic['label'], 'camera': camera['label']}
+            assert live_read['devices'] == {'speaker': speaker['label'], 'camera': camera['label']}
             from tray import mediaferry_menu_lines
             assert mediaferry_menu_lines(live_read) == [
                 'Mediaferry · Live · hide-ws',
                 f"  Camera: {camera['label']}",
-                f"  Microphone: {mic['label']}",
+                f"  Speaker: {speaker['label']}",
             ]
             assert picker._on_delete() is True
             assert not picker.get_visible() and picker.phase == 'live' and 'stop' not in live_ctrl.calls
@@ -580,6 +650,13 @@ def exercise():
             # Duplicate launch re-presents the hidden window from another thread without spawning a second window.
             live_steps.append('showing')
             def trigger_show():
+                with patch('sys.stderr', io.StringIO()):
+                    for host, ws, kind in ((client.host, 'other', 'windows'), (client.host, 'hide-ws', 'linux'),
+                                           ('other.example.ts.net', 'hide-ws', 'windows')):
+                        assert mediaferry.main([host, ws, '--target', kind]) == 1
+                assert read_live_status()['hidden']
+                # A missing status file shouldn't spawn another picker.
+                live_status_file().unlink()
                 assert mediaferry.main([client.host, 'hide-ws', '--target', 'windows']) == 0
                 with patch('sys.stdin', io.StringIO(json.dumps(pin))):
                     assert mediaferry.main([client.host, 'hide-ws', '--target', 'windows',
@@ -590,7 +667,12 @@ def exercise():
         if live_steps == ['showing', 'shown']:
             if not picker.get_visible():
                 return True
-            assert picker.phase == 'live'
+            assert picker.phase == 'live' and picker.voice_boost.get_sensitive()
+            assert picker.get_focus() is picker.voice_boost
+            picker.voice_boost.clicked()
+            assert live_ctrl.calls[-1] == ('boost', True)
+            live_ctrl.boost_done(True)
+            assert picker.voice_boost.get_active()
             status = json.loads(live_status_file().read_text())
             assert status['hidden'] is False
             picker.hide_button.clicked()
@@ -602,7 +684,8 @@ def exercise():
             # Start again, hide, and stop remotely via --stop: destroys hidden window cleanly.
             picker.scan.clicked()
             live_ctrl.done(dict(mic=[mic], speaker=[speaker], camera=[camera]))
-            assert picker.selected() == dict(mic=mic, camera=camera)
+            assert picker.selected() == dict(speaker=speaker, camera=camera)
+            assert not picker.voice_boost.get_active()
             picker.action.clicked()
             live_ctrl.ready()
             picker.hide_button.clicked()
@@ -683,6 +766,7 @@ def exercise():
         assert choices['mic'].get_sensitive() and not choices['speaker'].get_sensitive()
         assert choices['camera'].get_active_text() == 'Off — unavailable on this workspace'
         assert len(choices['speaker'].get_model()) == 1
+        assert 'already shared' in window.voice_boost_help.get_text()
         choices['mic'].set_active(2)
         assert window.action.get_sensitive()
         roles = frozenset({'speaker'})
@@ -730,8 +814,9 @@ def exercise():
             assert 'Windows' in panel.media.get_label()
             assert panel.blurcam.get_visible() and panel.blur_state.get_visible()
             assert panel.device_buttons['camera'].get_label() == 'Camera to Windows…'
-            panel.media.clicked()
+            panel.device_buttons['speaker'].clicked()
             assert panel.media_window is window and window.phase == 'live'
+            assert window.get_focus() is window.voice_boost and window.voice_boost.get_sensitive()
             assert window.client.host == 'second.example.ts.net' and window.client.target == 'windows'
             assert 'second.example.ts.net' in panel.device_title.get_text()
             panel.stop_media.clicked()
@@ -837,6 +922,8 @@ def exercise():
                     break
                 with conn:
                     cmd = conn.recv(32).decode('ascii', errors='ignore').strip()
+                    if not cmd:
+                        continue
                     ext_events.append(cmd)
                     conn.sendall(b'OK\n')
 
@@ -869,13 +956,27 @@ def exercise():
                 assert ext_events == ['SHOW']
                 panel.stop_media.clicked()
                 assert ext_events == ['SHOW', 'STOP']
+                panel.workspace.set_text('other')
+                panel.media.clicked()
+                assert 'destination' in panel.status.get_text() and panel.media_window is None
+                assert ext_events == ['SHOW', 'STOP']
+                panel.workspace.set_text(client.workspace)
                 # Closing an idle MediaWindow in another process must never
                 # clobber an active external Mediaferry's live status file.
+                owner = sock_path.stat()
                 other = MediaWindow(client, Controller(), available=lambda: True)
+                assert not other.owns_controls()
                 other.destroy()
+                assert os.path.samestat(owner, sock_path.stat())
                 kept = read_live_status()
                 assert kept is not None and kept['roles'] == ['mic', 'speaker', 'camera']
                 assert kept['devices']['camera'] == 'BlurCam (registered)'
+                # A valid-looking file belonging to a different process must
+                # not authorize commands to an unrelated listener.
+                status_path.write_text(json.dumps(dict(kept, pid=os.getppid())))
+                panel.media.clicked()
+                assert panel.media_window is None and 'Mediaferry' in panel.status.get_text()
+                assert ext_events == ['SHOW', 'STOP']
                 panel.destroy()
         finally:
             ext_stop.set()
@@ -883,3 +984,31 @@ def exercise():
             ext_thread.join(timeout=1)
             sock_path.unlink(missing_ok=True)
             status_path.unlink(missing_ok=True)
+
+        # A listening but unresponsive owner is not a stale socket. No
+        # duplicate picker or replacement listener, even without live JSON.
+        with _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM) as hung:
+            hung.bind(str(sock_path))
+            hung.listen(4)
+            owner = sock_path.stat()
+            panel = ReceivePanel()
+            panel.kind.set_active_id('fleet-windows')
+            panel.fleet_host.set_text(client.host)
+            panel.workspace.set_text(client.workspace)
+            panel.media.clicked()
+            assert panel.media_window is None and 'Mediaferry' in panel.status.get_text()
+            assert os.path.samestat(owner, sock_path.stat())
+            panel.destroy()
+
+        # The abandoned socket can now be reclaimed. A corrupt status with
+        # a reused PID is not a grant or a reason to send a command.
+        status_path.write_text(json.dumps({'phase': 'live', 'pid': os.getpid(), 'roles': [None, {}]}))
+        assert read_live_status() is None
+        panel = ReceivePanel()
+        panel.kind.set_active_id('fleet-windows')
+        panel.fleet_host.set_text(client.host)
+        panel.workspace.set_text(client.workspace)
+        panel.media.clicked()
+        assert panel.media_window.owns_controls() and not panel.media_window.selected()
+        panel.destroy()
+        assert not sock_path.exists()

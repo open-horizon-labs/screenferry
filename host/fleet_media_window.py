@@ -1,10 +1,12 @@
 """Pick local PipeWire devices for a workspace or physical computer without a display session."""
 
 from collections import Counter
+import fcntl
 import json
 import os
 from pathlib import Path
 import socket
+import struct
 import tempfile
 
 import gi
@@ -13,6 +15,7 @@ gi.require_version('Gtk', '3.0')
 from gi.repository import GLib, Gtk, Pango
 
 from blurcam_settings import settings_button
+from fleet_call_panel import CallPanel
 from fleet_client import preview_error
 from kvm_media import Unavailable
 
@@ -72,13 +75,15 @@ def read_live_status():
     if not isinstance(data, dict) or data.get('phase') not in ('connecting', 'live'):
         return None
     pid = data.get('pid')
-    if not isinstance(pid, int) or pid <= 0:
+    if type(pid) is not int or not 0 < pid < 2**31:
         return None
     try:
         os.kill(pid, 0)
     except OSError:
         return None
-    roles = [r for r in data.get('roles', ()) if r in ROLES]
+    if not isinstance(data.get('roles'), list):
+        return None
+    roles = [r for r in data['roles'] if isinstance(r, str) and r in ROLES]
     if not roles:
         return None
     raw_devices = data.get('devices')
@@ -96,7 +101,7 @@ def read_live_status():
     }
 
 
-def send_instance_command(command):
+def send_instance_command(command, *, owner_pid=None):
     """Return None for no listener, False on refusal/timeout, True on acknowledgement."""
     path = control_socket_path()
     try:
@@ -106,34 +111,83 @@ def send_instance_command(command):
                 sock.connect(str(path))
             except (FileNotFoundError, ConnectionRefusedError):
                 return None
+            if owner_pid is not None:
+                peer = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize('3i'))
+                if struct.unpack('3i', peer)[0] != owner_pid:
+                    return False
             sock.sendall((command + '\n').encode('ascii'))
             return sock.recv(16).strip() == b'OK'
     except OSError:
         return False
 
 
+def destination(client):
+    return [client.host, client.workspace, client.target]
+
+
+def present_instance(client=None):
+    """Reopen only the requested picker. An absent status file need not mean idle."""
+    status = read_live_status()
+    if status:
+        if client and destination(client) != [status['host'], status['workspace'], status['target']]:
+            return False
+        # Existing versions also support SHOW. Don't believe a stale status
+        # record if the socket now belongs to a different process.
+        return bool(send_instance_command('SHOW', owner_pid=status['pid']))
+    command = 'OPEN ' + json.dumps(destination(client)) if client else 'SHOW'
+    return send_instance_command(command)
+
+
+INSTANCE_ERROR = ('Could not open the requested devices. Check the destination in the existing '
+                  'Mediaferry window or reopen it from the tray. No devices were changed.')
+
+
 class InstanceServer:
     """Show or stop a window; standalone pickers also accept camera requests while idle."""
 
-    def __init__(self, on_show, on_stop, on_camera=None):
+    def __init__(self, on_show, on_stop, on_camera=None, *, on_open=None):
         self._on_show = on_show
         self._on_stop = on_stop
         self._on_camera = on_camera
+        self._on_open = on_open
         self._path = control_socket_path()
         self._sock = None
         self._watch = None
+        self._identity = None
         try:
             self._path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            self._path.unlink(missing_ok=True)
-            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            sock.bind(str(self._path))
-            os.chmod(self._path, 0o600)
-            sock.listen(4)
-            sock.setblocking(False)
-            self._sock = sock
-            self._watch = GLib.io_add_watch(sock.fileno(), GLib.IO_IN, self._accept)
+            # Serialize stale cleanup through listen(): a concurrent bind
+            # before listen also looks like a refused connection.
+            directory = os.open(self._path.parent, os.O_DIRECTORY)
+            try:
+                fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if self._path.is_socket():
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+                        probe.settimeout(0.2)
+                        try:
+                            probe.connect(str(self._path))
+                        except ConnectionRefusedError:
+                            self._path.unlink()
+                        else:
+                            return
+                self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                self._sock.bind(str(self._path))
+                self._identity = self._path.stat()
+                os.chmod(self._path, 0o600)
+                self._sock.listen(4)
+            finally:
+                os.close(directory)
+            self._sock.setblocking(False)
+            self._watch = GLib.io_add_watch(self._sock.fileno(), GLib.IO_IN, self._accept)
         except OSError:
             self.close()
+
+    @property
+    def listening(self):
+        try:
+            return self._sock is not None and os.path.samestat(self._identity, self._path.stat())
+        except OSError:
+            return False
 
     def _accept(self, *_):
         if not self._sock:
@@ -162,6 +216,14 @@ class InstanceServer:
                     elif cmd == 'STOP':
                         GLib.idle_add(self._on_stop)
                         conn.sendall(b'OK\n')
+                    elif cmd.startswith('OPEN ') and self._on_open:
+                        try:
+                            requested = json.loads(cmd[5:])
+                        except ValueError:
+                            continue
+                        if self._on_open(requested):
+                            GLib.idle_add(self._on_show)
+                            conn.sendall(b'OK\n')
                     elif cmd.startswith('CAMERA ') and self._on_camera:
                         # Run on the GTK thread and acknowledge only an accepted scan.
                         if self._on_camera(cmd[7:]):
@@ -181,10 +243,13 @@ class InstanceServer:
             except OSError:
                 pass
             self._sock = None
-        try:
-            self._path.unlink(missing_ok=True)
-        except OSError:
-            pass
+        if self._identity is not None:
+            try:
+                if os.path.samestat(self._identity, self._path.stat()):
+                    self._path.unlink()
+            except OSError:
+                pass
+            self._identity = None
 
 
 def _prefs_file():
@@ -249,8 +314,12 @@ class MediaWindow(Gtk.Window):
         self._active_roles = ()
         self._active_devices = {}
         self._hidden = False
-        self._external_server = external_server
         self._server = None
+        # Receive owns its picker even while idle. A second launcher must
+        # never replace the control socket as the first share goes live.
+        if not external_server:
+            self._server = InstanceServer(self.present_window, self.stop_sharing,
+                                          on_open=lambda requested: requested == destination(self.client))
 
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12,
                       valign=Gtk.Align.CENTER, halign=Gtk.Align.CENTER)
@@ -298,12 +367,14 @@ class MediaWindow(Gtk.Window):
 
         self._boost_enabled = False
         self._boost_pending = None
+        self._boost_requested = False
         self.voice_boost = Gtk.CheckButton.new_with_mnemonic('_Voice Boost')
         self._boost_handler = self.voice_boost.connect('toggled', self._toggle_voice_boost)
+        self.voice_boost.set_tooltip_text(
+            'Make quiet voices from the call louder on this computer. Your microphone is unchanged.')
         grid.attach(self.voice_boost, 0, 4, 3, 1)
         self.voice_boost_help = Gtk.Label(xalign=0, wrap=True, max_width_chars=50)
         grid.attach(self.voice_boost_help, 0, 5, 3, 1)
-        self._update_voice_boost()
 
         self.blurcam = None
         if allow_registration:
@@ -313,6 +384,11 @@ class MediaWindow(Gtk.Window):
             grid.attach(self.blurcam, 0, 6, 2, 1)
         self.blur_settings = settings_button()
         grid.attach(self.blur_settings, 2, 6, 1, 1)
+
+        self.call_panel = None if client.target == 'kvm' else CallPanel(self, self.controller)
+        if self.call_panel is not None:
+            box.add(self.call_panel)
+            self.call_panel.sharing(())
 
         self.status = Gtk.Label(xalign=0, wrap=True, max_width_chars=50)
         self.status.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
@@ -336,8 +412,18 @@ class MediaWindow(Gtk.Window):
         self.reset()
         self.scan.grab_focus()
 
+    def owns_controls(self):
+        return self._server is None or self._server.listening
+
+    def _set_phase(self, phase):
+        self.phase = phase
+        if self.call_panel is not None:
+            self.call_panel.sharing(self._active_roles if phase == 'live' else ())
+
     def focus_role(self, role):
-        if self.phase != 'idle':
+        if role == 'speaker' and self.phase == 'live' and self.voice_boost.get_sensitive():
+            self.voice_boost.grab_focus()
+        elif self.phase != 'idle':
             self.action.grab_focus()
         elif self.choices[role].get_sensitive():
             self.choices[role].grab_focus()
@@ -347,6 +433,7 @@ class MediaWindow(Gtk.Window):
     def populate(self, devices, *, saved=None):
         # Rebuilding the menus emits changed signals. No selection is valid until populated.
         self.devices = None
+        self._boost_requested = False
         self.action.set_sensitive(False)
         saved = saved or {}
         for role, choice in self.choices.items():
@@ -371,6 +458,7 @@ class MediaWindow(Gtk.Window):
             choice.set_tooltip_text(None)
             choice.set_sensitive(bool(items))
         self.devices = devices
+        self._update_voice_boost()
 
     def scan_controls(self, enabled):
         remote = self.remote.get_text().strip()
@@ -391,7 +479,7 @@ class MediaWindow(Gtk.Window):
     def register(self, *_):
         if not self.blurcam.get_sensitive() or not self.available():
             return
-        self.phase = 'scanning'
+        self._set_phase('scanning')
         self.populate(None)
         self.scan_controls(False)
         self.status.set_text('Checking local BlurCam…')
@@ -399,7 +487,7 @@ class MediaWindow(Gtk.Window):
         def done(result):
             if not self.available():
                 return
-            self.phase = 'idle'
+            self._set_phase('idle')
             self.reset()
             registered, message = result
             self.status.set_text('BlurCam registered. Scan devices to select it.' if registered else message)
@@ -418,7 +506,7 @@ class MediaWindow(Gtk.Window):
     def discover(self, *_):
         if not self.scan.get_sensitive() or not self.available():
             return
-        self.phase = 'scanning'
+        self._set_phase('scanning')
         self.populate(None)
         self.scan_controls(False)
         self.status.set_text(f'Checking {self.media_name} and local devices…')
@@ -427,7 +515,7 @@ class MediaWindow(Gtk.Window):
         def done(devices):
             if not self.available():
                 return
-            self.phase = 'idle'
+            self._set_phase('idle')
             if self.remote.get_text().strip() != remote:
                 self.reset()
                 return
@@ -467,10 +555,13 @@ class MediaWindow(Gtk.Window):
         return {role: self.devices[role][choice.get_active() - 1]
                 for role, choice in self.choices.items() if choice.get_active() > 0}
 
-    def choose(self, *_):
+    def choose(self, choice=None):
         if self.phase != 'idle' or self.devices is None:
             return
         selected = self.selected()
+        if choice is self.choices['speaker']:
+            self._boost_requested = False
+        self._update_voice_boost()
         for role, choice in self.choices.items():
             choice.set_tooltip_text(selected[role]['name'] if role in selected else None)
         self.action.set_sensitive(bool(selected))
@@ -487,12 +578,6 @@ class MediaWindow(Gtk.Window):
     def _sync_live(self):
         live = self.phase in ('connecting', 'live')
         self.hide_button.set_visible(live)
-        if not self._external_server:
-            if live and self._server is None:
-                self._server = InstanceServer(self.present_window, self.stop_sharing)
-            elif not live and self._server is not None:
-                self._server.close()
-                self._server = None
         roles = self._active_roles if live else ()
         devices = self._active_devices if live else {}
         _write_live_status(self.phase if live else 'idle', client=self.client if live else None,
@@ -508,32 +593,53 @@ class MediaWindow(Gtk.Window):
     def present_window(self, *_):
         self._hidden = False
         self.show_all()
-        self._sync_live()
+        if self.phase in ('connecting', 'live'):
+            self._sync_live()
         self.present()
+        if self.phase == 'live' and self.voice_boost.get_sensitive():
+            self.voice_boost.grab_focus()
 
     def _can_boost(self):
-        return self.client.target != 'kvm' and self.phase == 'live' and 'mic' in self._active_roles
+        if self.client.target == 'kvm':
+            return False
+        if self.phase == 'idle':
+            return self.devices is not None and self.choices['speaker'].get_active() > 0
+        return self.phase == 'live' and 'speaker' in self._active_roles
 
     def _update_voice_boost(self, message=None):
         available = self._can_boost()
         self.voice_boost.handler_block(self._boost_handler)
-        self.voice_boost.set_active(self._boost_enabled)
+        self.voice_boost.set_active(self._boost_requested or self._boost_enabled)
         self.voice_boost.handler_unblock(self._boost_handler)
         self.voice_boost.set_sensitive(available and self._boost_pending is None)
         if message is None:
             if self.client.target == 'kvm':
                 message = 'Voice Boost is not available for physical computers.'
+            elif self.phase == 'connecting' and 'speaker' in self._active_roles:
+                message = ('Waiting for your speaker to connect before enabling Voice Boost.' if self._boost_requested
+                           else 'You can change Voice Boost when your speaker connects.')
+            elif self.phase == 'stopping':
+                message = 'Sharing is stopping.'
             elif available:
-                message = 'Level your microphone on this computer before sending it. Nothing is recorded.'
+                message = self.voice_boost.get_tooltip_text()
+            elif self.phase in ('connecting', 'live'):
+                message = 'No speaker is shared. Stop sharing and select an audio output to use Voice Boost.'
+            elif self.devices is not None and not self.devices.get('speaker'):
+                message = ('No speaker available here. If it’s already shared, open the Mediaferry '
+                           'window that started sharing.')
             else:
-                message = 'Available while sharing a selected microphone.'
+                message = 'Select a speaker under Audio output to use Voice Boost.'
         self.voice_boost_help.set_text(message)
 
     def _toggle_voice_boost(self, button):
         if not self._can_boost() or self._boost_pending is not None:
             return
-        enabled = button.get_active()
+        if self.phase == 'idle':
+            self._boost_requested = button.get_active()
+            return
+        self._apply_voice_boost(button.get_active())
 
+    def _apply_voice_boost(self, enabled):
         def done(ok):
             if self._boost_pending is not done:
                 return
@@ -550,6 +656,7 @@ class MediaWindow(Gtk.Window):
         self.controller.set_voice_boost(enabled, done)
 
     def _reset_voice_boost(self):
+        self._boost_requested = False
         self._boost_pending = None
         self._boost_enabled = False
         self._update_voice_boost()
@@ -568,7 +675,7 @@ class MediaWindow(Gtk.Window):
         if not self.action.get_sensitive():
             return
         if self.phase in ('connecting', 'live'):
-            self.phase = 'stopping'
+            self._set_phase('stopping')
             self._reset_voice_boost()
             self.action.set_sensitive(False)
             self.hide_button.set_visible(False)
@@ -578,10 +685,14 @@ class MediaWindow(Gtk.Window):
 
         if not self.available():
             return
+        if not self.owns_controls():
+            self.status.set_text(INSTANCE_ERROR)
+            return
         selected = self.selected()
         remote = self.remote.get_text().strip()
-        self.phase = 'connecting'
         self._active_roles = tuple(selected)
+        self._set_phase('connecting')
+        self._update_voice_boost()
         self._active_devices = {
             role: (self.choices[role].get_active_text() or item.get('label', ''))
             for role, item in selected.items()
@@ -600,8 +711,13 @@ class MediaWindow(Gtk.Window):
         def ready():
             if self.phase != 'connecting':
                 return
-            self.phase = 'live'
-            self._update_voice_boost()
+            self._set_phase('live')
+            requested = self._boost_requested
+            self._boost_requested = False
+            if requested and self._can_boost():
+                self._apply_voice_boost(True)
+            else:
+                self._update_voice_boost()
             _save_prefs(self.client, remote, selected)
             roles = ', '.join(ROLES[role].replace('_', '') for role in selected)
             self.set_title(f'Live: {roles} — {TITLE}')
@@ -619,10 +735,10 @@ class MediaWindow(Gtk.Window):
             message += f': {reason}'
         else:
             message += '. Scan again to choose devices.'
-        self.phase = 'idle'
         self._active_roles = ()
         self._active_devices = {}
         self._hidden = False
+        self._set_phase('idle')
         self._reset_voice_boost()
         self.set_title(TITLE)
         self.action.set_label('_Start sharing')
@@ -639,12 +755,16 @@ class MediaWindow(Gtk.Window):
                 self.present_window()
 
     def shutdown(self, *_):
+        if self.phase in ('connecting', 'live', 'stopping'):
+            _write_live_status('idle')
         self._boost_pending = None
         self._active_roles = ()
         self._active_devices = {}
         self._hidden = False
+        self._set_phase('closed')
+        if self.call_panel is not None:
+            self.call_panel.close()
         if self._server is not None:
             self._server.close()
             self._server = None
-        _write_live_status('idle')
         self.controller.close()
