@@ -18,21 +18,24 @@ class ViewerStrip {
     int dragY = 0;
     Uint64 hideAt = 0, clearAt = 0;
     int actions;
-    bool keyboard;
+    bool keyboard, mouse;
+    bool allowOversize = false;
     const char *notice = nullptr;
     bool busy = false;
 
     bool canSend() const { return keyboard && state == Control::Yours && actions >= 0 && !busy; }
     bool canMedia() const { return actions >= 0 && !busy; }
+    bool canFit() const { return mouse && state == Control::Yours; }
+
+public:
+    ViewerStrip(int fd, bool keys, bool pointerRole) : actions(fd), keyboard(keys), mouse(pointerRole) {}
 
     void message(const char *text) {
         notice = text;
         clearAt = SDL_GetTicks64() + 3000;
     }
 
-public:
-    ViewerStrip(int fd, bool keys) : actions(fd), keyboard(keys) {}
-
+    bool oversize() const { return allowOversize; }
     bool reserved() const { return pinned; }
     bool dockedBelow() const { return bottom; }
     void reset() { bar.reset(); }
@@ -54,8 +57,9 @@ public:
         if (!wh) return;
         int size = collapsed ? ControlBar::tabHeight : ControlBar::height;
         int pixels = std::min(h, int(std::lround(double(h) * size / wh)));
+        const char *status = !notice && allowOversize && canFit() ? "No clicks off-screen" : notice;
         bar.draw(renderer, w, pixels, ww, state, hover, pressed, pinned, bottom, collapsed,
-                 canSend(), canMedia(), notice);
+                 canSend(), canMedia(), canFit(), allowOversize, status);
     }
 
     // One local request at a time. Neither command bytes nor clipboard data
@@ -158,8 +162,11 @@ public:
                 cancel();
             } else if (hit == pressed) {
                 if (hit == BarAction::Pin) pinned = !pinned;
-                else if (hit == BarAction::Baton && ControlBar::batonEnabled(state))
-                    action = hit;
+                else if (hit == BarAction::Baton && ControlBar::batonEnabled(state)) action = hit;
+                else if (hit == BarAction::Oversize && canFit()) {
+                    allowOversize = !allowOversize;
+                    notice = nullptr;
+                } else if (hit == BarAction::Fit && canFit()) action = hit;
                 else if (hit == BarAction::Clipboard || hit == BarAction::Media) action = hit;
             }
             pressed = BarAction::Idle;

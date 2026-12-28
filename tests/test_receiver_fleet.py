@@ -517,8 +517,12 @@ class FleetTests(unittest.TestCase):
 
         return env, center, frame, workspace
 
-    def controlled_window(self, mode, mask, *, text=False, pointer=False, **channels):
+    def controlled_window(self, mode, mask, *, text=False, pointer=False, logical=False, **channels):
         env, center, _, switch = self.visibility_desktop()
+        if logical:
+            # Exercise a renderer whose pixels differ from its input units,
+            # including on SDL2-compat which otherwise emulates 1:1 units.
+            env['SDL_VIDEO_WAYLAND_SCALE_TO_DISPLAY'] = '0'
         if pointer:
             # A headless seat needs an actual pointer capability before SDL
             # can receive the compositor's cursor commands.
@@ -709,7 +713,7 @@ class FleetTests(unittest.TestCase):
         rect, client = node['rect'], node['window_rect']
         # Check the rendered status independently of the window manager's
         # caption. Exclude the buttons so a hover change cannot satisfy this.
-        region = f"{rect['x'] + client['x']},{rect['y'] + client['y']} {client['width'] - 560}x44"
+        region = f"{rect['x'] + client['x']},{rect['y'] + client['y']} {client['width'] - 792}x44"
         content = client['width'] // 2, (client['height'] + 44) // 2
 
         def status():
@@ -889,6 +893,87 @@ class FleetTests(unittest.TestCase):
             event = record()
         self.assertEqual(event, (19, 0, 0))
         self.assertEqual(record(), (26, 2, 0))
+
+    @unittest.skipUnless(shutil.which('wayland-scanner') and shutil.which('cc'), 'Needs Wayland seat tools')
+    def test_baton_toolbar_fit_uses_physical_drawable_only_on_click(self):
+        for scale in (1, 2):
+            with self.subTest(scale=scale):
+                peer, _, _, _, record, title, env, cursor = self.controlled_window(
+                    '--baton', 3, pointer=True, logical=True)
+
+                def sway(command):
+                    subprocess.run(['swaymsg', command], env=env, check=True, timeout=3, stdout=subprocess.DEVNULL)
+
+                def resize(w, h, caption, color, channel):
+                    sway(f'output * mode --custom {w * scale}x{h * scale} scale {scale}')
+                    eventually(lambda: (client := title(caption)['window_rect'])
+                               and (client['width'], client['height']) == (w, h))
+                    # Sway can publish new geometry before SDL has switched
+                    # scale. Click only after a new picture has been presented.
+                    peer.sendall(video_frame(env, color, 12346 + channel))
+                    def presented():
+                        ppm = subprocess.check_output(['grim', '-s', '1', '-g', f'{w//2},{h//2} 1x1',
+                                                       '-t', 'ppm', '-'], env=env, timeout=3)
+                        return ppm[-3 + channel] > 225
+                    eventually(presented)
+
+                def fit(w, h, *, pinned, oversize=False):
+                    cursor(-524)
+                    width = 0x8000 | ((w * scale) & ~1)
+                    height = ((h - (44 if pinned else 0)) * scale) & ~1
+                    if oversize:
+                        height |= 0x8000
+                    self.assertEqual(record(), (5, (width << 16) | height, 2))
+
+                def guest_click(x, y):
+                    cursor(x, y)
+                    event = record()
+                    while event[0] == 0:
+                        event = record()
+                    self.assertEqual((event[0], event[2]), (1, 0))
+                    self.assertEqual(record(), (2, event[1], 0))
+
+                peer.sendall(baton_state(1, 3) + struct.pack('>IQ', 0, 0x5346490203))
+                caption = 'Another device has control'
+                title(caption)
+                sway('border none')
+                eventually(lambda: (n := title(caption))['rect']['y'] == 0 and n['border'] == 'none')
+                resize(901, 563, caption, 'lime', 1)
+                cursor(-524)  # No fit or guest events while another device controls.
+                cursor(-82)  # The baton request is an ordering barrier.
+                self.assertEqual(record(), (26, 1, 1))
+                peer.sendall(baton_state(2, 1))
+                self.assertEqual(record(), (26, 2, 2))
+                self.assertEqual(record(), (19, 0, 3))
+                title('You have control')
+                fit(901, 563, pinned=True)
+
+                resize(947, 607, 'You have control', 'blue', 2)
+                # An ordinary guest click is a barrier: the resize emits no Fit.
+                guest_click(947 // 2, (607 + 44) // 2)
+
+                cursor(-188)  # Unpin without moving the strip from the top.
+                cursor(-636)  # Toggle Oversize; checking it alone emits no Fit.
+                guest_click(947 // 2, 607 // 2)
+                cursor(947 // 2, 7, hover=True)  # Reveal if the overlay collapsed.
+                fit(947, 607, pinned=False, oversize=True)
+                cursor(-636)  # Uncheck; the next explicit Fit is safe again.
+                fit(947, 607, pinned=False)
+                cursor(-82)
+                self.assertEqual(record(), (19, 0, 0))  # No extra Fit or leaked button event.
+                self.assertEqual(record(), (26, 2, 0))
+
+    @unittest.skipUnless(shutil.which('wayland-scanner') and shutil.which('cc'), 'Needs Wayland seat tools')
+    def test_baton_toolbar_fit_requires_mouse_role(self):
+        peer, _, _, _, record, title, _, cursor = self.controlled_window('--baton', 1, pointer=True)
+        peer.sendall(baton_state(1, 1) + struct.pack('>IQ', 0, 0x5346490201))
+        self.assertEqual(record(), (26, 1, 2))
+        self.assertEqual(record(), (19, 0, 1))
+        wide = title('You have control')['window_rect']['width'] >= 992
+        cursor(-612 if wide else -524)
+        cursor(-98 if wide else -82)
+        self.assertEqual(record(), (19, 0, 0))
+        self.assertEqual(record(), (26, 1, 0))
 
     @unittest.skipUnless(shutil.which('wtype'), 'Needs wtype')
     def test_baton_preserves_order_and_only_arms_selected_roles(self):

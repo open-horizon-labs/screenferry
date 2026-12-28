@@ -1,4 +1,5 @@
 using System;
+using System.Drawing;
 using System.IO;
 using Screenferry;
 
@@ -128,7 +129,51 @@ Check(!WindowPolicy.SameSelection(inactiveDesktop, inactiveDesktop, owner, owner
     "Recycled HWND on same desktop retained the stream");
 Check(!WindowPolicy.SameSelection(inactiveDesktop, inactiveDesktop, owner, null, 17, 17),
     "Desktop identity bypassed owner protection");
-foreach (int action in new[] { 0, 2, 4, 9, 18 })
+Check(WindowFit.Decode(2, 0x8140, 240, 2) == new WindowFit(320, 240), "Mouse-only fit lost minimum size");
+Check(WindowFit.Decode(3, 0x9000, 2304, 2) == new WindowFit(4096, 2304), "Maximum fit lost width tag");
+foreach (int role in new[] { 0, 1, 6 })
+    Check(WindowFit.Decode(role, 0x8500, 720, 2) == null, "Fit accepted without an approved mouse role");
+foreach (var (x, y, value) in new[] { (1280, 720, 2), (0x8500, 720, 0), (0x8500, 720, -1),
+    (0x8501, 720, 2), (0x8500, 721, 2), (0x813e, 720, 2), (0x8500, 238, 2),
+    (0x9002, 720, 2), (0x8500, 2306, 2), (1280, 0x82d0, 2), (0x8500, 0x8000, 2),
+    (0x8500, 0x82d1, 2), (0x8500, 0x8902, 2), (0x8500, 0xc2d0, 2), (0x9002, 0x8900, 2) })
+    Check(WindowFit.Decode(2, x, y, value) == null, "Malformed fit accepted");
+Check(WindowFit.Resizable(0x10cf0000, 0) && !WindowFit.Resizable(0x10cb0000, 0)
+    && !WindowFit.Resizable(0x18cf0000, 0) && !WindowFit.Resizable(0x50cf0000, 0),
+    "Fit did not distinguish resizable top-level windows from fixed, disabled or child windows");
+foreach (int buttons in new[] { 1, 2, 3 })
+    Check(!WindowFit.Resizable(0x10cf0000, buttons), "Fit interrupted a drag");
+
+var work = new Rectangle(-1920, 40, 1920, 1040);
+var fit = new WindowFit(1280, 720);
+Check(fit.Constrain(work) == fit, "Fit enlarged a smaller requested window");
+Check(new WindowFit(4096, 2304).Constrain(work) == new WindowFit(1848, 1040),
+    "Height cap distorted the frame or left pixels under the taskbar");
+Check(new WindowFit(3840, 1080).Constrain(work) == new WindowFit(1920, 540),
+    "Width cap lost ultrawide aspect");
+Check(new WindowFit(320, 2304).Constrain(work) == new WindowFit(320, 1040),
+    "Aspect cap shrank a narrow window below minimum");
+Check(fit.Constrain(new Rectangle(0, 0, 1280, 200)) == null, "Unreachable work area accepted");
+Check(fit.Fills(new Rectangle(0, 0, 1281, 721)) && !fit.Fills(work),
+    "An odd trailing pixel required restoring a maximized window");
+var visibleFrame = new Rectangle(-700, -30, 600, 400);
+var outerFrame = new Rectangle(-707, -31, 615, 408);
+Check(fit.Place(work, outerFrame, visibleFrame) == new Rectangle(-1287, 39, 1295, 728),
+    "Invisible borders shifted the visible frame off its monitor or under the top taskbar");
+Check(fit.Place(work, visibleFrame, outerFrame) == null, "Stale DWM frame used during restore");
+var oversizedFit = new WindowFit(4096, 2304, Oversize: true);
+Check(WindowFit.Decode(2, 0x9000, 0x8900, 2) == oversizedFit && WindowFit.Decode(1, 0x9000, 0x8900, 2) == null,
+    "Oversize flag lost or granted to keyboard-only viewer");
+Check(oversizedFit.Constrain(work) == oversizedFit && !oversizedFit.Fills(work)
+    && oversizedFit.Place(work, outerFrame, visibleFrame) == new Rectangle(-1927, 39, 4111, 2312),
+    "Oversize was capped, kept maximized, or lost the visible title bar on a negative-origin monitor");
+Check(new WindowFit(2400, 720, Oversize: true).Place(work, new Rectangle(-800, 600, 800, 400),
+    new Rectangle(-800, 600, 800, 400)) == new Rectangle(-1920, 360, 2400, 720),
+    "Oversize width also pushed a reachable bottom edge off-screen");
+Check(fit.Place(work, new Rectangle(-1600, 100, 800, 600), new Rectangle(-1600, 100, 800, 600))
+    == new Rectangle(-1600, 100, 1280, 720), "Fit moved an already reachable origin");
+
+foreach (int action in new[] { 0, 2, 4, 5, 9, 18 })
     Check(!WindowPolicy.TakesPointerFocus(action, 0), "Passive input switched desktops");
 foreach (int action in new[] { 1, 8 })
     Check(WindowPolicy.TakesPointerFocus(action, 0), "First click did not activate desktop");

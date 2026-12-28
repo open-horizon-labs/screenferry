@@ -27,13 +27,13 @@ internal static partial class Program
     [MTAThread]
     private static int Main(string[] args)
     {
-        bool windows = args is ["--list-windows" or "--window-codecs" or "--list-apps"] ||
+        bool windows = args is ["--list-windows" or "--window-codecs" or "--window-fit" or "--list-apps"] ||
             args is ["--launch-app", var launchId] && WindowStream.ValidId(launchId) ||
             WindowStream.Valid(args);
         if (!windows && args is not ([] or ["--broker"] or ["--clipboard"] or ["--clipboard-check"] or
                 ["--clipboard-read"] or ["--clipboard-png"] or ["--clipboard-png-read"] or ["--media-demand"]))
         {
-            Console.Error.WriteLine("Usage: screenferry-accessibility [--broker | --media-demand | --clipboard | --clipboard-check | --clipboard-read | --clipboard-png | --clipboard-png-read | --list-apps | --launch-app ID | --list-windows | --window-codecs | --window ID MASK [--restore] | --window-nv12 ID MASK [--restore] | --window-bgra ID MASK [--restore]]");
+            Console.Error.WriteLine("Usage: screenferry-accessibility [--broker | --media-demand | --clipboard | --clipboard-check | --clipboard-read | --clipboard-png | --clipboard-png-read | --list-apps | --launch-app ID | --list-windows | --window-codecs | --window-fit | --window ID MASK [--restore] | --window-nv12 ID MASK [--restore] | --window-bgra ID MASK [--restore]]");
             return 2;
         }
         try
@@ -266,6 +266,9 @@ internal static partial class Program
                     MediaDemand.Serve(connection, Desktop.Unlocked, pid => OwnsAudioSession(pid, user));
                 }
                 catch (UnauthorizedAccessException) { } // No interactive user.
+                return;
+            case WindowStream.FitMode:
+                connection.WriteByte(WindowStream.FitMode);
                 return;
             case WindowStream.CodecsMode:
                 connection.WriteByte(WindowStream.BgraMode);

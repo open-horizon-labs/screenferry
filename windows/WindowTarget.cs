@@ -16,6 +16,7 @@ namespace Screenferry;
 // after DestroyWindow; a private window property dies with the HWND instead.
 internal sealed class WindowTarget : IDisposable
 {
+    private const int SwShowNoActivate = 4;
     private static readonly string Marker = "Screenferry." + Guid.NewGuid().ToString("N");
     private static readonly Dictionary<nint, WindowTarget> Listed = new();
     private static readonly Timer Expiry = new(_ => Expire(), null, Timeout.Infinite, Timeout.Infinite);
@@ -93,6 +94,16 @@ internal sealed class WindowTarget : IDisposable
         var current = Desktop.AppCandidate(Handle, user, out location, out switching);
         return WindowPolicy.SameSelection(desktopId, location.Id, owner, current, cookie, GetProp(Handle, Marker));
     }
+
+    // A declined fit must neither activate another desktop nor poison the
+    // stream's input grant. Take one selection snapshot, without retries.
+    internal bool FitSelected() => Desktop.Unlocked() && Selected(out var location, out _) && !location.Inactive;
+
+    internal bool CanFit(Microsoft.Win32.SafeHandles.SafeProcessHandle process, int buttons) =>
+        WindowFit.Resizable(GetWindowLongW(Handle, -16), buttons) && Desktop.InputReady()
+        && Desktop.Uncloaked(Handle) && Eligible(Handle) && Desktop.GetAncestor(Handle, 2) == Handle && Pinned(process);
+
+    internal bool RestoreForFit() => ShowWindowAsync(Handle, SwShowNoActivate);
 
     public VirtualDesktop Validate()
     {
@@ -250,11 +261,10 @@ internal sealed class WindowTarget : IDisposable
     {
         if (selection.TakeRestore(Minimized, restore))
         {
-            const int swShowNoActivate = 4;
             Desktop.RequireInteractive();
             if (desktopId == Guid.Empty || !Selected(out _, out _) || Expired)
                 throw new UnauthorizedAccessException();
-            if (Minimized && !ShowWindowAsync(Handle, swShowNoActivate))
+            if (Minimized && !ShowWindowAsync(Handle, SwShowNoActivate))
                 throw new Win32Exception();
             long until = Environment.TickCount64 + 1000;
             while (Minimized)

@@ -253,6 +253,17 @@ while True:
     async def echo(self, data, pts=1234):
         await self.expect(packet(b'\0\0\1\x41' + data, pts))
 
+    async def test_qemu_ignores_explicit_window_fit_even_with_mouse_selected(self):
+        probe = self.enterContext(patch.object(vm, '_supports', return_value=True))
+        await self.start(('mouse',))
+        await self.expect(packet(SMALL))
+        move = record(0, 42, 84, 0)
+        self.writer.write(b'R' + record(19, 0, 0, 2) + record(5, 0x8000 | 1920, 1080, 2)
+                          + record(5, 0x8000 | 1920, 0x8000 | 1080, 2) + move)
+        await self.expect(packet(b'', 0x5346490202) + packet(b'', 0x5346460100))
+        await self.echo(move)
+        probe.assert_not_awaited()
+
     async def test_guest_resize_and_scoped_input_over_the_same_ssh_link(self):
         self.output += packet(WIDE) + packet(WIDE)
         await self.start(('trackpad', 'keyboard'), head=1)

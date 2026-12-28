@@ -138,7 +138,7 @@ async def _greeting(peer, target, *, eligible):
 
 
 async def _supports(command, expected):
-    """Check one fixed capability before opening any display or input channel."""
+    """Check one fixed capability before using a guest extension."""
     # A guest may print a login banner or reject this command. Bound both the
     # response and the time; never buffer an arbitrary SSH stream as a probe.
     local, child = socket.socketpair()
@@ -335,6 +335,15 @@ class _Input:
         return True
 
 
+def _window_fit(record):
+    # Unmarked size notices are automatic viewer layout, never a mutation.
+    _, x, y, value = _RECORD.unpack(record)
+    # The optional oversize flag changes guest placement, not the size limits.
+    width, height = x & 0x7fff, y & 0x7fff
+    return (value == 2 and x & 0x8000 and 320 <= width <= 4096
+            and 240 <= height <= 2304 and not (width | height) & 1)
+
+
 async def _race(*jobs):
     tasks = [asyncio.create_task(job) for job in jobs]
     try:
@@ -348,7 +357,8 @@ async def _race(*jobs):
 
 
 async def _session(peer, tablet, source, sink, valid, allowed, extra_input, adaptive, presented, *,
-                   allow_hevc=False, low_bandwidth=False, allow_444=False, live=None, baton=None, qemu=False):
+                   allow_hevc=False, low_bandwidth=False, allow_444=False, live=None, baton=None, qemu=False,
+                   fit_probe=None):
     clock = asyncio.get_running_loop().time
     fps, maximum = (15, 4_000_000) if low_bandwidth else (60, 40_000_000)
     flow = None
@@ -477,8 +487,12 @@ async def _session(peer, tablet, source, sink, valid, allowed, extra_input, adap
                 publish_baton()
             await _drain(tablet, 'application receiver')
 
+    def can_fit():
+        return baton.armed and inputs.selected & BITS['mouse'] and not any(inputs.buttons.values())
+
     async def controls():
         nonlocal flow
+        fit_supported = None
         while True:
             try:
                 async with asyncio.timeout(_STALL):  # DCS6 sends statistics every second
@@ -510,6 +524,20 @@ async def _session(peer, tablet, source, sink, valid, allowed, extra_input, adap
                 if record[0] == 26:
                     _, epoch, action = _REPORT.unpack(record)
                     baton.command(epoch, action)
+                    continue
+                if record[0] == 5 and fit_probe and _window_fit(record):
+                    if not can_fit():
+                        continue
+                    if fit_supported is None:
+                        # Another viewer can take the seat while SSH is running.
+                        epoch = baton.epoch
+                        fit_supported = await fit_probe()
+                        _check(valid)
+                        if epoch != baton.epoch or not can_fit():
+                            continue
+                    if fit_supported:
+                        sink.write(record)
+                        await _drain(sink, 'application')
                     continue
                 # In particular, neither SFI2 selection, focus changes nor
                 # activity from a waiting viewer can claim input.

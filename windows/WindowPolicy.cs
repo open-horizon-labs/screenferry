@@ -1,4 +1,5 @@
 using System;
+using System.Drawing;
 
 namespace Screenferry;
 
@@ -91,6 +92,53 @@ internal struct WindowSelection(bool minimized)
             throw new UnauthorizedAccessException();
         restorePending = false;
         return iconic;
+    }
+}
+
+// Fit is an addressed window operation, never a pointer or focus event.
+internal readonly record struct WindowFit(int Width, int Height, bool Oversize = false)
+{
+    private const int MinWidth = 320, MinHeight = 240;
+
+    public static WindowFit? Decode(int mask, int x, int y, int value)
+    {
+        // X must be tagged; only Y's high bit opts into off-screen pixels.
+        int width = x ^ 0x8000, height = y & ~0x8000;
+        return mask is 2 or 3 && value == 2 && ((width | height) & 1) == 0
+            && width is >= MinWidth and <= WindowNv12.MaxWidth && height is >= MinHeight and <= WindowNv12.MaxHeight
+            ? new WindowFit(width, height, (y & 0x8000) != 0) : null;
+    }
+
+    public static bool Resizable(int style, int buttons)
+    {
+        const int thickFrame = 0x40000, disabled = 0x08000000, child = 0x40000000;
+        return buttons == 0 && (style & (thickFrame | disabled | child)) == thickFrame;
+    }
+
+    // SendInput cannot reach off-screen WGC pixels. Unless explicitly
+    // requested, stay inside the work area, retaining aspect down to the minima.
+    public WindowFit? Constrain(Rectangle work)
+    {
+        if (Oversize) return work.Width > 0 && work.Height > 0 ? this : null;
+        if (work.Width < MinWidth || work.Height < MinHeight) return null;
+        int width = Math.Min(Width, work.Width), height = Math.Min(Height, work.Height);
+        return new WindowFit(Math.Max(MinWidth, Math.Min(width, Width * height / Height) & ~1),
+            Math.Max(MinHeight, Math.Min(height, Height * width / Width) & ~1));
+    }
+
+    public bool Fills(Rectangle work) => Width == (work.Width & ~1) && Height == (work.Height & ~1);
+
+    // SetWindowPos takes the outer rectangle, including invisible resize
+    // borders. WGC and pointer mapping both use DWM's visible rectangle.
+    public Rectangle? Place(Rectangle work, Rectangle outer, Rectangle frame)
+    {
+        if (frame.Width <= 0 || frame.Height <= 0 || !outer.Contains(frame)) return null;
+        // When oversized, overflow only to the right/bottom so the title
+        // bar stays reachable on the selected monitor.
+        int left = Math.Clamp(frame.Left, work.Left, Math.Max(work.Left, work.Right - Width));
+        int top = Math.Clamp(frame.Top, work.Top, Math.Max(work.Top, work.Bottom - Height));
+        return new Rectangle(left - (frame.Left - outer.Left), top - (frame.Top - outer.Top),
+            Width + outer.Width - frame.Width, Height + outer.Height - frame.Height);
     }
 }
 

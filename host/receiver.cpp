@@ -358,11 +358,13 @@ class Picture {
 public:
     sf::ViewerStrip strip;
 
-    Picture(SDL_Renderer *r, SDL_Window *win, bool showBar, int actions, bool keyboard)
-        : renderer(r), window(win), baton(showBar), texture(r), strip(actions, keyboard) {}
+    Picture(SDL_Renderer *r, SDL_Window *win, bool showBar, int actions, unsigned roles)
+        : renderer(r), window(win), baton(showBar), texture(r),
+          strip(actions, roles & sf::input::keyboard, roles & sf::input::mouse) {}
     ~Picture() { av_frame_free(&frame); }
 
     bool fullChroma() const { return texture.fullChroma(); }
+    SDL_Point videoSize() const { return {texture.width(), texture.height()}; }
 
     // Video projection and pointer unprojection must use the identical
     // drawable rectangle, including any fractional display scaling.
@@ -591,7 +593,7 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
         SDL_CreateRenderer(window.get(), -1, 0), SDL_DestroyRenderer);
     check(bool(renderer));
     if (baton) SDL_SetWindowMinimumSize(window.get(), sf::ControlBar::minWidth, 240 + sf::ControlBar::height);
-    Picture picture(renderer.get(), window.get(), baton, actions, fleet && (*fleet & sf::input::keyboard));
+    Picture picture(renderer.get(), window.get(), baton, actions, fleet.value_or(0));
     auto &strip = picture.strip;
     sf::Viewer viewer(viewerFd);
     picture.draw();
@@ -671,11 +673,40 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
     auto sendControl = [&](uint16_t action) {
         sf::Input::send(26, epoch >> 16, uint16_t(epoch), action);
     };
+    SDL_Point fitTarget{}, beforeFit{};
+    Uint64 fitDeadline = 0;
+    char fitNotice[96];
+    auto requestFit = [&] {
+        if (!canControl() || !ready || !(*fleet & sf::input::mouse)) return;
+        input.focus(true);
+        if (!input.canClick()) {
+            strip.message("Release keys and buttons first");
+            return;
+        }
+        int reserved;
+        auto view = picture.bounds(&reserved);
+        // Use the available drawable, not the old letterboxed image. Match
+        // WindowNv12's even-pixel app limits without distorting the aspect.
+        int w = view.drawableWidth, h = view.drawableHeight - reserved;
+        if (w < 320 || h < 240) {
+            strip.message("Enlarge the viewer first");
+            return;
+        }
+        double scale = std::min({1.0, 4096.0 / w, 2304.0 / h});
+        fitTarget = {std::max(320, int(w * scale) & ~1), std::max(240, int(h * scale) & ~1)};
+        beforeFit = picture.videoSize();
+        // X marks an explicit fit rather than a passive DCS size hint.
+        // Y allows off-screen bounds only for this particular click.
+        sf::Input::send(5, 0x8000 | fitTarget.x, (strip.oversize() ? 0x8000 : 0) | fitTarget.y, 2);
+        strip.message("Fitting window…");
+        fitDeadline = SDL_GetTicks64() + 5500;
+    };
     auto ownership = [&](Control state) {
         // Only APPS2 requires an explicit takeover before every grant.
         if (!baton && state == Control::Yours && owner != Control::Taking)
             throw std::runtime_error("Unexpected control grant. Reopen the window.");
         if (baton && owner == Control::Yours) {
+            fitDeadline = 0;
             input.focus(false); // Clear held keys/buttons even across two grants.
             attachPaste(false);
         }
@@ -706,6 +737,7 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
         if (!strip.pointer(window.get(), e, action, redraw)) return false;
         if (!announced || fleetHidden || minimized || SDL_GetKeyboardFocus() != window.get()) return true;
         if (action == sf::BarAction::Baton) changeControl(owner != Control::Yours);
+        else if (action == sf::BarAction::Fit) requestFit();
         else if (action == sf::BarAction::Media || (action == sf::BarAction::Clipboard && canControl())) {
             input.interruptPaste();
             strip.request(action);
@@ -847,7 +879,21 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
         }
         Feedback report;
         const bool was444 = picture.fullChroma();
-        if (picture.update(*stream, report, fleetHidden && ready, viewer)) {
+        const bool updated = picture.update(*stream, report, fleetHidden && ready, viewer);
+        if (fitDeadline && ready && !fleetHidden) {
+            auto size = picture.videoSize();
+            bool matched = size.x == fitTarget.x && size.y == fitTarget.y;
+            bool changed = size.x != beforeFit.x || size.y != beforeFit.y;
+            // Restoring a maximized app can produce an intermediate frame.
+            if (matched || SDL_GetTicks64() >= fitDeadline) {
+                std::snprintf(fitNotice, sizeof fitNotice, "%s · %d×%d",
+                              matched ? "Fits viewer" : changed ? "App size" : "Size unchanged", size.x, size.y);
+                strip.message(fitNotice);
+                fitDeadline = 0;
+                redraw = true;
+            }
+        }
+        if (updated) {
             picture.draw();
             if (was444 != picture.fullChroma()) setStatus(status);
             if (!ready) {

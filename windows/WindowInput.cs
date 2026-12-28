@@ -41,6 +41,11 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable, 
         int action = record[0], x = BinaryPrimitives.ReadUInt16BigEndian(record[1..]),
             y = BinaryPrimitives.ReadUInt16BigEndian(record[3..]),
             steps = BinaryPrimitives.ReadInt16BigEndian(record[5..]);
+        if (action == 5)
+        {
+            if (WindowFit.Decode(mask, x, y, steps) is { } request) Fit(request);
+            return;
+        }
         using var seat = Seat.EnterScope();
         Cancellation.ThrowIfCancellationRequested();
         switch (action)
@@ -214,6 +219,73 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable, 
         if (SendKey(scan, true)) held[code] = scan;
     }
 
+    private bool ReadyToFit()
+    {
+        var gui = new GuiThreadInfo { Size = Marshal.SizeOf<GuiThreadInfo>() };
+        return !Cancellation.IsCancellationRequested && GetGUIThreadInfo(target.ThreadId, ref gui)
+            && gui.Move == 0 && gui.Capture == 0 && gui.Menu == 0
+            && target.CanFit(process!, active?.buttons ?? 0);
+    }
+
+    private void Fit(WindowFit request)
+    {
+        nint previous = SetThreadDpiAwarenessContext(-4); // PER_MONITOR_AWARE_V2
+        if (previous == 0) return;
+        try
+        {
+            nint hwnd = target.Handle;
+            var monitor = new MonitorInfo { Size = Marshal.SizeOf<MonitorInfo>() };
+            if (!GetMonitorInfoW(MonitorFromWindow(hwnd, 2), ref monitor)) return; // MONITOR_DEFAULTTONEAREST
+            var work = monitor.Work.Bounds;
+            if (request.Constrain(work) is not { } fit) return;
+
+            // No foreground acquisition or synchronous message to the app.
+            // Run selection checks and wait for normal borders outside Seat.
+            bool restore = IsZoomed(hwnd);
+            if (restore)
+            {
+                if (fit.Fills(work) || !target.FitSelected()) return;
+                lock (Seat)
+                {
+                    if (!IsZoomed(hwnd) || !ReadyToFit() || !target.RestoreForFit()) return;
+                }
+            }
+
+            long until = Environment.TickCount64 + 500;
+            while (!Cancellation.IsCancellationRequested && target.Pinned(process!))
+            {
+                if (!IsZoomed(hwnd) && GetWindowRect(hwnd, out var outer)
+                    && DwmGetWindowAttribute(hwnd, 9, out var frame, Marshal.SizeOf<Rect>()) == 0
+                    && fit.Place(work, outer.Bounds, frame.Bounds) is { } next)
+                {
+                    if (next == outer.Bounds || !target.FitSelected()) return;
+                    lock (Seat)
+                    {
+                        if (IsZoomed(hwnd) || !ReadyToFit()) return;
+                        const int noZOrder = 4, noActivate = 0x10, noOwnerZOrder = 0x200, asyncWindowPos = 0x4000;
+                        int flags = noZOrder | noActivate | noOwnerZOrder | asyncWindowPos;
+                        // DefWindowProc clamps WM_WINDOWPOSCHANGING to the desktop's
+                        // maximum tracking size. Skip only that preflight for an
+                        // explicit oversize; WM_SIZE still reaches the selected app.
+                        const int noSendChanging = 0x400;
+                        if (fit.Oversize && (fit.Width > work.Width || fit.Height > work.Height))
+                            flags |= noSendChanging;
+                        SetWindowPos(hwnd, 0, next.X, next.Y, next.Width, next.Height, flags);
+                    }
+                    return;
+                }
+                if (!restore || Environment.TickCount64 >= until) return;
+                Thread.Sleep(15);
+            }
+        }
+        catch (Exception e) when (e is UnauthorizedAccessException or InvalidOperationException
+            or ArgumentException or System.ComponentModel.Win32Exception)
+        {
+            // The selected process or desktop disappeared during its snapshot.
+        }
+        finally { SetThreadDpiAwarenessContext(previous); }
+    }
+
     private void Pointer(int action, int x, int y, int steps)
     {
         // Extended frame bounds and virtual screen metrics must both be physical pixels.
@@ -314,7 +386,17 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable, 
         public readonly int Pack() => X is >= short.MinValue and <= short.MaxValue && Y is >= short.MinValue and <= short.MaxValue
             ? (X & 65535) | Y << 16 : throw new InvalidDataException();
     }
-    [StructLayout(LayoutKind.Sequential)] internal struct Rect { public int Left, Top, Right, Bottom; }
+    [StructLayout(LayoutKind.Sequential)] internal struct Rect
+    {
+        public int Left, Top, Right, Bottom;
+        public readonly System.Drawing.Rectangle Bounds => System.Drawing.Rectangle.FromLTRB(Left, Top, Right, Bottom);
+    }
+    [StructLayout(LayoutKind.Sequential)] private struct MonitorInfo
+    {
+        public int Size;
+        public Rect Monitor, Work;
+        public uint Flags;
+    }
     [StructLayout(LayoutKind.Sequential)] private struct Input { public uint Type; public InputUnion Data; }
     [StructLayout(LayoutKind.Explicit)] private struct InputUnion
     {
@@ -359,6 +441,11 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable, 
     [DllImport("user32.dll")] private static extern bool BringWindowToTop(nint hwnd);
     [DllImport("user32.dll")] private static extern bool AttachThreadInput(uint attach, uint attachTo, bool enable);
     [DllImport("user32.dll")] private static extern nint WindowFromPoint(Point point);
+    [DllImport("user32.dll")] private static extern nint MonitorFromWindow(nint hwnd, int flags);
+    [DllImport("user32.dll")] private static extern bool GetMonitorInfoW(nint monitor, ref MonitorInfo info);
+    [DllImport("user32.dll")] private static extern bool GetWindowRect(nint hwnd, out Rect rect);
+    [DllImport("user32.dll")] private static extern bool IsZoomed(nint hwnd);
+    [DllImport("user32.dll")] private static extern bool SetWindowPos(nint hwnd, nint after, int x, int y, int w, int h, int flags);
     [DllImport("user32.dll")] private static extern int GetSystemMetrics(int index);
     [DllImport("user32.dll")] private static extern uint SendInput(uint count, ref Input input, int size);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern nint SendMessageTimeout(nint hwnd, int msg, nint wParam, nint lParam, int flags, int timeout, out nint result);

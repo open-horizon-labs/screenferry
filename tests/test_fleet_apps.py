@@ -30,6 +30,8 @@ BATON = 'TAILNET APPS3 desk windows '
 TAKE = record(26, 0, 0, 1)
 BACK = record(26, 0, 0, 0)
 SELECT = record(19, 0, 0, 3)
+FIT = record(5, 0x8000 | 1920, 1080, 2)
+OVERSIZE = record(5, 0x8000 | 4096, 0x8000 | 2304, 2)
 
 
 def state(value):
@@ -207,6 +209,91 @@ class ApplicationTests(unittest.IsolatedAsyncioTestCase):
         await self.handshake(view, keys, 'windows-guest-ssh', f'{WIN} --window {token} {mask}',
                              mask, initial=initial)
         return view, keys
+
+    async def test_window_fit_requires_explicit_valid_size_and_probes_once_per_attachment(self):
+        probe = self.enterContext(patch('fleet_vm._supports', side_effect=[True, False]))
+        view, keys = await self.app_window(A, tailnet.PAD, 1, 2)
+        move = record(0, 120, 90, 0)
+        keys.write(baton(1, 2) + record(19, 0, 0, 2) + record(5, 1920, 1080, 2)
+                   + record(5, 1920, 0x8000 | 1080, 2) + record(5, 0x8000 | 1920, 1080, 3))
+        for w, h in ((318, 240), (320, 238), (4098, 2304), (4096, 2306), (321, 240), (320, 241)):
+            keys.write(record(5, 0x8000 | w, h, 2) + record(5, 0x8000 | w, 0x8000 | h, 2))
+        keys.write(move)
+        await self.expect(view, echoed(move))
+        probe.assert_not_awaited()
+
+        minimum = record(5, 0x8000 | 320, 240, 2)
+        maximum = record(5, 0x8000 | 4096, 2304, 2)
+        keys.write(minimum + maximum + OVERSIZE)
+        await self.expect(view, echoed(minimum) + echoed(maximum) + echoed(OVERSIZE))
+        self.assertEqual(probe.await_count, 1)
+        command, expected = probe.await_args.args
+        self.assertEqual(command[-2:], ['windows-guest-ssh', WIN + ' --window-fit'])
+        self.assertEqual(expected, b'FIT')
+
+        # A negative reply is also cached, without disabling ordinary input.
+        other, peer = await self.app_window(B, tailnet.PAD, 1)
+        peer.write(baton(1, 2) + SELECT + FIT + OVERSIZE + move)
+        await self.expect(other, echoed(move))
+        self.assertEqual(probe.await_count, 2)
+        keys.write(FIT)
+        await self.expect(view, echoed(FIT))
+        self.assertEqual(probe.await_count, 2)
+
+    async def test_window_fit_needs_current_ack_mouse_selection_and_no_drag_before_probe(self):
+        probe = self.enterContext(patch('fleet_vm._supports', return_value=True))
+        view, keys = await self.app_window(A, tailnet.PAD, 1)
+        waiting, peer = await self.app_window(B, tailnet.PHONE, 3)
+        peer.write(baton(1, 2) + SELECT + FIT + OVERSIZE + baton(1, 0))
+        await self.expect(waiting, grant(2, 3))
+        requests = FIT + OVERSIZE
+        keys.write(SELECT + requests + baton(1, 2) + requests + record(19, 0, 0, 1) + requests + SELECT)
+        for button in (1, 8):
+            down = record(button, 120, 90, 0)
+            up = record(button + 1, 120, 90, 0)
+            keys.write(down + requests + up)
+            await self.expect(view, echoed(down) + echoed(up))
+        probe.assert_not_awaited()
+        keys.write(FIT + record(19, 0, 0, 0) + requests + SELECT + down + requests + up)
+        await self.expect(view, echoed(FIT) + echoed(down) + echoed(up))
+        self.assertEqual(probe.await_count, 1)
+
+    async def test_window_fit_cannot_cross_a_baton_handoff_during_probe(self):
+        started, resume = asyncio.Event(), asyncio.Event()
+
+        async def probe(command, expected):
+            started.set()
+            await resume.wait()
+            return True
+
+        self.enterContext(patch('fleet_vm._supports', side_effect=probe))
+        view, keys = await self.app_window(A, tailnet.PAD, 1)
+        other, peer = await self.app_window(B, tailnet.PHONE, 3)
+        keys.write(baton(1, 2) + SELECT + OVERSIZE)
+        await asyncio.wait_for(started.wait(), 2)
+        peer.write(baton(1, 1))
+        await self.expect(other, grant(2, 1))
+        await self.expect(view, grant(2, 3))
+        resume.set()
+        keys.write(baton(2, 1))
+        await self.expect(view, grant(3, 1))
+        move = record(0, 63, 14, 0)
+        keys.write(FIT + baton(3, 2) + FIT + SELECT + move + FIT)
+        await self.expect(view, echoed(move) + echoed(FIT))
+
+    async def test_legacy_window_sessions_ignore_fit_even_while_controlling(self):
+        probe = self.enterContext(patch('fleet_vm._supports', return_value=True))
+        move = record(0, 120, 90, 0)
+        view, keys = await self.send(PREFIX + f'windows {A} 3')
+        await self.handshake(view, keys, 'windows-guest-ssh', f'{WIN} --window {A} 3', 3)
+        keys.write(SELECT + FIT + OVERSIZE + move)
+        await self.expect(view, echoed(move))
+        keys.write(record(5, 0, 0, 0))
+        self.assertEqual(await asyncio.wait_for(view.read(), 2), b'')
+        view, keys = await self.show(B)
+        keys.write(TAKE + SELECT + FIT + OVERSIZE + move)
+        await self.expect(view, state(1) + echoed(move))
+        probe.assert_not_awaited()
 
     async def test_device_baton_switches_windows_but_not_clients_on_input(self):
         first, keyboard = await self.app_window(A, tailnet.PAD, 1, 1)

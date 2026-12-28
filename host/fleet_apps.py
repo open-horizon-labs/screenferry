@@ -384,6 +384,10 @@ async def serve(reader, writer, target, alias, args, valid, *, live=None, baton=
             flags.clear()
     if baton and baton.available() and args[0] in baton.seat.minimized:
         command[-1] += ' --restore'
+    async def supports_fit():
+        from remote_shell import ssh
+        return await fleet_vm._supports(ssh(alias, 'screenferry-accessibility.exe', '--window-fit'), b'FIT')
+
 
     if not valid():
         return
@@ -410,7 +414,8 @@ async def serve(reader, writer, target, alias, args, valid, *, live=None, baton=
         job = fleet_vm._session(reader, writer, source, sink, valid, int(args[1]),
                                 extra_input=None, adaptive=False, presented=None, allow_hevc='--hevc' in flags,
                                 low_bandwidth='--low-bandwidth' in flags, allow_444='--text-clarity' in flags,
-                                live=live, baton=baton)
+                                live=live, baton=baton,
+                                fit_probe=supports_fit if baton and target == 'windows' else None)
         # SSH also owns a copy of child for input, so the encoder exiting
         # won't necessarily produce EOF on source. Revoke both together.
         if encoder is not None:

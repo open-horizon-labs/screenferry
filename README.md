@@ -155,6 +155,8 @@ If another device controls the apps, clicks and typing won’t take control away
 
 Drag the grip to the top or bottom edge, or click it to switch edges. **Unpin** hides the bar when you move away. Hover over the small handle to bring it back, or choose **Pin** to keep it visible.
 
+- **Fit Window** resizes the Windows app to the space available in your viewer, leaving room for a pinned strip. It requires mouse control. Click again after resizing the viewer. Some apps restrict their size.
+- **Oversize** is off by default. Check it, then click **Fit Window** to let the app extend past the Windows desktop without changing the display resolution. **You can see off-screen areas but can’t click them.** Uncheck it and click **Fit Window** again to fit within the Windows work area.
 - **Send clipboard** copies one text or PNG item to the mapped Windows clipboard. It requires keyboard control and a Clipferry mapping, but not automatic sync. Accept a PNG in Windows. Nothing is typed; paste in the intended field yourself.
 - **Mediaferry** opens device settings. Opening the panel doesn’t start sharing a microphone, speaker or camera.
 

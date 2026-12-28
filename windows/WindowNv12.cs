@@ -162,7 +162,7 @@ internal sealed class WindowDelta
 // 2x2 chroma box filter; only the inbox H.264 MFT needs limited range.
 internal readonly unsafe struct WindowNv12
 {
-    private const int MaxWidth = 4096, MaxHeight = 2304;
+    internal const int MaxWidth = 4096, MaxHeight = 2304;
     private readonly int sourceWidth, sourceHeight;
     public bool Resample { get; }
     public int Width { get; }

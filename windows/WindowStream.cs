@@ -16,7 +16,7 @@ internal static class WindowStream
 {
     public const byte CodecsMode = 0xf5, BgraMode = 0xf6, Nv12Mode = 0xf9, ListMode = 0xfc, StreamMode = 0xfd;
 
-    public const byte AppsMode = 0xf3, LaunchMode = 0xf4;
+    public const byte FitMode = 0xf1, AppsMode = 0xf3, LaunchMode = 0xf4;
 
     public static bool ValidId(string id) => id.Length == 32 && !id.AsSpan().ContainsAnyExcept("0123456789abcdef");
     public static bool Valid(string[] args) =>
@@ -35,6 +35,7 @@ internal static class WindowStream
         }
         byte mode = args[0] switch
         {
+            "--window-fit" => FitMode,
             "--list-apps" => AppsMode,
             "--launch-app" => LaunchMode,
             "--list-windows" => ListMode,
@@ -46,6 +47,12 @@ internal static class WindowStream
         pipe.WriteByte(mode);
         if (pipe.ReadByte() != mode) throw new IOException();
         using var output = Console.OpenStandardOutput();
+        if (mode == FitMode)
+        {
+            // Only advertise support after the running broker acknowledged it.
+            output.Write("FIT\n"u8);
+            return;
+        }
         if (mode is ListMode or AppsMode or LaunchMode)
         {
             if (mode == LaunchMode) pipe.Write(Encoding.ASCII.GetBytes(args[1]));
