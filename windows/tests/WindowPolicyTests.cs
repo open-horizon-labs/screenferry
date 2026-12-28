@@ -161,6 +161,23 @@ var outerFrame = new Rectangle(-707, -31, 615, 408);
 Check(fit.Place(work, outerFrame, visibleFrame) == new Rectangle(-1287, 39, 1295, 728),
     "Invisible borders shifted the visible frame off its monitor or under the top taskbar");
 Check(fit.Place(work, visibleFrame, outerFrame) == null, "Stale DWM frame used during restore");
+var vdiWork = new Rectangle(0, 0, 2560, 1048);
+foreach (string app in new[] { "WorkSpacesPersonal", "HORIZON-CLIENT" })
+foreach (bool oversize in new[] { false, true })
+{
+    var desktop = new WindowFit(3816, 1510, oversize).Constrain(vdiWork, app);
+    Check(desktop == new WindowFit(2560, 1012), "VDI fit enlarged the container beyond the interactive desktop");
+    var placement = desktop!.Value.Place(vdiWork, new Rectangle(0, 0, 3816, 1510), new Rectangle(0, 0, 3816, 1510));
+    Check(placement is { } area && vdiWork.Contains(area)
+        && WindowPolicy.TargetPoint(area.Left, area.Top, area.Right, area.Bottom, 65535, 65535) == (2559, 1011),
+        "VDI bottom-right click landed outside the work area after returning from Oversize");
+    Check(new WindowFit(3816, 1554, oversize).Constrain(vdiWork, app) == new WindowFit(2560, 1042),
+        "Unpinned VDI fit used the pinned aspect ratio");
+    Check(new WindowFit(1280, 720, oversize).Constrain(vdiWork, app) == fit,
+        "Smaller VDI viewer lost native sizing");
+}
+Check(new WindowFit(3816, 1510, true).Constrain(vdiWork, "Editor") == new WindowFit(3816, 1510, true),
+    "Ordinary apps lost explicit Oversize");
 var oversizedFit = new WindowFit(4096, 2304, Oversize: true);
 Check(WindowFit.Decode(2, 0x9000, 0x8900, 2) == oversizedFit && WindowFit.Decode(1, 0x9000, 0x8900, 2) == null,
     "Oversize flag lost or granted to keyboard-only viewer");

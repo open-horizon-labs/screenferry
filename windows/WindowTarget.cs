@@ -32,6 +32,7 @@ internal sealed class WindowTarget : IDisposable
     public nint Handle { get; }
     internal bool Minimized => IsIconic(Handle);
     public int Pid => owner.Pid;
+    internal string Application => owner.App;
     internal Microsoft.Win32.SafeHandles.SafeProcessHandle? OpenRenderer(int pid) =>
         Desktop.OpenRenderer(pid, user, owner.Pid, owner.Started);
     public uint ThreadId => owner.ThreadId;

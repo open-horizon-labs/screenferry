@@ -237,7 +237,7 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable, 
             var monitor = new MonitorInfo { Size = Marshal.SizeOf<MonitorInfo>() };
             if (!GetMonitorInfoW(MonitorFromWindow(hwnd, 2), ref monitor)) return; // MONITOR_DEFAULTTONEAREST
             var work = monitor.Work.Bounds;
-            if (request.Constrain(work) is not { } fit) return;
+            if (request.Constrain(work, target.Application) is not { } fit) return;
 
             // No foreground acquisition or synchronous message to the app.
             // Run selection checks and wait for normal borders outside Seat.

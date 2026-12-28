@@ -117,9 +117,14 @@ internal readonly record struct WindowFit(int Width, int Height, bool Oversize =
 
     // SendInput cannot reach off-screen WGC pixels. Unless explicitly
     // requested, stay inside the work area, retaining aspect down to the minima.
-    public WindowFit? Constrain(Rectangle work)
+    public WindowFit? Constrain(Rectangle work, string? application = null)
     {
-        if (Oversize) return work.Width > 0 && work.Height > 0 ? this : null;
+        // VDI renderers can stop at the monitor size while the outer HWND
+        // keeps growing. Scale the reachable window in the viewer instead:
+        // its entire image then uses the same transform as pointer input.
+        bool embeddedDesktop = string.Equals(application, "WorkSpacesPersonal", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(application, "horizon-client", StringComparison.OrdinalIgnoreCase);
+        if (Oversize && !embeddedDesktop) return work.Width > 0 && work.Height > 0 ? this : null;
         if (work.Width < MinWidth || work.Height < MinHeight) return null;
         int width = Math.Min(Width, work.Width), height = Math.Min(Height, work.Height);
         return new WindowFit(Math.Max(MinWidth, Math.Min(width, Width * height / Height) & ~1),
