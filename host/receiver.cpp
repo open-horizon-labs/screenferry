@@ -4,6 +4,7 @@
 #include "receiver_timing.hpp"
 #include <array>
 #include "receiver_input.hpp"
+#include "receiver_password.hpp"
 #include "receiver_texture.hpp"
 #include "receiver_visibility.hpp"
 #include "receiver_viewer.hpp"
@@ -622,7 +623,8 @@ void writeClipboard(const char *text) {
 
 void view(const char *title, bool windowMode, bool vm, int control, std::optional<int> paste,
           std::optional<unsigned> fleet, unsigned sshRoles, sf::PasteMode pasteMode, int viewerFd,
-          bool lowBandwidth, bool textClarity, ControlMode controlMode, bool nativeText, int actions, bool desktop) {
+          bool lowBandwidth, bool textClarity, ControlMode controlMode, bool nativeText, int actions, bool desktop,
+          const char *provider, const char *profile) {
     const bool dynamic = windowMode || vm;
     const bool shared = controlMode != ControlMode::Regular;
     const bool baton = controlMode == ControlMode::Baton;
@@ -644,7 +646,9 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
     auto &strip = picture.strip;
     sf::Viewer viewer(viewerFd);
     picture.draw();
-    if (paste && *paste >= 0) std::signal(SIGCHLD, SIG_IGN); // Reap notify-send and wl-copy automatically.
+    if (provider || (paste && *paste >= 0)) std::signal(SIGCHLD, SIG_IGN);
+    sf::PasswordRequest password(provider, profile);
+    if (provider) strip.enablePassword();
     std::unique_ptr<sf::Visibility> visibility;
     if (control >= 0 || fleet) visibility = std::make_unique<sf::Visibility>(window.get());
     if (fleet) {
@@ -756,7 +760,7 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
         return true;
     };
     auto pollAutoFit = [&] {
-        if (!strip.autoFit()) return false;
+        if (!strip.autoFit() || password.pending()) return false;
         if (fleetHidden || (SDL_GetWindowFlags(window.get()) & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED))) {
             autoFit.hide();
             fitFrame.reset();
@@ -805,6 +809,7 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
         else cancelClaimInput();
     };
     auto ownership = [&](Control state) {
+        if (password.pending()) password.fail("Password canceled: control changed.");
         fitFrame.reset();
         const bool requested = owner == Control::Taking;
         // Older APPS3 servers may grant control without a local request.
@@ -856,14 +861,65 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
                SDL_GetKeyboardFocus() == window.get() && input.canFitDesktop();
     };
     bool typingClipboard = false;
+    bool passwordChord = false;
+    auto requestPassword = [&](bool chord) {
+        redraw = true;
+        if (!ready || !announced || fleetHidden || minimized || !canControl() ||
+            SDL_GetKeyboardFocus() != window.get()) strip.message("Take control first");
+        else if (input.clicks.pending() || input.clicks.warning()) strip.message("Check click first");
+        else if (input.pasting() || strip.interacting() || SDL_GetMouseState(nullptr, nullptr) ||
+                 (SDL_GetModState() & (KMOD_SHIFT | KMOD_GUI | KMOD_MODE | KMOD_CAPS)) ||
+                 (!chord && (!input.canTypeText() || (SDL_GetModState() & (KMOD_CTRL | KMOD_ALT)))))
+            strip.message("Check keys & Caps Lock");
+        else password.start();
+    };
+    auto passwordEvent = [&](const SDL_Event &e) {
+        if (e.type == SDL_WINDOWEVENT && e.window.event == SDL_WINDOWEVENT_FOCUS_LOST)
+            passwordChord = false;
+        if (e.type == SDL_KEYDOWN || e.type == SDL_KEYUP) {
+            auto key = e.key.keysym.scancode;
+            auto mod = e.key.keysym.mod;
+            if (key == SDL_SCANCODE_P && passwordChord) {
+                if (e.type == SDL_KEYUP) passwordChord = false;
+                return true;
+            }
+            if (key == SDL_SCANCODE_P && e.type == SDL_KEYDOWN &&
+                (mod & KMOD_CTRL) && (mod & KMOD_ALT) && !(mod & (KMOD_SHIFT | KMOD_GUI | KMOD_MODE))) {
+                if (e.key.repeat) return true;
+                passwordChord = true;
+                if (!password.pending()) requestPassword(true);
+                return true;
+            }
+            if (password.failed() && e.type == SDL_KEYDOWN && key == SDL_SCANCODE_ESCAPE) {
+                password.cancel();
+                return true;
+            }
+            if (password.pending()) {
+                // Release any modifiers already sent before the shortcut.
+                if (e.type == SDL_KEYUP) return false;
+                if (key == SDL_SCANCODE_LCTRL || key == SDL_SCANCODE_RCTRL ||
+                    key == SDL_SCANCODE_LALT || key == SDL_SCANCODE_RALT) return true;
+                password.cancel();
+                return true;
+            }
+        }
+        return false;
+    };
     auto chromeEvent = [&](const SDL_Event &e) {
         if (desktop && strip.enableDesktopFit(desktopFitEligible())) redraw = true;
         if (!sf::Input::pointerEvent(e.type)) return false;
         const bool focused = ready && announced && !fleetHidden && !minimized && SDL_GetKeyboardFocus() == window.get();
         sf::BarAction action = sf::BarAction::Idle;
-        if (!strip.pointer(window.get(), e, action, redraw)) return false;
+        if (!strip.pointer(window.get(), e, action, redraw)) {
+            if (!password.pending()) return false;
+            if (e.type != SDL_MOUSEMOTION) password.cancel();
+            return true;
+        }
         if (!focused) return true;
-        if (action == sf::BarAction::TypeClipboard && canControl()) {
+        if (action == sf::BarAction::CancelPassword) password.cancel();
+        else if (password.pending()) return true;
+        else if (action == sf::BarAction::Password) requestPassword(false);
+        else if (action == sf::BarAction::TypeClipboard && canControl()) {
             if (input.clicks.pending()) strip.message("Check click first");
             else if (SDL_GetModState() & (KMOD_CTRL | KMOD_ALT | KMOD_SHIFT | KMOD_GUI | KMOD_CAPS) ||
                      SDL_GetMouseState(nullptr, nullptr) || !input.typeClipboard())
@@ -981,6 +1037,7 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
                     input.clicks.receive(e.user.code);
                     continue;
                 }
+                if (provider && passwordEvent(e)) continue;
                 if (typingClipboard && (e.type == SDL_MOUSEBUTTONDOWN || e.type == SDL_MOUSEWHEEL))
                     input.interruptPaste();
                 if (shared && e.type >= SDL_USEREVENT + unsigned(Control::Watching) &&
@@ -1080,6 +1137,20 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
             picture.detach();
             setStatus(status);
             stream.reset();
+        }
+        if (provider) {
+            if (password.pending()) {
+                if (!ready || !announced || !canControl() || input.clicks.pending() || input.clicks.warning())
+                    password.fail("Password canceled: check control and the selected field.");
+                else {
+                    // Authorization can temporarily cover or retile the viewer.
+                    // Only begin typing when it is visible and focused again.
+                    const bool active = !fleetHidden && !minimized && SDL_GetKeyboardFocus() == window.get();
+                    password.poll(input, active, typingClipboard);
+                }
+                if (typingClipboard) strip.typingClipboard(true);
+            }
+            if (strip.passwordMessage(password.message(), password.failed())) redraw = true;
         }
         if (typingClipboard) {
             // Never resume a password across a focus change, hidden window or
@@ -1235,6 +1306,13 @@ int main(int argc, char **argv) {
     const bool lowBandwidth = argc >= 6 && !std::strcmp(argv[argc - 1], "--low-bandwidth");
     const bool textClarity = argc >= 4 && !std::strcmp(argv[argc - 1], "--text-clarity");
     if (lowBandwidth || textClarity) --argc;
+    const char *provider = nullptr, *profile = nullptr;
+    if (argc >= 5 && !std::strcmp(argv[argc - 3], "--password-profile")) {
+        provider = argv[argc - 2];
+        profile = argv[argc - 1];
+        if (!sf::PasswordRequest::valid(provider, profile)) return 2;
+        argc -= 3;
+    }
     if (argc >= 4) {
         const char *flag = argv[argc - 1];
         if (!std::strcmp(flag, "--clipferry-ctrl-v") || !std::strcmp(flag, "--clipferry-paste=ctrl-v")) {
@@ -1273,9 +1351,10 @@ int main(int argc, char **argv) {
         if (fleetMode) fleet = argv[3][0] - '0';
         else sshRoles = argv[3][0] - '0';
     } else if (argc != 2 && !(argc == 3 && sshVM)) {
-        std::fputs("Usage: screenferry-view --probe-hevc | --probe-text-clarity | TITLE [--native-text | --kvm MASK | --window MASK | --dynamic [MASK] [--text-clarity] | --fleet MASK [--dynamic | --window | --show | --baton] [--low-bandwidth | --text-clarity]]\n", stderr);
+        std::fputs("Usage: screenferry-view --probe-hevc | --probe-text-clarity | TITLE [--native-text | --kvm MASK | --window MASK | --dynamic [MASK] [--text-clarity] | --fleet MASK [--dynamic | --window | --show | --baton [--password-profile PROVIDER PROFILE]] [--low-bandwidth | --text-clarity]]\n", stderr);
         return 2;
     }
+    if (provider && (!baton || !(*fleet & sf::input::keyboard))) return 2;
     std::signal(SIGPIPE, SIG_IGN);
     av_log_set_level(AV_LOG_QUIET);
     try {
@@ -1337,7 +1416,7 @@ int main(int argc, char **argv) {
         SDL_EnableScreenSaver();
         view(argv[1], window || fleetWindow, vm, control, paste, fleet, sshRoles, pasteMode, viewerFd,
              lowBandwidth, textClarity, watching ? ControlMode::Show : baton ? ControlMode::Baton : ControlMode::Regular,
-             nativeText, actions, desktop);
+             nativeText, actions, desktop, provider, profile);
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
         SDL_Quit();

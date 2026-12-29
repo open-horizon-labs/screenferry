@@ -26,6 +26,7 @@ class ViewerStrip {
     bool isFullscreen = false;
     bool allowOversize = false, automaticFit = false;
     const char *notice = nullptr;
+    std::string passwordNotice;
     const char *warning = nullptr;
     bool typing = false;
     bool canType() const { return bar.keyboard && state == Control::Yours && !busy && !warning && !typing; }
@@ -92,6 +93,20 @@ public:
         return true;
     }
 
+    void enablePassword() { bar.passwordAvailable = true; }
+    bool passwordMessage(const char *text, bool failed) {
+        if (!text && !bar.passwordPrompt) return false;
+        if (text && passwordNotice == text && bar.passwordError == failed) return false;
+        passwordNotice = text ? text : "";
+        if (bar.passwordPrompt != (text != nullptr) || bar.passwordError != failed)
+            pressed = hover = BarAction::Idle;
+        bar.passwordPrompt = text != nullptr;
+        bar.passwordError = failed;
+        collapsed = false;
+        hideAt = SDL_GetTicks64() + 3000;
+        notice = nullptr;
+        return true;
+    }
     void typingClipboard(bool active) {
         typing = active;
         notice = nullptr;
@@ -104,7 +119,7 @@ public:
         notice = nullptr;
     }
     bool interacting() const { return busy || pressed != BarAction::Idle || localButtons.any(); }
-    int height(int width) const { return ControlBar::barHeight(width); }
+    int height(int width) const { return bar.barHeight(width); }
     bool reserved() const { return pinned; }
     bool dockedBelow() const { return bottom; }
     void reset() { bar.reset(); }
@@ -118,10 +133,14 @@ public:
         pressed = BarAction::Idle; // A click cannot straddle a new grant.
         notice = nullptr;
     }
+    static bool sensitive(BarAction action) {
+        return action == BarAction::Baton || action == BarAction::TypeClipboard ||
+               action == BarAction::Password || action == BarAction::CancelPassword;
+    }
     void leave() {
         inside = false;
         hover = BarAction::Idle;
-        if (pressed == BarAction::Baton || pressed == BarAction::TypeClipboard) pressed = BarAction::Idle;
+        if (sensitive(pressed)) pressed = BarAction::Idle;
         hideAt = SDL_GetTicks64() + 1800;
     }
     void cancel() {
@@ -133,11 +152,12 @@ public:
         if (!wh) return;
         int size = collapsed ? ControlBar::tabHeight : height(ww);
         int pixels = std::min(h, int(std::lround(double(h) * size / wh)));
-        const char *status = warning ? warning : typing ? "Typing… Esc to stop" : notice;
+        const char *status = bar.passwordPrompt ? passwordNotice.c_str() :
+                             warning ? warning : typing ? "Typing… Esc to stop" : notice;
         if (!status && allowOversize && canFit()) status = "No clicks off-screen";
         bar.draw(renderer, w, pixels, ww, state, hover, pressed, pinned, bottom, collapsed,
                  canSend(), canMedia(), bar.desktop ? canFitDesktop() : canFit(),
-                 allowOversize, automaticFit, status, isFullscreen, warning != nullptr, canType());
+                 allowOversize, automaticFit, status, isFullscreen, warning != nullptr || bar.passwordError, canType());
     }
 
     // One local request at a time. Neither command bytes nor clipboard data
@@ -210,7 +230,8 @@ public:
             notice = nullptr;
             changed = true;
         }
-        if (!pinned && !collapsed && !inside && !typing && pressed == BarAction::Idle && !desktopTarget.x && now >= hideAt) {
+        if (!pinned && !collapsed && !inside && !typing && !bar.passwordPrompt &&
+            pressed == BarAction::Idle && !desktopTarget.x && now >= hideAt) {
             collapsed = true;
             changed = true;
         }
@@ -238,7 +259,7 @@ public:
         SDL_GetWindowSize(window, &w, &h);
         const int size = collapsed ? ControlBar::tabHeight : height(w);
         const int local = bottom ? y - (h - size) : y;
-        BarAction hit = ControlBar::hit(w, x, local, collapsed, bar.desktop, bar.mediaAvailable);
+        BarAction hit = bar.hit(w, x, local, collapsed);
         bool over = collapsed ? hit == BarAction::Reveal : local >= 0 && local < size;
         if (over && collapsed) {
             collapsed = false;
@@ -248,7 +269,7 @@ public:
         // The click following a hover reveal must never activate a button
         // that happened to appear under the pointer.
         if (revealing) {
-            if (ControlBar::hit(w, x, bottom ? y - (h - ControlBar::tabHeight) : y, true) == BarAction::Reveal)
+            if (bar.hit(w, x, bottom ? y - (h - ControlBar::tabHeight) : y, true) == BarAction::Reveal)
                 hit = BarAction::Reveal;
             else revealing = false;
         }
@@ -259,7 +280,7 @@ public:
         inside = over;
         if (hover != hit) redraw = true;
         hover = hit;
-        if ((pressed == BarAction::Baton || pressed == BarAction::TypeClipboard) &&
+        if (sensitive(pressed) &&
             ((e.type == SDL_MOUSEMOTION && hit != pressed) || e.type == SDL_MOUSEBUTTONDOWN)) {
             pressed = BarAction::Idle;
             redraw = true;
@@ -269,7 +290,8 @@ public:
             if (!over && !chord) return false;
             localButtons.set(e.button.button);
             if (!chord && e.button.button == SDL_BUTTON_LEFT) {
-                pressed = hit == BarAction::TypeClipboard && !canType() ? BarAction::Idle : hit;
+                const bool type = hit == BarAction::TypeClipboard || hit == BarAction::Password;
+                pressed = type && !canType() ? BarAction::Idle : hit;
                 dragY = y;
                 redraw = true;
             }
@@ -293,7 +315,8 @@ public:
                     notice = nullptr;
                 } else if (hit == BarAction::Fit && canFit()) action = hit;
                 else if (hit == BarAction::AutoFit && bar.mouse) action = hit;
-                else if (hit == BarAction::TypeClipboard && canType()) action = hit;
+                else if (hit == BarAction::CancelPassword) action = hit;
+                else if ((hit == BarAction::TypeClipboard || hit == BarAction::Password) && canType()) action = hit;
                 else if (hit == BarAction::Clipboard && (!bar.desktop || canSend())) action = hit;
                 else if (hit == BarAction::Media && (!bar.desktop || canMedia())) action = hit;
             }
