@@ -27,6 +27,9 @@ _FRAME_TIMEOUT = 10
 _RELEASE = _RECORD.pack(4, 0, 0, 0)
 # Gateway to Windows broker only; older brokers ignore the 'FAST' tag.
 _FAST = _RECORD.pack(5, 0x4641, 0x5354, 3)
+_CLICK_OFFER = _RECORD.pack(6, 0x5346, 0x434b, 3)
+_CLICK_PROBE = _RECORD.pack(5, 0x5346, 0x434b, 3)
+_CLICK_REPLY = 0x5346430400000000
 
 
 def _check(valid):
@@ -163,7 +166,8 @@ async def _supports(command, expected):
                 await _stop(proc)
 
 
-async def _frame(source, tablet, valid, mode, hevc, first=False, *, send=None, allow_444=False, wide=False):
+async def _frame(source, tablet, valid, mode, hevc, first=False, *, send=None, allow_444=False, wide=False,
+                 clicks=None):
     while True:
         try:
             async with asyncio.timeout(2):
@@ -190,6 +194,12 @@ async def _frame(source, tablet, valid, mode, hevc, first=False, *, send=None, a
                 hevc = False
                 header = await source.readexactly(_PACKET.size)
             size, pts = _PACKET.unpack(header)
+            if (not size and not first and not downgrade and clicks is not None
+                    and pts & ~0xffff == _CLICK_REPLY):
+                _check(valid)
+                if clicks.reply(pts & 0xffff):
+                    tablet.write(header)
+                return None
             if not 0 < size <= 8 * 1024 * 1024 or pts <= 10 or pts >> 48:
                 raise ValueError('Invalid VM video record')
             frame = await source.readexactly(size)
@@ -217,12 +227,35 @@ async def _frame(source, tablet, valid, mode, hevc, first=False, *, send=None, a
     return mode, pts, hevc, len(frame)
 
 
+class _Clicks:
+    """One APPS3 stream. Keep only the last forwarded press of this grant."""
+
+    def __init__(self):
+        self.probed = False
+        self.ready = False
+        self.pending = None
+
+    def reply(self, payload):
+        if not self.probed or payload == 1:
+            raise ValueError('Invalid application click reply')
+        if not payload:
+            if self.ready:
+                return False
+            self.ready = True
+            return True
+        if payload >> 1 != self.pending:
+            return False  # Late, unsolicited, or already consumed.
+        self.pending = None
+        return True
+
+
 class _Input:
     """Merge the iPad (None), pointer generations and tagged keyboard grants.
     Only the last owner of a guest button or key can release it."""
 
-    def __init__(self, sink, allowed):
+    def __init__(self, sink, allowed, clicks=None):
         self.sink = sink
+        self.clicks = clicks
         self.allowed = allowed
         self.selected = 0
         self.held = {}
@@ -284,7 +317,7 @@ class _Input:
             return self.release(source)
         if len(record) != _RECORD.size:
             raise ValueError('Invalid pointer record')
-        action, x, y, _ = _RECORD.unpack(record)
+        action, x, y, steps = _RECORD.unpack(record)
         if action == 4:
             return self.release(source)
         if action in (1, 8):
@@ -302,6 +335,12 @@ class _Input:
                 return
         elif action not in (0, 3, 10):
             raise ValueError('Invalid pointer action')
+        if action in (1, 8) and self.clicks and self.clicks.ready and 0 < steps <= 0x7fff:
+            self.clicks.pending = steps
+        elif steps and action not in (3, 10):
+            # Steps are otherwise reserved. Don't pass a tag to a legacy
+            # broker, a VM, or a broker still waiting to signal readiness.
+            record = _RECORD.pack(action, x, y, 0)
         self.position = x, y
         self.sink.write(record)
 
@@ -313,6 +352,8 @@ class _Input:
             self.release(None)
             self._release_keys(None)
             self.selected = value
+            if self.clicks:
+                self.clicks.pending = None
         elif action in (17, 18):
             if self.selected & BITS['keyboard'] and not x and not y and value in KEY_CODES:
                 self._key(None, action, value)
@@ -357,7 +398,7 @@ async def _race(*jobs):
 
 async def _session(peer, tablet, source, sink, valid, allowed, extra_input, adaptive, presented, *,
                    allow_hevc=False, low_bandwidth=False, allow_444=False, live=None, baton=None, wide=False,
-                   fit_probe=None, desktop_hint=False):
+                   fit_probe=None, desktop_hint=False, click_receipts=False):
     clock = asyncio.get_running_loop().time
     fps, maximum = (15, 4_000_000) if low_bandwidth else (60, 40_000_000)
     flow = None
@@ -414,7 +455,8 @@ async def _session(peer, tablet, source, sink, valid, allowed, extra_input, adap
         if adaptive:
             tablet.write(_FEEDBACK_OFFER)
         await tablet.drain()
-    inputs = _Input(sink, allowed)
+    clicks = _Clicks() if click_receipts and baton and allowed & BITS['mouse'] else None
+    inputs = _Input(sink, allowed, clicks)
     opted_in = asyncio.Event() if adaptive else None
     sequence = 1  # The initial keyframe has already been presented.
 
@@ -428,8 +470,12 @@ async def _session(peer, tablet, source, sink, valid, allowed, extra_input, adap
                 with suppress(TimeoutError):
                     await asyncio.wait_for(credit.wait(), delay)
                 _check(valid)
-            size, pts, hevc, length = await _frame(source, tablet, valid, size, hevc, send=transmit,
-                                                   allow_444=allow_444, wide=wide)
+            picture = await _frame(source, tablet, valid, size, hevc, send=transmit,
+                                   allow_444=allow_444, wide=wide, clicks=clicks)
+            if picture is None:  # Control packets are never pictures or presentation credits.
+                await _drain(tablet, 'application receiver')
+                continue
+            size, pts, hevc, length = picture
             sequence = (sequence + 1) & 0xffffffff
             if flow:
                 now = clock()
@@ -534,6 +580,11 @@ async def _session(peer, tablet, source, sink, valid, allowed, extra_input, adap
                     await _drain(sink, 'console bridge')
                 continue
             if baton:
+                if clicks and record == _CLICK_OFFER:
+                    if not clicks.probed:
+                        clicks.probed = True
+                        sink.write(_CLICK_PROBE)
+                    continue
                 if record[0] == 26:
                     _, epoch, action = _REPORT.unpack(record)
                     if baton.command(epoch, action):

@@ -29,9 +29,47 @@ def region(x, y, w, h, pixels):
     return struct.pack('>HHHH', x, y, w, h) + pixels
 
 
+def receipt(payload):
+    return struct.pack('>IQ', 0, 0x5346430400000000 | payload)
+
+
 @unittest.skipUnless(FILTER.exists() and shutil.which('brotli') and shutil.which('ffmpeg'),
                      'Requires window-filter, brotli and ffmpeg')
 class WindowFilterTests(unittest.TestCase):
+    def test_click_receipts_follow_first_picture_without_a_redraw(self):
+        self.assertEqual(sp.check_output([FILTER, '--probe-click-receipts']), b'CLICKS\n')
+        nv12 = block(b'SFNB', 320, 240, bytes(320 * 240 * 3 // 2))
+        bgra = block(b'SFBG', 320, 240, bytes(320 * 240 * 4))
+        replies = receipt(0) + receipt(2) + receipt(0xffff)
+        for args, base in (([], nv12), (['--low-bandwidth'], nv12), (['--text-clarity'], bgra)):
+            with self.subTest(args=args):
+                wire = io.BytesIO(sp.check_output([FILTER, *args], input=base + replies,
+                                                   env={**os.environ, 'SCREENFERRY_ENCODER': ''}, timeout=5))
+                self.assertEqual(wire.read(12), struct.pack('>HHff', 320, 240, 1, 1))
+                size, _ = struct.unpack('>IQ', wire.read(12))
+                self.assertGreater(size, 0)
+                self.assertEqual(len(wire.read(size)), size)
+                self.assertEqual(wire.read(), replies)
+
+    def test_reject_early_or_malformed_click_receipts(self):
+        base = block(b'SFBG', 320, 240, bytes(320 * 240 * 4))
+        for name, wire in {
+            'early': receipt(0) + base,
+            'zero tag blocked': base + receipt(1),
+            'oversize tag': base + receipt(0x10000),
+            'other control': base + struct.pack('>IQ', 0, 0x5346430100),
+            'short': base + receipt(2)[:-1],
+        }.items():
+            with self.subTest(name=name):
+                result = sp.run([FILTER, '--text-clarity'], input=wire, capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                stream = io.BytesIO(result.stdout)
+                if name != 'early':
+                    stream.read(12)
+                    size, _ = struct.unpack('>IQ', stream.read(12))
+                    stream.read(size)
+                self.assertFalse(stream.read())
+
     def test_armed_timing_matches_source_blocks_and_actual_picture_tags(self):
         blocks = [block(b'SFBG', 320, 240, color * (320 * 240))
                   for color in (b'\0\0\xff\xff', b'\xff\0\xff\0')]
@@ -211,8 +249,13 @@ class WindowFilterTests(unittest.TestCase):
         with client, child, client.makefile('rb', buffering=12) as stream:
             client.settimeout(5)
 
+            receipts = []
+
             def picture():
-                size, _ = struct.unpack('>IQ', stream.read(12))
+                size, pts = struct.unpack('>IQ', stream.read(12))
+                while not size:
+                    receipts.append(struct.pack('>IQ', size, pts))
+                    size, pts = struct.unpack('>IQ', stream.read(12))
                 data = stream.read(size)
                 self.assertEqual(len(data), size)
                 return data
@@ -220,9 +263,10 @@ class WindowFilterTests(unittest.TestCase):
             with sp.Popen([FILTER, '--text-clarity'], stdin=child, stdout=child) as proc:
                 child.close()
                 try:
-                    client.sendall(first + left + right)
+                    client.sendall(first + receipt(0) + left + receipt(3) + right)
                     self.assertEqual(stream.read(12), struct.pack('>HHff', w, h, 1, 1))
                     frames = [picture(), picture(), picture()]
+                    self.assertEqual(receipts, [receipt(0), receipt(3)])
                     # On a slow encoder the two patches may be sent separately.
                     if select.select([client], [], [], 0.8)[0]:
                         frames.append(picture())

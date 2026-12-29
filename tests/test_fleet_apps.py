@@ -33,6 +33,9 @@ SELECT = record(19, 0, 0, 3)
 FIT = record(5, 0x8000 | 1920, 1080, 2)
 OVERSIZE = record(5, 0x8000 | 4096, 0x8000 | 2304, 2)
 FAST = record(5, 0x4641, 0x5354, 3)
+CLICK_OFFER = record(6, 0x5346, 0x434b, 3)
+CLICK_PROBE = record(5, 0x5346, 0x434b, 3)
+CLICK_READY = packet(b'', 0x5346430400000000)
 RELEASE = record(4, 0, 0, 0)
 
 
@@ -245,6 +248,77 @@ class ApplicationTests(unittest.IsolatedAsyncioTestCase):
         keys.write(HELLO)
         self.assertEqual(await asyncio.wait_for(view.read(), 2), b'')
 
+    async def test_click_replies_require_probe_and_match_only_the_latest_forwarded_down(self):
+        accepted = packet(b'', 0x5346430400000002)
+        blocked = packet(b'', 0x534643040000ffff)
+        fresh = packet(b'', 0x5346430400000006)
+        # Delay the first reply until a later press, then repeat both replies.
+        self.code = _FIRST_FRAME + f'''while data := sys.stdin.buffer.read(7):
+    if data == {CLICK_PROBE!r}:
+        out.write({CLICK_READY!r})
+    elif data[0] == 8:
+        out.write({(accepted + blocked) * 2!r})
+    elif data[0] == 1 and data[-1] == 3:
+        out.write({fresh!r})
+    elif data == {RELEASE!r}:
+        out.write({packet(b'', 0x5346430400000004)!r})
+    out.write({echoed(bytes(7))[:-7]!r} + data)
+    out.flush()
+'''
+        view, keys = await self.app_window(A, tailnet.PAD, 0)
+        left = record(1, 12, 14, 1)
+        right = record(8, 20, 16, 32767)
+        up = record(2, 12, 14, 0)
+        keys.write(CLICK_PROBE + CLICK_OFFER * 2 + SELECT + left)
+        await self.expect(view, CLICK_READY + echoed(CLICK_PROBE))
+        await self.take(view, keys)
+        keys.write(left + baton(2, 2) + left + SELECT + left + left + up + right)
+        await self.expect(view, echoed(FAST) + echoed(left) + echoed(up) + blocked + echoed(right))
+        # A grant change must invalidate pending presses even on this channel.
+        pending = record(1, 12, 14, 2)
+        keys.write(pending + up)
+        await self.expect(view, echoed(pending) + echoed(up))
+        keys.write(baton(2, 0))
+        await self.revoked(view, 3, 0, record(9, 12, 14, 0))
+        await self.take(view, keys, 3)
+        keys.write(baton(4, 2) + SELECT + record(1, 12, 14, 0x8000) + up)
+        await self.expect(view, echoed(FAST) + echoed(record(1, 12, 14, 0)) + echoed(up))
+        next_press = record(1, 12, 14, 3)
+        keys.write(next_press + up)
+        await self.expect(view, fresh + echoed(next_press) + echoed(up))
+
+    async def test_click_offer_ignored_without_mouse_and_no_tags_before_ready(self):
+        view, keys = await self.app_window(A, tailnet.PAD, 0, 1)
+        keys.write(CLICK_OFFER)
+        await self.take(view, keys)
+        keys.write(baton(2, 2) + CLICK_OFFER + record(19, 0, 0, 1) + record(17, 0, 0, 4))
+        await self.expect(view, echoed(FAST) + echoed(record(17, 30, 0, 0)))
+        second, mouse = await self.app_window(B, tailnet.PAD, 3)
+        mouse.write(CLICK_OFFER)
+        await self.expect(second, echoed(CLICK_PROBE))
+        await self.take(second, mouse)
+        mouse.write(baton(2, 2) + SELECT + CLICK_PROBE + record(1, 1, 2, 42) + record(2, 1, 2, 42))
+        await self.expect(second, echoed(FAST) + echoed(record(1, 1, 2, 0)) + echoed(record(2, 1, 2, 0)))
+
+    async def test_only_receipt_capable_local_filter_allows_probe(self):
+        self.enterContext(patch.dict(os.environ, SCREENFERRY_ENCODER='sfenc0:10.1.1.2:1234',
+                                     SCREENFERRY_NV12_GUEST='windows-guest-ssh'))
+        self.enterContext(patch('fleet_apps._FILTER', Path(sys.executable)))
+        self.code = 'import sys; sys.stdout.buffer.write(b"SFNB")\n' + _STREAM
+        for supported, token in [(False, A), (True, B)]:
+            with patch('fleet_vm._supports', return_value=supported) as probe:
+                view, keys = await self.send(BATON + f'{token} 3')
+                guest = await self.handshake(view, keys, 'windows-guest-ssh',
+                                             f'{WIN} --window-nv12 {token} 3', 3, initial=0)
+                probe.assert_awaited_once_with([Path(sys.executable), '--probe-click-receipts'], b'CLICKS')
+                await self.take(view, keys)
+                keys.write(baton(2, 2) + CLICK_OFFER + SELECT + record(1, 2, 3, 0))
+                await self.expect(view, echoed(FAST) + (echoed(CLICK_PROBE) if supported else b'')
+                                  + echoed(record(1, 2, 3, 0)))
+                keys.close()
+                await asyncio.wait_for(guest.wait(), 2)
+                await asyncio.wait_for(self.children['encoder'].wait(), 2)
+
     async def test_window_fit_requires_explicit_valid_size_and_probes_once_per_attachment(self):
         probe = self.enterContext(patch('fleet_vm._supports', side_effect=[True, False]))
         view, keys = await self.app_window(A, tailnet.PAD, 0, 2)
@@ -330,12 +404,12 @@ class ApplicationTests(unittest.IsolatedAsyncioTestCase):
         move = record(0, 120, 90, 0)
         view, keys = await self.send(PREFIX + f'windows {A} 3')
         await self.handshake(view, keys, 'windows-guest-ssh', f'{WIN} --window {A} 3', 3)
-        keys.write(SELECT + FIT + OVERSIZE + FAST + move)
+        keys.write(SELECT + FIT + OVERSIZE + FAST + CLICK_OFFER + CLICK_PROBE + move)
         await self.expect(view, echoed(move))
         keys.write(record(5, 0, 0, 0))
         self.assertEqual(await asyncio.wait_for(view.read(), 2), b'')
         view, keys = await self.show(B)
-        keys.write(TAKE + SELECT + FIT + OVERSIZE + FAST + move)
+        keys.write(TAKE + SELECT + FIT + OVERSIZE + FAST + CLICK_OFFER + CLICK_PROBE + move)
         await self.expect(view, state(1) + echoed(move))
         probe.assert_not_awaited()
 

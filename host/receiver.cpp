@@ -48,6 +48,7 @@ struct Feedback {
 
 enum class ControlMode { Regular, Show, Baton };
 using sf::Control;
+constexpr Uint32 clickReceipt = SDL_USEREVENT + unsigned(Control::Returning) + 1;
 
 const char *controlNotice(Control state, bool baton) {
     switch (state) {
@@ -191,6 +192,15 @@ class Stream {
                                 throw std::runtime_error("Invalid window control update. Reopen the window.");
                             batonEpoch = epoch;
                             wake(Control(unsigned(Control::Watching) + state), epoch);
+                            continue;
+                        }
+                        if (controlMode == ControlMode::Baton && offered && (*fleet & sf::input::mouse) &&
+                            (pts >> 16) == 0x534643040000ULL && uint16_t(pts) != 1) {
+                            SDL_Event event{};
+                            event.type = clickReceipt;
+                            event.user.code = uint16_t(pts);
+                            if (SDL_PushEvent(&event) != 1)
+                                throw std::runtime_error("Cannot report click status. Reopen the window.");
                             continue;
                         }
                         // fleet_vm announces each new guest mode twice (native
@@ -677,6 +687,8 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
             if (auto notice = controlNotice(baton && !announced ? Control::Waiting : owner, baton))
                 caption.append(" — ").append(notice);
         }
+        if (baton && canControl() && input.clicks.warning())
+            caption.append(" — ").append(input.clicks.warning());
         if (baton && canControl() && *fleet != 3)
             caption.append(*fleet == sf::input::keyboard ? " — Keyboard only" : " — Mouse only");
         if (inputPaused) caption.append(" — Input paused");
@@ -799,6 +811,8 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
         if (!baton && state == Control::Yours && owner != Control::Taking)
             throw std::runtime_error("Unexpected control grant. Reopen the window.");
         if (baton && owner == Control::Yours) {
+            input.clicks.reset();
+            strip.clickWarning(nullptr);
             fitDeadline = 0;
             input.focus(false); // Clear held keys/buttons even across two grants.
             attachPaste(false);
@@ -841,6 +855,7 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
         return ready && announced && !fleetHidden && !minimized && canControl() &&
                SDL_GetKeyboardFocus() == window.get() && input.canFitDesktop();
     };
+    bool typingClipboard = false;
     auto chromeEvent = [&](const SDL_Event &e) {
         if (desktop && strip.enableDesktopFit(desktopFitEligible())) redraw = true;
         if (!sf::Input::pointerEvent(e.type)) return false;
@@ -848,7 +863,16 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
         sf::BarAction action = sf::BarAction::Idle;
         if (!strip.pointer(window.get(), e, action, redraw)) return false;
         if (!focused) return true;
-        if (desktop && action == sf::BarAction::FitDesktop) {
+        if (action == sf::BarAction::TypeClipboard && canControl()) {
+            if (input.clicks.pending()) strip.message("Check click first");
+            else if (SDL_GetModState() & (KMOD_CTRL | KMOD_ALT | KMOD_SHIFT | KMOD_GUI | KMOD_CAPS) ||
+                     SDL_GetMouseState(nullptr, nullptr) || !input.typeClipboard())
+                strip.message("Check keys & Caps Lock");
+            else {
+                typingClipboard = true;
+                strip.typingClipboard(true);
+            }
+        } else if (desktop && action == sf::BarAction::FitDesktop) {
             if (!desktopFitEligible() || strip.interacting() || SDL_GetMouseState(nullptr, nullptr)) return true;
             int reserved;
             const auto view = picture.bounds(&reserved);
@@ -947,12 +971,18 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
     for (;;) {
         SDL_Event e;
         redraw = false;
-        if (SDL_WaitEventTimeout(&e, canControl() && input.pasting() ? (pasteMode == sf::PasteMode::Kvm ? 8 : 16) : 100)) {
+        if (SDL_WaitEventTimeout(&e, canControl() && input.pasting() ? (input.typingClipboard() ? 8 : 16) : 100)) {
             do {
                 if (e.type == SDL_QUIT) return;
                 if (e.type == SDL_KEYDOWN || e.type == SDL_TEXTINPUT ||
                     e.type == SDL_MOUSEBUTTONDOWN || e.type == SDL_MOUSEWHEEL)
                     viewer.invalidate(); // Local takeover supersedes an earlier screenshot.
+                if (e.type == clickReceipt) {
+                    input.clicks.receive(e.user.code);
+                    continue;
+                }
+                if (typingClipboard && (e.type == SDL_MOUSEBUTTONDOWN || e.type == SDL_MOUSEWHEEL))
+                    input.interruptPaste();
                 if (shared && e.type >= SDL_USEREVENT + unsigned(Control::Watching) &&
                     e.type <= SDL_USEREVENT + unsigned(Control::Busy)) {
                     if (baton && uint32_t(e.user.code) != epoch + 1) cancelClaimInput();
@@ -1022,6 +1052,10 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
             } while (SDL_PollEvent(&e));
         }
         if (hasStrip && strip.tick()) redraw = true;
+        if (baton && strip.clickWarning(input.clicks.warning())) {
+            setStatus(status);
+            redraw = true;
+        }
         const bool hidden = visibility && visibility->hidden();
         // A fleet lease is not a resumable SSH channel. Keep receiving
         // references, pings and revocations, but don't present or ACK frames
@@ -1047,7 +1081,27 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
             setStatus(status);
             stream.reset();
         }
-        if (canControl() && (pasteMode == sf::PasteMode::Kvm || (paste && *paste >= 0))) {
+        if (typingClipboard) {
+            // Never resume a password across a focus change, hidden window or
+            // new grant, even if SDL has not processed its revoke event yet.
+            const bool active = ready && announced && !fleetHidden && !minimized && canControl() &&
+                                SDL_GetKeyboardFocus() == window.get();
+            const auto result = input.typingClipboard() ? input.pollPaste(active) : sf::PasteResult::Idle;
+            if (!input.typingClipboard()) {
+                typingClipboard = false;
+                strip.typingClipboard(false);
+                if (active) {
+                    switch (result) {
+                        case sf::PasteResult::Sent: strip.message("Keystrokes sent"); break;
+                        case sf::PasteResult::NoText: strip.message("Copy text first"); break;
+                        case sf::PasteResult::TooLarge: strip.message("256 characters max"); break;
+                        case sf::PasteResult::Unsupported: strip.message("Printable US ASCII only"); break;
+                        default: strip.message("Typing stopped"); break;
+                    }
+                }
+                redraw = true;
+            }
+        } else if (canControl() && (pasteMode == sf::PasteMode::Kvm || (paste && *paste >= 0))) {
             // Report retries even when the probe gets a reply in the same poll.
             if (input.pasteState() != shown) showPaste();
             showPaste(input.pollPaste(ready && announced && !fleetHidden && !minimized &&
@@ -1133,6 +1187,9 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
                 if (!fleetHidden) picture.draw();
             }
             focus(!fleetHidden && SDL_GetKeyboardFocus() == window.get());
+            // Legacy gateways ignore statistics. Keep ordinary down records
+            // unchanged until the broker explicitly returns SFCK support.
+            if (baton && (roles & sf::input::mouse)) sf::Input::send(6, 0x5346, 0x434b, 3);
             std::fputs("READY\n", stderr);
             viewer.ready();
             if (!fleetHidden) attachPaste(true);

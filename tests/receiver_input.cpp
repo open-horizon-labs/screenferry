@@ -19,6 +19,15 @@ static sf::Clipboard::Text readSample() {
     ++reads;
     return {strdup(sample.c_str()), std::free};
 }
+static unsigned wiped;
+static sf::Clipboard::Text readSensitive() {
+    ++reads;
+    return {strdup(sample.c_str()), [](void *p) {
+        for (size_t i = 0; i < sample.size(); ++i) assert(static_cast<char *>(p)[i] == 0);
+        ++wiped;
+        std::free(p);
+    }};
+}
 
 int main() {
     int channel[2];
@@ -467,6 +476,7 @@ int main() {
         sf::Input denied(pair[0], readSample, fleet, 2, sf::PasteMode::CtrlV);
         denied.videoAttached(true);
         denied.focus(true);
+        assert(!denied.typeClipboard());
         if (fleet && *fleet) expect({19, 0, 0, 0, 0, 0, 2});
         v(denied);
         v(denied, KMOD_LCTRL);
@@ -525,6 +535,7 @@ int main() {
     noRequest();
     vm.videoAttached(true);
     probe();
+    assert(!vm.typeClipboard() && !reads);
     v(vm); // Checking is not an authorization. Don't queue a paste.
     noRequest();
     vm.videoAttached(false);
@@ -1171,6 +1182,151 @@ int main() {
         expect({4, 0, 0, 0, 0, 0, 0});
         close(p[1]);
     }
+
+    {
+        sf::Input fleet(-1, readSensitive, 3, 3, sf::PasteMode::Standard, nullptr, clock);
+        const auto prior = reads;
+        assert(!fleet.typeClipboard());
+        fleet.focus(true);
+        expect({19, 0, 0, 0, 0, 0, 3});
+        key(fleet, SDL_SCANCODE_A, true);
+        usb(4, true);
+        assert(!fleet.typeClipboard());
+        key(fleet, SDL_SCANCODE_A, false);
+        usb(4, false);
+        SDL_Event event{};
+        event.type = SDL_TEXTEDITING;
+        event.edit.text[0] = 'x';
+        fleet.handle(event, {});
+        assert(!fleet.typeClipboard());
+        event.edit.text[0] = 0;
+        fleet.handle(event, {});
+        event = {};
+        event.type = SDL_MOUSEBUTTONDOWN;
+        event.button.button = SDL_BUTTON_LEFT;
+        fleet.handle(event, {0, 0, 100, 100});
+        expect({1, 0, 0, 0, 0, 0, 0});
+        assert(!fleet.typeClipboard());
+        event.type = SDL_MOUSEBUTTONUP;
+        fleet.handle(event, {0, 0, 100, 100});
+        expect({2, 0, 0, 0, 0, 0, 0});
+        v(fleet, KMOD_LCTRL | KMOD_LALT);
+        usb(25, true);
+        usb(25, false);
+        assert(reads == prior);
+
+        auto reject = [&](std::string value, Result result) {
+            sample = std::move(value);
+            assert(fleet.typeClipboard() && fleet.typingClipboard());
+            assert(!fleet.typeClipboard());
+            assert(fleet.pollPaste(true) == result && !fleet.typingClipboard());
+            assert(wiped == reads - prior);
+            quiet();
+        };
+        reject("", Result::NoText);
+        reject("a\n", Result::Unsupported);
+        reject("a\t", Result::Unsupported);
+        reject("a\xc3\xa9", Result::Unsupported);
+        reject(std::string(300, 'a'), Result::TooLarge);
+
+        auto step = [&](int usage, bool down, Result result = Result::Idle) {
+            tick += 8ms;
+            assert(fleet.pollPaste(true) == result);
+            usb(usage, down);
+        };
+        auto gap = [&] {
+            tick += 22ms;
+            assert(fleet.pollPaste(true) == Result::Idle);
+            quiet(); // A normal 8 ms transition here would start the next character early.
+        };
+        sample = "aa";
+        assert(fleet.typeClipboard());
+        step(4, true);
+        step(4, false);
+        gap();
+        step(4, true);
+        step(4, false, Result::Sent);
+
+        assert(fleet.typeClipboard());
+        step(4, true);
+        step(4, false);
+        gap();
+        key(fleet, SDL_SCANCODE_ESCAPE, true);
+        key(fleet, SDL_SCANCODE_ESCAPE, false);
+        tick += 30ms;
+        assert(fleet.pollPaste(true) == Result::Idle && !fleet.typingClipboard());
+        quiet();
+
+        sample = "z |~!";
+        assert(fleet.typeClipboard() && !fleet.typeClipboard());
+        step(29, true);
+        event = {};
+        event.type = SDL_MOUSEMOTION;
+        fleet.handle(event, {0, 0, 100, 100});
+        expect({0, 0, 0, 0, 0, 0, 0});
+        assert(fleet.pollPaste(true) == Result::Idle);
+        quiet();
+        step(29, false);
+        gap();
+        step(44, true);
+        step(44, false);
+        gap();
+        step(225, true);
+        for (int code : {49, 53, 30}) {
+            step(code, true);
+            step(code, false);
+            if (code != 30) gap();
+        }
+        step(225, false, Result::Sent);
+        assert(!fleet.typingClipboard() && wiped == reads - prior);
+
+        sample.assign(256, 'A');
+        auto start = [&] {
+            assert(fleet.typeClipboard());
+            step(225, true);
+            step(4, true);
+        };
+        auto released = [&] {
+            usb(4, false);
+            usb(225, false);
+            assert(!fleet.typingClipboard() && wiped == reads - prior);
+        };
+        start();
+        key(fleet, SDL_SCANCODE_ESCAPE, true);
+        key(fleet, SDL_SCANCODE_ESCAPE, false);
+        released();
+        quiet();
+        start();
+        key(fleet, SDL_SCANCODE_B, true);
+        released();
+        usb(5, true);
+        key(fleet, SDL_SCANCODE_B, false);
+        usb(5, false);
+        start();
+        tick += 3s;
+        assert(fleet.pollPaste(true) == Result::Failed);
+        released();
+        start();
+        fleet.focus(false);
+        released();
+        expect({19, 0, 0, 0, 0, 0, 0});
+        assert(fleet.pollPaste(true) == Result::Idle);
+        quiet();
+    }
+    {
+        sf::Input desktop(-1, readSensitive, {}, 1, sf::PasteMode::Standard, nullptr, clock);
+        desktop.focus(true);
+        sample = "\\";
+        assert(desktop.typeClipboard());
+        assert(desktop.pollPaste(true) == Result::Idle);
+        expectKey(KEY_BACKSLASH, true);
+        tick += 8ms;
+        assert(desktop.pollPaste(true) == Result::Sent);
+        expectKey(KEY_BACKSLASH, false);
+        assert(desktop.typeClipboard()); // Destruction must wipe an unpolled item too.
+    }
+    expect({4, 0, 0, 0, 0, 0, 0});
+    quiet();
 
     // Physical computers have no clipboard broker. Only the explicit chord
     // may read local text, and only a focused keyboard can type it.

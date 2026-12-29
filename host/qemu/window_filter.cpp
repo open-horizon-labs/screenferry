@@ -64,6 +64,10 @@ bool read_exact(uint8_t *data, size_t size, Wait& wait, bool boundary = false) {
 
 int main(int argc, char **argv) {
     if (argc == 2 && !std::strcmp(argv[1], "--probe-text-clarity")) return sf::probe_text_clarity();
+    if (argc == 2 && !std::strcmp(argv[1], "--probe-click-receipts")) {
+        std::puts("CLICKS");
+        return 0;
+    }
     if (argc == 2 && !std::strcmp(argv[1], "--probe-window-regions")) {
         std::puts("REGIONS");
         return 0;
@@ -125,6 +129,22 @@ int main(int argc, char **argv) {
         };
         uint8_t header[12];
         while (read_exact(header, sizeof header, wait, true)) {
+            if (!AV_RB32(header)) {
+                // Only READY or a nonzero 15-bit press tag plus its result.
+                // A receipt neither flushes pending damage nor waits for a redraw.
+                const uint64_t receipt = AV_RB64(header + 4);
+                if (!encoder.encodedAt() || (receipt >> 16) != 0x534643040000ULL ||
+                    (receipt & 0xffff) == 1)
+                    throw std::runtime_error("Invalid window click receipt");
+                size_t sent = 0;
+                while (sent < sizeof header) {
+                    const ssize_t n = write(STDOUT_FILENO, header + sent, sizeof header - sent);
+                    if (n < 0 && errno == EINTR) continue;
+                    if (n <= 0) throw std::runtime_error("Cannot write window click receipt");
+                    sent += n;
+                }
+                continue;
+            }
             const auto header_at = timing.enabled() ? av_gettime_relative() : 0;
             const int w = AV_RB16(header + 4), h = AV_RB16(header + 6);
             const bool reset = width != w || height != h;

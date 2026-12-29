@@ -26,6 +26,9 @@ class ViewerStrip {
     bool isFullscreen = false;
     bool allowOversize = false, automaticFit = false;
     const char *notice = nullptr;
+    const char *warning = nullptr;
+    bool typing = false;
+    bool canType() const { return bar.keyboard && state == Control::Yours && !busy && !warning && !typing; }
     bool busy = false, desktopFitReady = false;
     SDL_Point desktopTarget{};
     uint8_t desktopReply[5]{};
@@ -79,6 +82,20 @@ public:
         clearAt = SDL_GetTicks64() + 3000;
     }
 
+    bool clickWarning(const char *text) {
+        if (warning == text) return false;
+        warning = text;
+        if (warning) {
+            collapsed = false;
+            hideAt = SDL_GetTicks64() + 3000;
+        }
+        return true;
+    }
+
+    void typingClipboard(bool active) {
+        typing = active;
+        notice = nullptr;
+    }
     void fullscreen(bool active) { isFullscreen = active; }
     bool oversize() const { return allowOversize; }
     bool autoFit() const { return automaticFit; }
@@ -104,7 +121,7 @@ public:
     void leave() {
         inside = false;
         hover = BarAction::Idle;
-        if (pressed == BarAction::Baton) pressed = BarAction::Idle;
+        if (pressed == BarAction::Baton || pressed == BarAction::TypeClipboard) pressed = BarAction::Idle;
         hideAt = SDL_GetTicks64() + 1800;
     }
     void cancel() {
@@ -116,10 +133,11 @@ public:
         if (!wh) return;
         int size = collapsed ? ControlBar::tabHeight : height(ww);
         int pixels = std::min(h, int(std::lround(double(h) * size / wh)));
-        const char *status = !notice && allowOversize && canFit() ? "No clicks off-screen" : notice;
+        const char *status = warning ? warning : typing ? "Typing… Esc to stop" : notice;
+        if (!status && allowOversize && canFit()) status = "No clicks off-screen";
         bar.draw(renderer, w, pixels, ww, state, hover, pressed, pinned, bottom, collapsed,
                  canSend(), canMedia(), bar.desktop ? canFitDesktop() : canFit(),
-                 allowOversize, automaticFit, status, isFullscreen);
+                 allowOversize, automaticFit, status, isFullscreen, warning != nullptr, canType());
     }
 
     // One local request at a time. Neither command bytes nor clipboard data
@@ -192,7 +210,7 @@ public:
             notice = nullptr;
             changed = true;
         }
-        if (!pinned && !collapsed && !inside && pressed == BarAction::Idle && !desktopTarget.x && now >= hideAt) {
+        if (!pinned && !collapsed && !inside && !typing && pressed == BarAction::Idle && !desktopTarget.x && now >= hideAt) {
             collapsed = true;
             changed = true;
         }
@@ -241,8 +259,8 @@ public:
         inside = over;
         if (hover != hit) redraw = true;
         hover = hit;
-        if (pressed == BarAction::Baton &&
-            ((e.type == SDL_MOUSEMOTION && hit != BarAction::Baton) || e.type == SDL_MOUSEBUTTONDOWN)) {
+        if ((pressed == BarAction::Baton || pressed == BarAction::TypeClipboard) &&
+            ((e.type == SDL_MOUSEMOTION && hit != pressed) || e.type == SDL_MOUSEBUTTONDOWN)) {
             pressed = BarAction::Idle;
             redraw = true;
         }
@@ -251,7 +269,7 @@ public:
             if (!over && !chord) return false;
             localButtons.set(e.button.button);
             if (!chord && e.button.button == SDL_BUTTON_LEFT) {
-                pressed = hit;
+                pressed = hit == BarAction::TypeClipboard && !canType() ? BarAction::Idle : hit;
                 dragY = y;
                 redraw = true;
             }
@@ -275,6 +293,7 @@ public:
                     notice = nullptr;
                 } else if (hit == BarAction::Fit && canFit()) action = hit;
                 else if (hit == BarAction::AutoFit && bar.mouse) action = hit;
+                else if (hit == BarAction::TypeClipboard && canType()) action = hit;
                 else if (hit == BarAction::Clipboard && (!bar.desktop || canSend())) action = hit;
                 else if (hit == BarAction::Media && (!bar.desktop || canMedia())) action = hit;
             }

@@ -798,6 +798,89 @@ class FleetTests(unittest.TestCase):
         self.assertEqual(record(), (26, 6, 0))
 
     @unittest.skipUnless(shutil.which('wayland-scanner') and shutil.which('cc'), 'Needs Wayland seat tools')
+    def test_baton_click_receipts_follow_latest_press_not_video_or_old_grants(self):
+        peer, _, _, _, record, title, env, click = self.controlled_window('--baton', 3, pointer=True)
+        peer.sendall(baton_state(1, 0) + struct.pack('>IQ', 0, 0x5346490203))
+        self.assertEqual(record(include_reports=True), (6, 0x5346434b, 3))
+
+        def reply(payload):
+            peer.sendall(struct.pack('>IQ', 0, 0x5346430400000000 | payload))
+
+        def grant(epoch):
+            peer.sendall(baton_state(epoch, 1))
+            self.assertEqual(record(), (26, epoch, 2))
+            self.assertEqual(record(), (19, 0, 3))
+            return title('You have control')
+
+        def press():
+            click(client['width'] // 2, (client['height'] + 44) // 2)
+            event = record()
+            while event[0] == 0:
+                event = record()
+            self.assertEqual(event[0], 1)
+            self.assertGreater(event[2], 0)
+            self.assertEqual(record(), (2, event[1], 0))
+            return event[2] << 1
+
+        reply(0)
+        node = grant(2)
+        client = node['window_rect']
+        tag = press()
+        reply(tag | 1)
+        title('Click blocked')
+        # The warning must paint without receiving any new video frame.
+        rect = node['rect']
+        sample = f"{rect['x']+client['x']+49},{rect['y']+client['y']+22} 1x1"
+
+        def indicator():
+            return subprocess.check_output(['grim', '-g', sample, '-t', 'ppm', '-'], env=env, timeout=3)[-3:]
+
+        eventually(lambda: indicator()[0] > 220 and indicator()[2] < 150)
+        new = press()
+        reply(new)
+        eventually(lambda: indicator()[0] < 140 and indicator()[1] > 190)
+        unanswered = press()
+        title('Click unconfirmed')
+        peer.sendall(baton_state(3, 3))
+        self.assertEqual(record(), (19, 0, 0))
+        self.assertNotIn('Click unconfirmed', title('Another viewer has control')['name'])
+        grant(4)
+        current = press()
+        self.assertNotEqual(current, unanswered)
+        reply(current | 1)
+        title('Click blocked')
+        reply(unanswered)
+        self.assertEqual(record(include_reports=True)[0], 6)
+        self.assertIn('Click blocked', title('You have control')['name'])
+
+    @unittest.skipUnless(shutil.which('wayland-scanner') and shutil.which('cc') and shutil.which('wl-copy'),
+                         'Needs Wayland seat and clipboard tools')
+    def test_type_clipboard_requires_keyboard_control_and_uses_only_keys(self):
+        peer, _, _, _, record, title, env, click = self.controlled_window('--baton', 1, pointer=True)
+        peer.sendall(baton_state(1, 0) + struct.pack('>IQ', 0, 0x5346490201))
+        title('Click or type')
+        # Only the disposable compositor's clipboard, never the login session.
+        subprocess.run(['wl-copy', '--type', 'text/plain'], input=b'a!B', env=env, check=True, timeout=4)
+        click(-620)
+        self.assertEqual(record(include_reports=True)[0], 6, 'Typing must not take the baton')
+        click()
+        self.assertEqual(record(), (26, 1, 1))
+        peer.sendall(baton_state(2, 1))
+        self.assertEqual(record(), (26, 2, 2))
+        self.assertEqual(record(), (19, 0, 1))
+        title('You have control')
+        click(-620)
+        for action, usage in [(17, 4), (18, 4), (17, 225), (17, 30), (18, 30), (17, 5), (18, 5), (18, 225)]:
+            self.assertEqual(record(), (action, 0, usage))
+        self.assertEqual(record(include_reports=True)[0], 6, 'Never send Enter or a paste chord')
+        subprocess.run(['wl-copy', '--type', 'text/plain'], input=b'no\nsubmit',
+                       env=env, check=True, timeout=4)
+        click(-620)
+        click()
+        self.assertEqual(record(), (19, 0, 0), 'Reject the whole multiline item')
+        self.assertEqual(record(), (26, 2, 0))
+
+    @unittest.skipUnless(shutil.which('wayland-scanner') and shutil.which('cc'), 'Needs Wayland seat tools')
     def test_baton_first_click_after_focus_return_and_toolbar_retake(self):
         peer, _, workspace, _, record, title, _, click = self.controlled_window('--baton', 3, pointer=True)
         peer.sendall(baton_state(1, 1) + struct.pack('>IQ', 0, 0x5346490203))
@@ -1000,7 +1083,7 @@ class FleetTests(unittest.TestCase):
         actions.settimeout(3)
 
         def request(width, height):
-            click(-728)
+            click(-864)
             self.assertEqual(actions.recv(5, socket.MSG_WAITALL), struct.pack('>cHH', b'D', width, height))
             self.assertEqual(record(), (5, (0xe000 | width) << 16 | 0xe000 | height, 3))
 
@@ -1008,9 +1091,9 @@ class FleetTests(unittest.TestCase):
         request(client['width'] & ~1, (client['height'] - 44) & ~1)
         # No second operation while a fragmented actual-mode reply is pending.
         actions.sendall(b'D\x07')
-        click(-728)
+        click(-864)
         actions.sendall(b'\x80\x04\x38')
-        click(-612)
+        click(-748)
         eventually(lambda: title('Demo')['fullscreen_mode'])
         peer.sendall(video_frame(env, 'lime', 12346))
         eventually(lambda: subprocess.check_output(
@@ -1022,7 +1105,7 @@ class FleetTests(unittest.TestCase):
         actions.sendall(b'-')
         click(-98)
         self.assertEqual(record(), (19, 0, 0))  # No Windows input or app Fit record.
-        click(-728)
+        click(-864)
         click(-324)
         self.assertEqual(actions.recv(1), b'M', 'Paused controls must not resize the desktop')
 
@@ -1038,7 +1121,7 @@ class FleetTests(unittest.TestCase):
         self.assertEqual(record(), (19, 0, 2))
         cursor()
         self.assertEqual(record(), (19, 0, 0))
-        cursor(-612)  # Fullscreen, not the app viewer's remote Fit.
+        cursor(-748)  # Fullscreen, not the app viewer's remote Fit.
         eventually(lambda: title('Input paused')['fullscreen_mode'])
         # Sway updates its tree before SDL has processed the new geometry.
         # Wait for a fresh presentation; pausing input must leave video live.
@@ -1219,7 +1302,7 @@ class FleetTests(unittest.TestCase):
         eventually(lambda: title('')['window_rect']['width'] == 1280)
         grant(left, read_left)
         title('You have control')
-        click(-675)
+        click(-811)
         fit(read_left, 1280, 720 - 44)
 
         right, _, _, _, read_right, focused, _, toggle = self.controlled_window(
@@ -1256,14 +1339,14 @@ class FleetTests(unittest.TestCase):
         self.assertEqual(record(), (26, 1, 2))
         self.assertEqual(record(), (19, 0, 3))
         client = title('You have control')['window_rect']
-        click(-675)
+        click(-811)
         self.assertEqual(record(), (5, ((0x8000 | client['width']) << 16) | (client['height'] - 44), 2))
         click(-222)
         self.assertEqual(record(), (5, ((0x8000 | client['width']) << 16) | client['height'], 2))
         subprocess.run(['swaymsg', 'fullscreen enable'], env=env, check=True, timeout=3, stdout=subprocess.DEVNULL)
         self.assertEqual(record(), (5, (0x8500 << 16) | 720, 2))
         click(640, 7, hover=True)
-        click(-675)
+        click(-811)
         subprocess.run(['swaymsg', 'fullscreen disable'], env=env, check=True, timeout=3, stdout=subprocess.DEVNULL)
         eventually(lambda: not title('You have control')['fullscreen_mode'])
         for _ in range(2):
@@ -1275,8 +1358,8 @@ class FleetTests(unittest.TestCase):
         peer.sendall(baton_state(1, 1) + struct.pack('>IQ', 0, 0x5346490201))
         self.assertEqual(record(), (26, 1, 2))
         self.assertEqual(record(), (19, 0, 1))
-        wide = title('You have control')['window_rect']['width'] >= 992
-        cursor(-612 if wide else -524)
+        wide = title('You have control')['window_rect']['width'] >= 1120
+        cursor(-728 if wide else -524)
         cursor(-98 if wide else -82)
         self.assertEqual(record(), (19, 0, 0))
         self.assertEqual(record(), (26, 1, 0))

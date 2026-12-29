@@ -12,7 +12,7 @@
 namespace sf {
 
 enum class Control { Waiting, Watching, Yours, Paused, Busy, Taking, Returning };
-enum class BarAction { Idle, Move, Oversize, Fit, AutoFit, Clipboard, Media, Pin, Baton, Reveal, Pause, Fullscreen, FitDesktop };
+enum class BarAction { Idle, Move, Oversize, Fit, AutoFit, Clipboard, TypeClipboard, Media, Pin, Baton, Reveal, Pause, Fullscreen, FitDesktop };
 
 class ControlBar {
 public:
@@ -54,7 +54,7 @@ public:
     void draw(SDL_Renderer *renderer, int drawableWidth, int barPixelHeight, int windowWidth,
               Control state, BarAction hover, BarAction pressed, bool pinned, bool bottom,
               bool collapsed, bool canSend, bool canMedia, bool canFit, bool oversize, bool autoFit,
-              const char *notice, bool fullscreen = false) {
+              const char *notice, bool fullscreen, bool warning, bool canType) {
         if (drawableWidth <= 0 || barPixelHeight <= 0 || windowWidth <= 0) return;
         int y = 0;
         if (bottom) {
@@ -79,7 +79,7 @@ public:
         }
         const int width = collapsed ? tabWidth : windowWidth;
         const auto content = std::make_tuple(width, state, hover, pressed, pinned, bottom, collapsed,
-                                             canSend, canMedia, canFit, oversize, autoFit, fullscreen);
+                                             canSend, canMedia, canFit, oversize, autoFit, fullscreen, warning, canType);
         if (!notice || collapsed) notice = "";
         if (content != cached || cachedNotice != notice) {
             void *pixels;
@@ -91,7 +91,7 @@ public:
             auto *cr = cairo_create(surface);
             cairo_scale(cr, double(dest.w) / width, double(dest.h) / (collapsed ? tabHeight : barHeight(width)));
             paint(cr, width, state, hover, pressed, pinned, bottom, collapsed,
-                  canSend, canMedia, canFit, oversize, autoFit, notice, fullscreen);
+                  canSend, canMedia, canFit, oversize, autoFit, notice, fullscreen, warning, canType);
             const auto status = cairo_status(cr);
             cairo_destroy(cr);
             cairo_surface_destroy(surface);
@@ -104,7 +104,7 @@ public:
     }
 
 private:
-    static constexpr int tabWidth = 88, inset = 5, stackedWidth = 544, regularWidth = 992;
+    static constexpr int tabWidth = 88, inset = 5, stackedWidth = 544, regularWidth = 1120;
     static int tabLeft(int width) { return (width - tabWidth) / 2; }
 
     struct Button {
@@ -114,7 +114,8 @@ private:
         int left(int windowWidth) const { return (center < 0 ? windowWidth + center : center) - width / 2; }
         int top(int windowWidth, bool desktop) const {
             return height * (!desktop && row == 1 && windowWidth < stackedWidth &&
-                             (action == BarAction::Clipboard || action == BarAction::Media) ? 2 : row);
+                             (action == BarAction::Clipboard || action == BarAction::TypeClipboard ||
+                              action == BarAction::Media) ? 2 : row);
         }
         BarAction actionFor(bool desktop, bool mediaAvailable) const {
             if (!mediaAvailable && action == BarAction::Media) return BarAction::Idle;
@@ -127,12 +128,13 @@ private:
             }
         }
     };
-    using Buttons = Button[8];
+    using Buttons = Button[9];
     static const Buttons &buttonsFor(int width, bool desktop) {
         static constexpr Buttons desktopRegular = {
             {BarAction::Move, 20, 32},
-            {BarAction::FitDesktop, -728, 104},
-            {BarAction::Fit, -612, 112},
+            {BarAction::FitDesktop, -864, 104},
+            {BarAction::Fit, -748, 112},
+            {BarAction::TypeClipboard, -620, 136},
             {BarAction::Clipboard, -470, 156},
             {BarAction::Media, -324, 120},
             {BarAction::Pin, -222, 64},
@@ -143,8 +145,9 @@ private:
             {BarAction::Move, 20, 32},
             {BarAction::FitDesktop, -636, 104},
             {BarAction::Fit, -524, 104},
-            {BarAction::Clipboard, -398, 132},
-            {BarAction::Media, -274, 104},
+            {BarAction::TypeClipboard, -424, 76},
+            {BarAction::Clipboard, -344, 76},
+            {BarAction::Media, -262, 80},
             {BarAction::Pin, -188, 56},
             {BarAction::Baton, -82, 144},
         };
@@ -152,8 +155,9 @@ private:
             {BarAction::Move, 20, 32},
             {BarAction::FitDesktop, 62, 108, 1},
             {BarAction::Fit, 178, 108, 1},
-            {BarAction::Clipboard, 304, 128, 1},
-            {BarAction::Media, 426, 100, 1},
+            {BarAction::TypeClipboard, 284, 92, 1},
+            {BarAction::Clipboard, 382, 92, 1},
+            {BarAction::Media, 484, 100, 1},
             {BarAction::Pin, -188, 56},
             {BarAction::Baton, -82, 144},
         };
@@ -162,15 +166,17 @@ private:
             {BarAction::FitDesktop, 58, 104, 1},
             {BarAction::Fit, 166, 100, 1},
             {BarAction::Pin, 249, 54, 1},
-            {BarAction::Clipboard, 65, 118, 2},
-            {BarAction::Media, 174, 92, 2},
-            {BarAction::Baton, 269, 86, 2},
+            {BarAction::TypeClipboard, 56, 98, 2},
+            {BarAction::Clipboard, 160, 98, 2},
+            {BarAction::Media, 264, 98, 2},
+            {BarAction::Baton, -64, 116},
         };
         static constexpr Buttons appRegular = {
             {BarAction::Move, 20, 32},
-            {BarAction::Oversize, -764, 94},
-            {BarAction::AutoFit, -675, 80},
-            {BarAction::Fit, -592, 84},
+            {BarAction::Oversize, -900, 94},
+            {BarAction::AutoFit, -811, 80},
+            {BarAction::Fit, -728, 84},
+            {BarAction::TypeClipboard, -620, 124},
             {BarAction::Clipboard, -470, 156},
             {BarAction::Media, -324, 120},
             {BarAction::Pin, -222, 64},
@@ -181,8 +187,9 @@ private:
             {BarAction::Oversize, -676, 88},
             {BarAction::AutoFit, -590, 80},
             {BarAction::Fit, -506, 80},
-            {BarAction::Clipboard, -398, 132},
-            {BarAction::Media, -274, 104},
+            {BarAction::TypeClipboard, -424, 76},
+            {BarAction::Clipboard, -344, 76},
+            {BarAction::Media, -262, 80},
             {BarAction::Pin, -188, 56},
             {BarAction::Baton, -82, 144},
         };
@@ -191,8 +198,9 @@ private:
             {BarAction::Oversize, 52, 88, 1},
             {BarAction::AutoFit, 150, 84, 1},
             {BarAction::Fit, 244, 88, 1},
-            {BarAction::Clipboard, -182, 120, 1},
-            {BarAction::Media, -61, 106, 1},
+            {BarAction::TypeClipboard, -212, 76, 1},
+            {BarAction::Clipboard, -132, 76, 1},
+            {BarAction::Media, -48, 84, 1},
             {BarAction::Pin, -153, 52},
             {BarAction::Baton, -64, 116},
         };
@@ -207,7 +215,7 @@ private:
 
     std::unique_ptr<SDL_Texture, decltype(&SDL_DestroyTexture)> texture{nullptr, SDL_DestroyTexture};
     int textureWidth = 0, textureHeight = 0;
-    std::tuple<int, Control, BarAction, BarAction, bool, bool, bool, bool, bool, bool, bool, bool, bool> cached{};
+    std::tuple<int, Control, BarAction, BarAction, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool> cached{};
     std::string cachedNotice;
 
     const char *statusText(Control state) const {
@@ -232,7 +240,7 @@ private:
 
     void paint(cairo_t *cr, int width, Control state, BarAction hover, BarAction pressed,
                bool pinned, bool bottom, bool collapsed, bool canSend, bool canMedia, bool canFit,
-               bool oversize, bool autoFit, const char *notice, bool fullscreen) const {
+               bool oversize, bool autoFit, const char *notice, bool fullscreen, bool warning, bool canType) const {
         auto color = [cr](unsigned rgb) {
             cairo_set_source_rgb(cr, (rgb >> 16) / 255., ((rgb >> 8) & 255) / 255., (rgb & 255) / 255.);
         };
@@ -246,7 +254,7 @@ private:
             color(0x65829c);
             cairo_rectangle(cr, .5, -.5, width - 1, tabHeight);
             cairo_stroke(cr);
-            color(pressed == BarAction::Reveal ? 0x55a9e8 : hover == BarAction::Reveal ? 0xffffff : 0x8dd1ff);
+            color(warning ? 0xffc368 : pressed == BarAction::Reveal ? 0x55a9e8 : hover == BarAction::Reveal ? 0xffffff : 0x8dd1ff);
             cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
             cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
             cairo_move_to(cr, 14, 7);
@@ -263,7 +271,7 @@ private:
         cairo_rectangle(cr, 0, bottom ? 0 : barHeight(width) - 1, width, 1);
         cairo_fill(cr);
 
-        color(state == Control::Yours ? 0x57e4ad : state == Control::Busy ? 0xffc368 : 0x90caff);
+        color(warning || state == Control::Busy ? 0xffc368 : state == Control::Yours ? 0x57e4ad : 0x90caff);
         cairo_arc(cr, 49, height / 2, 5, 0, 2 * G_PI);
         cairo_fill(cr);
         auto *layout = pango_cairo_create_layout(cr);
@@ -283,7 +291,7 @@ private:
             cairo_move_to(cr, x, (height - h) / 2);
             pango_cairo_show_layout(cr, layout);
         };
-        color(0xf3f7fc);
+        color(warning ? 0xffc368 : 0xf3f7fc);
         const auto &buttons = buttonsFor(width, desktop);
         const int statusLeft = 64;
         int statusRight = width;
@@ -318,6 +326,7 @@ private:
                         ? (state == Control::Paused ? "Resume" : "Pause")
                         : (state == Control::Paused ? "Resume input" : "Pause input");
                     break;
+                case BarAction::TypeClipboard: text = "Type clipboard"; enabled = canType; break;
                 case BarAction::Clipboard: text = "Send clipboard"; enabled = canSend; break;
                 case BarAction::Media: text = "Mediaferry"; enabled = canMedia; break;
                 case BarAction::Pin: text = pinned ? "Unpin" : "Pin"; break;
@@ -354,7 +363,8 @@ private:
                     cairo_restore(cr);
                 }
                 const int indent = checkbox ? 24 : 0;
-                label(text, left + indent, button.width - indent, PANGO_ALIGN_CENTER);
+                const bool clipboard = action == BarAction::TypeClipboard || action == BarAction::Clipboard;
+                label(text, left + indent, button.width - indent, PANGO_ALIGN_CENTER, clipboard ? 2 : 1);
             } else {
                 color(hot || down ? 0xffffff : 0xb2c6da);
                 for (int x : {-3, 3}) {

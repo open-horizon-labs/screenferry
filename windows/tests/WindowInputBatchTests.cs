@@ -8,7 +8,14 @@ internal static class WindowInputBatchTests
     public static void Run(Action<bool, string> check)
     {
         var received = new List<byte>();
-        var batch = new WindowInputBatch(record => received.AddRange(record.ToArray()));
+        using var wake = new AutoResetEvent(false);
+        bool accepted = true;
+        bool Consume(ReadOnlySpan<byte> record)
+        {
+            received.AddRange(record.ToArray());
+            return accepted;
+        }
+        var batch = new WindowInputBatch(Consume, 3, wake);
         void Feed(ReadOnlySpan<byte> bytes, bool presented = true)
         {
             bytes.CopyTo(batch.Free.Span);
@@ -51,8 +58,48 @@ internal static class WindowInputBatchTests
             Expect(b, "Fragmented pointer move lost");
         }
 
+        byte[] probe = [5, 0x53, 0x46, 0x43, 0x4b, 0, 3];
+        byte[] tagged = [1, 0, 8, 0, 9, 0, 1], last = [8, 0, 8, 0, 9, 0x7f, 0xff];
+        foreach (int mask in new[] { 0, 1 })
+        {
+            batch = new WindowInputBatch(Consume, mask, wake);
+            Feed([.. probe, .. tagged]);
+            Expect([], "A mouse-disabled session dispatched a probe or tagged click");
+            check(batch.TakeReceipt(true).IsEmpty && !wake.WaitOne(0), "Mouse-disabled session advertised SFCK");
+        }
+
+        batch = new WindowInputBatch(Consume, 2, wake);
+        byte[] other = [5, 0x53, 0x46, 0x43, 0x4b, 0, 2];
+        Feed([.. other, .. tagged, .. left, .. up]);
+        Expect([.. other, .. left, .. up], "Legacy connection accepted an unnegotiated tag or lost a click");
+        check(batch.TakeReceipt(true).IsEmpty, "Legacy click produced unsolicited feedback");
+        Feed([.. left, .. probe.AsSpan(0, 3)], false);
+        Feed(probe.AsSpan(3), false);
+        check(wake.WaitOne(0) && batch.TakeReceipt(false).IsEmpty, "Probe lost or READY preceded the first frame");
+        Feed([.. tagged, .. probe]);
+        Expect([], "Probe took the seat or a tag was dispatched before READY");
+        void Reply(byte high, byte low, string scenario)
+        {
+            check(batch.TakeReceipt(true).Span.SequenceEqual(
+                (ReadOnlySpan<byte>)[0, 0, 0, 0, 0x53, 0x46, 0x43, 4, 0, 0, high, low]), scenario);
+            check(batch.TakeReceipt(true).IsEmpty, "Receipt repeated without a new press");
+        }
+        Reply(0, 0, "READY was displaced by an early press");
+        Feed([.. tagged, .. a, .. b, .. up]);
+        Expect([.. tagged, .. a, .. b, .. up], "Tagged drag was coalesced or release waited for feedback");
+        check(wake.WaitOne(0), "Accepted press could not wake a static surface");
+        Reply(0, 2, "Accepted press did not return the originating tag");
+        Feed([.. probe, .. left, .. up, 1, 0, 0, 0, 0, 0x80, 0]);
+        Expect([.. left, .. up], "Duplicate probe changed input or negative tag dispatched");
+        check(batch.TakeReceipt(true).IsEmpty, "Duplicate probe or untagged click produced feedback");
+        Feed([.. tagged, .. up]);
+        accepted = false;
+        Feed([.. last, .. rightUp, .. release]);
+        Expect([.. tagged, .. up, .. last, .. rightUp, .. release], "Blocked press delayed release");
+        Reply(0xff, 0xff, "Latest blocked right click was lost or reported as accepted");
+
         using var end = new CancellationTokenSource();
-        batch = new WindowInputBatch(record => { received.AddRange(record.ToArray()); end.Cancel(); });
+        batch = new WindowInputBatch(record => { end.Cancel(); return Consume(record); }, 3, wake);
         byte[] queued = [.. left, .. a, .. up];
         queued.AsSpan().CopyTo(batch.Free.Span);
         try { batch.Advance(queued.Length, true, end.Token); }

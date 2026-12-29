@@ -267,6 +267,20 @@ Check(!WindowPolicy.ClaimRequest(0, 0x4641, 0x5354, 3)
     && !WindowPolicy.ClaimRequest(3, 0x4143, 0x5456, 3)
     && !WindowPolicy.ClaimRequest(3, 0x4641, 0x5354, 2)
     && !WindowPolicy.ClaimRequest(1, 0x4641, 0x5355, 3), "A non-claim armed fast input");
+foreach (int action in new[] { 1, 8 })
+{
+    Check(WindowPolicy.AllowPointerRecord(2, action, 0, false, false)
+        && WindowPolicy.AllowPointerRecord(3, action, 32767, true, true), "Allowed legacy or tagged press lost");
+    Check(!WindowPolicy.AllowPointerRecord(3, action, 1, false, true)
+        && !WindowPolicy.AllowPointerRecord(2, action, 1, true, false)
+        && !WindowPolicy.AllowPointerRecord(1, action, 1, true, true)
+        && !WindowPolicy.AllowPointerRecord(3, action, -1, true, true),
+        "A tag bypassed FAST, active ownership, mouse permission or the tag range");
+}
+foreach (int action in new[] { 0, 2, 9 })
+    Check(!WindowPolicy.AllowPointerRecord(3, action, 1, true, true), "A non-press accepted a tag");
+Check(WindowPolicy.AllowPointerRecord(3, 3, -1, true, true)
+    && WindowPolicy.AllowPointerRecord(2, 10, 1, true, true), "Receipt tags changed wheel dispatch");
 
 var claimed = new InputRoute();
 var recipient = new PolicySeat();

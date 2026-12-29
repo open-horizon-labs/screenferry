@@ -37,7 +37,10 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable, 
     internal CancellationToken Cancellation { private get; set; }
     internal WindowTiming? Timing { private get; set; }
 
-    public void Consume(ReadOnlySpan<byte> record)
+    public WindowInputBatch Batch(AutoResetEvent wake) => new(Consume, mask, wake);
+
+    // Only button downs use the result: true means SendInput accepted the event.
+    private bool Consume(ReadOnlySpan<byte> record)
     {
         if (record.Length != 7) throw new InvalidDataException();
         long arrival = Timing != null && record[0] == 17 && (mask & 1) != 0 ? Timing.Stamp() : 0;
@@ -64,7 +67,7 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable, 
                 }
             }
             else if (WindowFit.Decode(mask, x, y, steps) is { } request) Fit(request);
-            return;
+            return false;
         }
         using var seat = Seat.EnterScope();
         Cancellation.ThrowIfCancellationRequested();
@@ -78,10 +81,11 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable, 
                 if ((mask & 1) != 0 && y == 0 && steps == 0) Keyboard(x, action == 17, arrival);
                 break;
             case 0 or 1 or 2 or 8 or 9 or 3 or 10:
-                if ((mask & 2) != 0 && (steps == 0 || action is 3 or 10)) Pointer(action, x, y, steps);
-                break;
+                return WindowPolicy.AllowPointerRecord(mask, action, steps, explicitControl, active == this)
+                    && Pointer(action, x, y, action is 1 or 8 ? 0 : steps);
             default: throw new InvalidDataException();
         }
+        return false;
     }
 
     private void Release()
@@ -348,49 +352,47 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable, 
         finally { SetThreadDpiAwarenessContext(previous); }
     }
 
-    private void Pointer(int action, int x, int y, int steps)
+    private bool Pointer(int action, int x, int y, int steps)
     {
         // Extended frame bounds and virtual screen metrics must both be physical pixels.
         nint previous = SetThreadDpiAwarenessContext(-4); // PER_MONITOR_AWARE_V2
         if (previous == 0) throw new InvalidOperationException();
-        try { RoutePointer(action, x, y, steps); }
+        try { return RoutePointer(action, x, y, steps); }
         finally { SetThreadDpiAwarenessContext(previous); }
     }
 
-    private void RoutePointer(int action, int x, int y, int steps)
+    private bool RoutePointer(int action, int x, int y, int steps)
     {
-        if (explicitControl && active != this) return;
         if (action is 2 or 9)
         {
             int bit = action == 2 ? 1 : 2;
-            if (active != this || !WindowPolicy.AllowPointer(action, buttons, false, false)) return;
+            if (active != this || !WindowPolicy.AllowPointer(action, buttons, false, false)) return false;
             buttons &= ~bit;
             // Release at the current cursor, never warp onto another desktop.
-            if (Desktop.InputReady()) SendMouse(action == 2 ? MouseLeftUp : MouseRightUp, 0, 0, 0);
-            return;
+            return Desktop.InputReady() && SendMouse(action == 2 ? MouseLeftUp : MouseRightUp, 0, 0, 0);
         }
         bool deliberate = WindowPolicy.TakesPointerFocus(action, steps);
-        if (!deliberate && (action != 0 || (active != null && active != this))) return;
+        if (!deliberate && (action != 0 || (active != null && active != this))) return false;
         int press = action == 1 ? 1 : action == 8 ? 2 : 0;
-        if ((buttons & press) != 0) return;
+        if ((buttons & press) != 0) return false;
         activating = deliberate;
         try
         {
-            if (!route.Prepare(this, deliberate, keyboard: false)) return;
+            if (!route.Prepare(this, deliberate, keyboard: false)) return false;
         }
         finally { activating = false; }
         // A first hover can use an already foreground app, never displace a holder.
         active ??= this;
         if (DwmGetWindowAttribute(target.Handle, 9, out var rect, Marshal.SizeOf<Rect>()) != 0
-            || rect.Right <= rect.Left || rect.Bottom <= rect.Top) return;
+            || rect.Right <= rect.Left || rect.Bottom <= rect.Top) return false;
         var (px, py) = WindowPolicy.TargetPoint(rect.Left, rect.Top, rect.Right, rect.Bottom, x, y);
         var point = new Point { X = px, Y = py };
         bool pointOwned = OwnsWindow(WindowFromPoint(point));
-        if (!WindowPolicy.AllowPointer(action, buttons, true, pointOwned, captured)) return;
+        if (!WindowPolicy.AllowPointer(action, buttons, true, pointOwned, captured)) return false;
 
         int vx = GetSystemMetrics(SmXVirtualScreen), vy = GetSystemMetrics(SmYVirtualScreen);
         int vw = GetSystemMetrics(SmCxVirtualScreen), vh = GetSystemMetrics(SmCyVirtualScreen);
-        if (!WindowPolicy.InClient(px - vx, py - vy, vw, vh)) return;
+        if (!WindowPolicy.InClient(px - vx, py - vy, vw, vh)) return false;
         int nx = WindowPolicy.NormalizeDesktop(px, vx, vw);
         int ny = WindowPolicy.NormalizeDesktop(py, vy, vh);
 
@@ -403,16 +405,17 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable, 
             case 8: flags |= MouseRightDown; break;
             case 3 or 10:
                 int delta = Math.Clamp(steps, -16, 16) * (action == 3 ? -120 : 120);
-                if (delta == 0) return;
+                if (delta == 0) return false;
                 flags |= action == 3 ? MouseWheel : MouseHWheel;
                 data = unchecked((uint)delta);
                 break;
-            default: return;
+            default: return false;
         }
         if (!route.CanDispatch(this, keyboard: false)
             || !WindowPolicy.AllowPointer(action, buttons, true, OwnsWindow(WindowFromPoint(point), false), captured)
-            || !StillAttached()) return;
-        if (SendMouse(flags, nx, ny, data)) buttons |= press;
+            || !StillAttached() || !SendMouse(flags, nx, ny, data)) return false;
+        buttons |= press;
+        return true;
     }
 
     private static bool SendKey(int scan, bool down)

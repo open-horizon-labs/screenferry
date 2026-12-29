@@ -399,6 +399,12 @@ async def serve(reader, writer, target, alias, args, valid, *, live=None, baton=
             command = guest_command(target, alias, args, bgra=True)
         else:
             flags.clear()
+    filtered = offload or '--text-clarity' in flags
+    # Finish the local capability check before opening the input channel.
+    # The broker itself negotiates in-band; never start SSH on a mouse press.
+    click_receipts = baton is not None and target == 'windows' and bool(int(args[1]) & fleet_vm.BITS['mouse'])
+    if click_receipts and filtered and valid():
+        click_receipts = await fleet_vm._supports([_FILTER, '--probe-click-receipts'], b'CLICKS')
     if baton and baton.available() and args[0] in baton.seat.minimized:
         command[-1] += ' --restore'
     async def supports_fit():
@@ -415,7 +421,7 @@ async def serve(reader, writer, target, alias, args, valid, *, live=None, baton=
     proc = encoder = None
     try:
         with child:
-            if offload or '--text-clarity' in flags:
+            if filtered:
                 # Input still goes straight to SSH. Never expose raw pixels to
                 # the viewer or buffer them in the asyncio event loop.
                 raw, capture = socket.socketpair()
@@ -432,6 +438,7 @@ async def serve(reader, writer, target, alias, args, valid, *, live=None, baton=
                                 extra_input=None, adaptive=False, presented=None, allow_hevc='--hevc' in flags,
                                 low_bandwidth='--low-bandwidth' in flags, allow_444='--text-clarity' in flags,
                                 live=live, baton=baton, wide=target == 'windows',
+                                click_receipts=click_receipts,
                                 fit_probe=supports_fit if baton and target == 'windows' else None)
         # SSH also owns a copy of child for input, so the encoder exiting
         # won't necessarily produce EOF on source. Revoke both together.

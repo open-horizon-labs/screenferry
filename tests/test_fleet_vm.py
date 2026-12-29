@@ -728,6 +728,23 @@ while True:
         with self.assertRaisesRegex(ValueError, 'keyframe'):
             await vm._frame(source, None, lambda: True, (320, 240), True)
 
+    async def test_click_receipts_cannot_be_injected_by_vm_or_replace_first_frame(self):
+        for first in (False, True):
+            source = asyncio.StreamReader()
+            source.feed_data(packet(b'', 0x5346430400000000))
+            clicks = vm._Clicks() if first else None
+            with self.assertRaisesRegex(ValueError, 'Invalid VM video record'):
+                await vm._frame(source, None, lambda: True, (320, 240), False, first=first, clicks=clicks)
+
+    async def test_click_reply_rejects_unsolicited_ready_reserved_bits_and_zero_tag(self):
+        clicks = vm._Clicks()
+        for pts in (0x5346430400000000, 0x5346430400010002, 0x5346430400000001):
+            source = asyncio.StreamReader()
+            source.feed_data(packet(b'', pts))
+            with self.assertRaises(ValueError):
+                await vm._frame(source, None, lambda: True, (320, 240), False, clicks=clicks)
+            clicks.probed = True
+
     async def test_reserved_app_packet_cannot_be_injected_as_video(self):
         self.output += packet(b'{}', 6)
         await self.start()

@@ -153,6 +153,8 @@ For a borderless Horizon session, **Fit Window** centers the session under Horiz
 
 **Passing control between windows or devices.** Only one app viewer has control at a time. Taking control releases held keys and buttons in the previous viewer, even on another device. Use **Take control** on the strip to activate a window without clicking inside it. The same button becomes **Release control**. Other windows keep streaming.
 
+**You have control** identifies the input owner. On updated Windows app connections, **Click blocked** means Windows forwarding rejected the press. **Click unconfirmed** means no result arrived within two seconds. Check the field before retrying; reconnect if it persists. A confirmed press clears the warning, but doesn’t prove the app acted on it.
+
 **Find windows** includes minimized windows. Choosing one for interactive use restores it without switching desktops. Listing alone never restores a window.
 
 Update the viewer, fleet listener and Windows broker together for per-window control. Full desktops and older viewers with input can’t be preempted; disconnect them or reconnect view-only first. Direct SSH connections don’t use this gateway.
@@ -163,6 +165,7 @@ Drag the grip to the top or bottom edge, or click it to switch edges. **Unpin** 
 - **Auto Fit** is off by default. Turn it on in each viewer you want to follow your layout. After you finish resizing, maximizing or moving between displays, each visible tile fits its own app, including unfocused tiles. This doesn’t take control, switch Windows desktops or change the Windows display resolution. Auto Fit always stays within the Windows work area.
 - **Oversize** is off by default. Check it, then click **Fit Window** to let the app extend past the Windows desktop without changing the display resolution. **You can see off-screen areas but can’t click them.** Uncheck it and click **Fit Window** again to fit within the Windows work area.
 - **Amazon WorkSpaces and Omnissa Horizon** stay inside the clickable Windows work area even with Oversize checked. If the viewer is larger, Screenferry scales the picture and pointer together. For more native pixels, increase the Windows display resolution first, then fit the app.
+- **Type clipboard** sends keystrokes with a 30 ms pause between characters. It doesn’t change the remote clipboard, require Clipferry, or press Enter. Check the focused field and keyboard control before clicking. Use a US keyboard layout with Caps Lock off. The entire item must be printable ASCII, at most 256 characters, with no tabs or line breaks. Press Esc or switch away to stop. As with physical typing, the remote field can change during entry.
 - **Send clipboard** copies one text or PNG item to the mapped Windows clipboard. It requires keyboard control and a Clipferry mapping, but not automatic sync. Accept a PNG in Windows. Nothing is typed; paste in the intended field yourself.
 - **Mediaferry** opens device settings. Opening the panel doesn’t start sharing a microphone, speaker or camera.
 
@@ -228,7 +231,7 @@ Click **Fit Desktop** in a window or in fullscreen to change the **Windows displ
 
 Fit Desktop requires mouse control, a single active Windows display, the updated signed-in Windows broker and a Clipferry guest mapping for that VM. Clipboard sharing can stay off.
 
-**Send clipboard** sends one item to a mapped Windows guest when keyboard input is enabled. On a fleet desktop, **Mediaferry** opens the device picker without starting a new share. Fit Window, Auto Fit, Oversize and Take control are app-window actions.
+**Type clipboard** types up to 256 printable US ASCII characters into the focused field without pressing Enter. **Send clipboard** instead sends one item to a mapped Windows guest. Both require keyboard input. On a fleet desktop, **Mediaferry** opens the device picker without starting a new share. Fit Window, Auto Fit, Oversize and Take control are app-window actions.
 
 ### Receive a full desktop over SSH
 

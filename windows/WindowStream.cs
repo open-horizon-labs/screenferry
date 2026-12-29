@@ -188,13 +188,18 @@ internal static class WindowStream
             Send(packet.AsMemory(0, length));
         }
 
+        void WritePacket(ReadOnlyMemory<byte> bytes)
+        {
+            end.CancelAfter(4000);
+            pipe.WriteAsync(bytes, end.Token).AsTask().GetAwaiter().GetResult();
+            end.CancelAfter(Timeout.Infinite);
+        }
+
         void Send(ReadOnlyMemory<byte> frame, long packed = 0)
         {
             ValidateFrame(Stopwatch.GetElapsedTime(0).Ticks);
-            end.CancelAfter(4000);
             long validated = packed != 0 ? timing!.Stamp() : 0;
-            pipe.WriteAsync(frame, end.Token).AsTask().GetAwaiter().GetResult();
-            end.CancelAfter(Timeout.Infinite);
+            WritePacket(frame);
             cadence.Sent(started);
             if (first)
             {
@@ -207,9 +212,9 @@ internal static class WindowStream
         Action<ReadOnlySpan<byte>>? write = mode == StreamMode ? WriteH264 : null;
         // One overlapped reader owns all held input, including cleanup on EOF.
         // Neither a slow WARP map nor a backed-up video write delays releases.
+        var batch = input.Batch(capture.Arrived);
         var reader = Task.Run(async () =>
         {
-            var batch = new WindowInputBatch(input.Consume);
             try
             {
                 int count;
@@ -236,6 +241,10 @@ internal static class WindowStream
                     var data = capture.ReadDelta(mode is BgraMode or RegionsMode, timing, mode == RegionsMode);
                     if (!data.IsEmpty) Send(data, timing?.Stamp() ?? 0);
                 }
+                // One writer, between complete frames, even on an idle surface.
+                // Receipts consume no video cadence or presentation credit.
+                var receipt = batch.TakeReceipt(!first);
+                if (!receipt.IsEmpty) WritePacket(receipt);
             }
         }
         finally

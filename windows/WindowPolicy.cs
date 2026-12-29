@@ -261,6 +261,12 @@ internal static class WindowPolicy
     public static bool ClaimRequest(int mask, int x, int y, int steps) =>
         mask is 1 or 2 or 3 && x == 0x4641 && y == 0x5354 && steps == 3;
 
+    // The batch admits tags only after SFCK. Unlike legacy clicks, they
+    // cannot implicitly take the seat before a FAST claim or after handoff.
+    public static bool AllowPointerRecord(int mask, int action, int steps, bool explicitControl, bool active) =>
+        mask is 2 or 3 && (!explicitControl || active) && (steps == 0 || action is 3 or 10
+            || (action is 1 or 8 && steps > 0 && explicitControl));
+
     public static bool TakesPointerFocus(int action, int steps) =>
         action is 1 or 8 || (action is 3 or 10 && steps != 0);
 
