@@ -44,6 +44,20 @@ class CameraSenderTests(unittest.TestCase):
                     raise
                 self.skipTest(str(error))
 
+    def test_pipewire_cannot_fixate_vga_ahead_of_native_hd(self):
+        offered = Gst.Caps.from_string(';'.join(
+            f'video/x-raw,format=YUY2,width={w},height={h}'
+            for w, h in ((640, 480), (1280, 720), (1920, 1080))))
+        for native in ((), (1280, 720), (1920, 1080)):
+            with self.subTest(native=native):
+                caps = Gst.Caps.from_string(sender._color_caps(1280, 720, native))
+                selected = offered.intersect(caps).fixate().get_structure(0)
+                self.assertEqual((selected.get_value('width'), selected.get_value('height')),
+                                 native or (1280, 720))
+        for invalid in ((640, 360), (1280, 960)):
+            with self.assertRaises(ValueError):
+                sender._color_caps(1280, 720, invalid)
+
     def test_paused_source_cannot_spend_missed_rate_slots(self):
         if not Gst.ElementFactory.find('videorate'):
             self.skipTest('requires GStreamer videorate')

@@ -260,13 +260,17 @@ class _Graph:
                 kind = row['type'].rsplit(':', 1)[1]
                 self.objects[key] = kind, info
                 if kind == 'Node' and (info.get('props') or {}).get('media.class') == 'Video/Source':
-                    modes = []
+                    modes = {}
                     for fmt in (info.get('params') or {}).get('EnumFormat') or ():
                         sz = fmt.get('size')
                         if isinstance(sz, dict) and isinstance(sz.get('width'), int) and isinstance(sz.get('height'), int):
                             pair = sz['width'], sz['height']
-                            if pair[0] > 0 and pair[1] > 0 and pair not in modes:
-                                modes.append(pair)
+                            if pair[0] > 0 and pair[1] > 0:
+                                # A camera may advertise both raw and compressed video at the same size.
+                                pixel = fmt.get('format')
+                                color = (fmt.get('mediaSubtype', 'raw') == 'raw' and isinstance(pixel, str)
+                                         and not pixel.startswith('GRAY'))
+                                modes[pair] = color or modes.get(pair, False)
                     if modes:
                         self.camera_modes[key] = modes
                 if key in self.pinned:
@@ -385,13 +389,21 @@ def supports_camera_mode(modes, width, height):
     return any(w >= width and h >= height and w * height == h * width for w, h in modes)
 
 
-def _camera_padding(graph, node, fmt, *, target, pinned):
-    """Allow only a pinned, fixed GRAY8 sensor to sit inside the Windows frame."""
+def _camera_options(graph, node, fmt, *, target, pinned):
+    """Constrain the sensor before scaling. Only a pinned fixed GRAY8 sensor may be padded."""
     modes = graph.camera_modes.get(node)
-    if not modes or supports_camera_mode(modes, fmt.width, fmt.height):
+    if not modes:
+        return ()
+    # PipeWire may otherwise negotiate the first mode (e.g. 640x480) and
+    # fail the sender's ingress check even though the camera supports 720p.
+    native = min((size for size, color in modes.items()
+                  if color and supports_camera_mode((size,), fmt.width, fmt.height)), default=None)
+    if native:
+        return '--native', *native
+    if supports_camera_mode(modes, fmt.width, fmt.height):
         return ()
     if target == 'windows' and pinned and len(modes) == 1:
-        width, height = modes[0]
+        width, height = next(iter(modes))
         info = graph.objects[node][1]
         formats = (info.get('params') or {}).get('EnumFormat')
         if (width <= fmt.width and height <= fmt.height and formats
@@ -633,10 +645,10 @@ def _offer_hevc(env):
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL).returncode == 0)
 
 
-async def _camera_stream(stack, env, name, fmt, gray_size=()):
+async def _camera_stream(stack, env, name, fmt, options=()):
     child = _child(stack, env, [
         '/usr/bin/python3', '-B', str(Path(__file__).with_name('fleet_camera_sender.py')),
-        name, fmt.codec, str(fmt.width), str(fmt.height), str(fmt.fps), *map(str, gray_size)], stdin=subprocess.PIPE)
+        name, fmt.codec, str(fmt.width), str(fmt.height), str(fmt.fps), *map(str, options)], stdin=subprocess.PIPE)
     return _CameraSource(await _reader(stack, child.stdout, 65536), child.stdin, fmt.codec)
 
 
@@ -912,7 +924,7 @@ async def _send_camera_frames(peer, source, *, check_demand=False):
             control.write(b'I')
 
 
-async def _send_camera_on_demand(peer, graph, env, cam_target, cam_identity, initial_demand, fmt, gray_size):
+async def _send_camera_on_demand(peer, graph, env, cam_target, cam_identity, initial_demand, fmt, options):
     """Own the pinned capture child only while the host reports DEMAND 1."""
     # Other AUX lanes may have taken time to join since the first reply.
     changed = await asyncio.to_thread(_poll_demand, peer)
@@ -928,7 +940,7 @@ async def _send_camera_on_demand(peer, graph, env, cam_target, cam_identity, ini
         name = f'fleet.{secrets.token_hex(12)}.camera'
         own_node = own_ports = pairs = None
         with ExitStack() as burst:
-            source = await _camera_stream(burst, env, name, fmt, gray_size)
+            source = await _camera_stream(burst, env, name, fmt, options)
             deadline = asyncio.get_running_loop().time() + STARTUP
             try:
                 async with asyncio.timeout_at(deadline):
@@ -1352,7 +1364,7 @@ async def join(client, remote, *, expected=None, ready=None, voice_control=None,
             for role in sorted(selection, key=('camera', 'mic', 'speaker').index):
                 if role == 'camera':
                     peer, fmt = stack.enter_context(client.camera(generation, hevc=hevc, blurred=blurred))
-                    gray_size = _camera_padding(graph, cam_pin[0][0], fmt, target=target, pinned=expected is not None)
+                    camera_options = _camera_options(graph, cam_pin[0][0], fmt, target=target, pinned=expected is not None)
                     camera_demand = await asyncio.to_thread(_poll_demand, peer, 0.15)
                     opus = False
                 else:
@@ -1379,10 +1391,10 @@ async def join(client, remote, *, expected=None, ready=None, voice_control=None,
             if camera_demand is not None:
                 cam_target, cam_identity = cam_pin
                 streams['camera'] = lambda peer: _send_camera_on_demand(
-                    peer, graph, env, cam_target, cam_identity, camera_demand, fmt, gray_size)
+                    peer, graph, env, cam_target, cam_identity, camera_demand, fmt, camera_options)
             else:
                 cam_name = f'fleet.{secrets.token_hex(12)}.camera'
-                streams['camera'] = await _camera_stream(stack, env, cam_name, fmt, gray_size)
+                streams['camera'] = await _camera_stream(stack, env, cam_name, fmt, camera_options)
                 await bind_streams(graph, targets, {'camera': cam_name}, deadline)
         await link_streams(graph, env, deadline)
         await _race(asyncio.to_thread(control.recv, 1),

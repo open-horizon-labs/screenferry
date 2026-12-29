@@ -1544,6 +1544,28 @@ class DesktopInventoryTests(unittest.TestCase):
         with self.assertRaises(PermissionError):
             endpoint._Nodes(graph).resolve(gray['name'], 'camera', expected=gray['identity'])
 
+    def test_camera_requests_matching_raw_mode_instead_of_first_advertised_size(self):
+        rows = self._sensors()
+        fmt = CameraFormat(width=1280, height=720)
+
+        def options(*formats):
+            rows[3]['info']['params']['EnumFormat'] = formats
+            graph = endpoint._Graph()
+            graph.apply(rows)
+            return endpoint._camera_options(graph, 20, fmt, target='windows', pinned=True)
+
+        def raw(w, h):
+            return dict(mediaSubtype='raw', format='YUY2', size=dict(width=w, height=h))
+
+        first = raw(640, 480)
+        larger = raw(1920, 1080)
+        exact = raw(1280, 720)
+        compressed = dict(mediaSubtype='mjpg', size=exact['size'])
+        self.assertEqual(options(first, larger, exact, compressed), ('--native', 1280, 720))
+        self.assertEqual(options(first, compressed, raw(3840, 2160), larger), ('--native', 1920, 1080))
+        self.assertEqual(options(first, compressed, exact | {'format': 'GRAY8'}), ())
+        self.assertEqual(options(dict(format='NV12')), ())
+
     def test_padding_requires_pinned_windows_camera_with_one_fixed_gray_mode(self):
         rows = self._sensors()
         mode = dict(format='GRAY8', size=dict(width=340, height=340))
@@ -1553,7 +1575,7 @@ class DesktopInventoryTests(unittest.TestCase):
             rows[1]['info']['params']['EnumFormat'] = formats
             graph = endpoint._Graph()
             graph.apply(rows)
-            return endpoint._camera_padding(graph, 10, fmt, target=target, pinned=pinned)
+            return endpoint._camera_options(graph, 10, fmt, target=target, pinned=pinned)
 
         self.assertEqual(padding([mode]), (340, 340))
         self.assertEqual(padding([dict(format='GRAY8')]), ())  # unknown size: ordinary ingress checks only

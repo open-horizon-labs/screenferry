@@ -250,13 +250,25 @@ def _limit_capture_rate(pad, fps):
     pad.add_probe(Gst.PadProbeType.BUFFER, limit)
 
 
-def _capture(stack, name, width, height, fps, *, jpeg=False, gray_size=()):
+def _color_caps(width, height, native):
+    # Pin the sensor before videoconvertscale. Otherwise PipeWire may choose
+    # its first advertised mode (e.g. VGA) even for a native 720p camera.
+    if native:
+        w, h = native
+        if w < width or h < height or w * height != width * h:
+            raise ValueError('Invalid native camera dimensions')
+        return f'video/x-raw,width={w},height={h}'
+    # Some sources don't publish EnumFormat. Still exclude undersized modes;
+    # the probe below verifies the actual negotiated aspect before encoding.
+    return f'video/x-raw,width=[{width},2147483647],height=[{height},2147483647]'
+
+
+def _capture(stack, name, width, height, fps, *, jpeg=False, gray_size=(), native=()):
     props = (f'props,node.name={name},node.autoconnect=false,node.dont-fallback=true,'
              'node.dont-reconnect=true,node.dont-move=true')
     # A USB webcam advertises a fixed frame size. Letterbox other aspect
     # ratios locally; never stretch the source or transcode on the appliance.
     encoder = 'jpegenc quality=80 ! ' if jpeg else ''
-    source_caps = 'video/x-raw,pixel-aspect-ratio=1/1' if jpeg else 'video/x-raw'
     transform = 'videoconvertscale'
     if gray_size:
         # Exact caps before conversion pin the sensor mode even on renegotiation.
@@ -266,6 +278,10 @@ def _capture(stack, name, width, height, fps, *, jpeg=False, gray_size=()):
             raise ValueError('Invalid grayscale camera dimensions')
         source_caps = f'video/x-raw,format=GRAY8,width={w},height={h},pixel-aspect-ratio=1/1'
         transform = 'videoconvert ! video/x-raw,format=I420 ! videobox autocrop=true fill=black'
+    elif jpeg:
+        source_caps = 'video/x-raw,pixel-aspect-ratio=1/1'
+    else:
+        source_caps = _color_caps(width, height, native)
     pipeline = Gst.parse_launch(
         f'pipewiresrc name=camera autoconnect=false on-disconnect=error stream-properties="{props}" ! '
         f'{source_caps} ! videorate name=rate drop-only=true skip-to-first=true max-rate={fps} ! {transform} ! '
@@ -323,7 +339,7 @@ def _fresh(stamp):
     return 0 <= time.clock_gettime_ns(time.CLOCK_BOOTTIME) - stamp * 1000 < MAX_AGE_NS
 
 
-def run(name, codec, width, height, fps, *gray_size):
+def run(name, codec, width, height, fps, *gray_size, native=()):
     Gst.init(None)
     if codec == 'mjpeg':
         with ExitStack() as stack:
@@ -346,7 +362,7 @@ def run(name, codec, width, height, fps, *gray_size):
         encoder = None
         force = True
         previous = -1
-        for stamp, buffer in _capture(stack, name, width, height, fps, gray_size=gray_size):
+        for stamp, buffer in _capture(stack, name, width, height, fps, gray_size=gray_size, native=native):
             if stamp <= previous or not _fresh(stamp):
                 continue
             now = time.monotonic()
@@ -398,4 +414,7 @@ def run(name, codec, width, height, fps, *gray_size):
 
 
 if __name__ == '__main__':
-    run(sys.argv[1], sys.argv[2], *map(int, sys.argv[3:]))
+    if sys.argv[6:7] == ['--native']:
+        run(sys.argv[1], sys.argv[2], *map(int, sys.argv[3:6]), native=tuple(map(int, sys.argv[7:])))
+    else:
+        run(sys.argv[1], sys.argv[2], *map(int, sys.argv[3:]))
