@@ -85,15 +85,17 @@ internal sealed class WindowTarget : IDisposable
     internal static bool VisiblePopup(nint hwnd) => !IsIconic(hwnd) && Desktop.Uncloaked(hwnd)
         && GetWindowDisplayAffinity(hwnd, out uint affinity) && affinity == 0;
 
-    // Explorer, DWM and IVirtualDesktopManager publish a switch independently.
-    // During disagreement wait without sending a frame or admitting input.
-    private bool Selected(out VirtualDesktop location, out bool switching)
+    // A desktop switch or briefly hidden HWND is not a valid selection.
+    // Only Validate waits for a fresh, fully authorized snapshot.
+    private bool Selected(out VirtualDesktop location, out bool transitioning)
     {
         location = default;
-        switching = false;
+        transitioning = false;
         if (revoked || !Eligible(Handle)) return false;
-        var current = Desktop.AppCandidate(Handle, user, out location, out switching);
-        return WindowPolicy.SameSelection(desktopId, location.Id, owner, current, cookie, GetProp(Handle, Marker));
+        var current = Desktop.AppCandidate(Handle, user, out location, out transitioning);
+        var match = WindowPolicy.MatchSelection(desktopId, location.Id, owner, current, cookie, GetProp(Handle, Marker));
+        transitioning |= match == WindowMatch.AwaitDesktop;
+        return match == WindowMatch.Verified;
     }
 
     // A declined fit must neither activate another desktop nor poison the
@@ -112,14 +114,16 @@ internal sealed class WindowTarget : IDisposable
         do
         {
             if (revoked || !Desktop.Unlocked()) break;
-            if (Selected(out var location, out bool switching))
+            if (Selected(out var location, out bool transitioning))
             {
                 if (Minimized) break;
                 if (location.Inactive) Interlocked.Increment(ref desktopEpoch);
                 return location;
             }
-            if (switching) Interlocked.Increment(ref desktopEpoch);
-            if (!switching || desktopId == Guid.Empty || GetProp(Handle, Marker) != cookie) break;
+            if (!transitioning || Minimized || desktopId == Guid.Empty || GetProp(Handle, Marker) != cookie) break;
+            // A renderer can change while the top-level HWND stays the same.
+            // Invalidate cached focus before waiting, not after the next input.
+            Interlocked.Increment(ref desktopEpoch);
             Thread.Sleep(15);
         } while (Environment.TickCount64 < until);
         inputBlocked = true;
@@ -160,9 +164,14 @@ internal sealed class WindowTarget : IDisposable
     {
         if (Listed.TryGetValue(hwnd, out var target))
         {
-            if (!target.Expired && WindowPolicy.SameSelection(target.desktopId, location.Id,
-                target.owner, owner, target.cookie, GetProp(hwnd, Marker)) && target.selection.Retain(minimized))
-                return target;
+            if (!target.Expired && target.selection.Retain(minimized))
+            {
+                var match = WindowPolicy.MatchSelection(target.desktopId, location.Id,
+                    target.owner, owner, target.cookie, GetProp(hwnd, Marker));
+                if (match == WindowMatch.Verified) return target;
+                // Concurrent discovery must not replace a live stream's marker.
+                if (match == WindowMatch.AwaitDesktop && target.connected) return null;
+            }
             target.Invalidate();
         }
         if (Listed.Count >= 512) return null;
@@ -227,9 +236,9 @@ internal sealed class WindowTarget : IDisposable
                     if (target == null) continue;
                     GetWindowText(hwnd, title.Clear(), title.Capacity);
                     // The HWND may have changed hands before SetProp attached our marker.
-                    if (!target.Selected(out location, out bool switching))
+                    if (!target.Selected(out location, out bool transitioning))
                     {
-                        if (!switching) target.Invalidate();
+                        if (!transitioning) target.Invalidate();
                         continue;
                     }
                     minimized = target.Minimized;

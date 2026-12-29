@@ -94,18 +94,27 @@ internal static class Desktop
         Owner(hwnd, user, true, out destination, out _);
 
     public static (int Pid, uint ThreadId, long Started, string App)? AppCandidate(
-        IntPtr hwnd, SecurityIdentifier user, out VirtualDesktop destination, out bool switching) =>
-        Owner(hwnd, user, true, out destination, out switching);
+        IntPtr hwnd, SecurityIdentifier user, out VirtualDesktop destination, out bool transitioning) =>
+        Owner(hwnd, user, true, out destination, out transitioning);
 
     private static (int Pid, uint ThreadId, long Started, string App)? Owner(
-        IntPtr hwnd, SecurityIdentifier user, bool appWindow, out VirtualDesktop destination, out bool switching)
+        IntPtr hwnd, SecurityIdentifier user, bool appWindow, out VirtualDesktop destination, out bool transitioning)
     {
         destination = default;
-        switching = false;
+        transitioning = false;
         const int root = 2, cloaked = 14, queryLimitedInformation = 0x1000;
         var threadId = GetWindowThreadProcessId(hwnd, out var pid);
-        if (threadId == 0 || pid == Environment.ProcessId || GetAncestor(hwnd, root) != hwnd
-            || !IsWindowVisible(hwnd) || IsHungAppWindow(hwnd)
+        if (threadId == 0 || pid == Environment.ProcessId || GetAncestor(hwnd, root) != hwnd)
+            return null;
+        // WorkSpaces briefly clears WS_VISIBLE on its existing top-level HWND
+        // during maximize/restore. Never authorize a hidden window. Let the
+        // bound stream distinguish this snapshot from a destroyed target.
+        if (!IsWindowVisible(hwnd))
+        {
+            transitioning = appWindow;
+            return null;
+        }
+        if (IsHungAppWindow(hwnd)
             || DwmGetWindowAttribute(hwnd, cloaked, out var hidden, sizeof(int)) != 0
             || (hidden != 0 && (!appWindow || hidden != VirtualDesktop.ShellCloak)))
             return null;
@@ -120,9 +129,9 @@ internal static class Desktop
         string app = process.ProcessName;
         if (appWindow)
         {
-            switching = hidden == 0 ? !VirtualDesktop.TryVisible(hwnd, out destination)
+            transitioning = hidden == 0 ? !VirtualDesktop.TryVisible(hwnd, out destination)
                 : !VirtualDesktop.TryInactive(hwnd, hidden, out destination);
-            if (switching) return null;
+            if (transitioning) return null;
         }
         if (GetWindowThreadProcessId(hwnd, out var currentPid) != threadId || currentPid != pid)
             return null;

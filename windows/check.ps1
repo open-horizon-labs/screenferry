@@ -85,7 +85,7 @@ function Test-WindowStreams($original) {
     $other.Text = 'Screenferry-' + [guid]::NewGuid().ToString('N')
     $other.Width = $original.Width + 180
     $other.Show()
-    $list = $one = $two = $again = $raw = $stale = $staleRaw = $null
+    $list = $one = $two = $again = $raw = $hidden = $stale = $staleRaw = $null
     try {
         $list = Connect-Relay '--list-windows'
         $entries = (Await-Result ($list.StandardOutput.ReadToEndAsync())) | ConvertFrom-Json
@@ -108,7 +108,12 @@ function Test-WindowStreams($original) {
         $raw = Connect-Relay "--window-nv12 $b 0"
         $before = Read-Nv12Frame $raw
         if ($before -le $firstWidth) { throw 'NV12 resumed the wrong window' }
+        # Span multiple broker validation ticks, like a VDI client rebuilding
+        # its renderer. Require a new size so a buffered frame cannot pass.
+        $other.Hide()
+        Start-Sleep -Milliseconds 300
         $other.Width += 100
+        $other.Show()
         $clock = [Diagnostics.Stopwatch]::StartNew()
         while ((Read-Nv12Frame $raw) -le $before) {
             if ($clock.Elapsed.TotalSeconds -gt 15) { throw 'NV12 resize was lost' }
@@ -116,6 +121,12 @@ function Test-WindowStreams($original) {
         $raw.StandardInput.Close()
         Await-Result ($raw.StandardOutput.BaseStream.CopyToAsync([IO.Stream]::Null))
         if (!$raw.WaitForExit(3000)) { throw 'NV12 window lease survived EOF' }
+        # With stdin still open, a persistently hidden window must time out.
+        $hidden = Connect-Relay "--window-nv12 $b 0"
+        $null = Read-Nv12Frame $hidden
+        $other.Hide()
+        Await-Result ($hidden.StandardOutput.BaseStream.CopyToAsync([IO.Stream]::Null))
+        if (!$hidden.WaitForExit(3000)) { throw 'Hidden window lease survived the transition deadline' }
         $other.Close()
         $stale = Connect-Relay "--window $b 0"
         $staleRaw = Connect-Relay "--window-nv12 $b 0"
@@ -127,7 +138,7 @@ function Test-WindowStreams($original) {
         }
         Write-Host 'Independent Windows application streams, resume and stale selection passed.'
     } finally {
-        foreach ($p in @($list, $one, $two, $again, $raw, $stale, $staleRaw)) {
+        foreach ($p in @($list, $one, $two, $again, $raw, $hidden, $stale, $staleRaw)) {
             if ($p) { $p.StandardInput.Close(); $p.Dispose() }
         }
         $other.Dispose()

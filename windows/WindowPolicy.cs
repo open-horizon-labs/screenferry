@@ -147,6 +147,8 @@ internal readonly record struct WindowFit(int Width, int Height, bool Oversize =
     }
 }
 
+internal enum WindowMatch { Rejected, AwaitDesktop, Verified }
+
 // Decisions over snapshots, independent of Win32 and the interactive desktop.
 internal static class WindowPolicy
 {
@@ -212,10 +214,16 @@ internal static class WindowPolicy
 
     // Visibility and ordinal are not part of a window's identity. Moving a
     // window to a different desktop, however, requires a fresh selection.
-    public static bool SameSelection(Guid selected, Guid observed,
+    public static WindowMatch MatchSelection(Guid selected, Guid observed,
         (int Pid, uint ThreadId, long Started, string App) expected,
-        (int Pid, uint ThreadId, long Started, string App)? current, nint cookie, nint marker) =>
-        selected == observed && SameWindow(expected, current, cookie, marker);
+        (int Pid, uint ThreadId, long Started, string App)? current, nint cookie, nint marker)
+    {
+        if (!SameWindow(expected, current, cookie, marker)) return WindowMatch.Rejected;
+        if (selected == observed) return WindowMatch.Verified;
+        // A renderer rebuild can hide the HWND between IsWindowVisible and
+        // the desktop lookup. Missing identity is not permission to switch.
+        return observed == Guid.Empty ? WindowMatch.AwaitDesktop : WindowMatch.Rejected;
+    }
 
     public static bool PinnedOwner((int Pid, uint ThreadId, long Started, string App) owner,
         bool connected, bool processAlive, int pid, uint thread, nint cookie, nint marker) =>

@@ -117,18 +117,25 @@ Check(reopened.Retain(false) && !reopened.TakeRestore(false, true), "Manual rest
 DenyRestore(ref reopened, true, "A manually reopened window was restored again");
 
 var owner = (Pid: 42, ThreadId: 8u, Started: 1234L, App: "editor");
-Check(WindowPolicy.SameSelection(inactiveDesktop, inactiveDesktop, owner, owner, 17, 17),
+Check(WindowPolicy.MatchSelection(inactiveDesktop, inactiveDesktop, owner, owner, 17, 17) == WindowMatch.Verified,
     "Switching desktop revoked the same selected window");
-Check(!WindowPolicy.SameSelection(inactiveDesktop, currentDesktop, owner, owner, 17, 17),
+Check(WindowPolicy.MatchSelection(inactiveDesktop, currentDesktop, owner, owner, 17, 17) == WindowMatch.Rejected,
     "A moved window inherited input on a different desktop");
-Check(!WindowPolicy.SameSelection(Guid.Empty, inactiveDesktop, owner, owner, 17, 17),
+Check(WindowPolicy.MatchSelection(Guid.Empty, inactiveDesktop, owner, owner, 17, 17) == WindowMatch.Rejected,
     "Unidentified current window gained an inactive desktop grant");
-Check(!WindowPolicy.SameSelection(inactiveDesktop, Guid.Empty, owner, owner, 17, 17),
-    "Lost desktop identity accepted");
-Check(!WindowPolicy.SameSelection(inactiveDesktop, inactiveDesktop, owner, owner, 17, 0),
-    "Recycled HWND on same desktop retained the stream");
-Check(!WindowPolicy.SameSelection(inactiveDesktop, inactiveDesktop, owner, null, 17, 17),
-    "Desktop identity bypassed owner protection");
+Check(WindowPolicy.MatchSelection(inactiveDesktop, Guid.Empty, owner, owner, 17, 17) == WindowMatch.AwaitDesktop,
+    "Missing desktop during restore must pause, neither authorize nor disconnect");
+Check(WindowPolicy.MatchSelection(Guid.Empty, Guid.Empty, owner, owner, 17, 17) == WindowMatch.Verified,
+    "Current-only window failed on a system without desktop lookup");
+foreach (var observed in new[] { inactiveDesktop, Guid.Empty })
+{
+    Check(WindowPolicy.MatchSelection(inactiveDesktop, observed, owner, owner, 17, 0) == WindowMatch.Rejected,
+        "Recycled HWND retained the stream during restore");
+    Check(WindowPolicy.MatchSelection(inactiveDesktop, observed, owner, null, 17, 17) == WindowMatch.Rejected,
+        "Desktop transition bypassed owner protection");
+    Check(WindowPolicy.MatchSelection(inactiveDesktop, observed, owner, (42, 8u, 5678L, "editor"), 17, 17) == WindowMatch.Rejected,
+        "Replacement process retained a window during restore");
+}
 Check(WindowFit.Decode(2, 0x8140, 240, 2) == new WindowFit(320, 240), "Mouse-only fit lost minimum size");
 Check(WindowFit.Decode(3, 0x9000, 2304, 2) == new WindowFit(4096, 2304), "Maximum fit lost width tag");
 foreach (int role in new[] { 0, 1, 6 })
