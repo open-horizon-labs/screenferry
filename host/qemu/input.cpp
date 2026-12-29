@@ -100,6 +100,18 @@ void QemuInput::change(bool key, unsigned code, bool down) {
 
 size_t QemuInput::record(const uint8_t *p, size_t bytes, unsigned width, unsigned height) {
     unsigned action = p[0];
+    if (action == 5 && word(p + 5) == 3) {
+        const unsigned w = word(p + 1) - 0xe000u, h = word(p + 3) - 0xe000u;
+        if (w >= 640 && h >= 480 && w <= 5120 && h <= 2304 && !((w | h) & 1) &&
+            ((w + 15) & ~15u) * ((h + 15) & ~15u) <= 4096 * 2304 && keys.none() && buttons.none()) {
+            // A hint, not a modeset. An older QEMU without SetUIInfo should
+            // still stream, and the guest can still choose a standard mode.
+            g_autoptr(GVariant) reply = g_dbus_connection_call_sync(peer, nullptr, path.c_str(),
+                "org.qemu.Display1.Console", "SetUIInfo", g_variant_new("(qqiiuu)", 0, 0, 0, 0, w, h),
+                G_VARIANT_TYPE_UNIT, G_DBUS_CALL_FLAGS_NONE, timeout_ms, nullptr, nullptr);
+        }
+        return record_size;
+    }
     if (action == 4) {
         release();
         return record_size;

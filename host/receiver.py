@@ -136,7 +136,7 @@ def _viewer_env():
     # Never let a stale environment variable give an unrelated viewer a capability.
     env = os.environ.copy()
     for key in ('SCREENFERRY_CONTROL_FD', 'SCREENFERRY_PASTE_FD', 'SCREENFERRY_VIEWER_FD',
-                'SCREENFERRY_ACTIONS_FD', 'SCREENFERRY_HEVC'):
+                'SCREENFERRY_ACTIONS_FD', 'SCREENFERRY_HEVC', 'SCREENFERRY_VM_FIT_HINT'):
         env.pop(key, None)
     return env
 
@@ -247,6 +247,8 @@ def _viewer_channel(paste, control=None, viewer=None, actions=None, *, actions_m
             host, workspace, keyboard, desktop_fit = (*actions, False)[:4]
             # Pin the exact route on attachment even when automatic clipboard sharing is off.
             route = (paste or _clipboard_route(host, workspace)) if keyboard or desktop_fit else None
+            if desktop_fit and route is not None:
+                env['SCREENFERRY_VM_FIT_HINT'] = '1'
             bridge('SCREENFERRY_ACTIONS_FD', _actions, host, workspace, keyboard, route, actions_media,
                    desktop_fit)
         if viewer:

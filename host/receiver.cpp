@@ -797,7 +797,14 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
             if (!desktopFitEligible() || strip.interacting() || SDL_GetMouseState(nullptr, nullptr)) return true;
             int reserved;
             const auto view = picture.bounds(&reserved);
-            strip.requestDesktopFit({view.drawableWidth, view.drawableHeight - reserved});
+            const SDL_Point size{view.drawableWidth & ~1, (view.drawableHeight - reserved) & ~1};
+            // Advertise one temporary VirtIO mode over the existing console.
+            // Only the mapped Windows broker can validate and apply it. Older
+            // bridges ignore this tagged probe, retaining preset-mode Fit.
+            if (strip.requestDesktopFit(size) && std::getenv("SCREENFERRY_VM_FIT_HINT") &&
+                size.x >= 640 && size.y >= 480 && size.x <= 5120 && size.y <= 2304 &&
+                ((size.x + 15) & ~15) * ((size.y + 15) & ~15) <= 4096 * 2304)
+                sf::Input::send(5, size.x | 0xe000, size.y | 0xe000, 3);
         } else if (desktop && action == sf::BarAction::Fullscreen) toggleFullscreen();
         else if (desktop && roles && action == sf::BarAction::Pause) {
             // Local suspension keeps the desktop lease, not an APPS3 baton

@@ -121,6 +121,7 @@ internal static class DesktopFit
             if (!maximize && (a == target || b == target)) return (b == target).CompareTo(a == target);
             int order = maximize ? Covered(b, target).CompareTo(Covered(a, target)) :
                 FitScore(b, target).CompareTo(FitScore(a, target));
+            if (!maximize && order == 0) order = Covered(b, target).CompareTo(Covered(a, target));
             if (order == 0) order = a.Area.CompareTo(b.Area);
             return order == 0 ? a.Width.CompareTo(b.Width) : order;
         });
@@ -130,11 +131,13 @@ internal static class DesktopFit
     private static int Covered(Size mode, Size target) =>
         Math.Min(mode.Width, target.Width) * Math.Min(mode.Height, target.Height);
 
-    // Favor aspect match but discount apparent matches that have very few usable pixels.
+    // Prefer filling the viewer once a mode covers at least half its pixels.
+    // Below that, discount small modes even if their aspect is a perfect match.
     private static double FitScore(Size mode, Size target)
     {
         long wide = (long)mode.Width * target.Height, tall = (long)mode.Height * target.Width;
-        return Covered(mode, target) * ((double)Math.Min(wide, tall) / Math.Max(wide, tall));
+        long readable = (long)target.Width * target.Height / 2;
+        return Math.Min(Covered(mode, target), readable) * ((double)Math.Min(wide, tall) / Math.Max(wide, tall));
     }
 
     private static Size Resize(Size target, bool maximize, uint session, SafePipeHandle pipe, long started,
@@ -186,6 +189,13 @@ internal static class DesktopFit
             if (Environment.TickCount64 - started >= RequestTimeout) throw new OperationCanceledException();
             modes.Add(offered.Size);
         }
+        if (!maximize && target != current.Size && !modes.Contains(target)
+            && CanHint(display.Id, target) && ApplyHint(target, CheckUnchanged))
+        {
+            if (CheckDisplay().Size != target)
+                throw new InvalidOperationException("Windows did not apply the requested display size.");
+            return target;
+        }
         foreach (Size size in Candidates(target, current.Size, modes, maximize))
         {
             CheckUnchanged();
@@ -207,6 +217,59 @@ internal static class DesktopFit
             return actual;
         }
         throw new InvalidOperationException("No usable display mode.");
+    }
+
+    internal static bool CanHint(string id, Size size) =>
+        id.StartsWith(@"PCI\VEN_1AF4&DEV_1050&", StringComparison.OrdinalIgnoreCase)
+        && size.InBudget && size.Width >= 640 && size.Height >= 480;
+
+    // The QEMU console's SetUIInfo advertises a transient mode to viogpudo.
+    // Read only VIOGPU_GET_CUSTOM_RESOLUTION: the driver's SET escape persists
+    // a registry setting. Never ask for a mode other than the exact hint.
+    // https://github.com/virtio-win/kvm-guest-drivers-windows/blob/a4d7a45f/viogpu/shared/viogpum.h#L32-L54
+    private static unsafe bool ApplyHint(Size size, Action checkUnchanged)
+    {
+        const uint active = 2;
+        if (GetDisplayConfigBufferSizes(active, out uint paths, out uint modes) != 0 || paths == 0 || modes == 0)
+            return false;
+        fixed (DisplayPath* path = new DisplayPath[paths])
+        fixed (DisplayConfigMode* config = new DisplayConfigMode[modes])
+        {
+            if (QueryDisplayConfig(active, ref paths, path, ref modes, config, 0) != 0 || paths != 1
+                || path->SourceIndex >= modes) return false;
+            DisplayConfigMode* source = config + path->SourceIndex;
+            if (source->Type != 1 || source->Adapter != path->Adapter || source->Id != path->SourceId)
+                return false;
+            checkUnchanged();
+            var adapter = new Adapter { Luid = path->Adapter };
+            if (D3DKMTOpenAdapterFromLuid(ref adapter) != 0) return false;
+            try
+            {
+                long until = Environment.TickCount64 + 750;
+                while (true)
+                {
+                    var mode = new CustomMode { Operation = 1, Length = 4 };
+                    var query = new Escape { Adapter = adapter.Handle, Data = &mode, Bytes = sizeof(CustomMode) };
+                    if (D3DKMTEscape(ref query) != 0) return false;
+                    if (mode.Width == size.Width && mode.Height == size.Height) break;
+                    if (Environment.TickCount64 >= until) return false;
+                    Thread.Sleep(25);
+                    checkUnchanged();
+                }
+            }
+            finally { D3DKMTCloseAdapter(ref adapter.Handle); }
+
+            source->Width = size.Width;
+            source->Height = size.Height;
+            path->TargetIndex = uint.MaxValue; // let Windows select the corresponding timing
+            const uint supplied = 0x20, validate = 0x40, apply = 0x80, allowChanges = 0x400;
+            checkUnchanged();
+            if (SetDisplayConfig(paths, path, modes, config, supplied | validate | allowChanges) != 0)
+                return false;
+            checkUnchanged();
+            // Do not use SDC_SAVE_TO_DATABASE. Re-read the active mode above.
+            return SetDisplayConfig(paths, path, modes, config, supplied | apply | allowChanges) == 0;
+        }
     }
 
     private static Device Primary(bool maximize)
@@ -234,9 +297,34 @@ internal static class DesktopFit
             return QueryDisplayConfig(onlyActivePaths, ref paths, pathData, ref modes, modeData, IntPtr.Zero) == 0 && paths == 1;
     }
 
-    // Opaque here: QueryDisplayConfig fills these Win32 records; we only need the counts.
-    [StructLayout(LayoutKind.Explicit, Size = 72)] private struct DisplayPath { }
-    [StructLayout(LayoutKind.Explicit, Size = 64)] private struct DisplayConfigMode { }
+    // Non-virtual DISPLAYCONFIG_PATH_INFO and DISPLAYCONFIG_MODE_INFO. Preserve
+    // the active path's other fields, including pixel format and position.
+    [StructLayout(LayoutKind.Explicit, Size = 72)] private struct DisplayPath
+    {
+        [FieldOffset(0)] public long Adapter;
+        [FieldOffset(8)] public uint SourceId;
+        [FieldOffset(12)] public uint SourceIndex;
+        [FieldOffset(32)] public uint TargetIndex;
+    }
+
+    [StructLayout(LayoutKind.Explicit, Size = 64)] private struct DisplayConfigMode
+    {
+        [FieldOffset(0)] public int Type;
+        [FieldOffset(4)] public uint Id;
+        [FieldOffset(8)] public long Adapter;
+        [FieldOffset(16)] public int Width;
+        [FieldOffset(20)] public int Height;
+    }
+
+    [StructLayout(LayoutKind.Sequential)] private struct Adapter { public long Luid; public uint Handle; }
+    [StructLayout(LayoutKind.Sequential)] private struct CustomMode { public ushort Operation, Length, Width, Height; }
+    [StructLayout(LayoutKind.Sequential)] private unsafe struct Escape
+    {
+        public uint Adapter, Device, Type, Flags;
+        public CustomMode* Data;
+        public int Bytes;
+        public uint Context;
+    }
 
     private static bool Read(Device device, int index, out DisplayMode mode)
     {
@@ -280,6 +368,11 @@ internal static class DesktopFit
     [DllImport("user32.dll")] private static extern int GetDisplayConfigBufferSizes(uint flags, out uint paths, out uint modes);
     [DllImport("user32.dll")] private static extern unsafe int QueryDisplayConfig(uint flags, ref uint paths,
         DisplayPath* pathData, ref uint modes, DisplayConfigMode* modeData, IntPtr topology);
+    [DllImport("user32.dll")] private static extern unsafe int SetDisplayConfig(uint paths, DisplayPath* pathData,
+        uint modes, DisplayConfigMode* modeData, uint flags);
+    [DllImport("gdi32.dll")] private static extern int D3DKMTOpenAdapterFromLuid(ref Adapter adapter);
+    [DllImport("gdi32.dll")] private static extern int D3DKMTCloseAdapter(ref uint handle);
+    [DllImport("gdi32.dll")] private static extern int D3DKMTEscape(ref Escape query);
     [DllImport("user32.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
     private static extern bool EnumDisplayDevicesW(string? device, int index, ref Device info, int flags);
     [DllImport("user32.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]

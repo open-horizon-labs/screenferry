@@ -357,7 +357,7 @@ async def _race(*jobs):
 
 async def _session(peer, tablet, source, sink, valid, allowed, extra_input, adaptive, presented, *,
                    allow_hevc=False, low_bandwidth=False, allow_444=False, live=None, baton=None, wide=False,
-                   fit_probe=None):
+                   fit_probe=None, desktop_hint=False):
     clock = asyncio.get_running_loop().time
     fps, maximum = (15, 4_000_000) if low_bandwidth else (60, 40_000_000)
     flow = None
@@ -523,6 +523,20 @@ async def _session(peer, tablet, source, sink, valid, allowed, extra_input, adap
                     flow = Feedback(fps, maximum, clock())
                     opted_in.set()
                 continue
+            if desktop_hint and record[0] == 5 and record[5:] == b'\x00\x03':
+                # The top three bits of both axes distinguish an explicit Fit
+                # Desktop hint from layout, app Fit and ACTV. Never grant a role.
+                _, x, y, _ = _RECORD.unpack(record)
+                if (x >= 0xe000 + 640 and y >= 0xe000 + 480 and inputs.selected & BITS['mouse']
+                        and not any(inputs.buttons.values()) and not any(inputs.held.values())):
+                    try:
+                        width, height = _size(x & 0x1fff, y & 0x1fff, wide=True)
+                        _size((width + 15) & ~15, (height + 15) & ~15, wide=True)
+                    except ValueError:
+                        continue
+                    sink.write(record)
+                    await _drain(sink, 'console bridge')
+                continue
             if baton:
                 if record[0] == 26:
                     _, epoch, action = _REPORT.unpack(record)
@@ -645,6 +659,7 @@ async def serve_vm(serial, remote, valid, *, target, input_roles=(), extra_input
         # Legacy SSH dispatchers may reject any extension of the fixed command.
         ssh = remote[0] == 'ssh'
         eligible = os.getenv('SCREENFERRY_HEVC_VM') == remote[-2] if ssh else remote[-1] == 'mirror-0'
+        desktop_hint = target == 'windows' and ssh and remote[-1].endswith(' 0')
         flags = await _greeting(peer, target, eligible=eligible)
         if '--text-clarity' in flags:
             # Older restricted dispatchers must never receive a novel attach
@@ -673,7 +688,8 @@ async def serve_vm(serial, remote, valid, *, target, input_roles=(), extra_input
             await _race(watch(proc), _session(peer, tablet, source, sink, valid, allowed,
                                               extra_input, target == 'windows', presented,
                                               allow_hevc='--hevc' in flags, low_bandwidth='--low-bandwidth' in flags,
-                                              allow_444='--text-clarity' in flags, wide=target == 'windows'))
+                                              allow_444='--text-clarity' in flags, wide=target == 'windows',
+                                              desktop_hint=desktop_hint))
         finally:
             if not sink.is_closing():
                 sink.write(_RELEASE)

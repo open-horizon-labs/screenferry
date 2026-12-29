@@ -564,6 +564,8 @@ class FleetTests(unittest.TestCase):
         command = [receiver.VIEWER, 'Demo', '--fleet', str(mask), mode]
         if text:
             command.append('--text-clarity')
+        if mode == '--dynamic' and 'SCREENFERRY_ACTIONS_FD' in channels:
+            env['SCREENFERRY_VM_FIT_HINT'] = '1'
         env.update({name: str(channel.fileno()) for name, channel in channels.items()})
         view = self.enterContext(subprocess.Popen(command, env=env, stdin=video, stdout=video, stderr=subprocess.PIPE,
                                  pass_fds=tuple(channel.fileno() for channel in channels.values())))
@@ -917,6 +919,7 @@ class FleetTests(unittest.TestCase):
         def request(width, height):
             click(-728)
             self.assertEqual(actions.recv(5, socket.MSG_WAITALL), struct.pack('>cHH', b'D', width, height))
+            self.assertEqual(record(), (5, (0xe000 | width) << 16 | 0xe000 | height, 3))
 
         client = title('Demo')['window_rect']
         request(client['width'] & ~1, (client['height'] - 44) & ~1)

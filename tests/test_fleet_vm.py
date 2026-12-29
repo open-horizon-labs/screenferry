@@ -264,6 +264,36 @@ while True:
         await self.echo(move)
         probe.assert_not_awaited()
 
+    async def test_fit_desktop_hint_requires_selected_mouse_and_valid_size(self):
+        await self.start(('mouse',))
+        await self.expect(packet(SMALL))
+        hint = record(5, 0xe000 | 3816, 0xe000 | 1510, 3)
+        self.writer.write(b'R' + hint + record(19, 0, 0, 2) + record(5, 0x4143, 0x5456, 3)
+                          + record(5, 0xe000 | 5120, 0xe000 | 2304, 3)
+                          + record(5, 0xe000 | 5120, 0xe000 | 1842, 3)
+                          + record(5, 0xe000 | 3815, 0xe000 | 1510, 3) + hint)
+        await self.expect(packet(b'', 0x5346490202) + packet(b'', 0x5346460100))
+        await self.echo(hint)
+
+    async def test_desktop_hints_never_cross_held_input_or_a_focus_loss(self):
+        await self.start(('keyboard', 'mouse'))
+        await self.expect(packet(SMALL))
+        hint = record(5, 0xe000 | 3816, 0xe000 | 1554, 3)
+        down, up = record(1, 10, 20, 0), record(2, 10, 20, 0)
+        self.writer.write(b'R' + record(19, 0, 0, 3) + down + hint + up + record(17, 0, 0, 4)
+                          + hint + record(19, 0, 0, 0) + hint + record(19, 0, 0, 2) + hint)
+        await self.expect(packet(b'', 0x5346490203) + packet(b'', 0x5346460100))
+        for event in (down, up, record(17, 30, 0, 0), record(18, 30, 0, 0), hint):
+            await self.echo(event)
+
+    async def test_desktop_hint_never_reaches_second_head(self):
+        await self.start(('mouse',), head=1)
+        await self.expect(packet(SMALL))
+        move = record(0, 42, 84, 0)
+        self.writer.write(b'R' + record(19, 0, 0, 2) + record(5, 0xe000 | 3816, 0xe000 | 1510, 3) + move)
+        await self.expect(packet(b'', 0x5346490202) + packet(b'', 0x5346460100))
+        await self.echo(move)
+
     async def test_guest_resize_and_scoped_input_over_the_same_ssh_link(self):
         self.output += packet(WIDE) + packet(WIDE)
         await self.start(('trackpad', 'keyboard'), head=1)

@@ -138,12 +138,12 @@ public:
         message(code == 'C' ? "Sending clipboard…" : "Opening Mediaferry…");
     }
 
-    void requestDesktopFit(SDL_Point size) {
-        if (!canFitDesktop()) return;
+    bool requestDesktopFit(SDL_Point size) {
+        if (!canFitDesktop()) return false;
         const int w = size.x & ~1, h = size.y & ~1;
         if (w <= 0 || h <= 0 || w > UINT16_MAX || h > UINT16_MAX) {
             message("Viewer size unsupported");
-            return;
+            return false;
         }
         const uint8_t command[]{'D', uint8_t(w >> 8), uint8_t(w), uint8_t(h >> 8), uint8_t(h)};
         const ssize_t sent = send(actions, command, sizeof command, MSG_DONTWAIT | MSG_NOSIGNAL);
@@ -154,12 +154,13 @@ public:
                 actions = -1;
             }
             message("Desktop fit unavailable");
-            return;
+            return false;
         }
         desktopTarget = {w, h};
         desktopReplySize = 0;
         busy = true;
         message("Fitting desktop…");
+        return true;
     }
 
     bool tick() {

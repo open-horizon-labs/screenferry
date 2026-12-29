@@ -21,7 +21,8 @@ extern "C" GVariant *g_dbus_connection_call_sync(GDBusConnection *, const gchar 
         assert(!strcmp(name, "org.qemu.Display1.Mouse") && !strcmp(property, "IsAbsolute"));
         reply = g_variant_new("(v)", g_variant_new_boolean(tablet));
     } else {
-        assert(!strcmp(interface, "org.qemu.Display1.Keyboard") || !strcmp(interface, "org.qemu.Display1.Mouse"));
+        assert(!strcmp(interface, "org.qemu.Display1.Keyboard") || !strcmp(interface, "org.qemu.Display1.Mouse")
+               || (!strcmp(interface, "org.qemu.Display1.Console") && !strcmp(method, "SetUIInfo")));
         auto *text = g_variant_print(args, TRUE);
         events.emplace_back(std::string(!strcmp(path, "/aux") ? "Aux" : "") +
                             (strrchr(interface, '.') + 1) + method + text);
@@ -45,6 +46,12 @@ int main() {
         assert(events == wanted);
         events.clear();
     };
+    record(5, 0x4143, 0x5456, 3);
+    record(5, 0xe000 | 5120, 0xe000 | 2304, 3);
+    record(5, 0xe000 | 3815, 0xe000 | 1510, 3);
+    record(5, 0xe000 | 5120, 0xe000 | 1842, 3);
+    record(5, 0xe000 | 3816, 0xe000 | 1510, 3);
+    expect({"ConsoleSetUIInfo(uint16 0, uint16 0, 0, 0, uint32 3816, uint32 1510)"});
     // A queued tablet sweep costs one position call, but never crosses a
     // button edge or consumes a partial record, feedback, key or scroll.
     const uint8_t sweep[] = {
@@ -85,11 +92,13 @@ int main() {
 
     record(17, KEY_RIGHTCTRL);
     record(17, KEY_RIGHTCTRL);
+    record(5, 0xe000 | 3816, 0xe000 | 1554, 3);
     record(17, KEY_A);
     record(18, KEY_A);
     record(17, KEY_DELETE);
     record(17, 65535);
     record(8, 65535, 32768);
+    record(5, 0xe000 | 3816, 0xe000 | 1554, 3);
     record(4);
     input.release();
     expect({"KeyboardPress(uint32 157,)", "KeyboardPress(uint32 30,)", "KeyboardRelease(uint32 30,)",

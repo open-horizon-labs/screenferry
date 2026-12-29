@@ -236,6 +236,8 @@ private:
         }
         auto size = geometry.load();
         if (!size || release_requested) return record_size;
+        if (record[0] == 5 && (client->head || client->physical || client->label != "ua-screenferry"))
+            return record_size;
         return device.record(record, bytes, size >> 32, uint32_t(size));
     }
 

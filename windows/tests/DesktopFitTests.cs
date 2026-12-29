@@ -20,12 +20,25 @@ internal static class DesktopFitTests
         Check(DesktopFit.Candidates(new(1920, 1080), current, [new(3840, 2160), new(1920, 1080)], maximize: false)[0]
                 == new Size(1920, 1080),
             "Fit Desktop must allow shrinking and prefer an exact mode over an oversized mode of the same aspect.");
+        Check(DesktopFit.Candidates(new(3816, 2148), current, [new(2560, 1440), new(3840, 2160)], maximize: false)[0]
+                == new Size(3840, 2160),
+            "An equally well fitting preset must not discard useful resolution.");
         Check(DesktopFit.Candidates(new(1900, 1068), new(640, 360), [new(1920, 1080), new(2560, 1080)], maximize: false)[0]
                 == new Size(1920, 1080),
             "Fit Desktop must prefer usable pixels and aspect together, not a tiny close-aspect mode or a wider mode.");
         Check(DesktopFit.Candidates(new(5120, 1844), current, [new(5120, 1844), new(5118, 1840), new(5119, 1840)],
                 maximize: false).SequenceEqual(new Size[] { new(5118, 1840), current }),
             "Fit Desktop must exclude odd sizes and sizes that exceed the budget after macroblock padding.");
+        const string virtio = @"PCI\VEN_1AF4&DEV_1050&SUBSYS_11001AF4&REV_01";
+        foreach (var tile in new Size[] { new(3816, 1510), new(3816, 1554), new(3840, 1600) })
+        {
+            Check(DesktopFit.CanHint(virtio, tile) && !DesktopFit.CanHint(@"PCI\VEN_1234&DEV_1050&", tile),
+                "Only the selected VirtIO display can supply custom resolutions.");
+            Check(DesktopFit.Candidates(tile, new(4096, 2160), modes, false)[0] == new Size(2560, 1080),
+                "Preset-only Fit should not leave a wide viewer at the existing cinema 4K mode.");
+        }
+        Check(!DesktopFit.CanHint(virtio, new(3815, 1510)) && !DesktopFit.CanHint(virtio, new(5120, 1844))
+            && !DesktopFit.CanHint(virtio, new(320, 240)), "Invalid custom mode accepted.");
         Check(DesktopFit.TryCommand(["--fit-desktop", "65535", "65535"], out _, out var target) &&
                 target == new Size(65535, 65535) &&
                 !DesktopFit.TryCommand(["--maximize-workspace", "65536", "2160"], out _, out _) &&
