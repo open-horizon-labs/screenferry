@@ -55,8 +55,12 @@ def video_frame(env, color, tag=12345, *, size='640x360', full_chroma=False, mar
     source = 'color=' + color + ':s=' + size + (',format=yuv444p' if full_chroma else '')
     if marker:
         source += ',drawbox=y=ih*3/4:h=16:color=lime:t=fill'
-    data = subprocess.check_output(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', source,
-                                    '-frames:v', '1', '-c:v', 'libx264', '-tune', 'zerolatency', '-f', 'h264', '-'],
+    return _h264_frame(env, source, tag)
+
+
+def _h264_frame(env, source, tag, *options):
+    data = subprocess.check_output(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', source, '-frames:v', '1',
+                                    '-c:v', 'libx264', '-tune', 'zerolatency', *options, '-f', 'h264', '-'],
                                    env=env, timeout=3)
     return struct.pack('>IQ', len(data), tag) + data
 
@@ -66,6 +70,67 @@ def baton_state(epoch, state):
 
 
 class FleetTests(unittest.TestCase):
+    def test_app_gl_upscale_preserves_stem_contrast_and_alignment(self):
+        env, *_ = self.visibility_desktop()
+        if subprocess.call(['pkg-config', '--exists', 'epoxy']):
+            self.skipTest('GPU upscaling requires libepoxy at build time')
+        # Mesa's software GL runs the real SDL OpenGL renderer without a GPU.
+        # Probe in a child so SDL cannot attach to the test runner's display.
+        env.update(SDL_RENDER_DRIVER='opengl', LIBGL_ALWAYS_SOFTWARE='1')
+        probe = subprocess.run([PYTHON, '-c', '''
+import ctypes as c
+sdl = c.CDLL('libSDL2-2.0.so.0')
+window, renderer = c.c_void_p(), c.c_void_p()
+if sdl.SDL_Init(0x20) or sdl.SDL_CreateWindowAndRenderer(16, 16, 8, c.byref(window), c.byref(renderer)):
+    raise SystemExit(77)
+info = c.create_string_buffer(256)  # SDL_RendererInfo starts with const char *name
+if sdl.SDL_GetRendererInfo(renderer, info) or c.c_char_p.from_buffer(info).value != b'opengl':
+    raise SystemExit(77)
+sdl.SDL_GL_GetCurrentContext.restype = c.c_void_p
+if not sdl.SDL_GL_GetCurrentContext() or c.CDLL('libepoxy.so.0').epoxy_gl_version() < 30:
+    raise SystemExit(77)
+sdl.SDL_Quit()
+'''], env=env, timeout=4)
+        if probe.returncode == 77:
+            self.skipTest('No SDL OpenGL 3.0+ renderer on private Wayland display')
+        probe.check_returncode()
+
+        subprocess.run(['swaymsg', 'output * mode --custom 1280x764; default_border none'],
+                       env=env, check=True, stdout=subprocess.DEVNULL, timeout=3)
+        peer, *_ = self.controlled_window('--baton', 3, text=True, join=env)
+
+        def scan(region):
+            ppm = subprocess.check_output(['grim', '-g', region, '-t', 'ppm', '-'], env=env, timeout=3)
+            return ppm.split(b'\n255\n', 1)[1][1::3]  # Green on a grayscale picture.
+
+        # Leave 64px gutters beside a 1152x720 picture under the 44px strip.
+        # The two 3px strokes have integer boundaries at every target scale.
+        for fmt in ('yuv444p', 'yuv420p'):
+            for percent, gray in ((75, 255), (50, 220), (100, 180)):
+                with self.subTest(format=fmt, percent=percent):
+                    w, h = 1152 * percent // 100, 720 * percent // 100
+                    source = (f'color=0x{gray:02x}{gray:02x}{gray:02x}:s={w}x{h},format={fmt},'
+                              'drawbox=x=iw/4:w=3:c=black:t=fill,drawbox=y=ih/4:h=3:c=black:t=fill')
+                    peer.sendall(struct.pack('>IHHHH', 0, w, h, w, h) +
+                                 _h264_frame(env, source, 12346 + percent, '-qp', '0'))
+                    # A different background identifies each new presentation.
+                    row = eventually(lambda: (r := scan('0,128 1280x1')) and abs(r[128] - gray) < 5 and r)
+                    col = scan('128,0 1x764')
+                    self.assertLess(max(row[63], row[1216], col[43]), gray / 2)
+                    for sample in (row[64], row[1215], col[44], col[-1]):
+                        self.assertAlmostEqual(sample, gray, delta=4)
+
+                    for line, start in ((row, 64 + 1152 // 4), (col, 44 + 720 // 4)):
+                        end = start + 300 // percent
+                        # Adjacent pixel centers straddle the edge by ±scale/2
+                        # source pixels. Bilinear retains exactly scale contrast.
+                        contrast = min(line[start - 1] - line[start], line[end] - line[end - 1]) / gray
+                        if percent == 100:
+                            self.assertAlmostEqual(contrast, 1, delta=.025)
+                        else:
+                            self.assertGreater(contrast, percent / 100 + .035)
+                            self.assertLess(contrast, .98, 'Nearest-neighbor replication loses antialiasing')
+
     def test_text_clarity_negotiates_or_retains_normal_fleet_codec(self):
         text = fleet_tailnet.TEXT_DISPLAY_ALPN
         for protocol, supported, low, selected, hevc in [

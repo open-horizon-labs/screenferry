@@ -5,6 +5,9 @@
 #include <array>
 #include "receiver_input.hpp"
 #include "receiver_texture.hpp"
+#ifdef SF_UPSCALE
+#include "receiver_upscale.hpp"
+#endif
 #include "receiver_visibility.hpp"
 #include "receiver_viewer.hpp"
 #include <atomic>
@@ -394,6 +397,9 @@ class Picture {
     SDL_Window *window;
     const bool hasStrip, app;
     sf::VideoTexture texture;
+#ifdef SF_UPSCALE
+    sf::VideoUpscaler upscaler;
+#endif
     AVFrame *frame = av_frame_alloc();
     uint64_t mode = 0;
 
@@ -445,14 +451,22 @@ public:
         // Wayland can expose the last committed buffer as soon as the user
         // returns, before a replacement link has authenticated its selection.
         texture.reset();
+#ifdef SF_UPSCALE
+        upscaler.reset();
+#endif
         draw();
     }
 
     void draw() {
         auto view = bounds();
         check(SDL_RenderClear(renderer) == 0);
-        if (texture.get())
-            check(SDL_RenderCopy(renderer, texture.get(), nullptr, &view.image) == 0);
+        if (texture.get()) {
+            bool scaled = false;
+#ifdef SF_UPSCALE
+            scaled = app && upscaler.draw(renderer, texture, view.image, view.drawableHeight);
+#endif
+            if (!scaled) check(SDL_RenderCopy(renderer, texture.get(), nullptr, &view.image) == 0);
+        }
         if (hasStrip)
             strip.draw(renderer, view.drawableWidth, view.drawableHeight, view.windowWidth, view.windowHeight);
         SDL_RenderPresent(renderer);
