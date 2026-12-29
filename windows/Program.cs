@@ -27,14 +27,14 @@ internal static partial class Program
     [MTAThread]
     private static int Main(string[] args)
     {
-        bool windows = args is ["--list-windows" or "--window-codecs" or "--window-fit" or "--list-apps"] ||
+        bool windows = args is ["--list-windows" or "--window-codecs" or "--window-region-codecs" or "--window-fit" or "--list-apps"] ||
             args is ["--launch-app", var launchId] && WindowStream.ValidId(launchId) ||
             WindowStream.Valid(args);
         bool desktopFit = DesktopFit.TryCommand(args, out byte operation, out var target);
         if (!windows && !desktopFit && args is not ([] or ["--broker"] or ["--clipboard"] or ["--clipboard-check"] or
                 ["--clipboard-read"] or ["--clipboard-png"] or ["--clipboard-png-read"] or ["--media-demand"]))
         {
-            Console.Error.WriteLine("Usage: screenferry-accessibility [--broker | --media-demand | --clipboard | --clipboard-check | --clipboard-read | --clipboard-png | --clipboard-png-read | --list-apps | --launch-app ID | --list-windows | --window-codecs | --window-fit | --fit-desktop WIDTH HEIGHT | --maximize-workspace WIDTH HEIGHT | --window ID MASK [--restore] | --window-nv12 ID MASK [--restore] | --window-bgra ID MASK [--restore]]");
+            Console.Error.WriteLine("Usage: screenferry-accessibility [--broker | --media-demand | --clipboard | --clipboard-check | --clipboard-read | --clipboard-png | --clipboard-png-read | --list-apps | --launch-app ID | --list-windows | --window-codecs | --window-region-codecs | --window-fit | --fit-desktop WIDTH HEIGHT | --maximize-workspace WIDTH HEIGHT | --window ID MASK [--restore] | --window-nv12 ID MASK [--restore] | --window-bgra ID MASK [--restore] | --window-regions ID MASK [--restore]]");
             return 2;
         }
         try
@@ -278,6 +278,10 @@ internal static partial class Program
             case WindowStream.CodecsMode:
                 connection.WriteByte(WindowStream.BgraMode);
                 return;
+            case WindowStream.RegionCodecsMode:
+                connection.WriteByte(WindowStream.RegionsMode);
+                return;
+            case WindowStream.RegionsMode:
             case WindowStream.AppsMode:
             case WindowStream.LaunchMode:
             case WindowStream.BgraMode:

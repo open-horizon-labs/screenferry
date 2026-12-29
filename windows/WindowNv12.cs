@@ -1,5 +1,6 @@
 using System;
 using System.Buffers.Binary;
+using System.Drawing;
 using System.IO;
 using System.IO.Compression;
 using System.Numerics;
@@ -14,6 +15,7 @@ namespace Screenferry;
 internal sealed class WindowDelta
 {
     private byte[] bgra = [], previous = [], delta = [], packet = [];
+    private Rectangle[] clips = [];
     private int width, height;
 
     private unsafe (int Top, int Bottom) ChangedRows(WindowNv12 mode, byte* source, int pitch, bool reset)
@@ -109,6 +111,145 @@ internal sealed class WindowDelta
         var packet = Pack("SFBG"u8, mode, data);
         if (!reset) data.Slice(top * stride, (bottom - top) * stride).Clear();
         return packet;
+    }
+
+    // Scan each covered pixel at most once, even for overlapping WGC hints.
+    // Sort by left edge so each row needs just a high-water mark.
+    private ReadOnlySpan<Rectangle> ClipDamage(ReadOnlySpan<Rectangle> damage, out int top, out int bottom)
+    {
+        if (clips.Length < Math.Max(1, damage.Length)) clips = new Rectangle[Math.Max(1, damage.Length)];
+        if (damage.IsEmpty)
+        {
+            top = 0;
+            bottom = height;
+            clips[0] = new Rectangle(0, 0, width, height);
+            return clips.AsSpan(0, 1);
+        }
+
+        top = height;
+        bottom = 0;
+        int count = 0;
+        foreach (var r in damage)
+        {
+            int x = Math.Max(0, r.X), y = Math.Max(0, r.Y);
+            long right = Math.Min(width, (long)r.X + r.Width), end = Math.Min(height, (long)r.Y + r.Height);
+            if (right <= x || end <= y) continue;
+            clips[count++] = Rectangle.FromLTRB(x, y, (int)right, (int)end);
+            top = Math.Min(top, y);
+            bottom = Math.Max(bottom, (int)end);
+        }
+        var result = clips.AsSpan(0, count);
+        if (count > 1) result.Sort(static (a, b) => a.X.CompareTo(b.X));
+        return result;
+    }
+
+    // Return the byte offset of the first run that won't fit. The predictor
+    // is still untouched: earlier runs can become either patches or XOR.
+    private static int CollectRuns(ReadOnlySpan<byte> pixels, ReadOnlySpan<byte> history, int left, int y,
+        Span<Rectangle> patches, Span<ushort> byColumn, ref int count, ref int remaining)
+    {
+        var current = MemoryMarshal.Cast<byte, uint>(pixels);
+        var old = MemoryMarshal.Cast<byte, uint>(history);
+        int i = 0;
+        while (i < current.Length)
+        {
+            i += current[i..].CommonPrefixLength(old[i..]);
+            if (i == current.Length) break;
+            int start = i, x = left + i;
+            do i++; while (i < current.Length && current[i] != old[i]);
+            int length = i - start;
+
+            // A one-based index per column joins identical runs on adjacent
+            // rows without searching all previous patches for each run.
+            int index = byColumn[x] - 1;
+            bool extend = index >= 0 && patches[index].Bottom == y && patches[index].Width == length;
+            int cost = length * 4 + (extend ? 0 : 8);
+            if (cost > remaining || (!extend && count == patches.Length)) return start * 4;
+            remaining -= cost;
+            if (extend) patches[index].Height++;
+            else
+            {
+                patches[count++] = new Rectangle(x, y, length, 1);
+                byColumn[x] = (ushort)count;
+            }
+            i++; // the pixel that ended this run already matched
+        }
+        return pixels.Length;
+    }
+
+    private void RecordXor(int offset, ReadOnlySpan<byte> pixels)
+    {
+        var row = delta.AsSpan(offset, pixels.Length);
+        pixels.CopyTo(row);
+        XorAndRemember(previous.AsSpan(offset, pixels.Length), row);
+    }
+
+    // Negotiated native BGRA only. As with BgraFrame, the returned packet
+    // borrows encoder storage until the next frame.
+    public unsafe ReadOnlyMemory<byte> RegionFrame(WindowNv12 mode, byte* source, int pitch, ReadOnlySpan<Rectangle> damage)
+    {
+        if (mode.Resample || width != mode.Width || height != mode.Height)
+            return BgraFrame(mode, source, pitch);
+
+        var hints = ClipDamage(damage, out int top, out int bottom);
+        if (hints.IsEmpty) return default;
+        Span<Rectangle> patches = stackalloc Rectangle[256];
+        Span<ushort> byColumn = stackalloc ushort[width];
+        byColumn.Clear();
+        int stride = width * 4, count = 0;
+        // Stop looking for runs on dense redraws. Bound both the patch
+        // payload (including headers) and time spent finding individual runs.
+        int budget = Math.Min(1 << 20, Math.Max(12, stride * height / 2)), remaining = budget;
+        bool full = false;
+        for (int y = top; y < bottom; y++)
+        {
+            int covered = 0;
+            foreach (var hint in hints)
+            {
+                if (y < hint.Top || y >= hint.Bottom || hint.Right <= covered) continue;
+                int x = Math.Max(covered, hint.Left);
+                covered = hint.Right;
+                int offset = y * stride + x * 4;
+                var pixels = new ReadOnlySpan<byte>(source + (nint)y * pitch + x * 4, (covered - x) * 4);
+                int done = full ? 0 : CollectRuns(pixels, previous.AsSpan(offset, pixels.Length), x, y,
+                    patches, byColumn, ref count, ref remaining);
+                if (done == pixels.Length) continue;
+                // Overflow: XOR the rest of the union directly. Recorded runs
+                // below are disjoint from it; no restart or second comparison.
+                full = true;
+                RecordXor(offset + done, pixels[done..]);
+            }
+        }
+        if (!full && count == 0) return default;
+
+        var data = delta.AsSpan(0, full ? stride * height : budget - remaining);
+        int pos = 0;
+        foreach (var r in patches[..count])
+        {
+            if (!full)
+            {
+                BinaryPrimitives.WriteUInt16BigEndian(data[pos..], (ushort)r.X);
+                BinaryPrimitives.WriteUInt16BigEndian(data[(pos + 2)..], (ushort)r.Y);
+                BinaryPrimitives.WriteUInt16BigEndian(data[(pos + 4)..], (ushort)r.Width);
+                BinaryPrimitives.WriteUInt16BigEndian(data[(pos + 6)..], (ushort)r.Height);
+                pos += 8;
+            }
+            for (int y = r.Top; y < r.Bottom; y++)
+            {
+                int offset = y * stride + r.X * 4;
+                var pixels = new ReadOnlySpan<byte>(source + (nint)y * pitch + r.X * 4, r.Width * 4);
+                if (full) RecordXor(offset, pixels);
+                else
+                {
+                    pixels.CopyTo(data[pos..]);
+                    data.Slice(pos, pixels.Length).CopyTo(previous.AsSpan(offset));
+                    pos += pixels.Length;
+                }
+            }
+        }
+        var result = Pack(full ? "SFBG"u8 : "SFBR"u8, mode, data);
+        data.Clear(); // the next legacy XOR needs zeroes outside changed rows
+        return result;
     }
 
     public unsafe ReadOnlyMemory<byte> Frame(WindowNv12 mode, byte* source, int pitch)

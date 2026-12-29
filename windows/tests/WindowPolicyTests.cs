@@ -413,6 +413,8 @@ Console.WriteLine("Window policy checks passed.");
 
 ClipboardPolicyTests.Run(Check);
 WindowNv12Tests.Run(Check);
+WindowRegionsTests.Run(Check);
+FrameArrivalTests.Run(Check);
 WindowInputBatchTests.Run(Check);
 
 sealed class PolicySeat : IInputSeat

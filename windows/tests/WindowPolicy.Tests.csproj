@@ -12,6 +12,7 @@
   <ItemGroup>
     <Compile Include="WindowPolicyTests.cs;ClipboardPolicyTests.cs;WindowNv12Tests.cs;WindowInputBatchTests.cs;DesktopFitTests.cs" />
     <Compile Include="../WindowInputBatch.cs;../DesktopFit.cs" />
+    <Compile Include="WindowRegionsTests.cs;FrameArrivalTests.cs;../FrameArrival.cs;../VideoCom.cs" />
     <Compile Include="../WindowPolicy.cs;../ClipboardPolicy.cs;../RequestLine.cs;../WindowNv12.cs;../WindowCadence.cs" />
   </ItemGroup>
 </Project>

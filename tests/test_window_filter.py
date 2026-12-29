@@ -25,12 +25,17 @@ def block(magic, w, h, data):
     return magic + struct.pack('>HHI', w, h, len(payload)) + payload
 
 
+def region(x, y, w, h, pixels):
+    return struct.pack('>HHHH', x, y, w, h) + pixels
+
+
 @unittest.skipUnless(FILTER.exists() and shutil.which('brotli') and shutil.which('ffmpeg'),
                      'Requires window-filter, brotli and ffmpeg')
 class WindowFilterTests(unittest.TestCase):
     def test_armed_timing_matches_source_blocks_and_actual_picture_tags(self):
         blocks = [block(b'SFBG', 320, 240, color * (320 * 240))
                   for color in (b'\0\0\xff\xff', b'\xff\0\xff\0')]
+        blocks.insert(1, block(b'SFBR', 320, 240, region(3, 5, 1, 1, b'\xff' * 4)))
         with tempfile.TemporaryDirectory() as runtime:
             directory = Path(runtime, 'screenferry-timing')
             directory.mkdir(mode=0o700)
@@ -91,6 +96,98 @@ class WindowFilterTests(unittest.TestCase):
             self.assertGreater(rgb[start + 5 - channel], 220)
             self.assertLess(rgb[start + 3 + channel], 35)
 
+    def test_regions_replace_absolute_pixels_between_full_xor_frames_and_resizes(self):
+        self.assertEqual(sp.check_output([FILTER, '--probe-window-regions']), b'REGIONS\n')
+        red, blue = b'\0\0\xff\xff', b'\xff\0\0\xff'
+        w, h = 642, 322
+        # Odd-sized, tightly packed strokes across tile boundaries, and a
+        # second rectangle reaching the very last pixel of a narrow edge tile.
+        strokes = region(95, 29, 159, 39, ((blue + red) * 79 + blue) * 39)
+        corner = region(621, 296, 21, 26, blue * (21 * 26))
+        rw, rh = 538, 274
+        # Hit both inclusive limits together. The 256 headers take the
+        # space of 512 pixels, left untouched at the end of the last row.
+        limit = (region(0, 0, rw, rh - 255, blue * (rw * (rh - 255))) +
+                 b''.join(region(0, y, rw, 1, blue * rw) for y in range(rh - 255, rh - 1)) +
+                 region(0, rh - 1, rw - 512, 1, blue * (rw - 512)))
+        wire = (block(b'SFBG', w, h, red * (w * h)) +
+                block(b'SFBR', w, h, strokes + corner) +
+                block(b'SFBG', w, h, b'\xff\0\xff\0' * (w * h)) +
+                block(b'SFBG', rw, rh, red * (rw * rh)) +
+                block(b'SFBR', rw, rh, region(515, 242, 23, 32, blue * (23 * 32))) +
+                block(b'SFBR', rw, rh, limit))
+        stream = io.BytesIO(sp.check_output([FILTER, '--text-clarity'], input=wire, timeout=5))
+        self.assertEqual(stream.read(12), struct.pack('>HHff', w, h, 1, 1))
+
+        def decode(width, height, count):
+            frames = []
+            for _ in range(count):
+                size, _ = struct.unpack('>IQ', stream.read(12))
+                frames.append(stream.read(size))
+            self.assertEqual(fleet_vm._mode(frames[0], allow_444=True), (width, height))
+            rgb = sp.check_output(['ffmpeg', '-v', 'error', '-xerror', '-f', 'h264', '-i', '-',
+                                   '-pix_fmt', 'rgb24', '-f', 'rawvideo', '-'], input=b''.join(frames), timeout=5)
+            self.assertEqual(len(rgb), count * width * height * 3)
+
+            def check(i, x, y, expected):
+                offset = ((i * height + y) * width + x) * 3
+                for actual, target in zip(rgb[offset:offset+3], expected[2::-1]):
+                    self.assertLess(abs(actual - target), 40, (i, x, y))
+            return check
+
+        check = decode(w, h, 3)
+        for x, y in ((125, 42), (129, 66), (w - 1, h - 1)):
+            check(0, x, y, red)
+            check(1, x, y, blue)
+            check(2, x, y, red)
+        for x, y in ((128, 42), (92, 42), (200, 210)):
+            check(1, x, y, red)
+            check(2, x, y, blue)
+        check = decode(rw, rh, 3)
+        check(0, rw - 1, rh - 1, red)
+        check(1, rw - 1, rh - 1, blue)
+        check(1, 480, 259, red)
+        check(2, 480, 259, blue)
+        check(2, 480, rh - 1, red)
+        check(2, 10, rh - 1, blue)
+        self.assertFalse(stream.read(1))
+
+    def test_regions_require_a_matching_base_and_one_bounded_brotli_stream(self):
+        w, h = 320, 240
+        base = block(b'SFBG', w, h, bytes(w * h * 4))
+        pixel = region(0, 0, 1, 1, b'\xff' * 4)
+        patch = block(b'SFBR', w, h, pixel)
+        extra = patch[12:] * 2
+        bad = {
+            'missing base': patch,
+            'resize': base + block(b'SFBR', w + 2, h, pixel),
+            'truncated block': base + patch[:-1],
+            'extra block': base + patch[:8] + struct.pack('>I', len(extra)) + extra,
+            'oversized length': base + patch[:8] + struct.pack('>I', w * h * 4 + 65537),
+        }
+        for name, payload in {
+            'empty': b'',
+            'partial header': pixel + pixel[:7],
+            'partial pixels': pixel[:-1],
+            'zero width': region(0, 0, 0, 1, b''),
+            'zero height': region(0, 0, 1, 0, b''),
+            'past right': region(w - 1, 0, 2, 1, bytes(8)),
+            'past bottom': region(0, h - 1, 1, 2, bytes(8)),
+            'overflow': region(65535, 65535, 65535, 65535, b''),
+            '257 rectangles': b''.join(region(i, 0, 1, 1, bytes(4)) for i in range(257)),
+            'headers exceed budget': region(0, 0, w, h, bytes(w * h * 4)),
+        }.items():
+            bad[name] = base + block(b'SFBR', w, h, payload)
+        for name, wire in bad.items():
+            with self.subTest(name=name):
+                result = sp.run([FILTER, '--text-clarity'], input=wire, capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                if wire.startswith(base):
+                    size, _ = struct.unpack('>IQ', result.stdout[12:24])
+                    self.assertEqual(len(result.stdout), 24 + size)
+                else:
+                    self.assertFalse(result.stdout)
+
     def test_idle_text_refines_once_and_keeps_the_delta_base(self):
         # Tile two small glyphs with one-pixel strokes across the desktop.
         w, h = 1920, 1080
@@ -100,12 +197,18 @@ class WindowFilterTests(unittest.TestCase):
         base = b''.join(b''.join(ink if c == '#' else paper for c in row) * (w // len(row))
                         for row in rows) * (h // len(rows))
         first = block(b'SFBG', w, h, base)
-        # XOR the first 64 rows with themselves to clear only that strip.
+        # Queue disjoint patches behind the expensive first picture. Both
+        # changes must survive pacing and the subsequent idle repair.
+        left = block(b'SFBR', w, h, region(0, 0, 128, 64, bytes(128 * 64 * 4)))
+        right = block(b'SFBR', w, h, region(w - 128, 0, 128, 64, b'\xff' * (128 * 64 * 4)))
+        # XOR the updated strip with itself after refinement.
         strip = w * 64
-        delta = block(b'SFBG', w, h, base[:4*strip] + bytes(len(base) - 4*strip))
+        updated = b''.join(bytes(128 * 4) + base[(y*w+128)*4:((y+1)*w-128)*4] + b'\xff' * (128 * 4)
+                           for y in range(64))
+        delta = block(b'SFBG', w, h, updated + bytes(len(base) - 4*strip))
 
         client, child = socket.socketpair()
-        with client, child, client.makefile('rb') as stream:
+        with client, child, client.makefile('rb', buffering=12) as stream:
             client.settimeout(5)
 
             def picture():
@@ -117,10 +220,13 @@ class WindowFilterTests(unittest.TestCase):
             with sp.Popen([FILTER, '--text-clarity'], stdin=child, stdout=child) as proc:
                 child.close()
                 try:
-                    client.sendall(first)
+                    client.sendall(first + left + right)
                     self.assertEqual(stream.read(12), struct.pack('>HHff', w, h, 1, 1))
-                    initial, refined = picture(), picture()
-                    self.assertFalse(select.select([client], [], [], 0.8)[0], 'repeated idle refresh')
+                    frames = [picture(), picture(), picture()]
+                    # On a slow encoder the two patches may be sent separately.
+                    if select.select([client], [], [], 0.8)[0]:
+                        frames.append(picture())
+                        self.assertFalse(select.select([client], [], [], 0.8)[0], 'repeated idle refresh')
                     client.sendall(delta)
                     changed = picture()
                     client.shutdown(socket.SHUT_WR)
@@ -131,9 +237,9 @@ class WindowFilterTests(unittest.TestCase):
 
         gray = memoryview(sp.check_output(
             ['ffmpeg', '-v', 'error', '-xerror', '-f', 'h264', '-i', '-', '-pix_fmt', 'gray',
-             '-f', 'rawvideo', '-'], input=initial + refined + changed, timeout=5))
+             '-f', 'rawvideo', '-'], input=b''.join(frames) + changed, timeout=5))
         pixels = w * h
-        self.assertEqual(len(gray), 3 * pixels)
+        self.assertEqual(len(gray), (len(frames) + 1) * pixels)
 
         def mean_error(frame, source):
             # Stride across all phases of the 12-pixel glyph pair.
@@ -141,11 +247,16 @@ class WindowFilterTests(unittest.TestCase):
             return sum(abs(a - b) for a, b in zip(sample, source[::17])) / len(sample)
 
         source = memoryview(base)[::4]
-        before = mean_error(gray[:pixels], source)
-        after = mean_error(gray[pixels:2*pixels], source)
+        before = mean_error(gray[strip:pixels], source[strip:])
+        after = mean_error(gray[-2*pixels+strip:-pixels], source[strip:])
         self.assertLess(after, 0.8 * before)
-        self.assertLess(sum(gray[2*pixels:2*pixels+strip]) / strip, 15)
-        self.assertLess(mean_error(gray[2*pixels+strip:], source[strip:]), 20)
+        if len(frames) == 4:  # Two separate updates, not a second repair.
+            self.assertLess(gray[pixels + 32*w + w - 66], 160)
+        for start in (-3*pixels, -2*pixels):
+            self.assertLess(gray[start + 32*w + 68], 15)
+            self.assertGreater(gray[start + 32*w + w - 66], 240)
+        self.assertLess(sum(gray[-pixels:-pixels+strip]) / strip, 15)
+        self.assertLess(mean_error(gray[-pixels+strip:], source[strip:]), 20)
 
     def test_large_redraw_preserves_the_last_delta_even_at_eof(self):
         # A busy first picture can leave the last two deltas pending together.
@@ -157,7 +268,8 @@ class WindowFilterTests(unittest.TestCase):
         invert = bytes(range(255, -1, -1))
         wire = (block(b'SFBG', w, h, base) +
                 block(b'SFBG', w, h, base[:half] + bytes(half)) +
-                block(b'SFBG', w, h, bytes(half) + base[half:].translate(invert)))
+                block(b'SFBG', w, h, bytes(half) + base[half:].translate(invert)) +
+                block(b'SFBR', w, h, region(0, 0, 64, 64, b'\xff' * (64 * 64 * 4))))
         stream = io.BytesIO(sp.check_output([FILTER, '--text-clarity'], input=wire))
         stream.read(12)
         frames = []
@@ -167,6 +279,7 @@ class WindowFilterTests(unittest.TestCase):
         gray = sp.check_output(['ffmpeg', '-v', 'error', '-f', 'h264', '-i', '-', '-pix_fmt', 'gray',
                                 '-f', 'rawvideo', '-'], input=b''.join(frames))
         self.assertGreaterEqual(len(gray), 2 * w * h)
+        self.assertGreater(gray[-w*h + w*30 + 30], 220)
         self.assertLess(gray[-w*h + w*100 + 100], 65)
         self.assertGreater(gray[-w*100 + 96], 190)
 
@@ -186,10 +299,13 @@ class WindowFilterTests(unittest.TestCase):
     def test_raw_modes_never_reinterpret_each_other(self):
         legacy = block(b'SFNB', 320, 240, bytes(320 * 240 * 3 // 2))
         bgra = block(b'SFBG', 320, 240, bytes(320 * 240 * 4))
+        patch = block(b'SFBR', 320, 240, region(0, 0, 1, 1, bytes(4)))
         for args, wire in ((['--text-clarity'], legacy), ([], bgra), (['--hevc', '--text-clarity'], bgra),
                            (['--text-clarity', '--low-bandwidth'], bgra)):
             result = sp.run([FILTER, *args], input=wire, capture_output=True)
             self.assertNotEqual(result.returncode, 0)
             self.assertFalse(result.stdout)
-        legacy_stream = sp.check_output([FILTER], input=legacy, env={**os.environ, 'SCREENFERRY_ENCODER': ''})
+        env = {**os.environ, 'SCREENFERRY_ENCODER': ''}
+        self.assertEqual(sp.run([FILTER], input=legacy + patch, capture_output=True, env=env).returncode, 1)
+        legacy_stream = sp.check_output([FILTER], input=legacy, env=env)
         self.assertEqual(fleet_vm._mode(legacy_stream[24:]), (320, 240))

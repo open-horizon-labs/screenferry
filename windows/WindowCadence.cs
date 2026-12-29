@@ -1,23 +1,35 @@
 using System;
+using System.Diagnostics;
+using System.Threading;
 
 namespace Screenferry;
 
 // All timestamps use Stopwatch elapsed TimeSpan ticks, not raw counter ticks.
-internal struct WindowCadence
+internal sealed class WindowCadence(AutoResetEvent arrived, CancellationToken stop)
 {
-    private const long Period = TimeSpan.TicksPerSecond / 30;
-    private long lastUpdate;
+    private readonly WaitHandle[] events = [stop.WaitHandle, arrived];
+    private long next;
 
-    public long Remaining(long start, long finish, bool frame)
+    // Charge only a delivered frame. Conversion and pipe writes count toward
+    // its budget; a duplicate or a resize must not delay the next redraw.
+    public void Sent(long start) => next = start + TimeSpan.TicksPerSecond / 30;
+    public long Remaining(long now) => Math.Max(0, next - now);
+
+    public bool Wait(long checkBy)
     {
-        // Both encoders budget for 30 fps. A missing or unchanged SFNB
-        // picture doesn't spend that budget: retry promptly while active,
-        // then back off to one poll per 60 Hz refresh when idle.
-        long interval = Period;
-        if (frame) lastUpdate = start;
-        else interval = start - lastUpdate < 3 * Period ? Period / 4 : Period / 2;
-
-        // Include conversion and write time, but never accrue missed ticks.
-        return Math.Max(0, interval - (finish - start));
+        long now = Stopwatch.GetElapsedTime(0).Ticks;
+        long remaining = Remaining(now);
+        if (remaining > 0)
+        {
+            // Send always validates the target, so its 100 ms maintenance
+            // deadline is later than this 33 ms budget. Let arrivals coalesce.
+            if (events[0].WaitOne(Milliseconds(remaining))) return false;
+            now = Stopwatch.GetElapsedTime(0).Ticks;
+        }
+        // EOF takes priority even when both handles are signaled.
+        return WaitHandle.WaitAny(events, Milliseconds(checkBy - now)) != 0;
     }
+
+    private static int Milliseconds(long ticks) => ticks <= 0 ? 0 :
+        (int)((ticks + TimeSpan.TicksPerMillisecond - 1) / TimeSpan.TicksPerMillisecond);
 }

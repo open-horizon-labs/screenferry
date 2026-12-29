@@ -793,9 +793,14 @@ class ApplicationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_text_clarity_requires_pinned_guest_and_both_probes_not_a_gpu(self):
         self.enterContext(patch('fleet_apps._FILTER', Path(sys.executable)))
-        for alias, results, chosen in [('other', [], False), ('windows-guest-ssh', [False], False),
-                                       ('windows-guest-ssh', [True, False], False),
-                                       ('windows-guest-ssh', [True, True], True)]:
+        for alias, results, flag in [
+                ('other', [], '--window'), ('windows-guest-ssh', [False], '--window'),
+                ('windows-guest-ssh', [True, False, False], '--window'),
+                ('windows-guest-ssh', [True, False, True], '--window-bgra'),
+                ('windows-guest-ssh', [True, True, False, True], '--window-bgra'),
+                ('windows-guest-ssh', [True, True, False, False], '--window'),
+                ('windows-guest-ssh', [True, True, True], '--window-regions')]:
+            chosen = flag != '--window'
             with self.subTest(alias=alias, probes=results), patch.dict(
                     os.environ, SCREENFERRY_NV12_GUEST=alias, SCREENFERRY_ENCODER=''), patch(
                     'fleet_vm._supports', side_effect=results) as probe:
@@ -809,7 +814,6 @@ class ApplicationTests(unittest.IsolatedAsyncioTestCase):
                 peer.write(b'R')
                 self.assertEqual(probe.await_count, len(results))
                 peer.close()
-                flag = '--window-bgra' if chosen else '--window'
                 await asyncio.wait_for(self.children['windows-guest-ssh', f'{WIN} {flag} {A} 0'].wait(), 2)
                 if chosen:
                     self.assertEqual(self.filter_args, ('--text-clarity',))

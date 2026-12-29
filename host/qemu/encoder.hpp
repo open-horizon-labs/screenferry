@@ -64,6 +64,17 @@ public:
     int64_t delay(int64_t now) const;
 };
 
+// Union of the validated window updates since the last encoded picture.
+// A pending full frame (including a resize) always wins over later tiles.
+struct WindowDamage {
+    static constexpr int tile_width = 128, tile_height = 32;
+    static_assert(desktop_max_width <= 64 * tile_width);
+    std::array<uint64_t, (desktop_max_height + tile_height - 1) / tile_height> rows{};
+    bool full = false;
+
+    void add(int x, int y, int w, int h);
+};
+
 // One full-range SMPTE 170M stream per viewer. SFV1 accepts NV12 only;
 // text clarity goes directly from captured RGB to software I444.
 class QemuEncoder {
@@ -86,11 +97,13 @@ class QemuEncoder {
     int source_width = 0, source_height = 0;
     uint32_t fourcc = 0;
     SwsContext *sws = nullptr;
+    SwsContext *tile_sws = nullptr, *edge_sws = nullptr;
     AVFrame *source = nullptr, *converted = nullptr;
 
     void close();
     void open(const Image& image, int encoded_width, int encoded_height);
     void convert(const Image& image);
+    bool convert_tiles(const Image& image, const WindowDamage& damage);
 
 public:
     QemuEncoder(int fd, const std::atomic<bool>& stop, const EncoderOptions& options = {})
@@ -104,7 +117,7 @@ public:
 
     // One damaged scanout in, one complete Annex B access unit on stdout.
     // Return its size so the producer can coalesce damage before encoding.
-    int frame(const Image& image, const QemuRate& rate);
+    int frame(const Image& image, const QemuRate& rate, const WindowDamage *damage = nullptr);
     // Monotonic microseconds, zero when there is no outstanding correction.
     int64_t refinement() const { return refine_at; }
     // The display packet carries the low 48 bits of this monotonic time.

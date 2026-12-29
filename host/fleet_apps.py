@@ -295,7 +295,7 @@ def launch_command(alias, token=None):
     return ssh(alias, program, '--launch-app', token)
 
 
-def guest_command(target, alias, args, *, nv12=False, bgra=False):
+def guest_command(target, alias, args, *, nv12=False, bgra=False, regions=False):
     """Build the same fixed guest command for direct SSH and APPS1."""
     import receiver
 
@@ -312,7 +312,12 @@ def guest_command(target, alias, args, *, nv12=False, bgra=False):
         raise ValueError('Expected a guest window ID and an explicit input mask')
     mode = '--window'
     if target == 'windows':
-        mode = '--window-bgra' if bgra else '--window-nv12' if nv12 else '--window'
+        if regions:
+            mode = '--window-regions'
+        elif bgra:
+            mode = '--window-bgra'
+        elif nv12:
+            mode = '--window-nv12'
     return receiver.ssh(alias, program, mode, *args)
 
 
@@ -383,9 +388,14 @@ async def serve(reader, writer, target, alias, args, valid, *, live=None, baton=
         # Only switch the wire when both the filter and the signed-in
         # broker can carry the original RGB pixels. Never upsample NV12.
         from remote_shell import ssh
-        if (pinned and valid() and await fleet_vm._supports([_FILTER, '--probe-text-clarity'], b'AVC444')
-                and valid() and await fleet_vm._supports(
-                    ssh(alias, 'screenferry-accessibility.exe', '--window-codecs'), b'BGRA')):
+        if not (pinned and valid() and await fleet_vm._supports([_FILTER, '--probe-text-clarity'], b'AVC444')):
+            flags.clear()
+        elif (valid() and await fleet_vm._supports([_FILTER, '--probe-window-regions'], b'REGIONS')
+              and valid() and await fleet_vm._supports(
+                  ssh(alias, 'screenferry-accessibility.exe', '--window-region-codecs'), b'REGIONS')):
+            command = guest_command(target, alias, args, regions=True)
+        elif valid() and await fleet_vm._supports(
+                ssh(alias, 'screenferry-accessibility.exe', '--window-codecs'), b'BGRA'):
             command = guest_command(target, alias, args, bgra=True)
         else:
             flags.clear()

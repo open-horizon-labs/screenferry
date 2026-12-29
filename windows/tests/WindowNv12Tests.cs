@@ -7,20 +7,6 @@ internal static class WindowNv12Tests
 {
     public static unsafe void Run(Action<bool, string> check)
     {
-        var cadence = new WindowCadence();
-        const long ms = TimeSpan.TicksPerMillisecond, start = 1000 * ms;
-        check(cadence.Remaining(start, start + 144 * ms, true) == 0,
-            "A blocked write added a second delay before taking the latest frame");
-        long nextStart = start + 144 * ms;
-        long wait = cadence.Remaining(nextStart, nextStart + 12 * ms, true);
-        check(wait > 21 * ms && wait < 22 * ms,
-            "Catch-up burst or conversion time added to the frame interval");
-        long missed = nextStart + 12 * ms + wait;
-        long retry = cadence.Remaining(missed, missed, false);
-        long idle = cadence.Remaining(missed + start, missed + start, false);
-        check(retry > 0 && retry < 10 * ms && idle > retry && idle < 17 * ms,
-            "A duplicate update cost a full frame interval, spun, or kept fast polling while idle");
-
         foreach (var (w, h) in new[] { (5120, 1600), (5120, 1080), (4096, 2304) })
         {
             var native = new WindowNv12(w, h);

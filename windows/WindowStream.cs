@@ -8,7 +8,6 @@ using System.Security.Principal;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
-using Microsoft.Win32.SafeHandles;
 
 namespace Screenferry;
 
@@ -17,15 +16,25 @@ internal static class WindowStream
     public const byte CodecsMode = 0xf5, BgraMode = 0xf6, Nv12Mode = 0xf9, ListMode = 0xfc, StreamMode = 0xfd;
 
     public const byte FitMode = 0xf1, AppsMode = 0xf3, LaunchMode = 0xf4;
+    // 0xc0 and 0xc1 cannot start a valid UTF-8 sequence.
+    public const byte RegionsMode = 0xc0, RegionCodecsMode = 0xc1;
 
     public static bool ValidId(string id) => id.Length == 32 && !id.AsSpan().ContainsAnyExcept("0123456789abcdef");
     public static bool Valid(string[] args) =>
-        args is ["--window" or "--window-nv12" or "--window-bgra", var id, var mask, ..]
+        args is ["--window" or "--window-nv12" or "--window-bgra" or "--window-regions", var id, var mask, ..]
         && ValidId(id) && mask is [>= '0' and <= '3']
         && (args.Length == 3 || (args.Length == 4 && args[3] == "--restore" && mask != "0"));
 
     public static void Relay(NamedPipeClientStream pipe, string[] args)
     {
+        if (args[0] == "--window-region-codecs")
+        {
+            pipe.WriteByte(RegionCodecsMode);
+            if (pipe.ReadByte() != RegionsMode) throw new IOException();
+            using var reply = Console.OpenStandardOutput();
+            reply.Write("REGIONS\n"u8);
+            return;
+        }
         if (args[0] == "--window-codecs")
         {
             pipe.WriteByte(CodecsMode);
@@ -41,6 +50,7 @@ internal static class WindowStream
             "--list-windows" => ListMode,
             "--window-nv12" => Nv12Mode,
             "--window-bgra" => BgraMode,
+            "--window-regions" => RegionsMode,
             "--window" => StreamMode,
             _ => throw new ArgumentException()
         };
@@ -142,20 +152,22 @@ internal static class WindowStream
 
     private static void Pump(NamedPipeServerStream pipe, WindowTarget target, WindowInput input, WindowCapture capture, byte mode)
     {
-        using var timer = new FrameTimer();
         using var end = new CancellationTokenSource();
         input.Cancellation = end.Token;
-        using var timing = mode == BgraMode ? WindowTiming.Open() : null;
+        using var timing = mode is BgraMode or RegionsMode ? WindowTiming.Open() : null;
         input.Timing = timing;
         byte[] packet = Array.Empty<byte>();
         bool first = true;
-        long nextCheck = 0;
+        var cadence = new WindowCadence(capture.Arrived, end.Token);
+        long started = Stopwatch.GetElapsedTime(0).Ticks;
+        const long checkInterval = TimeSpan.TicksPerSecond / 10;
+        long nextCheck = started + checkInterval;
 
         void ValidateFrame(long now)
         {
             target.ValidateFrame();
             // A blocked write must not extend the interval between checks.
-            nextCheck = now + TimeSpan.TicksPerSecond / 10;
+            nextCheck = now + checkInterval;
         }
 
         void WriteH264(ReadOnlySpan<byte> data)
@@ -183,6 +195,7 @@ internal static class WindowStream
             long validated = packed != 0 ? timing!.Stamp() : 0;
             pipe.WriteAsync(frame, end.Token).AsTask().GetAwaiter().GetResult();
             end.CancelAfter(Timeout.Infinite);
+            cadence.Sent(started);
             if (first)
             {
                 target.Presented();
@@ -208,30 +221,21 @@ internal static class WindowStream
         });
         try
         {
-            var cadence = new WindowCadence();
-            long deadline = Stopwatch.GetElapsedTime(0).Ticks + 12 * TimeSpan.TicksPerSecond;
-            while (!end.IsCancellationRequested)
+            long deadline = started + 12 * TimeSpan.TicksPerSecond;
+            while (cadence.Wait(nextCheck))
             {
-                long now = Stopwatch.GetElapsedTime(0).Ticks;
-                if (first && now >= deadline) throw new TimeoutException();
-                bool frame = true;
+                started = Stopwatch.GetElapsedTime(0).Ticks;
+                if (first && started >= deadline) throw new TimeoutException();
+                if (started >= nextCheck) ValidateFrame(started);
+
+                // On timeout, still maintain the toolbar geometry. Only a pool
+                // whose callback fired will attempt to dequeue a surface.
                 if (write != null) capture.Encode(write);
                 else
                 {
-                    var data = capture.ReadDelta(mode == BgraMode, timing);
-                    frame = !data.IsEmpty;
-                    if (frame) Send(data, timing?.Stamp() ?? 0);
+                    var data = capture.ReadDelta(mode is BgraMode or RegionsMode, timing, mode == RegionsMode);
+                    if (!data.IsEmpty) Send(data, timing?.Stamp() ?? 0);
                 }
-                // H.264 can emit zero or several packets. Only Send counts as
-                // a check, not a capture attempt or a cadence slot.
-                long finish = Stopwatch.GetElapsedTime(0).Ticks;
-                if (finish >= nextCheck)
-                {
-                    ValidateFrame(finish);
-                    finish = Stopwatch.GetElapsedTime(0).Ticks;
-                }
-                long remaining = Math.Min(cadence.Remaining(now, finish, frame), nextCheck - finish);
-                if (remaining > 0) timer.Sleep(remaining);
             }
         }
         finally
@@ -239,31 +243,5 @@ internal static class WindowStream
             end.Cancel();
             reader.GetAwaiter().GetResult();
         }
-    }
-
-    // WGC requires a newer Windows build than high-resolution waitable timers.
-    // A per-stream one-shot avoids changing the system timer resolution.
-    private sealed class FrameTimer : WaitHandle
-    {
-        public FrameTimer()
-        {
-            const uint highResolution = 2, synchronizeAndModify = 0x100002;
-            SafeWaitHandle = CreateWaitableTimerExW(0, 0, highResolution, synchronizeAndModify);
-            if (SafeWaitHandle.IsInvalid) throw new System.ComponentModel.Win32Exception();
-        }
-
-        public void Sleep(long ticks)
-        {
-            long relative = -ticks; // relative due time, in 100 ns units
-            if (!SetWaitableTimer(SafeWaitHandle, ref relative, 0, 0, 0, false))
-                throw new System.ComponentModel.Win32Exception();
-            WaitOne();
-        }
-
-        [DllImport("kernel32.dll", SetLastError = true, ExactSpelling = true)]
-        private static extern SafeWaitHandle CreateWaitableTimerExW(nint attributes, nint name, uint flags, uint access);
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool SetWaitableTimer(SafeWaitHandle timer, ref long dueTime, int period,
-            nint callback, nint argument, bool resume);
     }
 }

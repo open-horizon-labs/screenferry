@@ -16,6 +16,35 @@ extern "C" {
 }
 
 namespace {
+void apply_regions(const uint8_t *block, size_t compressed, uint8_t *scratch, uint8_t *pixels,
+                   int width, int height, sf::WindowDamage& damage) {
+    // Bound the whole expansion, including headers. Require exactly one
+    // Brotli stream: the one-shot API doesn't report unused input.
+    auto *decoder = BrotliDecoderCreateInstance(nullptr, nullptr, nullptr);
+    if (!decoder) throw std::bad_alloc();
+    size_t available = size_t(width) * height * 4;
+    auto *end = scratch;
+    const auto result = BrotliDecoderDecompressStream(decoder, &compressed, &block, &available, &end, nullptr);
+    BrotliDecoderDestroyInstance(decoder);
+    if (result != BROTLI_DECODER_RESULT_SUCCESS || compressed || end == scratch)
+        throw std::runtime_error("Invalid window region block");
+
+    int count = 0;
+    while (scratch != end) {
+        if (++count > 256 || end - scratch < 8) throw std::runtime_error("Invalid window region header");
+        const int x = AV_RB16(scratch), y = AV_RB16(scratch + 2);
+        const int w = AV_RB16(scratch + 4), h = AV_RB16(scratch + 6);
+        scratch += 8;
+        if (!w || !h || x + w > width || y + h > height || end - scratch < w * h * 4)
+            throw std::runtime_error("Invalid window region");
+        for (int row = y; row < y + h; ++row) {
+            std::memcpy(pixels + (row * width + x) * 4, scratch, w * 4);
+            scratch += w * 4;
+        }
+        damage.add(x, y, w, h);
+    }
+}
+
 // Only EOF on a frame boundary is a normal end of the guest session.
 template<class Wait>
 bool read_exact(uint8_t *data, size_t size, Wait& wait, bool boundary = false) {
@@ -35,6 +64,10 @@ bool read_exact(uint8_t *data, size_t size, Wait& wait, bool boundary = false) {
 
 int main(int argc, char **argv) {
     if (argc == 2 && !std::strcmp(argv[1], "--probe-text-clarity")) return sf::probe_text_clarity();
+    if (argc == 2 && !std::strcmp(argv[1], "--probe-window-regions")) {
+        std::puts("REGIONS");
+        return 0;
+    }
     sf::EncoderOptions options;
     if (!options.parse(argc - 1, argv + 1)) return 1;
     std::signal(SIGPIPE, SIG_IGN);
@@ -52,6 +85,7 @@ int main(int argc, char **argv) {
         // An idle or partially transmitted next frame must not strand it.
         int64_t next = 0;
         bool pending = false;
+        sf::WindowDamage damage;
         auto emit = [&] {
             if (options.low_bandwidth) next = av_gettime_relative() + sf::low_interval_us;
             if (options.text_clarity) {
@@ -59,8 +93,9 @@ int main(int argc, char **argv) {
                 // another one. Keep applying raw deltas during that interval.
                 const auto start = av_gettime_relative();
                 const int bytes = pending
-                    ? encoder.frame({width, height, width * 4, DRM_FORMAT_XRGB8888, pixels.get()}, rate)
+                    ? encoder.frame({width, height, width * 4, DRM_FORMAT_XRGB8888, pixels.get()}, rate, &damage)
                     : encoder.refine(rate);
+                if (pending) damage = {};
                 // Delta sequence joins the guest trace. The encoder timestamp
                 // joins the picture actually presented, even after coalescing.
                 if (bytes && timing.enabled())
@@ -92,7 +127,9 @@ int main(int argc, char **argv) {
         while (read_exact(header, sizeof header, wait, true)) {
             const auto header_at = timing.enabled() ? av_gettime_relative() : 0;
             const int w = AV_RB16(header + 4), h = AV_RB16(header + 6);
-            if (std::memcmp(header, options.text_clarity ? "SFBG" : "SFNB", 4) ||
+            const bool reset = width != w || height != h;
+            const bool regions = options.text_clarity && !std::memcmp(header, "SFBR", 4);
+            if ((regions ? reset : std::memcmp(header, options.text_clarity ? "SFBG" : "SFNB", 4)) ||
                 !sf::supported_size(w, h) ||
                 // x264 signals the padded macroblocks before the visible crop.
                 ((w + 15) & ~15) * ((h + 15) & ~15) > sf::desktop_max_pixels)
@@ -114,13 +151,17 @@ int main(int argc, char **argv) {
                 delta.reset(new uint8_t[bytes]);
                 capacity = bytes;
             }
-            const bool reset = width != w || height != h;
-            size_t decoded = bytes;
-            if (BrotliDecoderDecompress(compressed, block.get(), &decoded, reset ? pixels.get() : delta.get())
-                    != BROTLI_DECODER_RESULT_SUCCESS || decoded != bytes)
-                throw std::runtime_error("Invalid window frame block");
-            if (!reset)
-                for (size_t i = 0; i < bytes; ++i) pixels[i] ^= delta[i];
+            if (regions) {
+                apply_regions(block.get(), compressed, delta.get(), pixels.get(), w, h, damage);
+            } else {
+                size_t decoded = bytes;
+                if (BrotliDecoderDecompress(compressed, block.get(), &decoded, reset ? pixels.get() : delta.get())
+                        != BROTLI_DECODER_RESULT_SUCCESS || decoded != bytes)
+                    throw std::runtime_error("Invalid window frame block");
+                if (!reset)
+                    for (size_t i = 0; i < bytes; ++i) pixels[i] ^= delta[i];
+                if (options.text_clarity) damage.full = true;
+            }
             width = w;
             height = h;
             if (header_at)

@@ -334,6 +334,7 @@ For Windows app sharing, update the signed-in broker and SSH relay together, ins
 
 - **VM:** Update `host/serve-vm` and run `host/build-vm` on the hypervisor. Rebuild `host/build-vm mirror-0` if you use the optional mirror. A restricted SSH dispatcher must allow `.local/bin/screenferry-serve-vm --codecs --text-clarity` (expect `AVC AVC444`) and the existing authorized domain and head with `--text-clarity` appended.
 - **Fleet app:** Update the Windows broker and SSH relay together. `screenferry-accessibility.exe --window-codecs` should print `BGRA`. Rebuild `host/build-vm window-filter` on the fleet host and set `SCREENFERRY_NV12_GUEST` to the exact **local** guest SSH alias as above. This alias permits the original pixel changes to cross the guest link. It needs more local bandwidth than NV12. `build/screenferry-window-filter --probe-text-clarity` should print `AVC444`.
+  Windows app capture wakes on a new frame. For small edits, an updated gateway, filter and Windows broker can send just the changed rectangles. Both `screenferry-accessibility.exe --window-region-codecs` and `build/screenferry-window-filter --probe-window-regions` should print `REGIONS`. Older pairs keep the full-frame BGRA delta format.
 
 For [Low bandwidth](#work-over-a-phone-hotspot) on direct VM connections, allow `--codecs --low-bandwidth` and the VM command with a final `--low-bandwidth` (with or without `--hevc`) in the SSH dispatcher.
 

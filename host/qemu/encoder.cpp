@@ -98,26 +98,20 @@ void QemuEncoder::send_bytes(const uint8_t *data, size_t size) {
 
 void QemuEncoder::close() {
     sws_freeContext(sws); // Joins the slice workers before releasing their buffers.
-    sws = nullptr;
+    sws_freeContext(tile_sws);
+    sws_freeContext(edge_sws);
+    sws = tile_sws = edge_sws = nullptr;
     av_frame_free(&source);
     av_frame_free(&converted);
 }
 
-void QemuEncoder::open(const Image& image, int encoded_width, int encoded_height) {
-    close();
-    const auto format = source_format(image.fourcc);
-    const auto destination = text_clarity ? AV_PIX_FMT_YUV444P : AV_PIX_FMT_NV12;
-    const int flags = text_clarity ? SWS_BILINEAR | SWS_FULL_CHR_H_INP : SWS_BILINEAR;
-    // sws_scale_frame uses libswscale's persistent slice pool. It aligns NV12
-    // output strips to row pairs, while letting the bilinear chroma filter read
-    // across strip boundaries. Independent cropped inputs would create seams.
-    const bool parallel = image.width == encoded_width && image.height == encoded_height
-                          && image.height >= 256;
-    const unsigned threads = parallel ? std::clamp(std::thread::hardware_concurrency(), 1u, 6u) : 1;
-    sws = sws_alloc_context();
+static SwsContext *make_scaler(int w, int h, AVPixelFormat format, int encoded_width, int encoded_height,
+                               AVPixelFormat destination, unsigned threads) {
+    const int flags = destination == AV_PIX_FMT_YUV444P ? SWS_BILINEAR | SWS_FULL_CHR_H_INP : SWS_BILINEAR;
+    auto *sws = sws_alloc_context();
     const int *matrix = sws_getCoefficients(SWS_CS_ITU601);
-    if (!sws || av_opt_set_int(sws, "srcw", image.width, 0) < 0
-        || av_opt_set_int(sws, "srch", image.height, 0) < 0
+    if (!sws || av_opt_set_int(sws, "srcw", w, 0) < 0
+        || av_opt_set_int(sws, "srch", h, 0) < 0
         || av_opt_set_int(sws, "src_format", format, 0) < 0
         || av_opt_set_int(sws, "dstw", encoded_width, 0) < 0
         || av_opt_set_int(sws, "dsth", encoded_height, 0) < 0
@@ -125,8 +119,25 @@ void QemuEncoder::open(const Image& image, int encoded_width, int encoded_height
         || av_opt_set_int(sws, "sws_flags", flags, 0) < 0
         || av_opt_set_int(sws, "threads", threads, 0) < 0
         || sws_init_context(sws, nullptr, nullptr) < 0
-        || sws_setColorspaceDetails(sws, matrix, 1, matrix, 1, 0, 1<<16, 1<<16) < 0)
-        throw std::runtime_error("Cannot convert QEMU scanout to full-range YUV");
+        || sws_setColorspaceDetails(sws, matrix, 1, matrix, 1, 0, 1<<16, 1<<16) < 0) {
+        sws_freeContext(sws);
+        return nullptr;
+    }
+    return sws;
+}
+
+void QemuEncoder::open(const Image& image, int encoded_width, int encoded_height) {
+    close();
+    const auto format = source_format(image.fourcc);
+    const auto destination = text_clarity ? AV_PIX_FMT_YUV444P : AV_PIX_FMT_NV12;
+    // sws_scale_frame uses libswscale's persistent slice pool. It aligns NV12
+    // output strips to row pairs, while letting the bilinear chroma filter read
+    // across strip boundaries. Independent cropped inputs would create seams.
+    const bool parallel = image.width == encoded_width && image.height == encoded_height
+                          && image.height >= 256;
+    const unsigned threads = parallel ? std::clamp(std::thread::hardware_concurrency(), 1u, 6u) : 1;
+    sws = make_scaler(image.width, image.height, format, encoded_width, encoded_height, destination, threads);
+    if (!sws) throw std::runtime_error("Cannot convert QEMU scanout to full-range YUV");
 
     if (threads > 1) {
         source = av_frame_alloc();
@@ -218,7 +229,49 @@ void QemuEncoder::convert(const Image& image) {
     }
 }
 
-int QemuEncoder::frame(const Image& image, const QemuRate& rate) {
+void WindowDamage::add(int x, int y, int w, int h) {
+    if (full) return;
+    const int first = x / tile_width, last = (x + w - 1) / tile_width;
+    const uint64_t mask = (UINT64_MAX << first) & (UINT64_MAX >> (63 - last));
+    for (int row = y / tile_height; row <= (y + h - 1) / tile_height; ++row)
+        rows[row] |= mask;
+}
+
+bool QemuEncoder::convert_tiles(const Image& image, const WindowDamage& damage) {
+    // Only unscaled I444 with full horizontal chroma input is pixel-local.
+    // Update the same planes used by both x264 and the idle correction.
+    constexpr int tw = WindowDamage::tile_width, th = WindowDamage::tile_height;
+    if (!text_clarity || image.fourcc != DRM_FORMAT_XRGB8888 || image.height < th ||
+        image.width != converted->width || image.height != converted->height) return false;
+    int tiles = 0;
+    for (auto row : damage.rows) tiles += __builtin_popcountll(row);
+    // Large changes are better suited to the full-frame parallel scaler.
+    if (!tiles || tiles * tw * th > image.width * image.height / 4) return false;
+
+    const int strides[] = {image.stride, 0, 0, 0};
+    for (int top = 0; top < image.height; top += th) {
+        // Slide the bottom tile up; right-edge widths instead get their own
+        // context to keep every destination pointer aligned for SIMD stores.
+        const int y = std::min(top, image.height - th);
+        for (auto bits = damage.rows[top / th]; bits; bits &= bits - 1) {
+            const int x = __builtin_ctzll(bits) * tw;
+            const int w = std::min(tw, image.width - x);
+            auto& scaler = w == tw ? tile_sws : edge_sws;
+            if (!scaler) {
+                scaler = make_scaler(w, th, AV_PIX_FMT_BGRA, w, th, AV_PIX_FMT_YUV444P, 1);
+                if (!scaler) return false;
+            }
+            const uint8_t *src[] = {image.pixels + y * image.stride + x * 4, nullptr, nullptr, nullptr};
+            uint8_t *dst[4]{};
+            for (int i = 0; i < 3; ++i)
+                dst[i] = converted->data[i] + y * converted->linesize[i] + x;
+            if (sws_scale(scaler, src, strides, 0, th, dst, converted->linesize) != th) return false;
+        }
+    }
+    return true;
+}
+
+int QemuEncoder::frame(const Image& image, const QemuRate& rate, const WindowDamage *damage) {
     if (!converted || image.width != source_width || image.height != source_height || image.fourcc != fourcc) {
         // The display protocol requires even dimensions, including for I444.
         int w = std::max(2, image.width & ~1);
@@ -238,8 +291,9 @@ int QemuEncoder::frame(const Image& image, const QemuRate& rate) {
             h = int(h * scale) & ~15;
         }
         open(image, w, h);
+        damage = nullptr;
     }
-    convert(image);
+    if (!damage || damage->full || !convert_tiles(image, *damage)) convert(image);
     return encode(converted->width, converted->height, converted->data, converted->linesize, rate);
 }
 
