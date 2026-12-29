@@ -121,9 +121,17 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable, 
         if (thread == 0 || !Desktop.IsWindowVisible(hwnd)) return false;
         nint top = Desktop.GetAncestor(hwnd, root);
         if (pid == target.Pid)
-            return WindowPolicy.OwnsWindow(target.Handle, target.Pid, top,
-                top == target.Handle ? 0 : Desktop.GetAncestor(hwnd, rootOwner), pid, false)
-                && (top == target.Handle || WindowTarget.VisiblePopup(top));
+        {
+            if (top == target.Handle) return true;
+            if (top == 0) return false;
+            nint owner = Desktop.GetAncestor(hwnd, rootOwner);
+            // GA_ROOTOWNER walks GetParent. Horizon's overlapped bar has
+            // a GW_OWNER but no WS_POPUP, so that walk stops at the bar.
+            // Recheck the same direct owner, class, visibility and bounds as capture.
+            bool toolbar = owner == top && target.ToolbarBounds(top, out _, out _);
+            return WindowPolicy.OwnsWindow(target.Handle, target.Pid, top, owner, pid, false, toolbar)
+                && (toolbar || WindowTarget.VisiblePopup(top));
+        }
         if (top != target.Handle || hwnd == top) return false;
         if (renderer == null || rendererPid != pid || !Desktop.Alive(renderer))
         {

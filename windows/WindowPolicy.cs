@@ -282,9 +282,11 @@ internal static class WindowPolicy
 
     // A second top-level window in the same process may be an entirely different session.
     public static bool OwnsWindow(nint target, int targetPid, nint root, nint rootOwner, int recipientPid,
-        bool verifiedRenderer) =>
+        bool verifiedRenderer, bool verifiedToolbar = false) =>
         target != 0 && root != 0 && targetPid > 0 && recipientPid > 0 &&
-        (targetPid == recipientPid ? root == target || rootOwner == target : root == target && verifiedRenderer);
+        (targetPid == recipientPid
+            ? root == target || rootOwner == target || (rootOwner == root && verifiedToolbar)
+            : root == target && verifiedRenderer);
 
     // Only a direct child from the same protected installation can supply a
     // cross-process input surface. Never authorize by executable name alone.

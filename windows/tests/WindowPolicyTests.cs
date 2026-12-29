@@ -342,6 +342,12 @@ Check(!WindowPolicy.InClient(640, 20, 640, 480) && !WindowPolicy.InClient(10, 48
 Check(WindowPolicy.OwnsWindow(10, 42, 10, 10, 42, false), "Selected window rejected");
 Check(WindowPolicy.OwnsWindow(10, 42, 11, 10, 42, false), "Owned popup rejected");
 Check(!WindowPolicy.OwnsWindow(10, 42, 11, 11, 42, false), "Sibling session accepted");
+Check(WindowPolicy.OwnsWindow(10, 42, 11, 11, 42, false, verifiedToolbar: true),
+    "Horizon bar verified by direct owner and capture bounds rejected as its own root owner");
+Check(!WindowPolicy.OwnsWindow(10, 42, 11, 11, 43, true, verifiedToolbar: true)
+    && !WindowPolicy.OwnsWindow(10, 42, 11, 12, 42, false, verifiedToolbar: true)
+    && !WindowPolicy.OwnsWindow(10, 42, 11, 0, 42, false, verifiedToolbar: true),
+    "Toolbar proof overrode a foreign process, different owner or missing ancestor");
 Check(!WindowPolicy.OwnsWindow(10, 42, 10, 10, 43, false), "Foreign child accepted");
 Check(!WindowPolicy.OwnsWindow(10, 42, 11, 10, 43, true), "Renderer outside selected root accepted");
 Check(WindowPolicy.OwnsWindow(10, 42, 10, 10, 43, true), "Embedded renderer rejected");
