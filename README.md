@@ -224,6 +224,28 @@ On Linux, select **Low bandwidth** in **Receive** before opening a Windows VM de
 
 This is a video encoder budget, not a cap on your data plan. Keyframes can burst, and audio and camera traffic are separate. With a compatible VM bridge and a fleet viewer that reports frame delivery, each desktop screen can also lower its bitrate when frames arrive late and raise it again when the link clears.
 
+### Type a password from a local provider
+
+In a mapped Windows fleet app on Linux, take keyboard control and focus the password field. Click **Password** or press **Ctrl+Alt+P** once. Approve the provider if asked. Screenferry types automatically when the viewer has focus and you release the shortcut. **Cancel** or **Esc** stops a pending request.
+
+Screenferry cannot verify which field is active inside another remote desktop. Use this only with a trusted guest and a visible password prompt. After the provider responds, the viewer waits up to three seconds for focus and key release. Losing control cancels the request. Losing focus during typing stops it. The viewer uses the same 30 ms gap, US keyboard and 256-character printable ASCII limit as **Type clipboard**, without using either clipboard or pressing Enter.
+
+Set up local files in `~/.config/screenferry/` (or `$XDG_CONFIG_HOME/screenferry/`), owned by you with mode `0600`. Never put passwords in these files. Reopen the viewer after changing a mapping.
+
+- `passwords.json` selects one provider and profile for each exact fleet host, workspace and Windows process name (without `.exe`). Multiple processes can share a profile. Titles are never matched.
+
+  ```json
+  {"targets":[{"host":"desk.example.ts.net","workspace":"desk","app":"ExampleClient","provider":"1password","profile":"Work"}]}
+  ```
+
+- For **1Password**, run `host/build-receiver` and `host/build-onepassword` (Go 1.27+ and cgo). In the desktop app, open **Settings → Developer**. Under **Developer Integrations**, enable **Integrate with 1Password SDKs**. The CLI and MCP switches are separate and aren't required. In `1password.json`, use the account name from the sidebar and the 26-character IDs of both the vault and the item. Prefer the vault ID over a name: two vaults in one account can have the same name. The helper requests the `password` field only. [Desktop approval](https://developer.1password.com/docs/sdks/desktop-app-integrations/) grants the helper process account-level access, not just that field. It exits after one request.
+
+  ```json
+  {"account":"Example Family","profiles":{"Work":{"vault":"zyxwvutsrqponmlkjihgfedcba","item":"abcdefghijklmnopqrstuvwxyz"}}}
+  ```
+
+To use another password manager, install a trusted `screenferry-password-NAME` executable beside `screenferry-view` and set `provider` to `NAME` (lowercase ASCII letters, digits and hyphens, starting with a letter or digit, up to 32 characters). The sole argument is a local profile label. Read your own private settings, authorize locally, and send one Unix `SOCK_SEQPACKET` message on fd 3: `P` followed by the password bytes, or a single `C` (configuration), `A` (access denied/unavailable), `L` (lookup failed) or `U` (unsupported). No newline. Exit on peer closure; the viewer allows 60 seconds. Never send credentials via logs, arguments, environment or clipboard. WebAuthn passkeys sign challenges and cannot be entered as password text.
+
 ### Control a Windows desktop
 
 The Windows desktop viewer shows the enabled inputs on a movable strip. **Pause input** releases held keys and buttons without disconnecting or giving another device control. **Resume input** restores only the inputs you selected. **Fullscreen** also works with **F11**. Move or unpin the strip just as you would for an app window.

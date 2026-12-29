@@ -10,6 +10,7 @@ import selectors
 import signal
 import socket
 import ssl
+import stat
 import struct
 import subprocess as sp
 import sys
@@ -615,6 +616,50 @@ def launch_app(host, workspace, target, token):
     return Tailnet(host, workspace, target).launch_app(token)
 
 
+def _password_profile(host, workspace, target, token):
+    """Resolve a local provider and label without reading provider settings."""
+    def unique_object(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError('Duplicate configuration key')
+        return obj
+
+    try:
+        root = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config')
+        if not root.is_absolute():
+            return None
+        with open(root / 'screenferry/passwords.json', encoding='utf-8',
+                  opener=lambda path, flags: os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as f:
+            info = os.fstat(f.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                    or stat.S_IMODE(info.st_mode) != 0o600 or info.st_size > 65536):
+                return None
+            config = json.load(f, object_pairs_hook=unique_object)
+
+        if config.keys() != {'targets'} or not isinstance(config['targets'], list):
+            return None
+        routes = {}
+        for row in config['targets']:
+            if row.keys() != {'host', 'workspace', 'app', 'provider', 'profile'}:
+                return None
+            if row['host'] == host and row['workspace'] == workspace:
+                app = row['app'].casefold()
+                provider, name = row['provider'], row['profile']
+                if (not app or app in routes or not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,31}', provider)
+                        or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9 _.-]{0,23}', name)):
+                    return None
+                routes[app] = (provider, name)
+        if not routes:
+            return None
+
+        # Recheck the selected ID, including uniqueness, before opening APPS3.
+        (process,) = (w['app'] for w in app_windows(host, workspace, target) if w['id'] == token)
+        return routes.get(process.casefold())
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError):
+        # Missing or invalid local settings and discovery errors must not block viewing.
+        return None
+
+
 def connect_app(host, workspace, target, token, keyboard, mouse, cancel, ready, *,
                 clipboard=False, on_paste=None, ctrl_v=False, paste_mode=None, low_bandwidth=False, show=False,
                 text_clarity=False):
@@ -646,6 +691,7 @@ def connect_app(host, workspace, target, token, keyboard, mouse, cancel, ready, 
         _ssh_view(remote, view_command, cancel, ready, paste, on_paste)
     else:
         from fleet_client import Tailnet
+        profile = None
         if show:
             # APPS2 offers both roles but neither is selected until explicit takeover.
             route = ('APPS2', token)
@@ -653,10 +699,16 @@ def connect_app(host, workspace, target, token, keyboard, mouse, cancel, ready, 
         else:
             route = ('APPS3' if baton else 'APPS1', token, mask)
             view_command = [*command, '--fleet', mask, '--baton' if baton else '--window']
+            if baton and keyboard:
+                profile = _password_profile(host, workspace, target, token)
+                if cancel.is_set():
+                    return
         with Tailnet(host, workspace, target).channel(*route) as data:
             paste = (_viewer_clipboard(view_command, host, workspace, ctrl_v, on_paste,
                                        paste_mode=paste_mode)
                      if clipboard else None)
+            if profile:
+                view_command.extend(['--password-profile', *profile])
             _fleet_view(None, data, view_command, cancel, ready, paste, on_paste, windows=target == 'windows',
                         actions=(host, workspace, keyboard) if baton else None,
                         low_bandwidth=low_bandwidth, text_clarity=text_clarity)
