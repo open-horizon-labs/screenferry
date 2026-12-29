@@ -188,7 +188,10 @@ internal sealed class WindowTarget : IDisposable
         long until = Environment.TickCount64 + 2000;
         do
         {
-            if (!Validate().Inactive) return true;
+            // The window can be uncloaked before Explorer's active desktop
+            // and the input desktop agree. Don't spend the initiating click
+            // in that gap: dispatch uses the same live check.
+            if (!Validate().Inactive && LiveInput(Process)) return true;
             Thread.Sleep(15);
         } while (Environment.TickCount64 < until);
         return false;

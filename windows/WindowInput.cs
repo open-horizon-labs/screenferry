@@ -55,6 +55,10 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable, 
                     // its separate pipe. Release old modifiers here too.
                     explicitControl = true;
                     active?.Release();
+                    // Record the grant even if Windows isn't ready to activate
+                    // yet. A fresh click or key may retry foreground validation;
+                    // without an owner both paths reject it before that check.
+                    active = this;
                     route.Reset();
                     route.Prepare(this, deliberate: true, keyboard: (mask & 1) != 0);
                 }
@@ -150,8 +154,9 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable, 
         if (SetForegroundWindow(target.Handle) && OwnsWindow(GetForegroundWindow())) return true;
         if (VirtualDesktopSwitch.TryActivate(target.Handle, this))
         {
-            // A shell acknowledgement isn't input authority. The old window
-            // can own the queue for several frames during the transition.
+            // SwitchTo can acknowledge without actually displacing Search.
+            // If the same queue still owns focus, continue with the normal
+            // foreground fallback. Never chase a different foreground app.
             long until = Environment.TickCount64 + 500;
             do
             {
@@ -159,18 +164,19 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable, 
                 if (OwnsWindow(GetForegroundWindow())) return true;
                 Thread.Sleep(10);
             } while (Environment.TickCount64 < until);
-            return false;
+            if (GetForegroundWindow() != fg || !target.LiveInput(process)) return false;
         }
         // The reader runs on a pool thread. AttachThreadInput requires a
         // message queue on both threads, even if this thread owns no windows.
         PeekMessageW(out _, 0, 0, 0, 0);
         uint me = GetCurrentThreadId();
-        fg = GetForegroundWindow();
+        if (fg != GetForegroundWindow()) return false;
         uint fgThread = fg != 0 ? GetWindowThreadProcessId(fg, out _) : 0;
         bool attached = fgThread != 0 && fgThread != me && AttachThreadInput(me, fgThread, true);
         try
         {
-            if (Cancellation.IsCancellationRequested || !Desktop.InputReady() || !target.Pinned(process)) return false;
+            if (Cancellation.IsCancellationRequested || !target.LiveInput(process)) return false;
+            if (fg != GetForegroundWindow()) return OwnsWindow(GetForegroundWindow());
             BringWindowToTop(target.Handle);
             SetForegroundWindow(target.Handle);
         }
