@@ -56,6 +56,12 @@ internal sealed class InputRoute
         return true;
     }
 
+    // Only reuse a grant on the same desktop. Observe verifies the
+    // foreground queue and renderer without trying to switch focus.
+    public bool CanType(IInputSeat seat) =>
+        authorized is { } grant && seat.Observe(keyboard: true, acquiring: false) is { } focus
+        && focus.DesktopEpoch == grant.DesktopEpoch;
+
     public bool CanDispatch(IInputSeat seat, bool keyboard)
     {
         if (authorized is { } focus && seat.Live() && seat.Observe(keyboard, false) == focus) return true;
@@ -251,10 +257,9 @@ internal static class WindowPolicy
         connected && processAlive && thread != 0 && thread == owner.ThreadId && pid == owner.Pid
         && cookie != 0 && marker == cookie;
 
-    // Action 5, subcommand 3, exact ASCII ACTV marker. Ordinary size reports
-    // and capability probes must not activate a window.
-    public static bool ActivationRequest(int mask, int x, int y, int steps) =>
-        mask is 1 or 2 or 3 && x == 0x4143 && y == 0x5456 && steps == 3;
+    // Only the gateway emits FAST, after an acknowledged APPS3 takeover.
+    public static bool ClaimRequest(int mask, int x, int y, int steps) =>
+        mask is 1 or 2 or 3 && x == 0x4641 && y == 0x5354 && steps == 3;
 
     public static bool TakesPointerFocus(int action, int steps) =>
         action is 1 or 8 || (action is 3 or 10 && steps != 0);

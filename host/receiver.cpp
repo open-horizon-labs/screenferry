@@ -6,6 +6,7 @@
 #include "receiver_visibility.hpp"
 #include "receiver_viewer.hpp"
 #include <atomic>
+#include <bitset>
 #include <climits>
 #include <csignal>
 #include <ctime>
@@ -23,6 +24,7 @@
 #include <string>
 #include <sys/wait.h>
 #include <thread>
+#include <vector>
 extern "C" {
 #include <libavutil/intreadwrite.h>
 }
@@ -46,11 +48,11 @@ using sf::Control;
 
 const char *controlNotice(Control state, bool baton) {
     switch (state) {
-        case Control::Watching: return "Watching · F8 to take control";
-        case Control::Yours: return baton ? "You have control · F9 to release all shared Windows apps"
+        case Control::Watching: return baton ? "Watching · Click or type to take control" : "Watching · F8 to take control";
+        case Control::Yours: return baton ? "You have control"
                                           : "You have control · F9 to let the agent continue";
         case Control::Paused: return "Agent paused · F8 to take control · F9 to continue";
-        case Control::Busy: return baton ? "Watching · Another device has control · Take control with F8"
+        case Control::Busy: return baton ? "Watching · Another viewer has control · Click or type to take control"
                                          : "Another viewer has control · F8 to try again";
         case Control::Taking: return "Requesting control…";
         case Control::Returning: return baton ? "Releasing control…" : "Returning control…";
@@ -741,9 +743,27 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
         }
         return requestFit(*target, true, localFocus);
     };
+    // A quick tap can finish before the grant comes back. Only hold input
+    // for this focused window and the very next reply to this Take.
+    std::vector<SDL_Event> pendingInput;
+    std::bitset<8> heldModifiers;
+    Uint64 claimDeadline = 0;
+    auto cancelClaimInput = [&] {
+        pendingInput.clear();
+        heldModifiers.reset();
+        claimDeadline = 0;
+    };
+    auto queueInput = [&](const SDL_Event& e) {
+        if (e.type == SDL_MOUSEMOTION && !pendingInput.empty() && pendingInput.back().type == SDL_MOUSEMOTION)
+            pendingInput.back() = e;
+        else if (pendingInput.size() < 64)
+            pendingInput.push_back(e);
+        else cancelClaimInput();
+    };
     auto ownership = [&](Control state) {
         fitFrame.reset();
-        // Only APPS2 requires an explicit takeover before every grant.
+        const bool requested = owner == Control::Taking;
+        // Older APPS3 servers may grant control without a local request.
         if (!baton && state == Control::Yours && owner != Control::Taking)
             throw std::runtime_error("Unexpected control grant. Reopen the window.");
         if (baton && owner == Control::Yours) {
@@ -760,7 +780,13 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
             sendControl(2); // Acknowledge this grant before selecting any roles.
             if (announced && !fleetHidden && !minimized) attachPaste(true);
         }
-        focus(ready && announced && !fleetHidden && !minimized && SDL_GetKeyboardFocus() == window.get());
+        const bool focused = ready && announced && !fleetHidden && !minimized && SDL_GetKeyboardFocus() == window.get();
+        focus(focused);
+        if (requested && focused && canControl() && SDL_GetTicks64() < claimDeadline) {
+            for (const auto& event : pendingInput)
+                input.handle(event, sf::Input::pointerEvent(event.type) ? picture.bounds() : sf::PointerView{});
+        }
+        cancelClaimInput();
         setStatus(status);
     };
     auto changeControl = [&](bool take) {
@@ -768,12 +794,12 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
             owner == Control::Taking || owner == Control::Returning ||
             (baton && !stream->currentEpoch(epoch))) return;
         if (take ? owner == Control::Yours : owner != Control::Yours && owner != Control::Paused) return;
-        // Disarm before relinquishing the seat. Both accelerators and the
-        // local button use this exact path, never a synthetic guest click.
         ownership(take ? Control::Taking : Control::Returning);
+        if (baton && take) claimDeadline = SDL_GetTicks64() + 1000;
         sendControl(take);
     };
     auto toggleFullscreen = [&] {
+        cancelClaimInput();
         bool fullscreen = SDL_GetWindowFlags(window.get()) & SDL_WINDOW_FULLSCREEN;
         check(SDL_SetWindowFullscreen(window.get(), fullscreen ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP) == 0);
         if (desktop) strip.fullscreen(!fullscreen);
@@ -787,11 +813,8 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
         if (desktop && strip.enableDesktopFit(desktopFitEligible())) redraw = true;
         if (!sf::Input::pointerEvent(e.type)) return false;
         const bool focused = ready && announced && !fleetHidden && !minimized && SDL_GetKeyboardFocus() == window.get();
-        const bool activationReady = baton && focused &&
-            (e.type == SDL_MOUSEBUTTONDOWN || e.type == SDL_MOUSEBUTTONUP) && e.button.button == SDL_BUTTON_LEFT &&
-            canControl() && input.canActivateWindow();
         sf::BarAction action = sf::BarAction::Idle;
-        if (!strip.pointer(window.get(), e, action, redraw, activationReady)) return false;
+        if (!strip.pointer(window.get(), e, action, redraw)) return false;
         if (!focused) return true;
         if (desktop && action == sf::BarAction::FitDesktop) {
             if (!desktopFitEligible() || strip.interacting() || SDL_GetMouseState(nullptr, nullptr)) return true;
@@ -816,10 +839,7 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
             strip.control(desktopState());
             setStatus(status);
         } else if (baton && action == sf::BarAction::Baton) changeControl(owner != Control::Yours);
-        else if (action == sf::BarAction::Activate) {
-            if (!strip.interacting() && !SDL_GetMouseState(nullptr, nullptr) && canControl())
-                input.activateWindow();
-        } else if (baton && action == sf::BarAction::AutoFit) {
+        else if (baton && action == sf::BarAction::AutoFit) {
             strip.toggleAutoFit();
             autoFit = {};
             fitFrame.reset();
@@ -844,12 +864,51 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
             }
             return input.handle(e, sf::Input::pointerEvent(e.type) ? picture.bounds() : sf::PointerView{});
         }
-        if (e.type == SDL_KEYDOWN && !e.key.repeat && e.key.keysym.sym == SDLK_F11) return true;
-        // A free seat can be claimed by use, but preemption always requires
-        // F8 or the strip. Consume the initiating press; never replay input.
-        if (baton && owner == Control::Watching &&
-            input.claimGesture(e, e.type == SDL_MOUSEBUTTONDOWN ? picture.bounds() : sf::PointerView{}))
+        if (e.type == SDL_KEYDOWN && e.key.keysym.sym == SDLK_F11) return !e.key.repeat;
+        if (!baton || fleetHidden || minimized) return false;
+        if (owner == Control::Watching || owner == Control::Busy) {
+            // A modifier on its own is not a Take. Remember physical sides
+            // for a first chord or modified click, even on a very quick tap.
+            if (e.type == SDL_KEYDOWN || e.type == SDL_KEYUP) {
+                const unsigned index = e.key.keysym.scancode - SDL_SCANCODE_LCTRL;
+                if (index < heldModifiers.size()) heldModifiers[index] = e.type == SDL_KEYDOWN;
+            }
+            if (!input.claimsWindow(e, e.type == SDL_MOUSEBUTTONDOWN ? picture.bounds() : sf::PointerView{}))
+                return false;
+            const auto held = heldModifiers;
             changeControl(true);
+            if (owner != Control::Taking) return false;
+            auto modifier = [&](int index, Uint32 type) {
+                SDL_Event event{};
+                event.type = type;
+                event.key.keysym.scancode = SDL_Scancode(SDL_SCANCODE_LCTRL + index);
+                queueInput(event);
+            };
+            for (unsigned i = 0; i < held.size(); ++i)
+                if (held[i]) modifier(i, SDL_KEYDOWN);
+
+            // Wayland can supply a modifier mask without a physical down
+            // (and therefore no future up). Scope it to this one press.
+            constexpr SDL_Keymod groups[] = {KMOD_CTRL, KMOD_SHIFT, KMOD_ALT, KMOD_GUI};
+            std::bitset<4> transient;
+            if (e.type == SDL_KEYDOWN) {
+                for (unsigned i = 0; i < transient.size(); ++i) {
+                    if (!held[i] && !held[i + 4] && (e.key.keysym.mod & groups[i])) {
+                        modifier(i, SDL_KEYDOWN);
+                        transient.set(i);
+                    }
+                }
+            }
+            queueInput(e);
+            for (unsigned i = 0; i < transient.size(); ++i)
+                if (transient[i]) modifier(i, SDL_KEYUP);
+            return false;
+        }
+        if (owner == Control::Taking && SDL_GetTicks64() < claimDeadline &&
+            (e.type == SDL_KEYDOWN || e.type == SDL_KEYUP || e.type == SDL_MOUSEBUTTONDOWN ||
+             e.type == SDL_MOUSEBUTTONUP || (e.type == SDL_MOUSEMOTION && e.motion.state))) {
+            queueInput(e);
+        }
         return false;
     };
     Uint64 resumeStarted = 0;
@@ -864,9 +923,10 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
                     viewer.invalidate(); // Local takeover supersedes an earlier screenshot.
                 if (shared && e.type >= SDL_USEREVENT + unsigned(Control::Watching) &&
                     e.type <= SDL_USEREVENT + unsigned(Control::Busy)) {
+                    if (baton && uint32_t(e.user.code) != epoch + 1) cancelClaimInput();
                     epoch = e.user.code;
                     ownership(Control(e.type - SDL_USEREVENT));
-                } else if (shared && (e.type == SDL_KEYDOWN || e.type == SDL_KEYUP) &&
+                } else if (shared && !baton && (e.type == SDL_KEYDOWN || e.type == SDL_KEYUP) &&
                            (e.key.keysym.sym == SDLK_F8 || e.key.keysym.sym == SDLK_F9)) {
                     if (e.type == SDL_KEYDOWN && !e.key.repeat)
                         changeControl(e.key.keysym.sym == SDLK_F8);
@@ -880,6 +940,7 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
                         case SDL_WINDOWEVENT_DISPLAY_CHANGED:
 #endif
                         case SDL_WINDOWEVENT_SIZE_CHANGED:
+                            cancelClaimInput();
                             strip.cancel();
                             viewer.invalidate();
                             input.interruptPaste();
@@ -888,6 +949,7 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
                         case SDL_WINDOWEVENT_EXPOSED: redraw = true; break;
                         case SDL_WINDOWEVENT_HIDDEN:
                         case SDL_WINDOWEVENT_MINIMIZED:
+                            cancelClaimInput();
                             viewer.invalidate();
                             input.interruptPaste();
                             if (baton) strip.cancel();
@@ -904,6 +966,7 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
                             focus(ready && announced && !fleetHidden && !minimized);
                             break;
                         case SDL_WINDOWEVENT_FOCUS_LOST:
+                            cancelClaimInput();
                             viewer.invalidate();
                             input.focus(false);
                             strip.cancel();
@@ -934,6 +997,7 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
         const bool wasHidden = fleetHidden;
         fleetHidden = fleet && (minimized || hidden);
         if (fleetHidden && !wasHidden) {
+            cancelClaimInput();
             input.focus(false);
             if (baton) strip.cancel();
             attachPaste(false);

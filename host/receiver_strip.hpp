@@ -17,8 +17,7 @@ class ViewerStrip {
     ControlBar bar;
     Control state = Control::Waiting;
     BarAction hover = BarAction::Idle, pressed = BarAction::Idle;
-    // Desktop chrome presses and canceled Activate presses still own their
-    // drag and release. SDL button IDs are Uint8.
+    // Chrome owns each press through release, even if the action is canceled.
     std::bitset<256> localButtons;
     bool inside = false, pinned = true, bottom = false, collapsed = false, revealing = false;
     int dragY = 0;
@@ -105,7 +104,7 @@ public:
     void leave() {
         inside = false;
         hover = BarAction::Idle;
-        if (pressed == BarAction::Activate) pressed = BarAction::Idle;
+        if (pressed == BarAction::Baton) pressed = BarAction::Idle;
         hideAt = SDL_GetTicks64() + 1800;
     }
     void cancel() {
@@ -202,7 +201,7 @@ public:
 
     // Consume chrome gestures locally, including drags outside the strip.
     // A release belonging to a guest drag must still reach the input mapper.
-    bool pointer(SDL_Window *window, const SDL_Event &e, BarAction &action, bool &redraw, bool activationReady) {
+    bool pointer(SDL_Window *window, const SDL_Event &e, BarAction &action, bool &redraw) {
         int x, y;
         switch (e.type) {
             case SDL_MOUSEMOTION: x = e.motion.x; y = e.motion.y; break;
@@ -221,7 +220,7 @@ public:
         SDL_GetWindowSize(window, &w, &h);
         const int size = collapsed ? ControlBar::tabHeight : height(w);
         const int local = bottom ? y - (h - size) : y;
-        BarAction hit = ControlBar::hit(w, x, local, collapsed, bar.desktop, bar.mediaAvailable, bar.showsActivate(state));
+        BarAction hit = ControlBar::hit(w, x, local, collapsed, bar.desktop, bar.mediaAvailable);
         bool over = collapsed ? hit == BarAction::Reveal : local >= 0 && local < size;
         if (over && collapsed) {
             collapsed = false;
@@ -242,17 +241,17 @@ public:
         inside = over;
         if (hover != hit) redraw = true;
         hover = hit;
-        if (e.type == SDL_MOUSEBUTTONDOWN && (bar.desktop || hit == BarAction::Activate))
-            localButtons.set(e.button.button, over);
-        if (pressed == BarAction::Activate &&
-            ((e.type == SDL_MOUSEMOTION && hit != BarAction::Activate) ||
-             (e.type == SDL_MOUSEBUTTONDOWN && e.button.button != SDL_BUTTON_LEFT))) {
+        if (pressed == BarAction::Baton &&
+            ((e.type == SDL_MOUSEMOTION && hit != BarAction::Baton) || e.type == SDL_MOUSEBUTTONDOWN)) {
             pressed = BarAction::Idle;
             redraw = true;
         }
-        if (e.type == SDL_MOUSEBUTTONDOWN && over) {
-            if (e.button.button == SDL_BUTTON_LEFT) {
-                pressed = hit == BarAction::Activate && !activationReady ? BarAction::Idle : hit;
+        if (e.type == SDL_MOUSEBUTTONDOWN) {
+            const bool chord = localButtons.any();
+            if (!over && !chord) return false;
+            localButtons.set(e.button.button);
+            if (!chord && e.button.button == SDL_BUTTON_LEFT) {
+                pressed = hit;
                 dragY = y;
                 redraw = true;
             }
@@ -264,11 +263,10 @@ public:
             if (e.button.button != SDL_BUTTON_LEFT || pressed == BarAction::Idle) return localPress;
             if (pressed == BarAction::Move) {
                 bottom = std::abs(y - dragY) < 5 ? !bottom : y >= h / 2;
-                cancel();
+                leave();
             } else if (hit == pressed) {
                 if (hit == BarAction::Pin) pinned = !pinned;
                 else if (hit == BarAction::Baton && ControlBar::batonEnabled(state)) action = hit;
-                else if (hit == BarAction::Activate && activationReady) action = hit;
                 else if (hit == BarAction::Pause && bar.pauseEnabled(state)) action = hit;
                 else if (hit == BarAction::Fullscreen) action = hit;
                 else if (hit == BarAction::FitDesktop && canFitDesktop()) action = hit;

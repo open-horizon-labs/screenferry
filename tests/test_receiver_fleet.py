@@ -283,8 +283,9 @@ class FleetTests(unittest.TestCase):
                            '--keyboard', '--mouse', '--text-clarity'])
         self.assertEqual(status.getvalue(),
                          f'Connected to Windows application window on {HOST}. F11 toggles full screen.\n')
-        self.assertIn('F8', hints.getvalue())
-        self.assertIn('F9', hints.getvalue())
+        self.assertIn('Click or type', hints.getvalue())
+        self.assertNotIn('F8', hints.getvalue())
+        self.assertNotIn('F9', hints.getvalue())
 
     def test_only_windows_fleet_input_uses_the_device_grant(self):
         token = 'b' * 32
@@ -650,7 +651,7 @@ class FleetTests(unittest.TestCase):
         return peer, view, workspace, key, record, title, env, cursor
 
     @unittest.skipUnless(shutil.which('wtype'), 'Needs wtype')
-    def test_baton_auto_grant_revocation_and_device_release(self):
+    def test_baton_legacy_grant_revocation_and_first_key_retake(self):
         clip, child = (self.enterContext(sock) for sock in socket.socketpair())
         automation, viewer = (self.enterContext(sock) for sock in socket.socketpair())
         peer, _, workspace, key, record, title, _, _ = self.controlled_window(
@@ -674,20 +675,24 @@ class FleetTests(unittest.TestCase):
         self.assertEqual(record(), (17, 0, 4))
         peer.sendall(baton_state(epoch + 1, 3))
         self.assertEqual(record(), (19, 0, 0))
-        title('Another device')
+        title('Another viewer')
         title('Text clarity')
         held.terminate()
         held.wait(timeout=3)
         workspace(2)
         workspace(1)
+        title('Click or type')
+        self.assertEqual(record(include_reports=True)[0], 6, 'Focus alone must not claim control')
         key('b')
-        key('F8')
         self.assertEqual(record(), (26, epoch + 1, 1))
+        title('Requesting control')
         key('c')
         peer.sendall(baton_state(epoch + 2, 3))
-        title('Another device')
-        key('F8')
+        title('Another viewer')
+        key('d')
         self.assertEqual(record(), (26, epoch + 2, 1))
+        # The ACK must precede both halves of the tap. Don't wait for the
+        # one-second statistics tick: that would expire the pending input.
         with self.assertRaises(BlockingIOError):
             clip.recv(1, socket.MSG_DONTWAIT)
         # Window viewers never open the desktop automation lane.
@@ -696,33 +701,29 @@ class FleetTests(unittest.TestCase):
         peer.sendall(baton_state(epoch + 3, 1))
         self.assertEqual(record(), (26, epoch + 3, 2))
         self.assertEqual(record(), (19, 0, 1))
+        # Only the new tap survives, not b or c from the denied request.
+        self.assertEqual(record(), (17, 0, 7))
+        self.assertEqual(record(), (18, 0, 7))
         clip.settimeout(3)
         self.assertEqual(clip.recv(4, socket.MSG_WAITALL), bytes(4))
         clip.sendall(b'r')
-        key('a')
-        self.assertEqual(record(), (17, 0, 4))
-        self.assertEqual(record(), (18, 0, 4))
-        key('F9')
-        self.assertEqual(record(), (19, 0, 0))
-        self.assertEqual(record(), (26, epoch + 3, 0))
-        key('a')
-        key('F8')
+        for name, usage in [('F8', 65), ('F9', 66)]:
+            key(name)
+            self.assertEqual(record(), (17, 0, usage))
+            self.assertEqual(record(), (18, 0, usage))
+
         peer.sendall(baton_state(epoch + 4, 0))
-        title('F8 to take control')
+        self.assertEqual(record(), (19, 0, 0))
+        title('Watching')
+        title('Click or type')
         key('a')
         self.assertEqual(record(), (26, epoch + 4, 1))
-        key('b')  # Still pending; the host rejects our stale request.
-        peer.sendall(baton_state(epoch + 5, 3))
-        title('Another device')
-        key('c')
-        key('F8')
-        self.assertEqual(record(), (26, epoch + 5, 1))
-        peer.sendall(baton_state(epoch + 6, 1))
-        self.assertEqual(record(), (26, epoch + 6, 2))
+        peer.sendall(baton_state(epoch + 5, 1))
+        self.assertEqual(record(), (26, epoch + 5, 2))
         self.assertEqual(record(), (19, 0, 1))
-        key('d')
-        self.assertEqual(record(), (17, 0, 7))
-        self.assertEqual(record(), (18, 0, 7))
+        self.assertEqual(record(), (17, 0, 4))
+        self.assertEqual(record(), (18, 0, 4))
+        self.assertEqual(record(include_reports=True)[0], 6, 'The first key must arrive only once')
 
     @unittest.skipUnless(shutil.which('wayland-scanner') and shutil.which('cc'), 'Needs Wayland seat tools')
     def test_baton_toolbar_takes_and_releases_without_sending_guest_clicks(self):
@@ -742,24 +743,27 @@ class FleetTests(unittest.TestCase):
         self.assertEqual(record(include_reports=True)[0], 6, 'No action before the input offer')
         waiting = status()
         peer.sendall(struct.pack('>IQ', 0, 0x5346490203))
-        title('F8 to take control')
+        title('Click or type')
         eventually(lambda: status() != waiting)
         watching = status()
+        click(90, 22)  # The status area is not content; the grip would move the strip.
+        self.assertEqual(record(include_reports=True)[0], 6, 'Chrome must not claim control')
+        title('Click or type')
         click()
         self.assertEqual(record(), (26, 1, 1))
         title('Requesting control')
         click()  # No duplicate while the first request is pending.
         peer.sendall(baton_state(2, 3))
-        title('Another device has control')
-        click(*content)
-        self.assertEqual(record(include_reports=True)[0], 6, 'Content must not preempt another device')
+        title('Another viewer has control')
+        title('Click or type')
+        self.assertEqual(record(include_reports=True)[0], 6, 'Pending toolbar clicks must not retry')
         busy = status()
         self.assertTrue(busy not in (waiting, watching), 'Busy status must be visible on the toolbar')
-        click()
+        click(*content)
         self.assertEqual(record(), (26, 2, 1))
         title('Requesting control')
         peer.sendall(baton_state(3, 0))
-        title('F8 to take control')
+        title('Click or type')
         eventually(lambda: status() == watching)
         click()
         self.assertEqual(record(), (26, 3, 1))
@@ -769,49 +773,29 @@ class FleetTests(unittest.TestCase):
         title('You have control')
         eventually(lambda: status() not in (waiting, watching, busy))
 
+        click()
+        self.assertEqual(record(), (19, 0, 0))  # Neither the denied click nor the bar reaches Windows.
+        self.assertEqual(record(), (26, 4, 0))
+        title('Releasing control')
+        peer.sendall(baton_state(5, 0))
+        title('Click or type')
+        click(*content, hover=True)
+        self.assertEqual(record(include_reports=True)[0], 6, 'Release and hover must not reclaim')
+        title('Click or type')
         click(*content)
+        self.assertEqual(record(), (26, 5, 1))
+        title('Requesting control')
+        peer.sendall(baton_state(6, 1))
+        self.assertEqual(record(), (26, 6, 2))
+        self.assertEqual(record(), (19, 0, 3))
         action, coords, value = record()
-        if action == 0:  # Motion to the center may precede the press.
-            action, coords, value = record()
         self.assertEqual((action, value), (1, 0))
         for axis in (coords >> 16, coords & 0xffff):
             self.assertAlmostEqual(axis, 32768, delta=256)
         self.assertEqual(record(), (2, coords, 0))
-
         click()
-        self.assertEqual(record(), (19, 0, 0))  # No motion or press from the bar.
-        self.assertEqual(record(), (26, 4, 0))
-        title('Releasing control')
-        peer.sendall(baton_state(5, 0))
-        title('F8 to take control')
-        click(*content, hover=True)
-        self.assertEqual(record(include_reports=True)[0], 6, 'Release and hover must not reclaim')
-        click(*content)
-        self.assertEqual(record(), (26, 5, 1))
-        title('Requesting control')
-        click(*content)
-        self.assertEqual(record(include_reports=True)[0], 6, 'Pending clicks must not reach the guest')
-        peer.sendall(baton_state(6, 1))
-        self.assertEqual(record(), (26, 6, 2))
-        self.assertEqual(record(), (19, 0, 3))
-        click()
-        self.assertEqual(record(), (19, 0, 0))  # No speculative or replayed click.
+        self.assertEqual(record(), (19, 0, 0))  # No duplicate click.
         self.assertEqual(record(), (26, 6, 0))
-
-    @unittest.skipUnless(shutil.which('wayland-scanner') and shutil.which('cc'), 'Needs Wayland seat tools')
-    def test_activate_brings_forward_only_the_controlled_app_without_content_input(self):
-        for mask in (1, 2, 3):
-            with self.subTest(mask=mask):
-                peer, _, _, _, record, title, _, click = self.controlled_window('--baton', mask, pointer=True)
-                peer.sendall(baton_state(1, 1) + struct.pack('>IQ', 0, 0x5346490200 | mask))
-                self.assertEqual(record(), (26, 1, 2))
-                self.assertEqual(record(), (19, 0, mask))
-                title('You have control')
-                click(-146)
-                self.assertEqual(record(), (5, 0x41435456, 3))
-                click(-98)  # Release remains separate, and orders any leaked guest events.
-                self.assertEqual(record(), (19, 0, 0))
-                self.assertEqual(record(), (26, 1, 0))
 
     @unittest.skipUnless(shutil.which('wayland-scanner') and shutil.which('cc'), 'Needs Wayland seat tools')
     def test_baton_first_click_after_focus_return_and_toolbar_retake(self):
@@ -822,8 +806,7 @@ class FleetTests(unittest.TestCase):
         client = title('You have control')['window_rect']
         content = client['width'] // 2, (client['height'] + 44) // 2
 
-        def guest_click():
-            click(*content)
+        def expect_guest_click():
             event = record()
             while event[0] == 0:
                 event = record()
@@ -833,27 +816,95 @@ class FleetTests(unittest.TestCase):
                 self.assertAlmostEqual(axis, 32768, delta=256)
             self.assertEqual(record(), (2, coords, 0))
 
-        guest_click()
+        click(*content)
+        expect_guest_click()
         workspace(2)
         self.assertEqual(record(), (19, 0, 0))
         workspace(1)
         self.assertEqual(record(), (19, 0, 3))
-        guest_click()
+        click(*content)
+        expect_guest_click()
         peer.sendall(baton_state(2, 3))
         self.assertEqual(record(), (19, 0, 0))
-        title('Another device has control')
+        title('Another viewer has control')
         click()
         self.assertEqual(record(), (26, 2, 1))
         title('Requesting control')
         peer.sendall(baton_state(3, 3))  # A different owner won the race.
-        title('Another device has control')
-        click()
+        title('Another viewer has control')
+        click(*content)
         self.assertEqual(record(), (26, 3, 1))
         peer.sendall(baton_state(4, 1))
         self.assertEqual(record(), (26, 4, 2))
         self.assertEqual(record(), (19, 0, 3))
         title('You have control')
-        guest_click()
+        expect_guest_click()
+        click()
+        self.assertEqual(record(), (19, 0, 0))
+        self.assertEqual(record(), (26, 4, 0))
+
+    @unittest.skipUnless(shutil.which('wayland-scanner') and shutil.which('cc'), 'Needs Wayland seat tools')
+    def test_baton_focus_loss_discards_pending_click(self):
+        peer, _, workspace, _, record, title, _, click = self.controlled_window('--baton', 3, pointer=True)
+        peer.sendall(baton_state(1, 0) + struct.pack('>IQ', 0, 0x5346490203))
+        client = title('Click or type')['window_rect']
+        click(client['width'] // 2, (client['height'] + 44) // 2)
+        self.assertEqual(record(), (26, 1, 1))
+        workspace(2)
+        workspace(1)
+        peer.sendall(baton_state(2, 1))
+        self.assertEqual(record(), (26, 2, 2))
+        self.assertEqual(record(), (19, 0, 3))
+        title('You have control')
+        click()
+        self.assertEqual(record(), (19, 0, 0), 'A click pending across focus loss must not replay')
+        self.assertEqual(record(), (26, 2, 0))
+
+    @unittest.skipUnless(shutil.which('wtype'), 'Needs wtype')
+    def test_baton_first_chord_does_not_leave_shift_held(self):
+        peer, _, _, _, record, title, env, _ = self.controlled_window('--baton', 1)
+        peer.sendall(baton_state(1, 0) + struct.pack('>IQ', 0, 0x5346490201))
+        for epoch, down, up in [(1, ['-P', 'Shift_L'], ['-p', 'Shift_L']),
+                                (3, ['-M', 'shift'], ['-m', 'shift'])]:
+            title('Click or type')
+            subprocess.run(['wtype', *down, '-k', 'a', *up, '-k', 'b'], env=env, check=True, timeout=3)
+            self.assertEqual(record(), (26, epoch, 1))
+            peer.sendall(baton_state(epoch + 1, 1))
+            self.assertEqual(record(), (26, epoch + 1, 2))
+            self.assertEqual(record(), (19, 0, 1))
+            if epoch == 1:
+                expected = [(17, 225), (17, 4), (18, 4), (18, 225)]
+            else:
+                expected = [(17, 225), (17, 4), (18, 225), (18, 4)]
+            for action, usage in [*expected, (17, 5), (18, 5)]:
+                self.assertEqual(record(), (action, 0, usage))
+            peer.sendall(baton_state(epoch + 2, 0))
+            self.assertEqual(record(), (19, 0, 0))
+
+    @unittest.skipUnless(shutil.which('wtype'), 'Needs wtype')
+    def test_baton_does_not_replay_on_late_or_unrelated_grant(self):
+        peer, _, _, key, record, title, _, _ = self.controlled_window('--baton', 1)
+        peer.sendall(baton_state(1, 0) + struct.pack('>IQ', 0, 0x5346490201))
+        title('Click or type')
+        key('a')
+        self.assertEqual(record(), (26, 1, 1))
+        # Skip the reply to this Take, as when another holder preempts it.
+        peer.sendall(baton_state(3, 1))
+        self.assertEqual(record(), (26, 3, 2))
+        self.assertEqual(record(), (19, 0, 1))
+        peer.sendall(baton_state(4, 0))
+        self.assertEqual(record(), (19, 0, 0))
+        title('Click or type')
+        key('b')
+        self.assertEqual(record(), (26, 4, 1))
+        for _ in range(2):
+            self.assertEqual(record(include_reports=True)[0], 6)
+        peer.sendall(baton_state(5, 1))
+        self.assertEqual(record(), (26, 5, 2))
+        self.assertEqual(record(), (19, 0, 1))
+        key('c')
+        self.assertEqual(record(), (17, 0, 6))
+        self.assertEqual(record(), (18, 0, 6))
 
     def desktop_toolbar(self, mask):
         actions, child = (self.enterContext(sock) for sock in socket.socketpair())
@@ -973,8 +1024,10 @@ class FleetTests(unittest.TestCase):
             '--baton', mask, pointer=True, SCREENFERRY_ACTIONS_FD=child)
         child.close()
         peer.sendall(baton_state(1, 0) + struct.pack('>IQ', 0, 0x5346490200 | mask))
-        title('F8 to take control')
+        title('Click or type')
         cursor(-470)  # Send clipboard while watching.
+        self.assertEqual(record(include_reports=True)[0], 6, 'Disabled clipboard must not claim control')
+        title('Click or type')
         cursor()  # Take is a barrier for the preceding click.
         self.assertEqual(record(), (26, 1, 1))
         with self.assertRaises(BlockingIOError):
@@ -1080,12 +1133,14 @@ class FleetTests(unittest.TestCase):
                     self.assertEqual(record(), (2, event[1], 0))
 
                 peer.sendall(baton_state(1, 3) + struct.pack('>IQ', 0, 0x5346490203))
-                caption = 'Another device has control'
+                caption = 'Another viewer has control'
                 title(caption)
                 sway('border none')
                 eventually(lambda: (n := title(caption))['rect']['y'] == 0 and n['border'] == 'none')
                 resize(901, 563, caption, 'lime', 1)
-                cursor(-524)  # No fit or guest events while another device controls.
+                cursor(-524)  # No fit or guest events while another viewer controls.
+                self.assertEqual(record(include_reports=True)[0], 6, 'Disabled Fit must not claim control')
+                title(caption)
                 cursor(-82)  # The baton request is an ordering barrier.
                 self.assertEqual(record(), (26, 1, 1))
                 peer.sendall(baton_state(2, 1))
@@ -1157,7 +1212,7 @@ class FleetTests(unittest.TestCase):
         left.sendall(baton_state(2, 3))
         right.sendall(baton_state(2, 3))
         self.assertEqual(read_right(), (19, 0, 0))
-        focused('Another device has control')
+        focused('Another viewer has control')
         for record in (read_left, read_right):
             for _ in range(2):
                 self.assertEqual(record(include_reports=True)[0], 6, 'Resize must not claim or rearm control')
@@ -1202,14 +1257,13 @@ class FleetTests(unittest.TestCase):
         os.set_blocking(view.stderr.fileno(), False)
         self.assertNotIn(b'READY', view.stderr.read() or b'')
         peer.sendall(struct.pack('>IQ', 0, 0x5346490202))
-        title('F8 to take control')
+        title('Click or type')
         key('a')
         key('F8')
-        self.assertEqual(record(), (26, 1, 1))
-        key('b')
+        self.assertEqual(record(include_reports=True)[0], 6, 'Mouse-only windows must ignore typing')
         peer.sendall(baton_state(2, 0) + baton_state(3, 3))
-        title('Another device')
-        # Another window on this device can obtain control without a local F8.
+        title('Another viewer')
+        # Older APPS3 servers can grant control without a local request.
         peer.sendall(baton_state(4, 1))
         self.assertEqual(record(), (26, 4, 2))
         self.assertEqual(record(), (19, 0, 2))
@@ -1220,8 +1274,8 @@ class FleetTests(unittest.TestCase):
         self.assertEqual(record(), (19, 0, 2))
         key('a')
         key('F9')
-        self.assertEqual(record(), (19, 0, 0))
-        self.assertEqual(record(), (26, 0x3fffffff, 0))
+        self.assertEqual(record(include_reports=True)[0], 6, 'Mouse-only windows must ignore F9 too')
+        title('You have control')
 
     @unittest.skipUnless(receiver.VIEWER.is_file() and shutil.which('ffmpeg'), 'Needs host/build-receiver and ffmpeg')
     def test_baton_rejects_unordered_states_and_wrong_offers(self):

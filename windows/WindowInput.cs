@@ -29,7 +29,8 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable, 
     private readonly Dictionary<int, int> held = new();
     private int buttons;
     private readonly InputRoute route = new();
-    private readonly SafeProcessHandle? process = mask == 0 ? null : target.PinOwner();
+    private readonly SafeProcessHandle process = target.Process;
+    private bool explicitControl;
     private SafeProcessHandle? renderer;
     private int rendererPid;
     private bool captured, activating;
@@ -43,13 +44,15 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable, 
             steps = BinaryPrimitives.ReadInt16BigEndian(record[5..]);
         if (action == 5)
         {
-            if (WindowPolicy.ActivationRequest(mask, x, y, steps))
+            if (WindowPolicy.ClaimRequest(mask, x, y, steps))
             {
                 lock (Seat)
                 {
-                    // Do not turn activation into a content click, or release
-                    // a held button or modifier from another tile mid-gesture.
-                    if (active is not null && (active.buttons != 0 || active.held.Count != 0)) return;
+                    Cancellation.ThrowIfCancellationRequested();
+                    // A handoff can beat the former owner's release on
+                    // its separate pipe. Release old modifiers here too.
+                    explicitControl = true;
+                    active?.Release();
                     route.Reset();
                     route.Prepare(this, deliberate: true, keyboard: (mask & 1) != 0);
                 }
@@ -97,11 +100,7 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable, 
         lock (Seat)
         {
             try { Release(); }
-            finally
-            {
-                renderer?.Dispose();
-                process?.Dispose();
-            }
+            finally { renderer?.Dispose(); }
         }
     }
 
@@ -134,7 +133,7 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable, 
 
     bool IInputSeat.Activate()
     {
-        if (Cancellation.IsCancellationRequested || !Desktop.InputReady() || !target.Pinned(process!)) return false;
+        if (Cancellation.IsCancellationRequested || !Desktop.InputReady() || !target.Pinned(process)) return false;
         if (active != this)
         {
             // A late focus-loss packet from the old viewer must not release
@@ -143,7 +142,7 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable, 
             active = this;
         }
         if (!target.Activate() || Cancellation.IsCancellationRequested || !Desktop.InputReady()
-            || !target.Pinned(process!)) return false;
+            || !target.Pinned(process)) return false;
         nint fg = GetForegroundWindow();
         if (OwnsWindow(fg)) return true;
         if (SetForegroundWindow(target.Handle) && OwnsWindow(GetForegroundWindow())) return true;
@@ -154,7 +153,7 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable, 
             long until = Environment.TickCount64 + 500;
             do
             {
-                if (Cancellation.IsCancellationRequested || !target.Pinned(process!)) return false;
+                if (Cancellation.IsCancellationRequested || !target.Pinned(process)) return false;
                 if (OwnsWindow(GetForegroundWindow())) return true;
                 Thread.Sleep(10);
             } while (Environment.TickCount64 < until);
@@ -169,7 +168,7 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable, 
         bool attached = fgThread != 0 && fgThread != me && AttachThreadInput(me, fgThread, true);
         try
         {
-            if (Cancellation.IsCancellationRequested || !Desktop.InputReady() || !target.Pinned(process!)) return false;
+            if (Cancellation.IsCancellationRequested || !Desktop.InputReady() || !target.Pinned(process)) return false;
             BringWindowToTop(target.Handle);
             SetForegroundWindow(target.Handle);
         }
@@ -186,7 +185,7 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable, 
     }
 
     bool IInputSeat.Validate() => !Cancellation.IsCancellationRequested && !target.Validate().Inactive;
-    bool IInputSeat.Live() => !Cancellation.IsCancellationRequested && target.LiveInput(process!);
+    bool IInputSeat.Live() => !Cancellation.IsCancellationRequested && target.LiveInput(process);
 
     // Windows can foreground the owner before its renderer gets the queue.
     // Wait only for a deliberate acquisition, never for hover or dispatch.
@@ -219,13 +218,15 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable, 
         return null;
     }
 
-    private bool StillAttached() => !Cancellation.IsCancellationRequested && active == this && target.Pinned(process!);
+    private bool StillAttached() => !Cancellation.IsCancellationRequested && active == this && target.Pinned(process);
 
     private void Keyboard(int code, bool down)
     {
         if (!down)
         {
-            if (active == this && held.Remove(code, out int released) && Desktop.InputReady()) SendKey(released, false);
+            if (active == this && held.Remove(code, out int released)
+                && ((explicitControl && GetForegroundWindow() == target.Handle) || Desktop.InputReady()))
+                SendKey(released, false);
             return;
         }
         // Linux evdev follows scan set 1 through F12; navigation and right
@@ -239,8 +240,22 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable, 
             125 => 0x15b, 126 => 0x15c, 127 => 0x15d,
             _ => 0
         };
-        if (scan == 0 || !route.Prepare(this, deliberate: true, keyboard: true)
-            || !route.CanDispatch(this, keyboard: true) || !StillAttached()) return;
+        if (scan == 0) return;
+        if (explicitControl)
+        {
+            if (active != this) return;
+            if (!route.CanType(this))
+            {
+                // The grant is still ours, but Windows focus moved outside
+                // the selected app. Reacquire once, never mid-chord.
+                if (held.Count != 0 || buttons != 0) return;
+                route.Reset();
+                if (!route.Prepare(this, deliberate: true, keyboard: true) || !route.CanType(this)) return;
+            }
+        }
+        else if (!route.Prepare(this, deliberate: true, keyboard: true)
+                 || !route.CanDispatch(this, keyboard: true)) return;
+        if (!StillAttached()) return;
         if (SendKey(scan, true)) held[code] = scan;
     }
 
@@ -250,7 +265,7 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable, 
         var gui = new GuiThreadInfo { Size = Marshal.SizeOf<GuiThreadInfo>() };
         return !Cancellation.IsCancellationRequested && GetGUIThreadInfo(target.ThreadId, ref gui)
             && gui.Move == 0 && gui.Capture == 0 && gui.Menu == 0
-            && target.CanFit(process!, active?.buttons ?? 0, location, out borderless);
+            && target.CanFit(process, active?.buttons ?? 0, location, out borderless);
     }
 
     private void Fit(WindowFit request)
@@ -278,7 +293,7 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable, 
             }
 
             long until = Environment.TickCount64 + 500;
-            while (!Cancellation.IsCancellationRequested && target.Pinned(process!))
+            while (!Cancellation.IsCancellationRequested && target.Pinned(process))
             {
                 bool horizonSession = target.IsHorizonSession;
                 if (!IsZoomed(hwnd) && GetWindowRect(hwnd, out var outer)
@@ -323,6 +338,7 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable, 
 
     private void RoutePointer(int action, int x, int y, int steps)
     {
+        if (explicitControl && active != this) return;
         if (action is 2 or 9)
         {
             int bit = action == 2 ? 1 : 2;

@@ -14,6 +14,9 @@ internal readonly record struct VirtualDesktop(Guid Id, int Number)
 
     public bool Inactive => Number != 0;
 
+    // Reuse the COM proxy on its own apartment, never the desktop answer.
+    [ThreadStatic] private static IVirtualDesktopManager? manager;
+
     public static bool TryVisible(nint hwnd, out VirtualDesktop location)
     {
         // Preserve current-only sharing on systems without the COM service.
@@ -47,14 +50,16 @@ internal readonly record struct VirtualDesktop(Guid Id, int Number)
         current = false;
         try
         {
-            var manager = (IVirtualDesktopManager)new Manager();
-            return manager.IsWindowOnCurrentVirtualDesktop(hwnd, out current) == 0
-                && manager.GetWindowDesktopId(hwnd, out id) == 0;
+            manager ??= (IVirtualDesktopManager)new Manager();
+            if (manager.IsWindowOnCurrentVirtualDesktop(hwnd, out current) == 0
+                && manager.GetWindowDesktopId(hwnd, out id) == 0) return true;
         }
         catch (Exception e) when (e is COMException or InvalidCastException or UnauthorizedAccessException)
         {
-            return false;
+            // Explorer may have restarted. Reconnect on the next observation.
         }
+        manager = null;
+        return false;
     }
 
     [ComImport, Guid("AA509086-5CA9-4C25-8F95-589D3C07B48A")]

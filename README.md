@@ -147,15 +147,15 @@ If a Windows workspace only offers a desktop, choose **Connect directly to the g
 
 On Windows, you can keep viewers open for apps on different virtual desktops. **Find windows** labels a window **[Desktop 2]** when Screenferry verifies it’s on that inactive desktop. Listing windows, opening or reconnecting a viewer, and viewing without control don’t switch desktops. Both viewers stay connected across a desktop switch, though an app may stop drawing while it’s in the background.
 
-Choose keyboard and mouse separately for each window. With the corresponding control enabled, pressing a key, clicking or scrolling switches to that app’s desktop if needed, without moving the app. Hovering or releasing a key or mouse button doesn’t switch desktops. Anyone viewing the full Windows desktop sees the switch. Windows still has only one foreground app at a time: Screenferry sends input only when Windows is unlocked and it can verify that the selected app is in the foreground.
-
-**Activate** brings the selected Windows app and its desktop to the foreground without clicking inside the app. Use it when you have control but another Windows window has focus. Switching local tiles or using Auto Fit alone won’t change Windows focus.
+Choose keyboard and mouse separately for each window. **Click or type in a shared Windows app to take control.** The first click or keystroke goes to that app once control is granted. This can switch the Windows desktop, which other viewers can see. Hovering, switching local tiles or using Auto Fit alone won’t take control.
 
 For a borderless Horizon session, **Fit Window** centers the session under Horizon’s drop-down toolbar. The app stream can show the toolbar when it fits inside the session. Other windows and the full Windows desktop stay separate.
 
-**Passing control between devices.** Open a Windows fleet app with keyboard or mouse enabled. If nobody else has control, you get it automatically. Switch between your apps without a handoff. Each window keeps its own keyboard and mouse permissions. **Find windows** includes minimized windows; choosing one for interactive use restores it without switching desktops. Listing alone never restores a window.
+**Passing control between windows or devices.** Only one app viewer has control at a time. Taking control releases held keys and buttons in the previous viewer, even on another device. Use **Take control** on the strip to activate a window without clicking inside it. The same button becomes **Release control**. Other windows keep streaming.
 
-If another device controls the apps, clicks and typing won’t take control away. Use **Take control** (F8) on the floating strip at any time. The other device can keep watching and need not release first. **Release control** (F9) leaves the seat free until someone opens or uses a window. Full desktops and older viewers with input can’t be preempted; disconnect them or reconnect view-only first. Direct SSH connections don’t use this gateway.
+**Find windows** includes minimized windows. Choosing one for interactive use restores it without switching desktops. Listing alone never restores a window.
+
+Update the viewer, fleet listener and Windows broker together for per-window control. Full desktops and older viewers with input can’t be preempted; disconnect them or reconnect view-only first. Direct SSH connections don’t use this gateway.
 
 Drag the grip to the top or bottom edge, or click it to switch edges. **Unpin** hides the bar when you move away. Hover over the small handle to bring it back, or choose **Pin** to keep it visible.
 

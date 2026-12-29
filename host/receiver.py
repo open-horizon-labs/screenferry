@@ -992,7 +992,7 @@ def main(argv=None):
         if show:
             print('F8 takes control. F9 lets the agent continue.', file=sys.stderr)
         elif args.window and args.fleet and fleet_target == 'windows' and (args.keyboard or args.mouse):
-            print('F8 takes control. F9 releases all shared Windows apps on this device.', file=sys.stderr)
+            print('Click or type to take control of this window. Release control on the strip.', file=sys.stderr)
 
     cancel = threading.Event()
     previous = signal.signal(signal.SIGTERM, lambda *_: cancel.set())

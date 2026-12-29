@@ -38,8 +38,9 @@ internal sealed class WindowTarget : IDisposable
         Desktop.OpenRenderer(pid, user, owner.Pid, owner.Started);
     public uint ThreadId => owner.ThreadId;
     internal int DesktopEpoch => Volatile.Read(ref desktopEpoch);
-    internal Microsoft.Win32.SafeHandles.SafeProcessHandle PinOwner() =>
-        Desktop.PinOwner(owner.Pid, owner.Started, user);
+    // One handle per live attachment. Capture and input both finish before
+    // the attachment is disposed and an inventory token can be reused.
+    internal Microsoft.Win32.SafeHandles.SafeProcessHandle Process { get; private set; } = null!;
 
     internal bool Pinned(Microsoft.Win32.SafeHandles.SafeProcessHandle process)
     {
@@ -164,6 +165,18 @@ internal sealed class WindowTarget : IDisposable
         } while (Environment.TickCount64 < until);
         inputBlocked = true;
         throw new UnauthorizedAccessException();
+    }
+
+    internal void ValidateFrame()
+    {
+        // Acquire already verified the user, token and process creation time.
+        // Keep that process pinned and check the live HWND, not a new process
+        // lookup and shell activation on every frame. A desktop change or a
+        // transient hide still goes through the full transition policy.
+        if (desktopId != Guid.Empty && Desktop.CurrentVirtualDesktop() == desktopId
+            && Desktop.InputReady() && Desktop.Uncloaked(Handle) && Eligible(Handle)
+            && Desktop.GetAncestor(Handle, 2) == Handle && Pinned(Process)) return;
+        Validate();
     }
 
     // Called only with the shared input seat held, never on open or reconnect.
@@ -332,6 +345,7 @@ internal sealed class WindowTarget : IDisposable
             {
                 if (target.id != id || target.connected || target.Expired) continue;
                 target.Prepare(restore);
+                target.Process = Desktop.PinOwner(target.owner.Pid, target.owner.Started, target.user);
                 target.inputBlocked = false;
                 target.connected = true;
                 return target;
@@ -371,7 +385,11 @@ internal sealed class WindowTarget : IDisposable
 
     public void Dispose()
     {
-        lock (Listed) connected = false;
+        lock (Listed)
+        {
+            connected = false;
+            Process.Dispose();
+        }
     }
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern unsafe int GetClassName(nint hwnd, char* name, int max);

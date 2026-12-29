@@ -79,7 +79,6 @@ int main() {
         const sf::AppSize size{5120, 1600};
         assert(!viewer.fitWindow(size, false, true)); // SDL focus and role selection must agree.
         assert(!viewer.canFitDesktop());
-        assert(!viewer.activateWindow());
         quiet();
         assert(viewer.fitWindow(size, false, false));
         expect({19, 0, 0, 0, 0, 0, 2});
@@ -99,7 +98,6 @@ int main() {
         expect({17, 0, 0, 0, 0, 0, 4});
         assert(!viewer.fitWindow(size, false, true));
         assert(!viewer.canFitDesktop());
-        assert(!viewer.activateWindow());
         quiet();
         event.type = SDL_KEYUP;
         viewer.handle(event, {});
@@ -112,7 +110,6 @@ int main() {
         expect({1, 0, 0, 0, 0, 0, 0});
         assert(!viewer.fitWindow(size, false, true));
         assert(!viewer.canFitDesktop());
-        assert(!viewer.activateWindow());
         quiet();
         event.type = SDL_MOUSEBUTTONUP;
         viewer.handle(event, view);
@@ -120,9 +117,7 @@ int main() {
         assert(viewer.canFitDesktop());
         assert(viewer.fitWindow(size, true, true));
         expect({5, 0x94, 0, 0x86, 0x40, 0, 2});
-        assert(viewer.activateWindow());
-        expect({5, 'A', 'C', 'T', 'V', 0, 3});
-        quiet(); // Neither action adds a role selection, key or mouse press.
+        quiet(); // Fit adds no role selection, key or mouse press.
         viewer.focus(false);
         expect({19, 0, 0, 0, 0, 0, 0});
         sf::Input keyboardOnly(-1, nullptr, 1);
@@ -130,20 +125,39 @@ int main() {
         keyboardOnly.focus(true);
         expect({19, 0, 0, 0, 0, 0, 1});
         assert(!keyboardOnly.canFitDesktop());
-        assert(keyboardOnly.activateWindow());
-        expect({5, 'A', 'C', 'T', 'V', 0, 3});
         keyboardOnly.focus(false);
         expect({19, 0, 0, 0, 0, 0, 0});
         sf::Input mouseOnly(-1, nullptr, 2);
         mouseOnly.focus(true);
         expect({19, 0, 0, 0, 0, 0, 2});
-        assert(mouseOnly.activateWindow());
-        expect({5, 'A', 'C', 'T', 'V', 0, 3});
         mouseOnly.focus(false);
         expect({19, 0, 0, 0, 0, 0, 0});
         sf::Input watching(-1, nullptr, 0);
         watching.focus(true);
-        assert(!watching.activateWindow());
+        SDL_Event press{};
+        press.type = SDL_KEYDOWN;
+        press.key.keysym.scancode = SDL_SCANCODE_F8;
+        assert(keyboardOnly.claimsWindow(press, {}));
+        assert(!watching.claimsWindow(press, {}) && !mouseOnly.claimsWindow(press, {}));
+        press.key.repeat = 1;
+        assert(!keyboardOnly.claimsWindow(press, {}));
+        press.key.repeat = 0;
+        press.key.keysym.scancode = SDL_SCANCODE_F11;
+        assert(!keyboardOnly.claimsWindow(press, {}));
+        press.key.keysym.scancode = SDL_SCANCODE_LSHIFT;
+        assert(!keyboardOnly.claimsWindow(press, {}));
+        press = {};
+        press.type = SDL_MOUSEBUTTONDOWN;
+        press.button.button = SDL_BUTTON_RIGHT;
+        press.button.x = 10;
+        const sf::PointerView picture{10, 0, 100, 100};
+        assert(mouseOnly.claimsWindow(press, picture));
+        assert(!keyboardOnly.claimsWindow(press, picture));
+        press.button.x = 9;
+        assert(!mouseOnly.claimsWindow(press, picture));
+        press.button.x = 10;
+        press.type = SDL_MOUSEBUTTONUP;
+        assert(!mouseOnly.claimsWindow(press, picture));
         quiet();
     }
     {
@@ -155,7 +169,6 @@ int main() {
         viewer.videoAttached(true);
         assert(!viewer.fitWindow({640, 480}, false, true));
         assert(!viewer.canFitDesktop());
-        assert(!viewer.activateWindow());
         quiet(); // Neither action may interrupt a clipboard exchange.
         viewer.videoAttached(false);
         assert(viewer.canFitDesktop());
@@ -169,7 +182,6 @@ int main() {
         sf::Input app(-1, nullptr, {}, mask);
         SDL_Rect view{0, 0, 100, 100};
         app.focus(true);
-        assert(!app.activateWindow());
         SDL_Event event{};
         event.type = SDL_KEYDOWN;
         event.key.keysym.scancode = SDL_SCANCODE_A;
@@ -391,41 +403,6 @@ int main() {
         e.key.repeat = repeat;
         input.handle(e, {});
     };
-    // A free seat is not an invitation to forward input. Ignore local
-    // shortcuts, mirrored modifiers, hover, wheel, and the letterbox.
-    for (unsigned roles : {0u, 1u, 2u, 3u}) {
-        sf::Input fleet(-1, nullptr, roles);
-        sf::PointerView view({20, 10, 160, 80}, 100, 50, 200, 100);
-        SDL_Event e{};
-        e.type = SDL_KEYDOWN;
-        for (auto key : {SDL_SCANCODE_F8, SDL_SCANCODE_F9, SDL_SCANCODE_F11, SDL_SCANCODE_F24,
-                         SDL_SCANCODE_LSHIFT, SDL_SCANCODE_RGUI}) {
-            e.key.keysym.scancode = key;
-            assert(!fleet.claimGesture(e, view));
-        }
-        e.key.keysym.scancode = SDL_SCANCODE_A;
-        assert(fleet.claimGesture(e, view) == bool(roles & 1));
-        e.key.repeat = 1;
-        assert(!fleet.claimGesture(e, view));
-        e = {};
-        e.button.x = 10;
-        e.button.y = 5;
-        e.button.button = SDL_BUTTON_LEFT;
-        for (auto type : {SDL_MOUSEBUTTONUP, SDL_MOUSEWHEEL, SDL_MOUSEMOTION, SDL_KEYUP}) {
-            e.type = type;
-            assert(!fleet.claimGesture(e, view));
-        }
-        e.type = SDL_MOUSEBUTTONDOWN;
-        assert(fleet.claimGesture(e, view) == bool(roles & 2));
-        e.button.button = SDL_BUTTON_RIGHT;
-        assert(fleet.claimGesture(e, view) == bool(roles & 2));
-        e.button.x = 9;
-        assert(!fleet.claimGesture(e, view));
-        e.button.x = 10;
-        e.button.button = SDL_BUTTON_MIDDLE;
-        assert(!fleet.claimGesture(e, view));
-        quiet();
-    }
     // The same physical events must never leak SSH evdev or its middle
     // button action (19, the capability selector on SFI2) to a fleet seat.
     for (unsigned roles : {0u, 1u, 2u, 3u}) {

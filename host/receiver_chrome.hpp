@@ -12,7 +12,7 @@
 namespace sf {
 
 enum class Control { Waiting, Watching, Yours, Paused, Busy, Taking, Returning };
-enum class BarAction { Idle, Move, Oversize, Fit, AutoFit, Clipboard, Media, Pin, Baton, Reveal, Pause, Fullscreen, FitDesktop, Activate };
+enum class BarAction { Idle, Move, Oversize, Fit, AutoFit, Clipboard, Media, Pin, Baton, Reveal, Pause, Fullscreen, FitDesktop };
 
 class ControlBar {
 public:
@@ -33,20 +33,17 @@ public:
         return state == Control::Watching || state == Control::Busy || state == Control::Yours;
     }
 
-    bool showsActivate(Control state) const { return !desktop && (keyboard || mouse) && state == Control::Yours; }
-
     void reset() { texture.reset(); }
 
     static BarAction hit(int width, int x, int y, bool collapsed, bool desktop = false,
-                         bool mediaAvailable = true, bool showActivate = false) {
+                         bool mediaAvailable = true) {
         if (x < 0 || x >= width) return BarAction::Idle;
         if (collapsed) {
             const int left = tabLeft(width);
             return y >= 0 && y < tabHeight && x >= left && x < left + tabWidth
                 ? BarAction::Reveal : BarAction::Idle;
         }
-        for (const auto &slot : buttonsFor(width, desktop)) {
-            const auto button = place(slot, width, !desktop && showActivate);
+        for (const auto &button : buttonsFor(width, desktop)) {
             const int left = button.left(width), top = button.top(width, desktop);
             if (x >= left && x < left + button.width && y >= top + inset && y < top + height - inset)
                 return button.actionFor(desktop, mediaAvailable);
@@ -130,21 +127,7 @@ private:
             }
         }
     };
-    static Button place(const Button &button, int width, bool showActivate) {
-        if (button.action == BarAction::Activate) {
-            if (!showActivate) return {};
-            if (width < stackedWidth) return {BarAction::Activate, 38, 68, 2};
-            if (width < minWidth) return {BarAction::Activate, -220, 72};
-            if (width < regularWidth) return {BarAction::Activate, -123, 62};
-            return {BarAction::Activate, -146, 76};
-        }
-        // Only single-row app strips share the wide control slot. The old
-        // Release center stays in the right-hand button at both breakpoints.
-        if (showActivate && button.action == BarAction::Baton && width >= minWidth)
-            return width < regularWidth ? Button{BarAction::Baton, -48, 76} : Button{BarAction::Baton, -57, 90};
-        return button;
-    }
-    using Buttons = Button[9];
+    using Buttons = Button[8];
     static const Buttons &buttonsFor(int width, bool desktop) {
         static constexpr Buttons desktopRegular = {
             {BarAction::Move, 20, 32},
@@ -191,7 +174,6 @@ private:
             {BarAction::Clipboard, -470, 156},
             {BarAction::Media, -324, 120},
             {BarAction::Pin, -222, 64},
-            {BarAction::Activate, 0, 0},
             {BarAction::Baton, -98, 172},
         };
         static constexpr Buttons appCompact = {
@@ -202,7 +184,6 @@ private:
             {BarAction::Clipboard, -398, 132},
             {BarAction::Media, -274, 104},
             {BarAction::Pin, -188, 56},
-            {BarAction::Activate, 0, 0},
             {BarAction::Baton, -82, 144},
         };
         static constexpr Buttons narrow = {
@@ -213,7 +194,6 @@ private:
             {BarAction::Clipboard, -182, 120, 1},
             {BarAction::Media, -61, 106, 1},
             {BarAction::Pin, -153, 52},
-            {BarAction::Activate, 0, 0},
             {BarAction::Baton, -64, 116},
         };
         if (desktop) {
@@ -243,7 +223,7 @@ private:
             case Control::Watching: return "Watching";
             case Control::Yours: return "You have control";
             case Control::Paused: return "Agent paused";
-            case Control::Busy: return "Another device has control";
+            case Control::Busy: return "Another viewer has control";
             case Control::Taking: return "Requesting control…";
             case Control::Returning: return "Releasing control…";
         }
@@ -305,11 +285,9 @@ private:
         };
         color(0xf3f7fc);
         const auto &buttons = buttonsFor(width, desktop);
-        const bool showActivate = showsActivate(state);
         const int statusLeft = 64;
         int statusRight = width;
-        for (const auto &slot : buttons) {
-            const auto button = place(slot, width, showActivate);
+        for (const auto &button : buttons) {
             const auto action = button.actionFor(desktop, mediaAvailable);
             if (action != BarAction::Idle && action != BarAction::Move && button.top(width, desktop) == 0)
                 statusRight = std::min(statusRight, button.left(width) - 12);
@@ -320,8 +298,7 @@ private:
         // A thick round-joined stroke around the inset path gives a six-unit corner radius.
         cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
         cairo_set_line_width(cr, 12);
-        for (const auto &slot : buttons) {
-            const auto button = place(slot, width, showActivate);
+        for (const auto &button : buttons) {
             const int left = button.left(width);
             const auto action = button.actionFor(desktop, mediaAvailable);
             const bool down = pressed == action, hot = hover == action;
@@ -344,7 +321,6 @@ private:
                 case BarAction::Clipboard: text = "Send clipboard"; enabled = canSend; break;
                 case BarAction::Media: text = "Mediaferry"; enabled = canMedia; break;
                 case BarAction::Pin: text = pinned ? "Unpin" : "Pin"; break;
-                case BarAction::Activate: text = "Activate"; break;
                 case BarAction::Baton:
                     enabled = batonEnabled(state);
                     text = state == Control::Yours || state == Control::Returning ? "Release control" : "Take control";
@@ -378,8 +354,7 @@ private:
                     cairo_restore(cr);
                 }
                 const int indent = checkbox ? 24 : 0;
-                const int lines = action == BarAction::Baton && showActivate && width >= minWidth ? 2 : 1;
-                label(text, left + indent, button.width - indent, PANGO_ALIGN_CENTER, lines);
+                label(text, left + indent, button.width - indent, PANGO_ALIGN_CENTER);
             } else {
                 color(hot || down ? 0xffffff : 0xb2c6da);
                 for (int x : {-3, 3}) {

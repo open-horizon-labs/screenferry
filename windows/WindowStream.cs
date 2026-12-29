@@ -147,6 +147,15 @@ internal static class WindowStream
         input.Cancellation = end.Token;
         byte[] packet = Array.Empty<byte>();
         bool first = true;
+        long nextCheck = 0;
+
+        void ValidateFrame(long now)
+        {
+            target.ValidateFrame();
+            // A blocked write must not extend the interval between checks.
+            nextCheck = now + TimeSpan.TicksPerSecond / 10;
+        }
+
         void WriteH264(ReadOnlySpan<byte> data)
         {
             int prefix = first ? 12 : 0;
@@ -167,7 +176,7 @@ internal static class WindowStream
 
         void Send(ReadOnlyMemory<byte> frame)
         {
-            target.Validate();
+            ValidateFrame(Stopwatch.GetElapsedTime(0).Ticks);
             end.CancelAfter(4000);
             pipe.WriteAsync(frame, end.Token).AsTask().GetAwaiter().GetResult();
             end.CancelAfter(Timeout.Infinite);
@@ -197,16 +206,10 @@ internal static class WindowStream
         {
             var cadence = new WindowCadence();
             long deadline = Stopwatch.GetElapsedTime(0).Ticks + 12 * TimeSpan.TicksPerSecond;
-            long check = 0;
             while (!end.IsCancellationRequested)
             {
                 long now = Stopwatch.GetElapsedTime(0).Ticks;
                 if (first && now >= deadline) throw new TimeoutException();
-                if (now >= check)
-                {
-                    target.Validate();
-                    check = now + TimeSpan.TicksPerSecond / 10;
-                }
                 bool frame = true;
                 if (write != null) capture.Encode(write);
                 else
@@ -215,7 +218,15 @@ internal static class WindowStream
                     frame = !data.IsEmpty;
                     if (frame) Send(data);
                 }
-                long remaining = cadence.Remaining(now, Stopwatch.GetElapsedTime(0).Ticks, frame);
+                // H.264 can emit zero or several packets. Only Send counts as
+                // a check, not a capture attempt or a cadence slot.
+                long finish = Stopwatch.GetElapsedTime(0).Ticks;
+                if (finish >= nextCheck)
+                {
+                    ValidateFrame(finish);
+                    finish = Stopwatch.GetElapsedTime(0).Ticks;
+                }
+                long remaining = Math.Min(cadence.Remaining(now, finish, frame), nextCheck - finish);
                 if (remaining > 0) timer.Sleep(remaining);
             }
         }

@@ -664,31 +664,20 @@ public:
                type == SDL_MOUSEBUTTONUP || type == SDL_MOUSEWHEEL;
     }
 
-    // Only a new, supported content press can claim a free APPS3 seat.
-    // Focus changes can synthesize modifier presses; never claim on those.
-    bool claimGesture(const SDL_Event& e, PointerView view) const {
-        if (e.type == SDL_KEYDOWN) {
-            auto key = e.key.keysym.scancode;
-            return (allowed & input::keyboard) && !e.key.repeat && key < SDL_SCANCODE_LCTRL &&
-                   key != SDL_SCANCODE_F8 && key != SDL_SCANCODE_F9 && key != SDL_SCANCODE_F11 &&
-                   input::keyCode(key);
-        }
-        if (e.type != SDL_MOUSEBUTTONDOWN || !(allowed & input::mouse) ||
-            (e.button.button != SDL_BUTTON_LEFT && e.button.button != SDL_BUTTON_RIGHT)) return false;
-        auto point = view.point(e.button.x, e.button.y);
-        return point && point->inside;
-    }
     bool canClick() const { return focused && (allowed & input::mouse) && inputIdle(); }
     bool canFitDesktop() const { return canClick() && !composing; }
-    bool canActivateWindow() const {
-        return fleet && focused && (allowed & (input::keyboard | input::mouse)) && inputIdle();
-    }
-
-    bool activateWindow() {
-        if (!canActivateWindow()) return false;
-        // The APPS3 ACTV marker is not a Fit request or a role selection.
-        send(5, 0x4143, 0x5456, 3);
-        return true;
+    bool claimsWindow(const SDL_Event& e, PointerView view) const {
+        if (e.type == SDL_KEYDOWN) {
+            const auto key = e.key.keysym.scancode;
+            // Focus changes can synthesize held modifiers. Wait for a real
+            // key or an in-picture press, never a hover, wheel or release.
+            return (allowed & input::keyboard) && !e.key.repeat && key < SDL_SCANCODE_LCTRL &&
+                   key != SDL_SCANCODE_F11 && input::keyCode(key);
+        }
+        if (!(allowed & input::mouse) || e.type != SDL_MOUSEBUTTONDOWN ||
+            (e.button.button != SDL_BUTTON_LEFT && e.button.button != SDL_BUTTON_RIGHT)) return false;
+        const auto point = view.point(e.button.x, e.button.y);
+        return point && point->inside;
     }
     bool canFitWindow(bool localFocus) const {
         return fleet && (allowed & input::mouse) && localFocus == focused && inputIdle();

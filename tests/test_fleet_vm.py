@@ -269,6 +269,7 @@ while True:
         await self.expect(packet(SMALL))
         hint = record(5, 0xe000 | 3816, 0xe000 | 1510, 3)
         self.writer.write(b'R' + hint + record(19, 0, 0, 2) + record(5, 0x4143, 0x5456, 3)
+                          + record(5, 0x4641, 0x5354, 3)
                           + record(5, 0xe000 | 5120, 0xe000 | 2304, 3)
                           + record(5, 0xe000 | 5120, 0xe000 | 1842, 3)
                           + record(5, 0xe000 | 3815, 0xe000 | 1510, 3) + hint)

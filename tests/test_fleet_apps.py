@@ -32,7 +32,8 @@ BACK = record(26, 0, 0, 0)
 SELECT = record(19, 0, 0, 3)
 FIT = record(5, 0x8000 | 1920, 1080, 2)
 OVERSIZE = record(5, 0x8000 | 4096, 0x8000 | 2304, 2)
-ACTIVATE = record(5, 0x4143, 0x5456, 3)
+FAST = record(5, 0x4641, 0x5354, 3)
+RELEASE = record(4, 0, 0, 0)
 
 
 def state(value):
@@ -122,12 +123,13 @@ class WindowListTests(unittest.TestCase):
 
 # Mark each stream with the actual guest command. Echo guest input as P pictures
 # to detect any stray records, including cross-window or pre-opt-in input.
-_STREAM = f'''import sys
+_FIRST_FRAME = f'''import sys
 out = sys.stdout.buffer
 frame = {SMALL!r} + sys.argv[-1].encode()
 out.write({HEADER!r} + len(frame).to_bytes(4, 'big') + (1234).to_bytes(8, 'big') + frame)
 out.flush()
-while data := sys.stdin.buffer.read(7):
+'''
+_STREAM = _FIRST_FRAME + f'''while data := sys.stdin.buffer.read(7):
     out.write({packet(bytes.fromhex('00000141') + bytes(7))[:-7]!r} + data)
     out.flush()
 '''
@@ -211,6 +213,20 @@ class ApplicationTests(unittest.IsolatedAsyncioTestCase):
                              mask, initial=initial)
         return view, keys
 
+    async def take(self, view, keys, epoch=1):
+        keys.write(baton(epoch, 1))
+        await self.expect(view, grant(epoch + 1, 1))
+
+    async def revoked(self, view, epoch, state, *held_releases):
+        # The state packet can interleave with the guest echoes. The guest
+        # must see each held input released before the final broker revoke.
+        records = [echoed(event) for event in (*held_releases, RELEASE)]
+        notice = grant(epoch, state)
+        size = sum(map(len, records)) + len(notice)
+        received = await asyncio.wait_for(view.readexactly(size), 2)
+        self.assertIn(received, [b''.join(records[:i] + [notice] + records[i:])
+                                 for i in range(len(records) + 1)])
+
     async def test_only_windows_app_frames_may_be_wider_than_4096(self):
         picture = packet(await asyncio.to_thread(x264_picture, 5120, 1080))
         path = self.root / 'wide'
@@ -231,15 +247,16 @@ class ApplicationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_window_fit_requires_explicit_valid_size_and_probes_once_per_attachment(self):
         probe = self.enterContext(patch('fleet_vm._supports', side_effect=[True, False]))
-        view, keys = await self.app_window(A, tailnet.PAD, 1, 2)
+        view, keys = await self.app_window(A, tailnet.PAD, 0, 2)
+        await self.take(view, keys)
         move = record(0, 120, 90, 0)
-        keys.write(baton(1, 2) + record(19, 0, 0, 2) + record(5, 1920, 1080, 2)
+        keys.write(baton(2, 2) + record(19, 0, 0, 2) + record(5, 1920, 1080, 2)
                    + record(5, 1920, 0x8000 | 1080, 2) + record(5, 0x8000 | 1920, 1080, 3))
         for w, h in ((318, 240), (320, 238), (5122, 240), (4096, 2306), (321, 240), (320, 241),
                      (4098, 2304), (5120, 1844), (5120, 2160)):
             keys.write(record(5, 0x8000 | w, h, 2) + record(5, 0x8000 | w, 0x8000 | h, 2))
         keys.write(move)
-        await self.expect(view, echoed(move))
+        await self.expect(view, echoed(FAST) + echoed(move))
         probe.assert_not_awaited()
 
         minimum = record(5, 0x8000 | 320, 240, 2)
@@ -254,22 +271,27 @@ class ApplicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(expected, b'FIT')
 
         # A negative reply is also cached, without disabling ordinary input.
-        other, peer = await self.app_window(B, tailnet.PAD, 1)
-        peer.write(baton(1, 2) + SELECT + FIT + OVERSIZE + move)
-        await self.expect(other, echoed(move))
+        other, peer = await self.app_window(B, tailnet.PAD, 3)
+        await self.take(other, peer)
+        await self.revoked(view, 3, 3)
+        peer.write(baton(2, 2) + SELECT + FIT + OVERSIZE + move)
+        await self.expect(other, echoed(FAST) + echoed(move))
         self.assertEqual(probe.await_count, 2)
-        keys.write(FIT)
-        await self.expect(view, echoed(FIT))
+        await self.take(view, keys, 3)
+        keys.write(baton(4, 2) + record(19, 0, 0, 2) + FIT)
+        await self.expect(view, echoed(FAST) + echoed(FIT))
         self.assertEqual(probe.await_count, 2)
 
     async def test_window_fit_needs_current_ack_mouse_selection_and_no_drag_before_probe(self):
         probe = self.enterContext(patch('fleet_vm._supports', return_value=True))
-        view, keys = await self.app_window(A, tailnet.PAD, 1)
+        view, keys = await self.app_window(A, tailnet.PAD, 0)
+        await self.take(view, keys)
         waiting, peer = await self.app_window(B, tailnet.PHONE, 3)
         peer.write(baton(1, 2) + SELECT + FIT + OVERSIZE + baton(1, 0))
         await self.expect(waiting, grant(2, 3))
         requests = FIT + OVERSIZE
-        keys.write(SELECT + requests + baton(1, 2) + requests + record(19, 0, 0, 1) + requests + SELECT)
+        keys.write(SELECT + requests + baton(2, 2) + requests + record(19, 0, 0, 1) + requests + SELECT)
+        await self.expect(view, echoed(FAST))
         for button in (1, 8):
             down = record(button, 120, 90, 0)
             up = record(button + 1, 120, 90, 0)
@@ -280,45 +302,6 @@ class ApplicationTests(unittest.IsolatedAsyncioTestCase):
         await self.expect(view, echoed(FIT) + echoed(down) + echoed(up))
         self.assertEqual(probe.await_count, 1)
 
-    async def test_activate_needs_controlling_role_and_nothing_held(self):
-        probe = self.enterContext(patch('fleet_vm._supports', return_value=True))
-        view, keys = await self.app_window(A, tailnet.PAD, 1)
-        waiting, peer = await self.app_window(B, tailnet.PHONE, 3)
-        peer.write(baton(1, 2) + SELECT + ACTIVATE + baton(1, 0))
-        await self.expect(waiting, grant(2, 3))
-        # Not yet acknowledged, then acknowledged but with no selected role.
-        keys.write(SELECT + ACTIVATE + baton(1, 2) + record(19, 0, 0, 0) + ACTIVATE + SELECT)
-        for press, release in ((record(1, 120, 90, 0), record(2, 120, 90, 0)),
-                               (record(17, 0, 0, 4), record(18, 0, 0, 4))):
-            forwarded = press if press[0] == 1 else record(17, 30, 0, 0)
-            released = release if release[0] == 2 else record(18, 30, 0, 0)
-            keys.write(press + ACTIVATE + release)
-            await self.expect(view, echoed(forwarded) + echoed(released))
-        probe.assert_not_awaited()
-        # Either role alone suffices. Untagged probes never reach the guest.
-        move = record(0, 63, 14, 0)
-        untagged = record(5, 0, 0, 3) + record(5, 0x5456, 0x4143, 3)
-        keys.write(untagged + record(19, 0, 0, 1) + ACTIVATE
-                   + record(19, 0, 0, 2) + ACTIVATE + move)
-        await self.expect(view, echoed(ACTIVATE) * 2 + echoed(move))
-        self.assertEqual(probe.await_count, 1)
-        # Released control cannot activate, even with the role still selected.
-        keys.write(baton(1, 0))
-        await self.expect(view, grant(2, 0))
-        await self.expect(waiting, grant(3, 0))
-        keys.write(ACTIVATE)
-        peer.write(baton(3, 1))
-        await self.expect(waiting, grant(4, 1))
-        await self.expect(view, grant(3, 3))
-        # Another device holds the seat: a stale Activate stays on the host.
-        keys.write(SELECT + ACTIVATE)
-        peer.write(baton(4, 2) + SELECT + move)
-        await self.expect(waiting, echoed(move))
-        peer.write(baton(4, 0))
-        await self.expect(view, grant(4, 0))
-        keys.write(ACTIVATE + baton(4, 1))
-        await self.expect(view, grant(5, 1))
-
     async def test_window_fit_cannot_cross_a_baton_handoff_during_probe(self):
         started, resume = asyncio.Event(), asyncio.Event()
 
@@ -328,110 +311,121 @@ class ApplicationTests(unittest.IsolatedAsyncioTestCase):
             return True
 
         self.enterContext(patch('fleet_vm._supports', side_effect=probe))
-        view, keys = await self.app_window(A, tailnet.PAD, 1)
+        view, keys = await self.app_window(A, tailnet.PAD, 0)
+        await self.take(view, keys)
         other, peer = await self.app_window(B, tailnet.PHONE, 3)
-        keys.write(baton(1, 2) + SELECT + OVERSIZE)
+        keys.write(baton(2, 2) + SELECT + OVERSIZE)
+        await self.expect(view, echoed(FAST))
         await asyncio.wait_for(started.wait(), 2)
-        peer.write(baton(1, 1))
-        await self.expect(other, grant(2, 1))
-        await self.expect(view, grant(2, 3))
+        await self.take(other, peer)
+        await self.revoked(view, 3, 3)
         resume.set()
-        keys.write(baton(2, 1))
-        await self.expect(view, grant(3, 1))
+        await self.take(view, keys, 3)
         move = record(0, 63, 14, 0)
-        keys.write(FIT + baton(3, 2) + FIT + SELECT + move + FIT)
-        await self.expect(view, echoed(move) + echoed(FIT))
+        keys.write(FIT + baton(4, 2) + FIT + SELECT + move + FIT)
+        await self.expect(view, echoed(FAST) + echoed(move) + echoed(FIT))
 
     async def test_legacy_window_sessions_ignore_fit_even_while_controlling(self):
         probe = self.enterContext(patch('fleet_vm._supports', return_value=True))
         move = record(0, 120, 90, 0)
         view, keys = await self.send(PREFIX + f'windows {A} 3')
         await self.handshake(view, keys, 'windows-guest-ssh', f'{WIN} --window {A} 3', 3)
-        keys.write(SELECT + FIT + OVERSIZE + ACTIVATE + move)
+        keys.write(SELECT + FIT + OVERSIZE + FAST + move)
         await self.expect(view, echoed(move))
         keys.write(record(5, 0, 0, 0))
         self.assertEqual(await asyncio.wait_for(view.read(), 2), b'')
         view, keys = await self.show(B)
-        keys.write(TAKE + SELECT + FIT + OVERSIZE + ACTIVATE + move)
+        keys.write(TAKE + SELECT + FIT + OVERSIZE + FAST + move)
         await self.expect(view, state(1) + echoed(move))
         probe.assert_not_awaited()
 
-    async def test_device_baton_switches_windows_but_not_clients_on_input(self):
-        first, keyboard = await self.app_window(A, tailnet.PAD, 1, 1)
-        second, mouse = await self.app_window(B, tailnet.PAD, 1, 2)
-        other, peer = await self.app_window('c' * 32, tailnet.PHONE, 3)
+    async def test_baton_follows_one_explicit_connection_even_on_the_same_device(self):
+        first, keys = await self.app_window(A, tailnet.PAD, 0)
+        second, mouse = await self.app_window(B, tailnet.PAD, 0, 2)
+        other, peer = await self.app_window('c' * 32, tailnet.PHONE, 0)
         down = record(17, 0, 0, 4)
-        click = record(1, 120, 90, 0)
+        pressed, released = record(17, 30, 0, 0), record(18, 30, 0, 0)
+        click, up = record(1, 120, 90, 0), record(2, 120, 90, 0)
         move = record(0, 100, 200, 0)
-        # An observer's activity and a fake acknowledgement have no effect.
-        # Even its Release must not displace another device.
-        peer.write(baton(1, 2) + SELECT + move + down + click + baton(1, 0))
+        pointer = record(19, 0, 0, 2)
+        # Neither an ACK of Watching, activity nor a viewer-supplied FAST
+        # selects this window. The first accepted ACK must precede all input.
+        keys.write(baton(1, 2) + FAST + SELECT + down + click)
+        await self.take(first, keys)
+        await self.expect(second, grant(2, 3))
         await self.expect(other, grant(2, 3))
-        keyboard.write(baton(1, 2) + record(19, 0, 0, 1) + click + down)
-        mouse.write(baton(1, 2) + record(19, 0, 0, 2) + down + click)
-        await self.expect(first, echoed(record(17, 30, 0, 0)))
-        await self.expect(second, echoed(click))
+        keys.write(baton(1, 2) + SELECT + move + baton(2, 2) + move + SELECT
+                   + FAST + baton(2, 2) + down + click)
+        await self.expect(first, echoed(FAST) + echoed(pressed) + echoed(click))
         await self.denied(PREFIX + f'windows {A} 1', tailnet.PHONE)
         await self.denied(LAUNCH + ' ' + A, tailnet.PHONE)
 
-        # F9 releases the whole device, even a key held in a different window.
-        mouse.write(baton(1, 0))
-        for view, up in ((first, record(18, 30, 0, 0)), (second, record(2, 120, 90, 0))):
-            # Independent video and control lanes can deliver either order.
-            expected = echoed(up)
-            received = await asyncio.wait_for(view.readexactly(len(expected) + 12), 2)
-            self.assertIn(received, (grant(2, 0) + expected, expected + grant(2, 0)))
-        await self.expect(other, grant(3, 0))
-        peer.write(SELECT + down + baton(2, 1) + click + baton(3, 1))
-        await self.expect(other, grant(4, 1))
-        await self.expect(first, grant(3, 3))
+        # Busy is not a grant, even on the same device. A sibling cannot
+        # release this window, but a current Take can preempt it.
+        mouse.write(baton(2, 2) + pointer + click + baton(2, 0))
         await self.expect(second, grant(3, 3))
-        peer.write(baton(1, 2) + SELECT + down + baton(4, 2) + move + SELECT + click)
-        await self.expect(other, echoed(click))
-        # Explicit Take works at any time. It revokes the old device's
-        # held button and grants both windows of the new device together.
-        keyboard.write(baton(1, 2) + SELECT + down + baton(3, 1))
-        await self.expect(first, grant(4, 1))
-        await self.expect(second, grant(4, 1))
-        up = echoed(record(2, 120, 90, 0))
-        received = await asyncio.wait_for(other.readexactly(len(up) + 12), 2)
-        self.assertIn(received, (up + grant(5, 3), grant(5, 3) + up))
-        peer.write(baton(4, 1) + SELECT + down + click)
-        mouse.write(baton(4, 2) + record(19, 0, 0, 2) + click)
-        await self.expect(second, echoed(click))
-        peer.write(baton(5, 1))
-        await self.expect(other, grant(6, 1))
-        peer.write(baton(6, 2) + SELECT + click + record(2, 120, 90, 0))
-        await self.expect(other, echoed(click) + up)
+        await self.take(second, mouse, 3)
+        await self.revoked(first, 3, 3, up, released)
+        await self.expect(other, grant(3, 3))
+        mouse.write(baton(4, 2) + pointer + down + click)
+        await self.expect(second, echoed(FAST) + echoed(click))
 
-    async def test_new_device_after_last_viewer_closed_claims_free_input(self):
-        first, owner = await self.app_window(A, tailnet.PAD, 1)
-        owner.write(record(5, 0, 0, 0))
+        # An old Take aimed at the first window cannot preempt its successor.
+        peer.write(baton(2, 1) + SELECT + down + baton(3, 1))
+        await self.expect(other, grant(4, 1))
+        await self.revoked(second, 5, 3, up)
+        await self.expect(first, grant(4, 3))
+        # Losing local focus releases held input, not broker ownership.
+        peer.write(baton(4, 2) + SELECT + down + record(19, 0, 0, 0) + down + SELECT + click)
+        await self.expect(other, echoed(FAST) + echoed(pressed) + echoed(released) + echoed(click))
+        peer.write(baton(4, 0))
+        await self.revoked(other, 5, 0, up)
+        await self.expect(first, grant(5, 0))
+        await self.expect(second, grant(6, 0))
+
+        # A new grant on the original channel needs its own ACK and selection.
+        await self.take(first, keys, 5)
+        keys.write(baton(2, 2) + SELECT + down + baton(6, 2) + down + SELECT + move)
+        await self.expect(first, echoed(FAST) + echoed(move))
+
+    async def test_disconnect_releases_held_input_and_sibling_stays_view_only(self):
+        log = self.root / 'guest-input'
+        self.code = _FIRST_FRAME + f'open({str(log)!r}, "wb").write(sys.stdin.buffer.read())'
+        first, owner = await self.app_window(A, tailnet.PAD, 0)
+        await self.take(first, owner)
+        self.code = _STREAM
+        other, peer = await self.app_window(B, tailnet.PAD, 3)
+        owner.write(baton(2, 2) + SELECT + record(17, 0, 0, 4) + record(5, 0, 0, 0))
         self.assertEqual(await asyncio.wait_for(first.read(), 2), b'')
-        other, peer = await self.app_window(B, tailnet.PHONE, 1)
-        click = record(1, 50, 40, 0)
-        peer.write(SELECT + record(17, 0, 0, 5) + baton(1, 2) + SELECT + click)
-        await self.expect(other, echoed(click))
+        self.assertEqual(log.read_bytes(), FAST + record(17, 30, 0, 0) + record(18, 30, 0, 0) + RELEASE)
+        await self.expect(other, grant(2, 0))
+        peer.write(baton(2, 2) + SELECT + record(1, 50, 40, 0))
+        await self.take(other, peer, 2)
 
-    async def test_disconnect_does_not_promote_an_idle_peer_but_new_window_claims_free_seat(self):
-        first, owner = await self.app_window(A, tailnet.PAD, 1)
+    async def test_revocation_does_not_promote_an_idle_peer_or_a_new_viewer(self):
+        first, owner = await self.app_window(A, tailnet.PAD, 0)
+        await self.take(first, owner)
+        owner.write(baton(2, 2))
+        await self.expect(first, echoed(FAST))
         other, peer = await self.app_window(B, tailnet.PHONE, 3)
         del self.nodes[tailnet.PAD]
         self.assertEqual(await asyncio.wait_for(first.read(), 2), b'')
         await self.expect(other, grant(2, 0))
-        sibling, extra = await self.app_window('d' * 32, tailnet.PHONE, 1)
+        sibling, extra = await self.app_window('d' * 32, tailnet.PHONE, 0)
         click = record(1, 42, 39, 0)
         peer.write(SELECT + click + baton(2, 1))
         await self.expect(other, grant(3, 1))
-        extra.write(baton(1, 2) + SELECT + click)
-        await self.expect(sibling, echoed(click))
+        await self.expect(sibling, grant(2, 3))
+        extra.write(baton(2, 2) + SELECT + click + baton(2, 0))
+        await self.expect(sibling, grant(3, 3))
 
     async def test_only_free_input_attachment_can_restore_a_listed_minimized_window(self):
         seat = self.service.live['windows']
         seat.inventory(listing([ENTRY | {'title': '[Desktop 2] [Minimized] Work'},
                                 dict(id=B, title='[Minimized] Notes', app='Notes')]))
         view, keys = await self.send(BATON + A + ' 3', tailnet.PAD)
-        await self.handshake(view, keys, 'windows-guest-ssh', f'{WIN} --window {A} 3 --restore', 3, initial=1)
+        await self.handshake(view, keys, 'windows-guest-ssh', f'{WIN} --window {A} 3 --restore', 3, initial=0)
+        await self.take(view, keys)
         # Seeing the same inventory isn't permission to restore while another
         # device owns the seat. Agent and passive requests remain non-mutating.
         await self.app_window(B, tailnet.PHONE, 3)
@@ -443,22 +437,23 @@ class ApplicationTests(unittest.IsolatedAsyncioTestCase):
         self.code = _AGENT
         agent = await self.agent(tailnet.TABLET)
         await agent('inspect_window', window_id='w')
-        first, keys = await self.app_window(A, tailnet.PAD, 1)
+        first, keys = await self.app_window(A, tailnet.PAD, 0)
+        await self.take(first, keys)
         view, show = await self.show(B, tailnet.PHONE, 3)
         self.assertIn('error', await agent('press', element_id='control'))
         show.write(TAKE)
         await self.expect(view, state(3))
-        keys.write(baton(1, 0))
-        await self.expect(first, grant(2, 0))
+        keys.write(baton(2, 0))
+        await self.revoked(first, 3, 0)
         self.assertIn('error', await agent('press', element_id='control'))
         show.write(TAKE)
         await self.expect(view, state(1))
-        await self.expect(first, grant(3, 3))
-        keys.write(baton(3, 1))
         await self.expect(first, grant(4, 3))
+        keys.write(baton(4, 1))
+        await self.expect(first, grant(5, 3))
         show.write(BACK)
         await self.expect(view, state(0))
-        await self.expect(first, grant(5, 0))
+        await self.expect(first, grant(6, 0))
 
     async def test_windows_baton_cannot_bypass_older_input_or_claim_a_view_only_mask(self):
         for suffix in (A, A + ' 0', A + ' 4', A + ' 1 extra'):

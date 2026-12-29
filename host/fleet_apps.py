@@ -48,15 +48,16 @@ class LiveControl:
         return result
 
     def _compatible(self, device):
-        return self.controller in (None, device) and (not self.legacy or self.legacy_device == device)
+        return ((self.controller is None or self.controller.device == device)
+                and (not self.legacy or self.legacy_device == device))
 
     def _notify(self):
         for window in self.batons:
             window.update()
 
-    def control(self, device):
-        if device != self.controller:
-            self.controller = device
+    def control(self, baton):
+        if baton is not self.controller:
+            self.controller = baton
             self.generation += 1
             # A third observer still sees Busy, but a delayed Take aimed at
             # the previous controller must not preempt the new one.
@@ -136,8 +137,8 @@ class LiveControl:
 class WindowBaton:
     """An APPS3 channel on a verified node. All mutations run on the service loop.
 
-    A new viewer can claim a free seat after first paint. A different owner
-    is displaced only by an explicit, current-epoch Take command.
+    Only an explicit, current-epoch Take selects this connection. A second
+    window on the same node is a separate contender, never another owner.
     """
 
     def __init__(self, seat, device):
@@ -151,26 +152,25 @@ class WindowBaton:
     @contextmanager
     def join(self, release):
         seat = self.seat
-        if seat.controller is None and self.available():
-            seat.control(self.device)
         self.release = release
         seat.batons.add(self)
         self.update()
         try:
             yield
         finally:
-            seat.batons.remove(self)
-            if seat.controller == self.device and not any(w.device == self.device for w in seat.batons):
+            if seat.controller is self:
                 seat.control(None)
+            seat.batons.remove(self)
 
     def available(self):
-        return not self.seat.owner and not self.seat.writing and self.seat._compatible(self.device)
+        return (self.seat.controller is None and not self.seat.owner and not self.seat.writing
+                and self.seat._compatible(self.device))
 
     def update(self, *, reply=False):
-        state = 1 if self.seat.controller == self.device else 0 if self.available() else 3
+        state = 1 if self.seat.controller is self else 0 if self.available() else 3
         if state == self.state and not reply:
             return
-        if self.armed:
+        if self.state == 1 and state != 1:
             # Do not wait on a slow viewer or on its next input packet to
             # revoke selection and release every held key and mouse button.
             self.armed = False
@@ -180,22 +180,28 @@ class WindowBaton:
         self.changed.set()
 
     def command(self, epoch, action):
+        """Return true only at the first ACK of a published ownership grant."""
         if action not in (0, 1, 2):
             raise PermissionError
-        if epoch != self.epoch:
-            return
+        if epoch != self.epoch or self.changed.is_set():
+            return False
         if action == 2:
             # The viewer has consumed this exact grant. Old input still in
             # flight on the same stream before this barrier cannot be replayed.
-            if self.state == 1:
+            if self.state == 1 and not self.armed:
                 self.armed = True
-        elif (action == 1 and self.state != 1 and not self.seat.owner
-              and not self.seat.writing and (not self.seat.legacy or self.seat.legacy_device == self.device)):
-            self.seat.control(self.device)
-        elif action == 0 and self.state == 1:
+                return True
+        elif action == 1:
+            if not self.seat.owner and not self.seat.writing and (
+                    not self.seat.legacy or self.seat.legacy_device == self.device):
+                self.seat.control(self)
+            elif self.state != 1:
+                self.update(reply=True)
+        elif self.state == 1:
             self.seat.control(None)
         else:
             self.update(reply=True)
+        return False
 
 
 class _LiveWindow:
@@ -434,4 +440,10 @@ async def serve(reader, writer, target, alias, args, valid, *, live=None, baton=
     finally:
         # EOF ends this guest's input ownership even before its first frame.
         sink.close()
-        await asyncio.gather(*(fleet_vm._stop(p) for p in (proc, encoder) if p is not None))
+        # Service shutdown can cancel a session already reaping its guests
+        # after a revocation. Join those children before returning the seat.
+        stopping = asyncio.gather(*(fleet_vm._stop(p) for p in (proc, encoder) if p is not None))
+        try:
+            await asyncio.shield(stopping)
+        finally:
+            await stopping

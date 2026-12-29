@@ -262,11 +262,27 @@ Check(!WindowPolicy.PinnedOwner(owner, true, true, 42, 8, 17, 0), "Lost HWND pro
 Check(!WindowPolicy.PinnedOwner(owner, true, true, 42, 8, 17, 19), "New HWND property revived old input");
 
 foreach (int mask in new[] { 1, 2, 3 })
-    Check(WindowPolicy.ActivationRequest(mask, 0x4143, 0x5456, 3), "A permitted app panel could not activate");
-Check(!WindowPolicy.ActivationRequest(0, 0x4143, 0x5456, 3)
-    && !WindowPolicy.ActivationRequest(2, 0x4143, 0x5456, 2)
-    && !WindowPolicy.ActivationRequest(3, 0x4143, 0x5457, 3)
-    && !WindowPolicy.ActivationRequest(3, 1920, 1080, 3), "An ungranted app or unrelated probe could switch desktops");
+    Check(WindowPolicy.ClaimRequest(mask, 0x4641, 0x5354, 3), "Interactive claim rejected");
+Check(!WindowPolicy.ClaimRequest(0, 0x4641, 0x5354, 3)
+    && !WindowPolicy.ClaimRequest(3, 0x4143, 0x5456, 3)
+    && !WindowPolicy.ClaimRequest(3, 0x4641, 0x5354, 2)
+    && !WindowPolicy.ClaimRequest(1, 0x4641, 0x5355, 3), "A non-claim armed fast input");
+
+var claimed = new InputRoute();
+var recipient = new PolicySeat();
+Check(!claimed.CanType(recipient), "Typing took control before a claim");
+Check(claimed.Prepare(recipient, true, true), "Explicit keyboard claim failed");
+for (int i = 0; i < 1000; ++i)
+    Check(claimed.CanType(recipient), "Claimed keyboard lost its foreground recipient");
+recipient.Focus = null;
+Check(!claimed.CanType(recipient), "Typing followed focus into another app");
+recipient.Focus = new InputFocus(10, 10, 1);
+Check(!claimed.CanType(recipient), "Typing reused a grant across a desktop change");
+claimed.Reset();
+recipient.Focus = new InputFocus(10, 10, 0);
+Check(!claimed.CanType(recipient), "Release left a keyboard grant behind");
+Check(recipient.Activations == 1 && recipient.Validations == 1 && recipient.LiveChecks == 0,
+    "Typing ran an expensive seat check or tried to reclaim Windows focus");
 
 // Count expensive acquisitions, not wall-clock time on the host running the test.
 var seat = new PolicySeat();
