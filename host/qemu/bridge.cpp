@@ -201,22 +201,25 @@ private:
         std::vector<uint32_t> pixels;
         for (;;) {
             std::unique_lock guard(lock);
-            available.wait(guard, [&] { return dirty || done; });
+            if (!dirty && !encoder.refinement())
+                available.wait(guard, [&] { return dirty || done; });
             if (done) return;
             // Coalesce only raw snapshots. Never drop an encoded reference
             // frame or block the other head, the listener or guest input.
             const auto now = g_get_monotonic_time();
-            if (auto delay = flight.delay(now)) {
+            const auto delay = std::max(flight.delay(now), dirty ? int64_t{0} : encoder.refinement() - now);
+            if (delay) {
                 available.wait_for(guard, std::chrono::microseconds(delay));
                 continue;
             }
             flight.start(now);
+            const bool refresh = !dirty;
             dirty = false;
-            pixels.swap(pending);
+            if (!refresh) pixels.swap(pending);
             sf::Image image{width, height, width * 4, DRM_FORMAT_XRGB8888,
                             reinterpret_cast<const uint8_t *>(pixels.data())};
             guard.unlock();
-            const int bytes = encoder.frame(image, rate);
+            const int bytes = refresh ? encoder.refine(rate) : encoder.frame(image, rate);
             guard.lock();
             flight.encoded(bytes, rate.kbps());
         }

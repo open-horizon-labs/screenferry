@@ -206,6 +206,8 @@ python3 host/receiver.py --fleet machine.tailnet.ts.net desk --target windows --
 
 Most video shares one color sample across four pixels (4:2:0). **Text clarity** gives each pixel its own color sample (4:4:4). Look for **Text clarity (4:4:4)** in the viewer title to confirm it’s active. If a component doesn’t offer it, the viewer can still open with ordinary 4:2:0 video. It can’t restore detail already lost inside a remote app.
 
+After a large redraw on a fast link, text can sharpen once more when the screen has been still for about a third of a second. New changes take priority. The viewer doesn’t need to reconnect or keep receiving frames while you read.
+
 This mode uses software H.264 on the host and costs more CPU. Choose it for code and small colored type, or choose **Low bandwidth** for a constrained link. You can’t select both. Direct SSH app windows, KVMs and non-Windows sessions don’t offer this setting. See [host setup](#set-up-a-desktop-host) for the required updates.
 
 ### Work over a phone hotspot

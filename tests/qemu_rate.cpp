@@ -89,6 +89,19 @@ int main() {
     flight.presented(155, t + 237000);
     assert(!flight.delay(t + 237000));
 
+    // A rejected idle correction never reached the receiver. Its ACK
+    // number belongs to the next real frame, even after a lost report.
+    sf::QemuFlight repair;
+    repair.start(0);
+    repair.presented(1, 1000);
+    repair.start(300000);
+    repair.encoded(0, 40000);
+    repair.start(310000);
+    repair.encoded(1000, 40000);
+    repair.presented(2, 311000);
+    repair.start(312000);
+    assert(!repair.delay(313000));
+
     sf::QemuFlight distant;
     distant.start(0);
     distant.presented(1, 300000);

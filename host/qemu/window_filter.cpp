@@ -19,7 +19,7 @@ namespace {
 template<class Wait>
 bool read_exact(uint8_t *data, size_t size, Wait& wait, bool boundary = false) {
     while (size) {
-        wait();
+        wait(boundary);
         ssize_t n = read(STDIN_FILENO, data, size);
         if (n < 0 && errno == EINTR) continue;
         if (!n && boundary) return false;
@@ -54,20 +54,28 @@ int main(int argc, char **argv) {
                 // Like the VM bridge, pay for a large redraw before encoding
                 // another one. Keep applying raw deltas during that interval.
                 const auto start = av_gettime_relative();
-                const int bytes = encoder.frame({width, height, width * 4, DRM_FORMAT_XRGB8888, pixels.get()}, rate);
+                const int bytes = pending
+                    ? encoder.frame({width, height, width * 4, DRM_FORMAT_XRGB8888, pixels.get()}, rate)
+                    : encoder.refine(rate);
                 const auto cost = int64_t(bytes) * 8000 / rate.kbps();
                 if (cost > 1000000 / rate.fps) next = start + cost;
             } else
                 encoder.frame_nv12(width, height, pixels.get(), rate);
             pending = false;
         };
-        auto wait = [&](bool eof = false) {
-            while (pending) {
-                const auto remaining = next - av_gettime_relative();
-                if (remaining <= 0) return emit();
+        auto wait = [&](bool boundary, bool eof = false) {
+            while (pending || (boundary && encoder.refinement())) {
+                const auto due = pending ? next : std::max(next, encoder.refinement());
+                const auto remaining = due - av_gettime_relative();
+                if (pending && remaining <= 0) {
+                    emit();
+                    continue;
+                }
+                // Give queued input (including EOF) priority over an idle pass.
                 pollfd input{STDIN_FILENO, POLLIN, 0};
-                int n = poll(&input, eof ? 0 : 1, (remaining + 999) / 1000);
+                int n = poll(&input, eof ? 0 : 1, remaining > 0 ? (remaining + 999) / 1000 : 0);
                 if (n > 0) return;
+                if (!n && !pending) emit();
                 if (n < 0 && errno != EINTR) throw std::runtime_error("Cannot poll SFNB input");
             }
         };
@@ -107,7 +115,7 @@ int main(int argc, char **argv) {
             if (options.low_bandwidth || options.text_clarity) pending = true;
             else emit();
         }
-        wait(true);
+        wait(false, true);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "Window filter: %s\n", e.what());
         return 1;

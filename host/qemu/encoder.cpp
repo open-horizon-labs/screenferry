@@ -30,6 +30,10 @@ AVPixelFormat source_format(uint32_t fourcc) {
     }
 }
 
+// Leave the original QP 42 protection in place on a constrained link.
+constexpr int clarity_kbps = 30000;
+constexpr int64_t settle_us = 300000;
+
 void limit_rate(x264_param_t& params, int kbps) {
     params.rc.i_vbv_max_bitrate = kbps;
     params.rc.i_vbv_buffer_size = kbps / 8; // 125 ms, including the first IDR
@@ -156,6 +160,14 @@ static x264_t *open_software(int width, int height, int fps, bool text_clarity, 
     if (text_clarity) {
         params.i_bitdepth = 8;
         params.b_cabac = 1; // Compress repeated glyphs instead of spending the burst on them.
+        params.b_deblocking_filter = 1;
+        if (protect_text) {
+            // x264 requires nonzero AQ for per-picture macroblock offsets.
+            // Keep its own variance adjustment below one quantizer step.
+            params.rc.i_aq_mode = X264_AQ_VARIANCE;
+            params.rc.f_aq_strength = 0.001f;
+            params.rc.i_qp_min = 16;
+        }
     }
     params.vui.b_fullrange = 1;
     params.vui.i_colmatrix = AVCOL_SPC_SMPTE170M;
@@ -169,7 +181,7 @@ static x264_t *open_software(int width, int height, int fps, bool text_clarity, 
     params.rc.i_rc_method = X264_RC_CRF;
     params.rc.f_rf_constant = 18;
     // On a scene change, VBV can erase entire rows of strokes to fit a
-    // nominal frame interval. A static desktop may never send a repair.
+    // nominal frame interval. The first picture must be readable on its own.
     // Prefer a larger, byte-paced picture to emergency quantization.
     if (text_clarity && protect_text) params.rc.i_qp_max = 42;
     // Let x264 choose a level that also supports recovery after a resize.
@@ -231,6 +243,13 @@ int QemuEncoder::frame(const Image& image, const QemuRate& rate) {
     return encode(converted->width, converted->height, converted->data, converted->linesize, rate);
 }
 
+int QemuEncoder::refine(const QemuRate& rate) {
+    if (!refine_at) return 0;
+    refine_at = 0;
+    // Reuse the last conversion, never a borrowed capture or a new snapshot.
+    return encode(width, height, converted->data, converted->linesize, rate, true);
+}
+
 int QemuEncoder::frame_nv12(int w, int h, uint8_t *pixels, const QemuRate& rate) {
     if (text_clarity) throw std::runtime_error("Text clarity needs RGB capture");
     uint8_t *planes[] = {pixels, pixels + w * h};
@@ -238,10 +257,12 @@ int QemuEncoder::frame_nv12(int w, int h, uint8_t *pixels, const QemuRate& rate)
     return encode(w, h, planes, strides, rate);
 }
 
-int QemuEncoder::encode(int w, int h, uint8_t *const planes[], const int strides[], const QemuRate& rate) {
+int QemuEncoder::encode(int w, int h, uint8_t *const planes[], const int strides[], const QemuRate& rate,
+                        bool refining) {
     if (stopping) return 0;
     const bool first = !width;
     if (width != w || height != h) {
+        refine_at = 0;
         if (codec) x264_encoder_close(codec);
         codec = nullptr;
         width = w;
@@ -260,6 +281,18 @@ int QemuEncoder::encode(int w, int h, uint8_t *const planes[], const int strides
     // workers. Below their floor, spend fewer pictures rather than shrinking
     // the desktop or forcing a codec fallback. x264 keeps its original clock.
     const int budget = rate.kbps();
+    const bool sharpen = text_clarity && budget >= clarity_kbps;
+    if (refining && !sharpen) return 0;
+    if (sharpen) {
+        // VBV may raise the base QP to 42 even on a forced-QP picture.
+        // Apply the offset after that decision: at most 36 in motion, 26
+        // once still. Backoff can remove the offset without restarting x264.
+        auto& offsets = refining ? still_offsets : motion_offsets;
+        offsets.resize(((w + 15) / 16) * ((h + 15) / 16), refining ? -16.f : -6.f);
+        picture.prop.quant_offsets = offsets.data();
+    } else {
+        picture.prop.quant_offsets = nullptr;
+    }
     int size = 0;
     if (!text_clarity) {
         const int worker_fps = budget <= ceiling_kbps(low_fps) ? low_fps : rate.fps;
@@ -296,10 +329,18 @@ int QemuEncoder::encode(int w, int h, uint8_t *const planes[], const int strides
         // Replace pathological pictures with a VBV-only IDR. Restart again
         // afterwards so no delta references the discarded picture.
         const int burst_bytes = std::max(budget, kbps / 2) * 1000 / 8;
+        // Don't replace a good picture with a worse fallback or queue more
+        // than 250 ms of optional traffic. Restart before the next real delta.
+        if (refining && size > std::min(Offload::max_packet, budget * 250 / 8)) {
+            x264_encoder_close(codec);
+            codec = nullptr;
+            return 0;
+        }
         if (text_clarity && !retry && size > std::min(Offload::max_packet, burst_bytes)) {
             x264_encoder_close(codec);
             codec = nullptr;
             retry = true;
+            picture.prop.quant_offsets = nullptr;
             size = 0;
             continue;
         }
@@ -328,6 +369,12 @@ int QemuEncoder::encode(int w, int h, uint8_t *const planes[], const int strides
     AV_WB64(header + 4, av_gettime_relative() & ((1LL << 48) - 1));
     send_bytes(header, sizeof header);
     send_bytes(payload, size);
+    // Small changes (including the last cursor update) postpone an owed
+    // repair but do not start a stream of idle repeats by themselves.
+    if (sharpen && !retry && !refining && (refine_at || int64_t(size) * 8 * rate.fps > budget * 1000))
+        refine_at = av_gettime_relative() + settle_us;
+    else
+        refine_at = 0;
     if (retry) {
         x264_encoder_close(codec);
         codec = nullptr;

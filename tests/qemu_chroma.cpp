@@ -26,10 +26,11 @@ void switch_back() {
     assert(codec && decoder && frame && packet && avcodec_open2(decoder, codec, nullptr) == 0);
     constexpr int w = 1920, h = 1080;
     std::vector<uint32_t> pixels(w * h + 16);
-    auto present = [&] {
+    auto present = [&](bool refine = false) {
         const auto offset = lseek(fd, 0, SEEK_CUR);
-        int size = encoder.frame({w, h, w * 4, DRM_FORMAT_XRGB8888,
-                                  reinterpret_cast<const uint8_t *>(pixels.data())}, rate);
+        const int size = refine ? encoder.refine(rate)
+            : encoder.frame({w, h, w * 4, DRM_FORMAT_XRGB8888,
+                             reinterpret_cast<const uint8_t *>(pixels.data())}, rate);
         assert(size > 0 && size <= sf::Offload::max_packet);
         assert(av_new_packet(packet, size) == 0);
         assert(pread(fd, packet->data, size, offset + (offset ? 12 : 24)) == size);
@@ -77,6 +78,41 @@ void switch_back() {
         std::fill(pixels.begin(), pixels.end(), 0x252525);
         present();
     }
+
+    // A drop in link budget while waiting must cancel the optional frame
+    // without advancing the reference chain or writing a partial packet.
+    auto glyph = [](int x, int y) {
+        return y % 19 < 12 && (x % 11 == 2 || x % 11 == 7 || y % 19 == 1) ? 32 : 238;
+    };
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x)
+            pixels[y*w+x] = glyph(x, y) * 0x010101;
+    present();
+    assert(encoder.refinement());
+    const auto offset = lseek(fd, 0, SEEK_CUR);
+    AV_WB32(request + 1, 4000000);
+    assert(rate.record(request));
+    assert(!encoder.refine(rate) && !encoder.refinement());
+    assert(lseek(fd, 0, SEEK_CUR) == offset);
+    AV_WB32(request + 1, 40000000);
+    assert(rate.record(request));
+    for (auto& pixel : pixels) pixel ^= 0xffffff;
+    present();
+    auto error = [&] {
+        int64_t total = 0;
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x)
+                total += std::abs(255 - glyph(x, y) - frame->data[0][y*frame->linesize[0]+x]);
+        return total;
+    };
+    const auto before = error();
+    std::fill(pixels.begin(), pixels.end(), 0); // caller has reused its capture buffer
+    const int bytes = present(true);
+    const auto after = error();
+    std::printf("Desktop redraw: luma MAE %.2f -> %.2f, correction %d bytes\n",
+                double(before)/(w*h), double(after)/(w*h), bytes);
+    assert(after * 5 < before * 4);
+    assert(!encoder.refinement() && !encoder.refine(rate));
     av_packet_free(&packet);
     av_frame_free(&frame);
     avcodec_free_context(&decoder);

@@ -116,6 +116,10 @@ void serve(int sync, const sf::EncoderOptions& options) {
             std::swap(previous, current);
             idle = 0;
         } else {
+            if (encoder.refinement() && start >= encoder.refinement()) {
+                flight.start(start);
+                flight.encoded(encoder.refine(rate), rate.kbps());
+            }
             idle = std::min(6, idle + 1);
         }
         // At most 24 Hz (15 on low bandwidth) in motion, 4 Hz at rest.

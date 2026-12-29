@@ -3,6 +3,7 @@
 #include "offload.hpp"
 #include <array>
 #include <atomic>
+#include <vector>
 #include <x264.h>
 
 struct AVFrame;
@@ -49,6 +50,12 @@ public:
     // Charge the actual access unit, not the encoder's nominal frame size.
     // While the relay meters it out, keep replacing the pending raw scanout.
     void encoded(int bytes, int kbps) {
+        // An optional correction can be discarded before writing any bytes.
+        // The receiver counts only pictures it actually received.
+        if (!bytes) {
+            --sent;
+            return;
+        }
         const auto start = starts[(sent - 1) % starts.size()];
         const int64_t due = start + (int64_t(bytes) * 8000 + kbps - 1) / kbps;
         if (due > next) next = due;
@@ -68,9 +75,12 @@ class QemuEncoder {
     x264_t *codec = nullptr;
     x264_picture_t picture{};
     int applied_kbps = 0;
+    int64_t refine_at = 0;
+    std::vector<float> motion_offsets, still_offsets;
 
     void send_bytes(const uint8_t *data, size_t size);
-    int encode(int w, int h, uint8_t *const planes[], const int strides[], const QemuRate& rate);
+    int encode(int w, int h, uint8_t *const planes[], const int strides[], const QemuRate& rate,
+               bool refining = false);
 
     int source_width = 0, source_height = 0;
     uint32_t fourcc = 0;
@@ -94,6 +104,9 @@ public:
     // One damaged scanout in, one complete Annex B access unit on stdout.
     // Return its size so the producer can coalesce damage before encoding.
     int frame(const Image& image, const QemuRate& rate);
+    // Monotonic microseconds, zero when there is no outstanding correction.
+    int64_t refinement() const { return refine_at; }
+    int refine(const QemuRate& rate);
     // SFNB already carries tightly packed NV12. Borrow it without conversion.
     int frame_nv12(int w, int h, uint8_t *pixels, const QemuRate& rate);
 };
