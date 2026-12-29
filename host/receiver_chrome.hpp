@@ -4,6 +4,7 @@
 #include <pango/pangocairo.h>
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -12,7 +13,7 @@
 namespace sf {
 
 enum class Control { Waiting, Watching, Yours, Paused, Busy, Taking, Returning };
-enum class BarAction { Idle, Move, Oversize, Fit, AutoFit, Clipboard, TypeClipboard, Media, Pin, Baton, Reveal, Pause, Fullscreen, FitDesktop };
+enum class BarAction { Idle, Move, Oversize, Fit, FitScale, AutoFit, Clipboard, TypeClipboard, Media, Pin, Baton, Reveal, Pause, Fullscreen, FitDesktop };
 
 class ControlBar {
 public:
@@ -21,6 +22,7 @@ public:
         return height * (width >= minWidth ? 1 : width >= stackedWidth ? 2 : 3);
     }
     const bool keyboard, mouse, desktop, mediaAvailable;
+    int fitPercent = 100;
 
     ControlBar(bool keys = false, bool pointerRole = false, bool desktop = false, bool mediaAvailable = true)
         : keyboard(keys), mouse(pointerRole), desktop(desktop), mediaAvailable(mediaAvailable) {}
@@ -79,7 +81,7 @@ public:
         }
         const int width = collapsed ? tabWidth : windowWidth;
         const auto content = std::make_tuple(width, state, hover, pressed, pinned, bottom, collapsed,
-                                             canSend, canMedia, canFit, oversize, autoFit, fullscreen, warning, canType);
+                                             canSend, canMedia, canFit, oversize, autoFit, fullscreen, warning, canType, fitPercent);
         if (!notice || collapsed) notice = "";
         if (content != cached || cachedNotice != notice) {
             void *pixels;
@@ -128,7 +130,7 @@ private:
             }
         }
     };
-    using Buttons = Button[9];
+    using Buttons = Button[10];
     static const Buttons &buttonsFor(int width, bool desktop) {
         static constexpr Buttons desktopRegular = {
             {BarAction::Move, 20, 32},
@@ -173,9 +175,10 @@ private:
         };
         static constexpr Buttons appRegular = {
             {BarAction::Move, 20, 32},
-            {BarAction::Oversize, -900, 94},
-            {BarAction::AutoFit, -811, 80},
-            {BarAction::Fit, -728, 84},
+            {BarAction::Oversize, -960, 94},
+            {BarAction::AutoFit, -869, 80},
+            {BarAction::FitScale, -800, 50},
+            {BarAction::Fit, -728, 86},
             {BarAction::TypeClipboard, -620, 124},
             {BarAction::Clipboard, -470, 156},
             {BarAction::Media, -324, 120},
@@ -184,9 +187,10 @@ private:
         };
         static constexpr Buttons appCompact = {
             {BarAction::Move, 20, 32},
-            {BarAction::Oversize, -676, 88},
-            {BarAction::AutoFit, -590, 80},
-            {BarAction::Fit, -506, 80},
+            {BarAction::Oversize, -685, 88},
+            {BarAction::AutoFit, -594, 84},
+            {BarAction::FitScale, -524, 48},
+            {BarAction::Fit, -481, 32},
             {BarAction::TypeClipboard, -424, 76},
             {BarAction::Clipboard, -344, 76},
             {BarAction::Media, -262, 80},
@@ -196,8 +200,9 @@ private:
         static constexpr Buttons narrow = {
             {BarAction::Move, 20, 32},
             {BarAction::Oversize, 52, 88, 1},
-            {BarAction::AutoFit, 150, 84, 1},
-            {BarAction::Fit, 244, 88, 1},
+            {BarAction::AutoFit, 140, 80, 1},
+            {BarAction::FitScale, 209, 50, 1},
+            {BarAction::Fit, 263, 50, 1},
             {BarAction::TypeClipboard, -212, 76, 1},
             {BarAction::Clipboard, -132, 76, 1},
             {BarAction::Media, -48, 84, 1},
@@ -210,12 +215,12 @@ private:
             return width < regularWidth ? desktopCompact : desktopRegular;
         }
         if (width < minWidth) return narrow;
-        return width < regularWidth ? appCompact : appRegular;
+        return width < 1180 ? appCompact : appRegular;
     }
 
     std::unique_ptr<SDL_Texture, decltype(&SDL_DestroyTexture)> texture{nullptr, SDL_DestroyTexture};
     int textureWidth = 0, textureHeight = 0;
-    std::tuple<int, Control, BarAction, BarAction, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool> cached{};
+    std::tuple<int, Control, BarAction, BarAction, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, int> cached{};
     std::string cachedNotice;
 
     const char *statusText(Control state) const {
@@ -306,6 +311,7 @@ private:
         // A thick round-joined stroke around the inset path gives a six-unit corner radius.
         cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
         cairo_set_line_width(cr, 12);
+        char scaleLabel[8];
         for (const auto &button : buttons) {
             const int left = button.left(width);
             const auto action = button.actionFor(desktop, mediaAvailable);
@@ -316,7 +322,12 @@ private:
             switch (action) {
                 case BarAction::Move: break;
                 case BarAction::Oversize: text = "Oversize"; enabled = canFit; break;
-                case BarAction::Fit: text = "Fit Window"; enabled = canFit; break;
+                case BarAction::FitScale:
+                    std::snprintf(scaleLabel, sizeof scaleLabel, "%d%%", fitPercent);
+                    text = scaleLabel;
+                    enabled = mouse;
+                    break;
+                case BarAction::Fit: text = button.width < 80 ? "Fit" : "Fit Window"; enabled = canFit; break;
                 case BarAction::FitDesktop: text = "Fit Desktop"; enabled = canFit; break;
                 case BarAction::AutoFit: text = "Auto Fit"; enabled = mouse; break;
                 case BarAction::Fullscreen: text = fullscreen ? "Windowed" : "Fullscreen"; break;

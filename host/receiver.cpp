@@ -740,7 +740,7 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
     auto usableAppSize = [&] {
         int reserved;
         const auto view = picture.bounds(&reserved);
-        return sf::AppSize{view.drawableWidth, view.drawableHeight - reserved};
+        return sf::AppSize{view.drawableWidth, view.drawableHeight - reserved}.scaled(strip.fitPercent());
     };
     auto requestFit = [&](sf::AppSize target, bool automatic, bool localFocus) {
         const bool oversize = !automatic && strip.oversize();
@@ -899,9 +899,14 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
             strip.toggleAutoFit();
             autoFit = {};
             fitFrame.reset();
+        } else if (baton && action == sf::BarAction::FitScale) {
+            if (!sf::appFitSize(usableAppSize()).width)
+                strip.message("Increase scale or viewer size");
+            else if (!strip.autoFit())
+                strip.message("Click Fit to apply");
         } else if (baton && action == sf::BarAction::Fit && canControl()) {
             if (const auto target = sf::appFitSize(usableAppSize()); !target.width)
-                strip.message("Enlarge the viewer first");
+                strip.message("Increase scale or viewer size");
             else if (!requestFit(target, false, true))
                 strip.message("Release keys and buttons first");
         } else if (action == sf::BarAction::Media || (action == sf::BarAction::Clipboard && canControl())) {

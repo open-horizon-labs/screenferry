@@ -1231,10 +1231,10 @@ class FleetTests(unittest.TestCase):
                         return ppm[-3 + channel] > 225
                     eventually(presented)
 
-                def fit(w, h, *, pinned, oversize=False):
-                    cursor(-524)
-                    width = 0x8000 | ((w * scale) & ~1)
-                    height = ((h - (44 if pinned else 0)) * scale) & ~1
+                def fit(w, h, *, pinned, oversize=False, percent=100):
+                    cursor(-481)
+                    width = 0x8000 | ((w * scale * percent // 100) & ~1)
+                    height = ((h - (44 if pinned else 0)) * scale * percent // 100) & ~1
                     if oversize:
                         height |= 0x8000
                     self.assertEqual(record(), (5, (width << 16) | height, 2))
@@ -1253,7 +1253,7 @@ class FleetTests(unittest.TestCase):
                 sway('border none')
                 eventually(lambda: (n := title(caption))['rect']['y'] == 0 and n['border'] == 'none')
                 resize(901, 563, caption, 'lime', 1)
-                cursor(-524)  # No fit or guest events while another viewer controls.
+                cursor(-481)  # No fit or guest events while another viewer controls.
                 self.assertEqual(record(include_reports=True)[0], 6, 'Disabled Fit must not claim control')
                 title(caption)
                 cursor(-82)  # The baton request is an ordering barrier.
@@ -1263,17 +1263,24 @@ class FleetTests(unittest.TestCase):
                 self.assertEqual(record(), (19, 0, 3))
                 title('You have control')
                 fit(901, 563, pinned=True)
+                cursor(-524)  # Scale is local until Fit; no remote pointer or resize.
+                guest_click(450, 303)
+                fit(901, 563, pinned=True, percent=75)
+                cursor(-524)
+                fit(901, 563, pinned=True, percent=50)
+                cursor(-524)  # Return to native pixels.
+                fit(901, 563, pinned=True)  # Wait for SDL to handle the click before resizing.
 
                 resize(947, 607, 'You have control', 'blue', 2)
                 # An ordinary guest click is a barrier: the resize emits no Fit.
                 guest_click(947 // 2, (607 + 44) // 2)
 
                 cursor(-188)  # Unpin without moving the strip from the top.
-                cursor(-636)  # Toggle Oversize; checking it alone emits no Fit.
+                cursor(-685)  # Toggle Oversize; checking it alone emits no Fit.
                 guest_click(947 // 2, 607 // 2)
                 cursor(947 // 2, 7, hover=True)  # Reveal if the overlay collapsed.
                 fit(947, 607, pinned=False, oversize=True)
-                cursor(-636)  # Uncheck; the next explicit Fit is safe again.
+                cursor(-685)  # Uncheck; the next explicit Fit is safe again.
                 fit(947, 607, pinned=False)
                 cursor(-82)
                 self.assertEqual(record(), (19, 0, 0))  # No extra Fit or leaked button event.
@@ -1302,14 +1309,16 @@ class FleetTests(unittest.TestCase):
         eventually(lambda: title('')['window_rect']['width'] == 1280)
         grant(left, read_left)
         title('You have control')
-        click(-811)
+        click(-869)
         fit(read_left, 1280, 720 - 44)
+        click(-800)  # No viewer resize: the new percentage alone must trigger Auto Fit.
+        fit(read_left, 960, 506)
 
         right, _, _, _, read_right, focused, _, toggle = self.controlled_window(
             '--baton', 3, pointer=True, join=env)
         grant(right, read_right)
         self.assertEqual(read_left(), (19, 0, 0))
-        fit(read_left, 640, 720 - 88, background=True)
+        fit(read_left, 480, 474, background=True)
         self.assertEqual(focused('You have control')['window_rect']['width'], 640)
         toggle(150, 66)
         fit(read_right, 640, 720 - 88)
@@ -1318,7 +1327,7 @@ class FleetTests(unittest.TestCase):
         # may resize Windows. The narrow tile now needs three toolbar rows.
         sway('resize set width 680 px; resize set width 708 px; resize set width 760 px')
         eventually(lambda: focused('You have control')['window_rect']['width'] == 760)
-        fit(read_left, 520, 720 - 132, background=True)
+        fit(read_left, 390, 440, background=True)
         fit(read_right, 760, 720 - 88)
         self.assertEqual(focused('You have control')['window_rect']['width'], 760)
 
@@ -1339,14 +1348,14 @@ class FleetTests(unittest.TestCase):
         self.assertEqual(record(), (26, 1, 2))
         self.assertEqual(record(), (19, 0, 3))
         client = title('You have control')['window_rect']
-        click(-811)
+        click(-869)
         self.assertEqual(record(), (5, ((0x8000 | client['width']) << 16) | (client['height'] - 44), 2))
         click(-222)
         self.assertEqual(record(), (5, ((0x8000 | client['width']) << 16) | client['height'], 2))
         subprocess.run(['swaymsg', 'fullscreen enable'], env=env, check=True, timeout=3, stdout=subprocess.DEVNULL)
         self.assertEqual(record(), (5, (0x8500 << 16) | 720, 2))
         click(640, 7, hover=True)
-        click(-811)
+        click(-869)
         subprocess.run(['swaymsg', 'fullscreen disable'], env=env, check=True, timeout=3, stdout=subprocess.DEVNULL)
         eventually(lambda: not title('You have control')['fullscreen_mode'])
         for _ in range(2):
@@ -1358,8 +1367,9 @@ class FleetTests(unittest.TestCase):
         peer.sendall(baton_state(1, 1) + struct.pack('>IQ', 0, 0x5346490201))
         self.assertEqual(record(), (26, 1, 2))
         self.assertEqual(record(), (19, 0, 1))
-        wide = title('You have control')['window_rect']['width'] >= 1120
-        cursor(-728 if wide else -524)
+        wide = title('You have control')['window_rect']['width'] >= 1180
+        cursor(-800 if wide else -524)
+        cursor(-728 if wide else -481)
         cursor(-98 if wide else -82)
         self.assertEqual(record(), (19, 0, 0))
         self.assertEqual(record(), (26, 1, 0))
