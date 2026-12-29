@@ -151,6 +151,8 @@ Choose keyboard and mouse separately for each window. With the corresponding con
 
 **Activate** brings the selected Windows app and its desktop to the foreground without clicking inside the app. Use it when you have control but another Windows window has focus. Switching local tiles or using Auto Fit alone won’t change Windows focus.
 
+For a borderless Horizon session, **Fit Window** centers the session under Horizon’s drop-down toolbar. The app stream can show the toolbar when it fits inside the session. Other windows and the full Windows desktop stay separate.
+
 **Passing control between devices.** Open a Windows fleet app with keyboard or mouse enabled. If nobody else has control, you get it automatically. Switch between your apps without a handoff. Each window keeps its own keyboard and mouse permissions. **Find windows** includes minimized windows; choosing one for interactive use restores it without switching desktops. Listing alone never restores a window.
 
 If another device controls the apps, clicks and typing won’t take control away. Use **Take control** (F8) on the floating strip at any time. The other device can keep watching and need not release first. **Release control** (F9) leaves the seat free until someone opens or uses a window. Full desktops and older viewers with input can’t be preempted; disconnect them or reconnect view-only first. Direct SSH connections don’t use this gateway.
@@ -216,7 +218,7 @@ This is a video encoder budget, not a cap on your data plan. Keyframes can burst
 
 The Windows desktop viewer shows the enabled inputs on a movable strip. **Pause input** releases held keys and buttons without disconnecting or giving another device control. **Resume input** restores only the inputs you selected. **Fullscreen** also works with **F11**. Move or unpin the strip just as you would for an app window.
 
-Click **Fit Desktop** in a window or in fullscreen to change the **Windows display resolution** once. Windows uses the closest supported mode for the viewer’s physical pixels, excluding the pinned strip. The strip reports the actual resolution. This can shrink the desktop and reflow open apps for everyone using the VM. Resizing the viewer alone never changes the display.
+Click **Fit Desktop** in a window or in fullscreen to change the **Windows display resolution** once. On a compatible VirtIO display, Screenferry requests the viewer’s physical pixel size, excluding the pinned strip and rounding down to even pixels. If Windows doesn’t offer that size, Screenferry chooses a supported mode and the strip shows the actual size alongside the request. This can shrink the desktop and reflow open apps for everyone using the VM. Resizing the viewer alone never changes the display.
 
 Fit Desktop requires mouse control, a single active Windows display, the updated signed-in Windows broker and a Clipferry guest mapping for that VM. Clipboard sharing can stay off.
 

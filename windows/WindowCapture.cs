@@ -5,7 +5,7 @@ using static Screenferry.VideoCom;
 
 namespace Screenferry;
 
-// Windows.Graphics.Capture only. The session is pinned to one GraphicsCaptureItem;
+// Windows.Graphics.Capture only. Each surface is pinned to one GraphicsCaptureItem;
 // never switch to screenshots, duplication, or a cropped desktop on failure.
 internal sealed unsafe class WindowCapture : IDisposable
 {
@@ -18,9 +18,20 @@ internal sealed unsafe class WindowCapture : IDisposable
     public int Width => encoder!.Width;
     public int Height => encoder!.Height;
 
-    public WindowCapture(WindowTarget target)
+    private readonly nint popup;
+    private readonly string? marker;
+    private WindowCapture? toolbar;
+    private long nextSearch;
+    private System.Drawing.Rectangle overlay;
+    private byte[] saved = [];
+    private bool writable;
+
+    public WindowCapture(WindowTarget target) : this(target, 0) { }
+
+    private WindowCapture(WindowTarget target, nint popup)
     {
         this.target = target;
+        this.popup = popup;
         Check(RoInitialize(1)); // RO_INIT_MULTITHREADED
         nint factory = 0;
         bool started = false;
@@ -30,8 +41,15 @@ internal sealed unsafe class WindowCapture : IDisposable
             Guid iid = new("79c3f95b-31f7-4ec2-a464-632ef5d30760");
             // IGraphicsCaptureItemInterop.CreateForWindow, not CreateForMonitor.
             target.Validate();
+            if (popup != 0)
+            {
+                marker = "Screenferry.Bar." + Guid.NewGuid().ToString("N");
+                if (!WindowTarget.SetProp(popup, marker, target.Handle) || !ToolbarPosition(out _, out _))
+                    throw new UnauthorizedAccessException();
+            }
             nint selected;
-            Check(((delegate* unmanaged[Stdcall]<nint, nint, Guid*, nint*, int>)Method(factory, 3))(factory, target.Handle, &iid, &selected));
+            Check(((delegate* unmanaged[Stdcall]<nint, nint, Guid*, nint*, int>)Method(factory, 3))(
+                factory, popup != 0 ? popup : target.Handle, &iid, &selected));
             item = selected;
             Release(ref factory);
             Size initial;
@@ -64,12 +82,17 @@ internal sealed unsafe class WindowCapture : IDisposable
             session = capture;
             options = Query(session, new("2c39ae40-7d2e-5044-804e-8b6799d4cf9e"));
             Check(((delegate* unmanaged[Stdcall]<nint, byte, int>)Method(options, 7))(options, 0)); // no desktop cursor
-            // Keep the OS capture indicator and default exclusion of secondary windows.
+            // Keep the OS indicator. IncludeSecondaryWindows can also expose
+            // unrelated same-process windows. Never enable it, even for VDI.
             target.Validate();
+            if (popup != 0 && !ToolbarPosition(out _, out _)) throw new UnauthorizedAccessException();
             Check(((delegate* unmanaged[Stdcall]<nint, int>)Method(session, 6))(session)); // StartCapture
         }
         finally { Release(ref options); Release(ref factory); }
     }
+
+    private bool ToolbarPosition(out System.Drawing.Rectangle frame, out System.Drawing.Rectangle bar) =>
+        target.ToolbarBounds(popup, out frame, out bar) && WindowTarget.GetProp(popup, marker!) == target.Handle;
 
     private void CreateDevice()
     {
@@ -94,6 +117,9 @@ internal sealed unsafe class WindowCapture : IDisposable
 
     public void Dispose()
     {
+        toolbar?.Dispose();
+        if (marker != null && WindowTarget.GetProp(popup, marker) == target.Handle)
+            WindowTarget.RemoveProp(popup, marker);
         StopSession();
         Release(ref item);
         Release(ref winrtDevice);
@@ -120,7 +146,7 @@ internal sealed unsafe class WindowCapture : IDisposable
         encoder ??= new WindowEncoder(size.Width, size.Height);
         var mapped = Map();
         try { encoder.Encode(mapped.Data, mapped.Pitch, emit); }
-        finally { Unmap(); }
+        finally { Restore(mapped); }
     }
 
     public ReadOnlyMemory<byte> ReadDelta(bool bgra)
@@ -135,7 +161,7 @@ internal sealed unsafe class WindowCapture : IDisposable
                 ? delta.BgraFrame(video, mapped.Data, mapped.Pitch)
                 : delta.Frame(video, mapped.Data, mapped.Pitch);
         }
-        finally { Unmap(); }
+        finally { Restore(mapped); }
     }
 
     private nint NextFrame()
@@ -148,6 +174,53 @@ internal sealed unsafe class WindowCapture : IDisposable
     private bool Poll()
     {
         if (target.Minimized) throw new UnauthorizedAccessException();
+        bool fresh = PollSurface();
+        if (staging == 0) return false;
+        // A static VDI surface may never repaint when its toolbar appears,
+        // animates or closes. Poll the small owned surface independently.
+        try
+        {
+            if (toolbar == null && Environment.TickCount64 >= nextSearch)
+            {
+                nextSearch = Environment.TickCount64 + 250;
+                nint hwnd = target.FindToolbar();
+                if (hwnd != 0) toolbar = new WindowCapture(target, hwnd);
+            }
+            if (toolbar != null)
+            {
+                if (!toolbar.ToolbarPosition(out var bounds, out var bar)) return DropToolbar() || fresh;
+                bool updated = toolbar.PollSurface();
+                var previous = overlay;
+                overlay = default;
+                if (writable && toolbar.staging != 0 && bounds.Width == size.Width && bounds.Height == size.Height &&
+                    toolbar.size.Width == bar.Width && toolbar.size.Height == bar.Height)
+                {
+                    bar.Offset(-bounds.Left, -bounds.Top);
+                    overlay = bar;
+                }
+                return fresh || updated || previous != overlay;
+            }
+        }
+        catch (Exception e) when (e is COMException or UnauthorizedAccessException or InvalidDataException
+            or ArgumentException or System.ComponentModel.Win32Exception)
+        {
+            nextSearch = Environment.TickCount64 + 2000;
+            return DropToolbar() || fresh;
+        }
+        return fresh;
+    }
+
+    private bool DropToolbar()
+    {
+        bool visible = !overlay.IsEmpty;
+        overlay = default;
+        toolbar?.Dispose();
+        toolbar = null;
+        return visible;
+    }
+
+    private bool PollSurface()
+    {
         nint frame = NextFrame();
         if (frame == 0) return false;
         Size current;
@@ -177,9 +250,51 @@ internal sealed unsafe class WindowCapture : IDisposable
 
     private Mapping Map()
     {
+        var main = MapSurface();
+        if (overlay.IsEmpty) return main;
+        try
+        {
+            var bar = toolbar!.MapSurface();
+            try
+            {
+                int stride = overlay.Width * 4, bytes = stride * overlay.Height;
+                if (saved.Length < bytes) saved = GC.AllocateUninitializedArray<byte>(bytes);
+                for (int y = 0; y < overlay.Height; y++)
+                {
+                    var row = new Span<byte>(main.Data + (overlay.Top + y) * main.Pitch + overlay.Left * 4, stride);
+                    row.CopyTo(saved.AsSpan(y * stride, stride));
+                    var src = new ReadOnlySpan<byte>(bar.Data + y * bar.Pitch, stride);
+                    // WGC delivers premultiplied BGRA, including transparent corners.
+                    for (int i = 0; i < stride; i += 4)
+                    {
+                        int inverse = 255 - src[i + 3];
+                        for (int c = i; c < i + 4; c++)
+                            row[c] = (byte)Math.Min(255, src[c] + (row[c] * inverse + 127) / 255);
+                    }
+                }
+            }
+            finally { toolbar.Unmap(); }
+            return main;
+        }
+        catch { Unmap(); throw; }
+    }
+
+    private void Restore(Mapping main)
+    {
+        // Only back up the covered strip. Keep the last clean main surface
+        // available when a popup changes on an otherwise idle desktop.
+        int stride = overlay.Width * 4;
+        for (int y = 0; y < overlay.Height; y++)
+            saved.AsSpan(y * stride, stride).CopyTo(
+                new Span<byte>(main.Data + (overlay.Top + y) * main.Pitch + overlay.Left * 4, stride));
+        Unmap();
+    }
+
+    private Mapping MapSurface()
+    {
         Mapping mapped;
         Check(((delegate* unmanaged[Stdcall]<nint, nint, int, int, int, Mapping*, int>)Method(context, 14))(
-            context, staging, 0, 1, 0, &mapped)); // D3D11_MAP_READ
+            context, staging, 0, writable ? 3 : 1, 0, &mapped)); // READ_WRITE or READ
         if (mapped.Data == null || mapped.Pitch < size.Width * 4)
         {
             Unmap();
@@ -208,7 +323,9 @@ internal sealed unsafe class WindowCapture : IDisposable
             if (staging == 0)
             {
                 desc.Usage = 3; // D3D11_USAGE_STAGING
-                desc.Access = 0x20000; // D3D11_CPU_ACCESS_READ
+                // The same top-level HWND can switch to borderless after capture begins.
+                writable = popup == 0 && string.Equals(target.Application, "horizon-client", StringComparison.OrdinalIgnoreCase);
+                desc.Access = writable ? 0x30000 : 0x20000; // CPU read/write only for composition
                 desc.Bind = desc.Misc = 0;
                 nint copy;
                 Check(((delegate* unmanaged[Stdcall]<nint, Texture*, nint, nint*, int>)Method(device, 5))(device, &desc, 0, &copy));

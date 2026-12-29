@@ -109,13 +109,21 @@ internal readonly record struct WindowFit(int Width, int Height, bool Oversize =
             ? new WindowFit(width, height, (y & 0x8000) != 0) : null;
     }
 
+    // Match the full-screen session, not fixed dialogs or the launcher.
+    public static bool IsHorizonSession(int style, string application) =>
+        style == 0x16020000 // VISIBLE | CLIPSIBLINGS | CLIPCHILDREN | MINIMIZEBOX
+        && string.Equals(application, "horizon-client", StringComparison.OrdinalIgnoreCase);
+
+    // Only the shallow, top-centred connection bar can join the session.
+    // Do not include a launcher, dialog or a partial bar outside the input map.
+    internal static bool Toolbar(Rectangle frame, Rectangle bar) =>
+        bar.Height is >= 16 and <= 160 && bar.Width >= 8 * bar.Height &&
+        bar.Top == frame.Top && frame.Contains(bar) &&
+        Math.Abs((bar.Left - frame.Left) * 2 - (frame.Width - bar.Width)) <= 2;
+
     public static bool Resizable(int style, int buttons, string application, out bool borderless)
     {
-        // Horizon's full-screen session has no sizing border. Its preflight
-        // restores the monitor dimensions, but WM_SIZE resizes the renderer.
-        // Match the session style, not fixed dialogs or the launcher.
-        const int session = 0x16020000; // VISIBLE | CLIPSIBLINGS | CLIPCHILDREN | MINIMIZEBOX
-        borderless = style == session && string.Equals(application, "horizon-client", StringComparison.OrdinalIgnoreCase);
+        borderless = IsHorizonSession(style, application);
         const int thickFrame = 0x40000, disabled = 0x08000000, child = 0x40000000;
         return buttons == 0 && (borderless || (style & (thickFrame | disabled | child)) == thickFrame);
     }
@@ -145,13 +153,16 @@ internal readonly record struct WindowFit(int Width, int Height, bool Oversize =
 
     // SetWindowPos takes the outer rectangle, including invisible resize
     // borders. WGC and pointer mapping both use DWM's visible rectangle.
-    public Rectangle? Place(Rectangle work, Rectangle outer, Rectangle frame)
+    public Rectangle? Place(Rectangle work, Rectangle outer, Rectangle frame, bool borderless = false)
     {
         if (frame.Width <= 0 || frame.Height <= 0 || !outer.Contains(frame)) return null;
-        // When oversized, overflow only to the right/bottom so the title
-        // bar stays reachable on the selected monitor.
-        int left = Math.Clamp(frame.Left, work.Left, Math.Max(work.Left, work.Right - Width));
-        int top = Math.Clamp(frame.Top, work.Top, Math.Max(work.Top, work.Bottom - Height));
+        // Horizon anchors its owned toolbar to the monitor's top center,
+        // not the resized session. Keep that strip inside the visible frame.
+        // Other apps retain their origin, overflowing only right/bottom.
+        int left = borderless ? work.Left + (work.Width - Width) / 2
+            : Math.Clamp(frame.Left, work.Left, Math.Max(work.Left, work.Right - Width));
+        int top = borderless ? work.Top
+            : Math.Clamp(frame.Top, work.Top, Math.Max(work.Top, work.Bottom - Height));
         return new Rectangle(left - (frame.Left - outer.Left), top - (frame.Top - outer.Top),
             Width + outer.Width - frame.Width, Height + outer.Height - frame.Height);
     }

@@ -180,6 +180,22 @@ var outerFrame = new Rectangle(-707, -31, 615, 408);
 Check(fit.Place(work, outerFrame, visibleFrame) == new Rectangle(-1287, 39, 1295, 728),
     "Invisible borders shifted the visible frame off its monitor or under the top taskbar");
 Check(fit.Place(work, visibleFrame, outerFrame) == null, "Stale DWM frame used during restore");
+var horizonWork = new Rectangle(0, 0, 3840, 2112);
+var horizonFit = new WindowFit(1900, 1510);
+var leftAligned = new Rectangle(0, 0, 1900, 1510);
+Check(horizonFit.Place(horizonWork, leftAligned, leftAligned, session) == new Rectangle(970, 0, 1900, 1510),
+    "Same-size Horizon fit left the monitor-centered toolbar outside the session");
+var centered = new Rectangle(970, 0, 1900, 1510);
+var bar = new Rectangle(1479, 0, 881, 40);
+Check(WindowFit.Toolbar(centered, bar) && !WindowFit.Toolbar(leftAligned, bar)
+    && !WindowFit.Toolbar(centered, bar with { Y = 60 })
+    && !WindowFit.Toolbar(centered, bar with { Height = 480 })
+    && !WindowFit.Toolbar(centered, bar with { X = 1100 }),
+    "Only the contained top-center Horizon connection bar may overlay the desktop");
+Check(horizonFit.Place(horizonWork, leftAligned, leftAligned) == leftAligned,
+    "Ordinary same-size fit moved the window to Horizon's toolbar");
+Check(fit.Place(work, visibleFrame, visibleFrame, session) == new Rectangle(-1600, 40, 1280, 720),
+    "Horizon toolbar placement ignored the work area's origin");
 var vdiWork = new Rectangle(0, 0, 2560, 1048);
 foreach (string app in new[] { "WorkSpacesPersonal", "HORIZON-CLIENT" })
 foreach (bool oversize in new[] { false, true })

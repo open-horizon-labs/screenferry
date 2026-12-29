@@ -33,6 +33,7 @@ internal sealed class WindowTarget : IDisposable
     internal bool Minimized => IsIconic(Handle);
     public int Pid => owner.Pid;
     internal string Application => owner.App;
+    internal bool IsHorizonSession => WindowFit.IsHorizonSession(GetWindowLongW(Handle, -16), Application);
     internal Microsoft.Win32.SafeHandles.SafeProcessHandle? OpenRenderer(int pid) =>
         Desktop.OpenRenderer(pid, user, owner.Pid, owner.Started);
     public uint ThreadId => owner.ThreadId;
@@ -84,6 +85,35 @@ internal sealed class WindowTarget : IDisposable
 
     internal static bool VisiblePopup(nint hwnd) => !IsIconic(hwnd) && Desktop.Uncloaked(hwnd)
         && GetWindowDisplayAffinity(hwnd, out uint affinity) && affinity == 0;
+
+    internal unsafe bool ToolbarBounds(nint hwnd, out System.Drawing.Rectangle frame, out System.Drawing.Rectangle bar)
+    {
+        frame = bar = default;
+        if (GetWindow(hwnd, 4) != Handle || !IsHorizonSession || !VisiblePopup(hwnd)
+            || WindowInput.GetWindowThreadProcessId(hwnd, out int pid) == 0 || pid != Pid
+            || Desktop.GetAncestor(hwnd, 2) != hwnd) return false;
+        char* name = stackalloc char[256];
+        int length = GetClassName(hwnd, name, 256);
+        if (length <= 0 || !new ReadOnlySpan<char>(name, length).StartsWith("Avalonia-")
+            || WindowInput.DwmGetWindowAttribute(Handle, 9, out var main, sizeof(WindowInput.Rect)) != 0
+            || WindowInput.DwmGetWindowAttribute(hwnd, 9, out var popup, sizeof(WindowInput.Rect)) != 0) return false;
+        frame = main.Bounds;
+        bar = popup.Bounds;
+        return WindowFit.Toolbar(frame, bar);
+    }
+
+    internal nint FindToolbar()
+    {
+        if (!IsHorizonSession) return 0;
+        nint match = 0;
+        foreach (nint hwnd in Desktop.Windows())
+        {
+            if (!ToolbarBounds(hwnd, out _, out _)) continue;
+            if (match != 0) return 0;
+            match = hwnd;
+        }
+        return match;
+    }
 
     // A desktop switch or briefly hidden HWND is not a valid selection.
     // Only Validate waits for a fresh, fully authorized snapshot.

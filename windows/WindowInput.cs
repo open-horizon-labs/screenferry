@@ -280,14 +280,15 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable, 
             long until = Environment.TickCount64 + 500;
             while (!Cancellation.IsCancellationRequested && target.Pinned(process!))
             {
+                bool horizonSession = target.IsHorizonSession;
                 if (!IsZoomed(hwnd) && GetWindowRect(hwnd, out var outer)
                     && DwmGetWindowAttribute(hwnd, 9, out var frame, Marshal.SizeOf<Rect>()) == 0
-                    && fit.Place(work, outer.Bounds, frame.Bounds) is { } next)
+                    && fit.Place(work, outer.Bounds, frame.Bounds, horizonSession) is { } next)
                 {
                     if (next == outer.Bounds || !target.FitSelected(out var location)) return;
                     lock (Seat)
                     {
-                        if (IsZoomed(hwnd) || !ReadyToFit(location, out bool borderless)) return;
+                        if (IsZoomed(hwnd) || !ReadyToFit(location, out bool borderless) || borderless != horizonSession) return;
                         const int noZOrder = 4, noActivate = 0x10, noOwnerZOrder = 0x200, asyncWindowPos = 0x4000;
                         int flags = noZOrder | noActivate | noOwnerZOrder | asyncWindowPos;
                         // Skip the tracking-size preflight, never WM_SIZE. The
@@ -477,5 +478,5 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable, 
     [DllImport("user32.dll")] internal static extern nint SetThreadDpiAwarenessContext(nint awareness);
     [DllImport("user32.dll")] internal static extern bool ScreenToClient(nint hwnd, ref Point point);
     [DllImport("user32.dll")] internal static extern bool GetClientRect(nint hwnd, out Rect rect);
-    [DllImport("dwmapi.dll")] private static extern int DwmGetWindowAttribute(nint hwnd, int attribute, out Rect rect, int size);
+    [DllImport("dwmapi.dll")] internal static extern int DwmGetWindowAttribute(nint hwnd, int attribute, out Rect rect, int size);
 }
