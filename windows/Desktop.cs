@@ -168,9 +168,12 @@ internal static class Desktop
         finally { if (!retain) process.Dispose(); }
     }
 
-    internal static bool Uncloaked(nint hwnd) =>
+    internal static bool Uncloaked(nint hwnd) => VisibleOn(hwnd, default);
+
+    internal static bool VisibleOn(nint hwnd, VirtualDesktop verified) =>
         IsWindowVisible(hwnd) && !IsHungAppWindow(hwnd)
-        && DwmGetWindowAttribute(hwnd, 14, out int cloak, sizeof(int)) == 0 && cloak == 0;
+        && DwmGetWindowAttribute(hwnd, 14, out int cloak, sizeof(int)) == 0
+        && cloak == (verified.Inactive ? VirtualDesktop.ShellCloak : 0);
 
     // Keep a handle to the original process so PID reuse cannot inherit a grant.
     internal static SafeProcessHandle? OpenRenderer(int pid, SecurityIdentifier user, int targetPid, long targetStart)

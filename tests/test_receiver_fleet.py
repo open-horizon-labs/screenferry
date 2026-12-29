@@ -382,7 +382,7 @@ class FleetTests(unittest.TestCase):
 
                 def viewer(control, data, command, cancel, ready, *args, **kwargs):
                     visible.append(data)
-                    self.assertEqual(kwargs['actions'], (HOST, 'desk', True))
+                    self.assertEqual(kwargs['actions'], (HOST, 'desk', True, True))
                     # The real rendering loop switches CONTROL to nonblocking.
                     self.assertIsNone(control.gettimeout())
                     control.setblocking(False)
@@ -511,18 +511,19 @@ class FleetTests(unittest.TestCase):
         subprocess.run([PYTHON, '-c', 'from test_receiver_fleet import exercise; exercise()'], env=env,
                        cwd=Path(__file__).parent, timeout=30, check=True)
 
-    def visibility_desktop(self):
+    def visibility_desktop(self, join=None):
         if not (os.getuid() and receiver.VIEWER.is_file() and all(shutil.which(c) for c in
                 ('sway', 'swaymsg', 'grim', 'ffmpeg', 'pkg-config')) and
                 not subprocess.call(['pkg-config', '--exists', 'wayland-client'])):
             self.skipTest('Needs built viewer, private Wayland and video tools')
-        env = private_desktop(self)
+        env = join if join is not None else private_desktop(self)
 
         def center():
             ppm = subprocess.check_output(['grim', '-t', 'ppm', '-'], env=env, timeout=3)
             header, pixels = ppm.split(b'\n255\n', 1)
             w, h = map(int, header.split()[-2:])
-            offset = (w * (h // 2) + w // 2) * 3
+            # A second tiled viewer appears to the right of the split.
+            offset = (w * (h // 2) + (w // 2 if join is None else 3 * w // 4)) * 3
             return pixels[offset:offset + 3]
 
         def frame(color, tag=12345):
@@ -533,13 +534,13 @@ class FleetTests(unittest.TestCase):
 
         return env, center, frame, workspace
 
-    def controlled_window(self, mode, mask, *, text=False, pointer=False, logical=False, **channels):
-        env, center, _, switch = self.visibility_desktop()
+    def controlled_window(self, mode, mask, *, text=False, pointer=False, logical=False, join=None, **channels):
+        env, center, _, switch = self.visibility_desktop(join)
         if logical:
             # Exercise a renderer whose pixels differ from its input units,
             # including on SDL2-compat which otherwise emulates 1:1 units.
             env['SDL_VIDEO_WAYLAND_SCALE_TO_DISPLAY'] = '0'
-        if pointer:
+        if pointer and join is None:
             # A headless seat needs an actual pointer capability before SDL
             # can receive the compositor's cursor commands.
             root = Path(env['XDG_RUNTIME_DIR'])
@@ -556,7 +557,7 @@ class FleetTests(unittest.TestCase):
             self.addCleanup(seat.terminate)
             os.set_blocking(seat.stdout.fileno(), False)
             self.assertEqual(eventually(seat.stdout.readline), b'PRIVATE SEAT READY\n')
-        else:
+        elif join is None:
             keyboard = self.enterContext(subprocess.Popen(['wtype', '-s', '30000'], env=env))
             self.addCleanup(keyboard.terminate)
         peer, video = (self.enterContext(sock) for sock in socket.socketpair())
@@ -894,6 +895,37 @@ class FleetTests(unittest.TestCase):
         self.assertEqual(record(), (19, 0, 0))  # No local gesture reached Windows.
 
     @unittest.skipUnless(shutil.which('wayland-scanner') and shutil.which('cc'), 'Needs Wayland seat tools')
+    def test_fit_desktop_is_one_click_and_uses_the_unobstructed_drawable(self):
+        actions, _, record, title, click, peer, env = self.desktop_toolbar(2)
+        actions.settimeout(3)
+
+        def request(width, height):
+            click(-728)
+            self.assertEqual(actions.recv(5, socket.MSG_WAITALL), struct.pack('>cHH', b'D', width, height))
+
+        client = title('Demo')['window_rect']
+        request(client['width'] & ~1, (client['height'] - 44) & ~1)
+        # No second operation while a fragmented actual-mode reply is pending.
+        actions.sendall(b'D\x07')
+        click(-728)
+        actions.sendall(b'\x80\x04\x38')
+        click(-612)
+        eventually(lambda: title('Demo')['fullscreen_mode'])
+        peer.sendall(video_frame(env, 'lime', 12346))
+        eventually(lambda: subprocess.check_output(
+            ['grim', '-g', '640,360 1x1', '-t', 'ppm', '-'], env=env, timeout=3)[-2] > 225)
+        request(1280, 720 - 44)
+        actions.sendall(b'u')
+        click(-222)
+        request(1280, 720)
+        actions.sendall(b'-')
+        click(-98)
+        self.assertEqual(record(), (19, 0, 0))  # No Windows input or app Fit record.
+        click(-728)
+        click(-324)
+        self.assertEqual(actions.recv(1), b'M', 'Paused controls must not resize the desktop')
+
+    @unittest.skipUnless(shutil.which('wayland-scanner') and shutil.which('cc'), 'Needs Wayland seat tools')
     def test_desktop_toolbar_mouse_only_resumes_without_keyboard_or_clipboard(self):
         actions, _, record, title, cursor, peer, env = self.desktop_toolbar(2)
         cursor(-470)
@@ -1058,6 +1090,79 @@ class FleetTests(unittest.TestCase):
                 cursor(-82)
                 self.assertEqual(record(), (19, 0, 0))  # No extra Fit or leaked button event.
                 self.assertEqual(record(), (26, 2, 0))
+
+    @unittest.skipUnless(shutil.which('wayland-scanner') and shutil.which('cc'), 'Needs Wayland seat tools')
+    def test_auto_fit_both_tiles_without_transferring_focus_or_ownership(self):
+        left, _, _, _, read_left, title, env, click = self.controlled_window('--baton', 3, pointer=True)
+
+        def sway(command):
+            subprocess.run(['swaymsg', command], env=env, check=True, timeout=3, stdout=subprocess.DEVNULL)
+
+        def grant(peer, record):
+            peer.sendall(baton_state(1, 1) + struct.pack('>IQ', 0, 0x5346490203))
+            self.assertEqual(record(), (26, 1, 2))
+            self.assertEqual(record(), (19, 0, 3))
+
+        def fit(record, width, height, *, background=False):
+            if background:
+                self.assertEqual(record(), (19, 0, 2))  # Only the selected mouse role.
+            self.assertEqual(record(), (5, ((0x8000 | width) << 16) | height, 2))
+            if background:
+                self.assertEqual(record(), (19, 0, 0))  # No keyboard or pointer lease left behind.
+
+        sway('focus_follows_mouse no; default_border none; border none; split h; seat seat0 cursor set 20 22')
+        eventually(lambda: title('')['window_rect']['width'] == 1280)
+        grant(left, read_left)
+        title('You have control')
+        click(-675)
+        fit(read_left, 1280, 720 - 44)
+
+        right, _, _, _, read_right, focused, _, toggle = self.controlled_window(
+            '--baton', 3, pointer=True, join=env)
+        grant(right, read_right)
+        self.assertEqual(read_left(), (19, 0, 0))
+        fit(read_left, 640, 720 - 88, background=True)
+        self.assertEqual(focused('You have control')['window_rect']['width'], 640)
+        toggle(150, 66)
+        fit(read_right, 640, 720 - 88)
+
+        # One drag, several layouts. Only the final drawable of each tile
+        # may resize Windows. The narrow tile now needs three toolbar rows.
+        sway('resize set width 680 px; resize set width 708 px; resize set width 760 px')
+        eventually(lambda: focused('You have control')['window_rect']['width'] == 760)
+        fit(read_left, 520, 720 - 132, background=True)
+        fit(read_right, 760, 720 - 88)
+        self.assertEqual(focused('You have control')['window_rect']['width'], 760)
+
+        # Revocation during the settle period cancels both pending requests.
+        sway('resize set width 720 px')
+        left.sendall(baton_state(2, 3))
+        right.sendall(baton_state(2, 3))
+        self.assertEqual(read_right(), (19, 0, 0))
+        focused('Another device has control')
+        for record in (read_left, read_right):
+            for _ in range(2):
+                self.assertEqual(record(include_reports=True)[0], 6, 'Resize must not claim or rearm control')
+
+    @unittest.skipUnless(shutil.which('wayland-scanner') and shutil.which('cc'), 'Needs Wayland seat tools')
+    def test_auto_fit_fullscreen_pin_and_opt_out(self):
+        peer, _, _, _, record, title, env, click = self.controlled_window('--baton', 3, pointer=True)
+        peer.sendall(baton_state(1, 1) + struct.pack('>IQ', 0, 0x5346490203))
+        self.assertEqual(record(), (26, 1, 2))
+        self.assertEqual(record(), (19, 0, 3))
+        client = title('You have control')['window_rect']
+        click(-675)
+        self.assertEqual(record(), (5, ((0x8000 | client['width']) << 16) | (client['height'] - 44), 2))
+        click(-222)
+        self.assertEqual(record(), (5, ((0x8000 | client['width']) << 16) | client['height'], 2))
+        subprocess.run(['swaymsg', 'fullscreen enable'], env=env, check=True, timeout=3, stdout=subprocess.DEVNULL)
+        self.assertEqual(record(), (5, (0x8500 << 16) | 720, 2))
+        click(640, 7, hover=True)
+        click(-675)
+        subprocess.run(['swaymsg', 'fullscreen disable'], env=env, check=True, timeout=3, stdout=subprocess.DEVNULL)
+        eventually(lambda: not title('You have control')['fullscreen_mode'])
+        for _ in range(2):
+            self.assertEqual(record(include_reports=True)[0], 6, 'Disabling Auto Fit must cancel pending sizing')
 
     @unittest.skipUnless(shutil.which('wayland-scanner') and shutil.which('cc'), 'Needs Wayland seat tools')
     def test_baton_toolbar_fit_requires_mouse_role(self):

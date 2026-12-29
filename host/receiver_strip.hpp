@@ -5,6 +5,8 @@
 #include <bitset>
 #include <cerrno>
 #include <cmath>
+#include <cstdint>
+#include <cstdio>
 #include <sys/socket.h>
 
 namespace sf {
@@ -23,13 +25,51 @@ class ViewerStrip {
     Uint64 hideAt = 0, clearAt = 0;
     int actions;
     bool isFullscreen = false;
-    bool allowOversize = false;
+    bool allowOversize = false, automaticFit = false;
     const char *notice = nullptr;
-    bool busy = false;
+    bool busy = false, desktopFitReady = false;
+    SDL_Point desktopTarget{};
+    uint8_t desktopReply[5]{};
+    size_t desktopReplySize = 0;
+    char desktopNotice[64]{};
 
     bool canSend() const { return bar.keyboard && state == Control::Yours && actions >= 0 && !busy; }
     bool canMedia() const { return bar.mediaAvailable && actions >= 0 && !busy; }
     bool canFit() const { return !bar.desktop && bar.mouse && state == Control::Yours; }
+    bool canFitDesktop() const {
+        return bar.desktop && bar.mouse && state == Control::Yours && actions >= 0 && !busy && desktopFitReady;
+    }
+
+    void finishDesktopFit(ssize_t n) {
+        if (n > 0) {
+            desktopReplySize += n;
+            if (desktopReply[0] == 'D' && desktopReplySize < sizeof desktopReply) return;
+        } else {
+            actions = -1;
+        }
+        busy = false;
+        if (desktopReplySize == 1 && desktopReply[0] == 'u') {
+            message("Map guest in Clipferry");
+        } else if (desktopReplySize == sizeof desktopReply && desktopReply[0] == 'D') {
+            int width = desktopReply[1] * 256 + desktopReply[2];
+            int height = desktopReply[3] * 256 + desktopReply[4];
+            if (!width || !height || ((width | height) & 1) || width > 5120 || height > 2304 ||
+                ((width + 15) & ~15) * ((height + 15) & ~15) > 4096 * 2304) {
+                message("Desktop fit failed");
+            } else {
+                if (width == desktopTarget.x && height == desktopTarget.y)
+                    std::snprintf(desktopNotice, sizeof desktopNotice, "Desktop fit\n%d×%d", width, height);
+                else
+                    std::snprintf(desktopNotice, sizeof desktopNotice, "%d×%d\nvs %d×%d",
+                                  width, height, desktopTarget.x, desktopTarget.y);
+                message(desktopNotice);
+            }
+        } else {
+            message("Desktop fit failed");
+        }
+        desktopTarget = {};
+        hideAt = clearAt;
+    }
 
 public:
     ViewerStrip(int fd, bool keys, bool pointerRole, bool desktop = false, bool mediaAvailable = true)
@@ -42,9 +82,21 @@ public:
 
     void fullscreen(bool active) { isFullscreen = active; }
     bool oversize() const { return allowOversize; }
+    bool autoFit() const { return automaticFit; }
+    void toggleAutoFit() {
+        automaticFit = !automaticFit;
+        notice = nullptr;
+    }
+    bool interacting() const { return busy || pressed != BarAction::Idle || localButtons.any(); }
+    int height(int width) const { return ControlBar::barHeight(width); }
     bool reserved() const { return pinned; }
     bool dockedBelow() const { return bottom; }
     void reset() { bar.reset(); }
+    bool enableDesktopFit(bool eligible) {
+        bool changed = desktopFitReady != eligible;
+        desktopFitReady = eligible;
+        return changed;
+    }
     void control(Control next) {
         state = next;
         pressed = BarAction::Idle; // A click cannot straddle a new grant.
@@ -62,11 +114,12 @@ public:
     }
     void draw(SDL_Renderer *renderer, int w, int h, int ww, int wh) {
         if (!wh) return;
-        int size = collapsed ? ControlBar::tabHeight : ControlBar::height;
+        int size = collapsed ? ControlBar::tabHeight : height(ww);
         int pixels = std::min(h, int(std::lround(double(h) * size / wh)));
         const char *status = !notice && allowOversize && canFit() ? "No clicks off-screen" : notice;
         bar.draw(renderer, w, pixels, ww, state, hover, pressed, pinned, bottom, collapsed,
-                 canSend(), canMedia(), canFit(), allowOversize, status, isFullscreen);
+                 canSend(), canMedia(), bar.desktop ? canFitDesktop() : canFit(),
+                 allowOversize, automaticFit, status, isFullscreen);
     }
 
     // One local request at a time. Neither command bytes nor clipboard data
@@ -84,10 +137,41 @@ public:
         message(code == 'C' ? "Sending clipboard…" : "Opening Mediaferry…");
     }
 
+    void requestDesktopFit(SDL_Point size) {
+        if (!canFitDesktop()) return;
+        const int w = size.x & ~1, h = size.y & ~1;
+        if (w <= 0 || h <= 0 || w > UINT16_MAX || h > UINT16_MAX) {
+            message("Viewer size unsupported");
+            return;
+        }
+        const uint8_t command[]{'D', uint8_t(w >> 8), uint8_t(w), uint8_t(h >> 8), uint8_t(h)};
+        const ssize_t sent = send(actions, command, sizeof command, MSG_DONTWAIT | MSG_NOSIGNAL);
+        if (sent != ssize_t(sizeof command)) {
+            // An incomplete request must not be followed by another opcode.
+            if (sent > 0) {
+                shutdown(actions, SHUT_RDWR);
+                actions = -1;
+            }
+            message("Desktop fit unavailable");
+            return;
+        }
+        desktopTarget = {w, h};
+        desktopReplySize = 0;
+        busy = true;
+        message("Fitting desktop…");
+    }
+
     bool tick() {
         bool changed = false;
         Uint64 now = SDL_GetTicks64();
-        if (busy) {
+        if (busy && desktopTarget.x) {
+            ssize_t n = recv(actions, desktopReply + desktopReplySize,
+                             sizeof desktopReply - desktopReplySize, MSG_DONTWAIT);
+            if (n >= 0 || (errno != EAGAIN && errno != EINTR)) {
+                finishDesktopFit(n);
+                changed = !busy;
+            }
+        } else if (busy) {
             char reply = 0;
             ssize_t n = recv(actions, &reply, 1, MSG_DONTWAIT);
             if (n >= 0 || (errno != EAGAIN && errno != EINTR)) {
@@ -107,7 +191,7 @@ public:
             notice = nullptr;
             changed = true;
         }
-        if (!pinned && !collapsed && !inside && pressed == BarAction::Idle && now >= hideAt) {
+        if (!pinned && !collapsed && !inside && pressed == BarAction::Idle && !desktopTarget.x && now >= hideAt) {
             collapsed = true;
             changed = true;
         }
@@ -133,7 +217,7 @@ public:
         }
         int w, h;
         SDL_GetWindowSize(window, &w, &h);
-        const int size = collapsed ? ControlBar::tabHeight : ControlBar::height;
+        const int size = collapsed ? ControlBar::tabHeight : height(w);
         const int local = bottom ? y - (h - size) : y;
         BarAction hit = ControlBar::hit(w, x, local, collapsed, bar.desktop, bar.mediaAvailable);
         bool over = collapsed ? hit == BarAction::Reveal : local >= 0 && local < size;
@@ -177,10 +261,12 @@ public:
                 else if (hit == BarAction::Baton && ControlBar::batonEnabled(state)) action = hit;
                 else if (hit == BarAction::Pause && bar.pauseEnabled(state)) action = hit;
                 else if (hit == BarAction::Fullscreen) action = hit;
+                else if (hit == BarAction::FitDesktop && canFitDesktop()) action = hit;
                 else if (hit == BarAction::Oversize && canFit()) {
                     allowOversize = !allowOversize;
                     notice = nullptr;
                 } else if (hit == BarAction::Fit && canFit()) action = hit;
+                else if (hit == BarAction::AutoFit && bar.mouse) action = hit;
                 else if (hit == BarAction::Clipboard && (!bar.desktop || canSend())) action = hit;
                 else if (hit == BarAction::Media && (!bar.desktop || canMedia())) action = hit;
             }

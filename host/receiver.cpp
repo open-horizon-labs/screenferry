@@ -374,7 +374,7 @@ public:
         SDL_GetWindowSize(window, &ww, &wh);
         check(SDL_GetRendererOutputSize(renderer, &dw, &dh) == 0);
         int reserved = hasStrip && this->strip.reserved() && wh > 0
-            ? std::min(dh, int(std::lround(double(dh) * sf::ControlBar::height / wh))) : 0;
+            ? std::min(dh, int(std::lround(double(dh) * this->strip.height(ww) / wh))) : 0;
         if (strip) *strip = reserved;
         SDL_Rect image{};
         if (texture.get()) {
@@ -597,7 +597,8 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
     std::unique_ptr<SDL_Renderer, decltype(&SDL_DestroyRenderer)> renderer(
         SDL_CreateRenderer(window.get(), -1, 0), SDL_DestroyRenderer);
     check(bool(renderer));
-    if (hasStrip) SDL_SetWindowMinimumSize(window.get(), sf::ControlBar::minWidth, 240 + sf::ControlBar::height);
+    if (hasStrip) SDL_SetWindowMinimumSize(window.get(), sf::ControlBar::appMinWidth,
+                                           240 + sf::ControlBar::height);
     Picture picture(renderer.get(), window.get(), baton, desktop, actions, roles, fleet.has_value());
     auto &strip = picture.strip;
     sf::Viewer viewer(viewerFd);
@@ -684,36 +685,64 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
     auto sendControl = [&](uint16_t action) {
         sf::Input::send(26, epoch >> 16, uint16_t(epoch), action);
     };
-    SDL_Point fitTarget{}, beforeFit{};
+    sf::AutoFit autoFit;
+    std::optional<uint64_t> fitFrame;
+    sf::AppSize fitTarget;
+    SDL_Point beforeFit{};
     Uint64 fitDeadline = 0;
     char fitNotice[96];
-    auto requestFit = [&] {
-        if (!canControl() || !ready || !(*fleet & sf::input::mouse)) return;
-        input.focus(true);
-        if (!input.canClick()) {
-            strip.message("Release keys and buttons first");
-            return;
-        }
+    auto usableAppSize = [&] {
         int reserved;
-        auto view = picture.bounds(&reserved);
-        // Use the available drawable, not the old letterboxed image. Match
-        // WindowNv12's even-pixel app limits without distorting the aspect.
-        int w = view.drawableWidth, h = view.drawableHeight - reserved;
-        if (w < 320 || h < 240) {
-            strip.message("Enlarge the viewer first");
-            return;
-        }
-        double scale = std::min({1.0, 4096.0 / w, 2304.0 / h});
-        fitTarget = {std::max(320, int(w * scale) & ~1), std::max(240, int(h * scale) & ~1)};
+        const auto view = picture.bounds(&reserved);
+        return sf::AppSize{view.drawableWidth, view.drawableHeight - reserved};
+    };
+    auto requestFit = [&](sf::AppSize target, bool automatic, bool localFocus) {
+        const bool oversize = !automatic && strip.oversize();
+        if (!input.fitWindow(target, oversize, localFocus)) return false;
+        fitTarget = target;
         beforeFit = picture.videoSize();
-        // X marks an explicit fit rather than a passive DCS size hint.
-        // Y allows off-screen bounds only for this particular click.
-        sf::Input::send(5, 0x8000 | fitTarget.x, (strip.oversize() ? 0x8000 : 0) | fitTarget.y, 2);
-        syslog(LOG_INFO, "Screenferry app Fit %dx%d oversize=%d", fitTarget.x, fitTarget.y, strip.oversize());
+        syslog(LOG_INFO, "Screenferry app Fit %dx%d oversize=%d auto=%d",
+               target.width, target.height, oversize, automatic);
         strip.message("Fitting window…");
         fitDeadline = SDL_GetTicks64() + 5500;
+        if (strip.autoFit()) autoFit.sent(target);
+        fitFrame.reset();
+        return true;
+    };
+    auto pollAutoFit = [&] {
+        if (!strip.autoFit()) return false;
+        if (fleetHidden || (SDL_GetWindowFlags(window.get()) & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED))) {
+            autoFit.hide();
+            fitFrame.reset();
+            return false;
+        }
+        const Uint64 now = SDL_GetTicks64();
+        // Size events are in logical units and can miss a drawable-only
+        // DPI change. Sample usable pixels after draining the event queue.
+        autoFit.observe(usableAppSize(), now);
+        const auto target = autoFit.pending(now);
+        const bool localFocus = SDL_GetKeyboardFocus() == window.get();
+        if (!target || !ready || !canControl() || strip.interacting() || !input.canFitWindow(localFocus)) {
+            fitFrame.reset();
+            return false;
+        }
+        int keyCount;
+        const Uint8 *keys = SDL_GetKeyboardState(&keyCount);
+        const bool heldKeys = localFocus && std::any_of(keys, keys + keyCount, [](Uint8 key) { return key; });
+        const bool heldButtons = (localFocus || SDL_GetMouseFocus() == window.get()) &&
+            SDL_GetMouseState(nullptr, nullptr);
+        if (heldKeys || heldButtons) {
+            fitFrame.reset();
+            return false;
+        }
+        if (!localFocus && visibility) {
+            if (!fitFrame) fitFrame = visibility->frameSerial();
+            if (!visibility->visibleAfter(*fitFrame)) return false;
+        }
+        return requestFit(*target, true, localFocus);
     };
     auto ownership = [&](Control state) {
+        fitFrame.reset();
         // Only APPS2 requires an explicit takeover before every grant.
         if (!baton && state == Control::Yours && owner != Control::Taking)
             throw std::runtime_error("Unexpected control grant. Reopen the window.");
@@ -750,11 +779,21 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
         if (desktop) strip.fullscreen(!fullscreen);
         redraw = true;
     };
+    auto desktopFitEligible = [&] {
+        return ready && announced && !fleetHidden && !minimized && canControl() &&
+               SDL_GetKeyboardFocus() == window.get() && input.canFitDesktop();
+    };
     auto chromeEvent = [&](const SDL_Event &e) {
+        if (desktop && strip.enableDesktopFit(desktopFitEligible())) redraw = true;
         sf::BarAction action = sf::BarAction::Idle;
         if (!strip.pointer(window.get(), e, action, redraw)) return false;
         if (!ready || !announced || fleetHidden || minimized || SDL_GetKeyboardFocus() != window.get()) return true;
-        if (desktop && action == sf::BarAction::Fullscreen) toggleFullscreen();
+        if (desktop && action == sf::BarAction::FitDesktop) {
+            if (!desktopFitEligible() || strip.interacting() || SDL_GetMouseState(nullptr, nullptr)) return true;
+            int reserved;
+            const auto view = picture.bounds(&reserved);
+            strip.requestDesktopFit({view.drawableWidth, view.drawableHeight - reserved});
+        } else if (desktop && action == sf::BarAction::Fullscreen) toggleFullscreen();
         else if (desktop && roles && action == sf::BarAction::Pause) {
             // Local suspension keeps the desktop lease, not an APPS3 baton
             // handoff. Focus changes must never re-arm a paused viewer.
@@ -765,8 +804,16 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
             strip.control(desktopState());
             setStatus(status);
         } else if (baton && action == sf::BarAction::Baton) changeControl(owner != Control::Yours);
-        else if (baton && action == sf::BarAction::Fit) requestFit();
-        else if (action == sf::BarAction::Media || (action == sf::BarAction::Clipboard && canControl())) {
+        else if (baton && action == sf::BarAction::AutoFit) {
+            strip.toggleAutoFit();
+            autoFit = {};
+            fitFrame.reset();
+        } else if (baton && action == sf::BarAction::Fit && canControl()) {
+            if (const auto target = sf::appFitSize(usableAppSize()); !target.width)
+                strip.message("Enlarge the viewer first");
+            else if (!requestFit(target, false, true))
+                strip.message("Release keys and buttons first");
+        } else if (action == sf::BarAction::Media || (action == sf::BarAction::Clipboard && canControl())) {
             input.interruptPaste();
             strip.request(action);
         }
@@ -829,6 +876,8 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
                             viewer.invalidate();
                             input.interruptPaste();
                             minimized = true;
+                            autoFit.hide();
+                            fitFrame.reset();
                             if (fleet) input.focus(false);
                             break;
                         case SDL_WINDOWEVENT_SHOWN:
@@ -904,19 +953,20 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
             stream = std::make_unique<Stream>(dynamic, hevc, fleet, controlMode, nativeText);
             stream->start();
         }
+        if (desktop && strip.enableDesktopFit(desktopFitEligible())) redraw = true;
         Feedback report;
         const bool was444 = picture.fullChroma();
         const bool updated = picture.update(*stream, report, fleetHidden && ready, viewer);
         if (fitDeadline && ready && !fleetHidden) {
             auto size = picture.videoSize();
-            bool matched = size.x == fitTarget.x && size.y == fitTarget.y;
+            bool matched = size.x == fitTarget.width && size.y == fitTarget.height;
             bool changed = size.x != beforeFit.x || size.y != beforeFit.y;
             // Restoring a maximized app can produce an intermediate frame.
             // A VDI session can already be at the largest reachable size.
             // The guest rounds the constrained edge down to an even pixel.
-            bool scaled = size.x < fitTarget.x && size.y < fitTarget.y &&
-                (size.y == (fitTarget.y * size.x / fitTarget.x & ~1) ||
-                 size.x == (fitTarget.x * size.y / fitTarget.y & ~1));
+            bool scaled = size.x < fitTarget.width && size.y < fitTarget.height &&
+                (size.y == (fitTarget.height * size.x / fitTarget.width & ~1) ||
+                 size.x == (fitTarget.width * size.y / fitTarget.height & ~1));
             if (((matched || scaled) && changed) || SDL_GetTicks64() >= fitDeadline) {
                 std::snprintf(fitNotice, sizeof fitNotice, "%s · %d×%d",
                               scaled ? "Scaled to fit" : matched ? "Fits viewer" : changed ? "App size" : "Size unchanged",
@@ -926,6 +976,7 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
                 redraw = true;
             }
         }
+        if (pollAutoFit()) redraw = true;
         if (updated) {
             picture.draw();
             if (was444 != picture.fullChroma()) setStatus(status);

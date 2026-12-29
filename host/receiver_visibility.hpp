@@ -2,6 +2,7 @@
 
 #include <SDL.h>
 #include <chrono>
+#include <cstdint>
 #include <optional>
 #ifdef SF_WAYLAND
 #include <SDL_syswm.h>
@@ -21,10 +22,13 @@ class Visibility {
     wl_surface *surface = nullptr;
     wl_callback *pending = nullptr;
     Clock::time_point requested{};
+    uint64_t frames = 0;
 
     static void done(void *data, wl_callback *callback, uint32_t) {
         wl_callback_destroy(callback);
-        static_cast<Visibility *>(data)->pending = nullptr;
+        auto &self = *static_cast<Visibility *>(data);
+        self.pending = nullptr;
+        ++self.frames;
     }
 
     // Even a static desktop needs a visibility signal. Commit only the frame
@@ -75,6 +79,29 @@ public:
                 hiddenSince.reset();
                 break;
         }
+    }
+
+    uint64_t frameSerial() const {
+#ifdef SF_WAYLAND
+        return frames;
+#else
+        return 0;
+#endif
+    }
+
+    // Before acting on an unfocused tile, require a compositor response
+    // after the attempt became eligible, not just the absence of a timeout.
+    bool visibleAfter(uint64_t serial) {
+#ifdef SF_WAYLAND
+        if (surface) {
+            if (frames != serial) return true;
+            if (!pending && !hiddenSince) probe(Clock::now());
+            return false;
+        }
+#else
+        (void)serial;
+#endif
+        return true;
     }
 
     bool hidden() {

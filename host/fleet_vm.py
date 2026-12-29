@@ -10,6 +10,7 @@ import struct
 
 import broker
 from adaptive import Feedback, Pacer
+from hevc import mode as hevc_mode, size as _size
 from ipad_input import BITS, KEY_CODES, OFFER
 
 
@@ -31,15 +32,7 @@ def _check(valid):
         raise PermissionError('VM display grant expired')
 
 
-def _size(w, h, *, qemu=False):
-    # App windows and Mac displays share this relay, not QEMU's wider modes.
-    if not (2 <= w <= (5120 if qemu else 4096) and 2 <= h <= 2304
-            and w * h <= 4096 * 2304) or (w | h) & 1:
-        raise ValueError('Unsupported VM display size')
-    return w, h
-
-
-def _mode(frame, *, allow_444=False, qemu=False):
+def _mode(frame, *, allow_444=False, wide=False):
     """Read the progressive AVC SPS before forwarding a changed picture.
     VideoToolbox and x264 use different, equally valid NAL reference priorities."""
     start = 4 if frame.startswith(b'\0\0\0\1') else 3
@@ -97,7 +90,7 @@ def _mode(frame, *, allow_444=False, qemu=False):
             raise ValueError('Unsupported VM picture order')
         ue()  # max_num_ref_frames
         next(bits)  # gaps_in_frame_num_value_allowed_flag
-        w, h = _size(16 * (1 + ue()), 16 * (1 + ue()), qemu=qemu)
+        w, h = _size(16 * (1 + ue()), 16 * (1 + ue()), wide=wide)
         if not next(bits):
             raise ValueError('Interlaced VM display')
         next(bits)  # direct_8x8_inference_flag
@@ -105,7 +98,7 @@ def _mode(frame, *, allow_444=False, qemu=False):
             step = 1 if full else 2
             w -= step * (ue() + ue())
             h -= step * (ue() + ue())
-        return _size(w, h, qemu=qemu)
+        return _size(w, h, wide=wide)
     except StopIteration:
         raise ValueError('Truncated VM SPS') from None
 
@@ -168,7 +161,7 @@ async def _supports(command, expected):
                 await _stop(proc)
 
 
-async def _frame(source, tablet, valid, mode, hevc, first=False, *, send=None, allow_444=False, qemu=False):
+async def _frame(source, tablet, valid, mode, hevc, first=False, *, send=None, allow_444=False, wide=False):
     while True:
         try:
             async with asyncio.timeout(2):
@@ -201,10 +194,9 @@ async def _frame(source, tablet, valid, mode, hevc, first=False, *, send=None, a
     except TimeoutError as exc:
         raise TimeoutError('VM console stalled partway through a video frame') from exc
     if hevc:
-        from hevc import mode as hevc_mode
-        current = hevc_mode(frame, qemu=qemu)
+        current = hevc_mode(frame, wide=wide)
     else:
-        current = _mode(frame, allow_444=allow_444, qemu=qemu)
+        current = _mode(frame, allow_444=allow_444, wide=wide)
     if downgrade and not current:
         raise ValueError('Expected AVC keyframe on codec fallback')
     if first and current != mode:
@@ -340,8 +332,13 @@ def _window_fit(record):
     _, x, y, value = _RECORD.unpack(record)
     # The optional oversize flag changes guest placement, not the size limits.
     width, height = x & 0x7fff, y & 0x7fff
-    return (value == 2 and x & 0x8000 and 320 <= width <= 4096
-            and 240 <= height <= 2304 and not (width | height) & 1)
+    if value != 2 or not x & 0x8000 or width < 320 or height < 240:
+        return False
+    try:
+        _size(width, height, wide=True)  # only Windows apps have a fit_probe
+    except ValueError:
+        return False
+    return True
 
 
 async def _race(*jobs):
@@ -357,7 +354,7 @@ async def _race(*jobs):
 
 
 async def _session(peer, tablet, source, sink, valid, allowed, extra_input, adaptive, presented, *,
-                   allow_hevc=False, low_bandwidth=False, allow_444=False, live=None, baton=None, qemu=False,
+                   allow_hevc=False, low_bandwidth=False, allow_444=False, live=None, baton=None, wide=False,
                    fit_probe=None):
     clock = asyncio.get_running_loop().time
     fps, maximum = (15, 4_000_000) if low_bandwidth else (60, 40_000_000)
@@ -391,7 +388,7 @@ async def _session(peer, tablet, source, sink, valid, allowed, extra_input, adap
     transmit = send if low_bandwidth or adaptive else None
     async with asyncio.timeout(18):
         w, h, fx, fy = struct.unpack('>HHff', await source.readexactly(12))
-        mode = _size(w, h, qemu=qemu)
+        mode = _size(w, h, wide=wide)
         hevc = allow_hevc and fx == -1
         if (fx != 1 and not hevc) or fy != 1:
             raise ValueError('Expected the flat VM display')
@@ -401,7 +398,7 @@ async def _session(peer, tablet, source, sink, valid, allowed, extra_input, adap
         if await peer.readexactly(1) != b'Y':
             raise ValueError('iPad cannot decode this VM display')
         await _frame(source, tablet, valid, mode, hevc, first=True, send=transmit,
-                     allow_444=allow_444, qemu=qemu)
+                     allow_444=allow_444, wide=wide)
         await tablet.drain()
         if await peer.readexactly(1) != b'R':
             raise ValueError('iPad did not present the VM display')
@@ -430,7 +427,7 @@ async def _session(peer, tablet, source, sink, valid, allowed, extra_input, adap
                     await asyncio.wait_for(credit.wait(), delay)
                 _check(valid)
             size, pts, hevc, length = await _frame(source, tablet, valid, size, hevc, send=transmit,
-                                                   allow_444=allow_444, qemu=qemu)
+                                                   allow_444=allow_444, wide=wide)
             sequence = (sequence + 1) & 0xffffffff
             if flow:
                 now = clock()
@@ -663,7 +660,7 @@ async def serve_vm(serial, remote, valid, *, target, input_roles=(), extra_input
             await _race(watch(proc), _session(peer, tablet, source, sink, valid, allowed,
                                               extra_input, target == 'windows', presented,
                                               allow_hevc='--hevc' in flags, low_bandwidth='--low-bandwidth' in flags,
-                                              allow_444='--text-clarity' in flags, qemu=target == 'windows'))
+                                              allow_444='--text-clarity' in flags, wide=target == 'windows'))
         finally:
             if not sink.is_closing():
                 sink.write(_RELEASE)

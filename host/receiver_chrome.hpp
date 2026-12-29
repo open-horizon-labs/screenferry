@@ -2,6 +2,7 @@
 
 #include <SDL.h>
 #include <pango/pangocairo.h>
+#include <algorithm>
 #include <cmath>
 #include <memory>
 #include <stdexcept>
@@ -11,11 +12,14 @@
 namespace sf {
 
 enum class Control { Waiting, Watching, Yours, Paused, Busy, Taking, Returning };
-enum class BarAction { Idle, Move, Oversize, Fit, Clipboard, Media, Pin, Baton, Reveal, Pause, Fullscreen };
+enum class BarAction { Idle, Move, Oversize, Fit, AutoFit, Clipboard, Media, Pin, Baton, Reveal, Pause, Fullscreen, FitDesktop };
 
 class ControlBar {
 public:
-    static constexpr int height = 44, tabHeight = 14, minWidth = 872;
+    static constexpr int height = 44, tabHeight = 14, minWidth = 872, appMinWidth = 320;
+    static int barHeight(int width) {
+        return height * (width >= minWidth ? 1 : width >= stackedWidth ? 2 : 3);
+    }
     const bool keyboard, mouse, desktop, mediaAvailable;
 
     ControlBar(bool keys = false, bool pointerRole = false, bool desktop = false, bool mediaAvailable = true)
@@ -38,18 +42,18 @@ public:
             return y >= 0 && y < tabHeight && x >= left && x < left + tabWidth
                 ? BarAction::Reveal : BarAction::Idle;
         }
-        if (y < inset || y >= height - inset) return BarAction::Idle;
-        for (const auto &button : buttonsFor(width)) {
-            const int left = button.left(width);
-            if (x >= left && x < left + button.width) return button.actionFor(desktop, mediaAvailable);
+        for (const auto &button : buttonsFor(width, desktop)) {
+            const int left = button.left(width), top = button.top(width, desktop);
+            if (x >= left && x < left + button.width && y >= top + inset && y < top + height - inset)
+                return button.actionFor(desktop, mediaAvailable);
         }
         return BarAction::Idle;
     }
 
     void draw(SDL_Renderer *renderer, int drawableWidth, int barPixelHeight, int windowWidth,
               Control state, BarAction hover, BarAction pressed, bool pinned, bool bottom,
-              bool collapsed, bool canSend, bool canMedia, bool canFit, bool oversize, const char *notice,
-              bool fullscreen = false) {
+              bool collapsed, bool canSend, bool canMedia, bool canFit, bool oversize, bool autoFit,
+              const char *notice, bool fullscreen = false) {
         if (drawableWidth <= 0 || barPixelHeight <= 0 || windowWidth <= 0) return;
         int y = 0;
         if (bottom) {
@@ -74,7 +78,7 @@ public:
         }
         const int width = collapsed ? tabWidth : windowWidth;
         const auto content = std::make_tuple(width, state, hover, pressed, pinned, bottom, collapsed,
-                                             canSend, canMedia, canFit, oversize, fullscreen);
+                                             canSend, canMedia, canFit, oversize, autoFit, fullscreen);
         if (!notice || collapsed) notice = "";
         if (content != cached || cachedNotice != notice) {
             void *pixels;
@@ -84,9 +88,9 @@ public:
             auto *surface = cairo_image_surface_create_for_data(static_cast<unsigned char *>(pixels), CAIRO_FORMAT_ARGB32,
                                                                 dest.w, dest.h, pitch);
             auto *cr = cairo_create(surface);
-            cairo_scale(cr, double(dest.w) / width, double(dest.h) / (collapsed ? tabHeight : height));
+            cairo_scale(cr, double(dest.w) / width, double(dest.h) / (collapsed ? tabHeight : barHeight(width)));
             paint(cr, width, state, hover, pressed, pinned, bottom, collapsed,
-                  canSend, canMedia, canFit, oversize, notice, fullscreen);
+                  canSend, canMedia, canFit, oversize, autoFit, notice, fullscreen);
             const auto status = cairo_status(cr);
             cairo_destroy(cr);
             cairo_surface_destroy(surface);
@@ -99,13 +103,18 @@ public:
     }
 
 private:
-    static constexpr int tabWidth = 88, inset = 5;
+    static constexpr int tabWidth = 88, inset = 5, stackedWidth = 544;
     static int tabLeft(int width) { return (width - tabWidth) / 2; }
 
     struct Button {
         BarAction action;
         int center, width; // Negative centers are relative to the right edge.
+        int row = 0;
         int left(int windowWidth) const { return (center < 0 ? windowWidth + center : center) - width / 2; }
+        int top(int windowWidth, bool desktop) const {
+            return height * (!desktop && row == 1 && windowWidth < stackedWidth &&
+                             (action == BarAction::Clipboard || action == BarAction::Media) ? 2 : row);
+        }
         BarAction actionFor(bool desktop, bool mediaAvailable) const {
             if (!mediaAvailable && action == BarAction::Media) return BarAction::Idle;
             if (!desktop) return action;
@@ -117,11 +126,11 @@ private:
             }
         }
     };
-    using Buttons = Button[7];
-    static const Buttons &buttonsFor(int width) {
-        static constexpr Buttons regular = {
+    using Buttons = Button[8];
+    static const Buttons &buttonsFor(int width, bool desktop) {
+        static constexpr Buttons desktopRegular = {
             {BarAction::Move, 20, 32},
-            {BarAction::Oversize, -728, 104},
+            {BarAction::FitDesktop, -728, 104},
             {BarAction::Fit, -612, 112},
             {BarAction::Clipboard, -470, 156},
             {BarAction::Media, -324, 120},
@@ -129,21 +138,75 @@ private:
             {BarAction::Baton, -98, 172},
         };
         // Trim padding before the two-line status loses room to wrap.
-        static constexpr Buttons compact = {
+        static constexpr Buttons desktopCompact = {
             {BarAction::Move, 20, 32},
-            {BarAction::Oversize, -636, 104},
+            {BarAction::FitDesktop, -636, 104},
             {BarAction::Fit, -524, 104},
             {BarAction::Clipboard, -398, 132},
             {BarAction::Media, -274, 104},
             {BarAction::Pin, -188, 56},
             {BarAction::Baton, -82, 144},
         };
-        return width < 992 ? compact : regular;
+        static constexpr Buttons desktopStacked = {
+            {BarAction::Move, 20, 32},
+            {BarAction::FitDesktop, 62, 108, 1},
+            {BarAction::Fit, 178, 108, 1},
+            {BarAction::Clipboard, 304, 128, 1},
+            {BarAction::Media, 426, 100, 1},
+            {BarAction::Pin, -188, 56},
+            {BarAction::Baton, -82, 144},
+        };
+        static constexpr Buttons desktopNarrow = {
+            {BarAction::Move, 20, 32},
+            {BarAction::FitDesktop, 58, 104, 1},
+            {BarAction::Fit, 166, 100, 1},
+            {BarAction::Pin, 249, 54, 1},
+            {BarAction::Clipboard, 65, 118, 2},
+            {BarAction::Media, 174, 92, 2},
+            {BarAction::Baton, 269, 86, 2},
+        };
+        static constexpr Buttons appRegular = {
+            {BarAction::Move, 20, 32},
+            {BarAction::Oversize, -764, 94},
+            {BarAction::AutoFit, -675, 80},
+            {BarAction::Fit, -592, 84},
+            {BarAction::Clipboard, -470, 156},
+            {BarAction::Media, -324, 120},
+            {BarAction::Pin, -222, 64},
+            {BarAction::Baton, -98, 172},
+        };
+        static constexpr Buttons appCompact = {
+            {BarAction::Move, 20, 32},
+            {BarAction::Oversize, -676, 88},
+            {BarAction::AutoFit, -590, 80},
+            {BarAction::Fit, -506, 80},
+            {BarAction::Clipboard, -398, 132},
+            {BarAction::Media, -274, 104},
+            {BarAction::Pin, -188, 56},
+            {BarAction::Baton, -82, 144},
+        };
+        static constexpr Buttons narrow = {
+            {BarAction::Move, 20, 32},
+            {BarAction::Oversize, 52, 88, 1},
+            {BarAction::AutoFit, 150, 84, 1},
+            {BarAction::Fit, 244, 88, 1},
+            {BarAction::Clipboard, -182, 120, 1},
+            {BarAction::Media, -61, 106, 1},
+            {BarAction::Pin, -153, 52},
+            {BarAction::Baton, -64, 116},
+        };
+        if (desktop) {
+            if (width < stackedWidth) return desktopNarrow;
+            if (width < minWidth) return desktopStacked;
+            return width < 992 ? desktopCompact : desktopRegular;
+        }
+        if (width < minWidth) return narrow;
+        return width < 992 ? appCompact : appRegular;
     }
 
     std::unique_ptr<SDL_Texture, decltype(&SDL_DestroyTexture)> texture{nullptr, SDL_DestroyTexture};
     int textureWidth = 0, textureHeight = 0;
-    std::tuple<int, Control, BarAction, BarAction, bool, bool, bool, bool, bool, bool, bool, bool> cached{};
+    std::tuple<int, Control, BarAction, BarAction, bool, bool, bool, bool, bool, bool, bool, bool, bool> cached{};
     std::string cachedNotice;
 
     const char *statusText(Control state) const {
@@ -168,7 +231,7 @@ private:
 
     void paint(cairo_t *cr, int width, Control state, BarAction hover, BarAction pressed,
                bool pinned, bool bottom, bool collapsed, bool canSend, bool canMedia, bool canFit,
-               bool oversize, const char *notice, bool fullscreen) const {
+               bool oversize, bool autoFit, const char *notice, bool fullscreen) const {
         auto color = [cr](unsigned rgb) {
             cairo_set_source_rgb(cr, (rgb >> 16) / 255., ((rgb >> 8) & 255) / 255., (rgb & 255) / 255.);
         };
@@ -196,7 +259,7 @@ private:
             return;
         }
         color(0x415162);
-        cairo_rectangle(cr, 0, bottom ? 0 : height - 1, width, 1);
+        cairo_rectangle(cr, 0, bottom ? 0 : barHeight(width) - 1, width, 1);
         cairo_fill(cr);
 
         color(state == Control::Yours ? 0x57e4ad : state == Control::Busy ? 0xffc368 : 0x90caff);
@@ -220,9 +283,14 @@ private:
             pango_cairo_show_layout(cr, layout);
         };
         color(0xf3f7fc);
-        const auto &buttons = buttonsFor(width);
+        const auto &buttons = buttonsFor(width, desktop);
         const int statusLeft = 64;
-        const int statusRight = buttons[desktop ? 2 : 1].left(width) - 12;
+        int statusRight = width;
+        for (const auto &button : buttons) {
+            const auto action = button.actionFor(desktop, mediaAvailable);
+            if (action != BarAction::Idle && action != BarAction::Move && button.top(width, desktop) == 0)
+                statusRight = std::min(statusRight, button.left(width) - 12);
+        }
         label(*notice ? notice : statusText(state), statusLeft, statusRight - statusLeft,
               PANGO_ALIGN_LEFT);
 
@@ -240,10 +308,14 @@ private:
                 case BarAction::Move: break;
                 case BarAction::Oversize: text = "Oversize"; enabled = canFit; break;
                 case BarAction::Fit: text = "Fit Window"; enabled = canFit; break;
+                case BarAction::FitDesktop: text = "Fit Desktop"; enabled = canFit; break;
+                case BarAction::AutoFit: text = "Auto Fit"; enabled = mouse; break;
                 case BarAction::Fullscreen: text = fullscreen ? "Windowed" : "Fullscreen"; break;
                 case BarAction::Pause:
                     enabled = pauseEnabled(state);
-                    text = state == Control::Paused ? "Resume input" : "Pause input";
+                    text = width < stackedWidth
+                        ? (state == Control::Paused ? "Resume" : "Pause")
+                        : (state == Control::Paused ? "Resume input" : "Pause input");
                     break;
                 case BarAction::Clipboard: text = "Send clipboard"; enabled = canSend; break;
                 case BarAction::Media: text = "Mediaferry"; enabled = canMedia; break;
@@ -254,6 +326,8 @@ private:
                     break;
                 default: continue;
             }
+            cairo_save(cr);
+            cairo_translate(cr, 0, button.top(width, desktop));
             if (text || hot || down) {
                 if (!enabled) color(0x24313f);
                 else if (primary) color(down ? 0x55a9e8 : hot ? 0xbce4ff : 0x8dd1ff);
@@ -264,13 +338,13 @@ private:
             }
             if (text) {
                 color(!enabled ? 0x97a9bd : primary ? 0x0b2032 : 0xf3f7fc);
-                const bool checkbox = action == BarAction::Oversize;
+                const bool checkbox = action == BarAction::Oversize || action == BarAction::AutoFit;
                 if (checkbox) {
                     cairo_save(cr);
                     cairo_set_line_width(cr, 2);
                     cairo_rectangle(cr, left + 9, 15, 14, 14);
                     cairo_stroke(cr);
-                    if (oversize) {
+                    if (action == BarAction::Oversize ? oversize : autoFit) {
                         cairo_move_to(cr, left + 11, 22);
                         cairo_line_to(cr, left + 15, 26);
                         cairo_line_to(cr, left + 21, 18);
@@ -289,6 +363,7 @@ private:
                     }
                 }
             }
+            cairo_restore(cr);
         }
         g_object_unref(layout);
     }

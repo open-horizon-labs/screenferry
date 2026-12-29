@@ -75,7 +75,9 @@ int main(int argc, char **argv) {
         while (read_exact(header, sizeof header, wait, true)) {
             const int w = AV_RB16(header + 4), h = AV_RB16(header + 6);
             if (std::memcmp(header, options.text_clarity ? "SFBG" : "SFNB", 4) ||
-                !sf::Offload::supported(w, h) || h > 2304)
+                !sf::supported_size(w, h) ||
+                // x264 signals the padded macroblocks before the visible crop.
+                ((w + 15) & ~15) * ((h + 15) & ~15) > sf::desktop_max_pixels)
                 throw std::runtime_error("Invalid window frame header");
             const size_t luma = size_t(w) * h;
             const size_t bytes = options.text_clarity ? luma * 4 : luma + luma / 2;

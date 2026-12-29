@@ -215,7 +215,7 @@ class Offload {
             const int id = ue();
             if (id < 0 || id > 15 || ue() != 1) return -1; // 4:2:0
             int width = ue(), height = ue();
-            if (!supported(width, height) || height > 2304) return -1;
+            if (!supported_size(width, height, sfv1_max_width)) return -1;
             if (read(1)) { // conformance window in chroma samples
                 const int left = ue(), right = ue(), top = ue(), bottom = ue();
                 if (left < 0 || right < 0 || top < 0 || bottom < 0) return -1;
@@ -294,10 +294,6 @@ public:
     ~Offload() { if (fd >= 0) close(fd); }
 
     static constexpr int max_packet = 8 * 1024 * 1024;
-    static bool supported(int w, int h) {
-        return w >= 2 && h >= 2 && w <= 4096 && h <= 4096 && !((w | h) & 1)
-            && w * h <= 4096 * 2304;
-    }
     const uint8_t *data() const { return packet.get(); }
     bool hevc() const { return fd >= 0 && request_hevc; }
 
@@ -309,7 +305,7 @@ public:
             endpoint = std::getenv("SCREENFERRY_ENCODER");
             if (!endpoint || !*endpoint) return 0;
         }
-        if (!supported(w, h) || !supported_rate(fps, kbps))
+        if (!supported_size(w, h, sfv1_max_width) || !supported_rate(fps, kbps))
             return disable("unsupported mode");
         if (endpoint && !connect_endpoint(endpoint)) return disable("invalid endpoint, bind or connection failure");
         uint8_t header[16] = {'S', 'F', 'V', '1'};

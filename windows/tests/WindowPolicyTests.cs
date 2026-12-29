@@ -9,6 +9,8 @@ static void Check(bool condition, string scenario)
     if (!condition) throw new InvalidOperationException(scenario);
 }
 
+DesktopFitTests.Run();
+
 const string launcher = @"C:\Apps\Editor\start.exe";
 Check(WindowPolicy.SameApplication("editor", launcher, null, @"C:\apps\Editor\START.exe"), "Win32 image mismatch");
 Check(WindowPolicy.SameApplication("editor", launcher, "editor", @"C:\Apps\Editor\bin\view.exe"), "Launcher handoff lost");
@@ -142,14 +144,24 @@ foreach (int role in new[] { 0, 1, 6 })
     Check(WindowFit.Decode(role, 0x8500, 720, 2) == null, "Fit accepted without an approved mouse role");
 foreach (var (x, y, value) in new[] { (1280, 720, 2), (0x8500, 720, 0), (0x8500, 720, -1),
     (0x8501, 720, 2), (0x8500, 721, 2), (0x813e, 720, 2), (0x8500, 238, 2),
-    (0x9002, 720, 2), (0x8500, 2306, 2), (1280, 0x82d0, 2), (0x8500, 0x8000, 2),
-    (0x8500, 0x82d1, 2), (0x8500, 0x8902, 2), (0x8500, 0xc2d0, 2), (0x9002, 0x8900, 2) })
+    (0x9402, 720, 2), (0x8500, 2306, 2), (1280, 0x82d0, 2), (0x8500, 0x8000, 2),
+    (0x8500, 0x82d1, 2), (0x8500, 0x8902, 2), (0x8500, 0xc2d0, 2), (0x9402, 0x8900, 2) })
     Check(WindowFit.Decode(2, x, y, value) == null, "Malformed fit accepted");
-Check(WindowFit.Resizable(0x10cf0000, 0) && !WindowFit.Resizable(0x10cb0000, 0)
-    && !WindowFit.Resizable(0x18cf0000, 0) && !WindowFit.Resizable(0x50cf0000, 0),
+Check(WindowFit.Decode(2, 0x9400, 1600, 2) == new WindowFit(5120, 1600)
+    && WindowFit.Decode(2, 0x9400, 2160, 2) == new WindowFit(5120, 2160), "Wide fit rejected");
+Check(WindowFit.Resizable(0x10cf0000, 0, "app", out bool plain) && !plain
+    && !WindowFit.Resizable(0x10cb0000, 0, "app", out _)
+    && !WindowFit.Resizable(0x18cf0000, 0, "app", out _) && !WindowFit.Resizable(0x50cf0000, 0, "app", out _),
     "Fit did not distinguish resizable top-level windows from fixed, disabled or child windows");
+Check(WindowFit.Resizable(0x16020000, 0, "Horizon-Client", out bool session) && session
+    && !WindowFit.Resizable(0x16020000, 0, "app", out _)
+    && !WindowFit.Resizable(0x10cb0000, 0, "horizon-client", out _)
+    && !WindowFit.Resizable(0x1e020000, 0, "horizon-client", out _)
+    && !WindowFit.Resizable(0x56020000, 0, "horizon-client", out _),
+    "Borderless Fit must be exclusive to the enabled top-level Horizon session");
 foreach (int buttons in new[] { 1, 2, 3 })
-    Check(!WindowFit.Resizable(0x10cf0000, buttons), "Fit interrupted a drag");
+    Check(!WindowFit.Resizable(0x10cf0000, buttons, "app", out _)
+        && !WindowFit.Resizable(0x16020000, buttons, "horizon-client", out _), "Fit interrupted a drag");
 
 var work = new Rectangle(-1920, 40, 1920, 1040);
 var fit = new WindowFit(1280, 720);
@@ -191,6 +203,19 @@ Check(WindowFit.Decode(2, 0x9000, 0x8900, 2) == oversizedFit && WindowFit.Decode
 Check(oversizedFit.Constrain(work) == oversizedFit && !oversizedFit.Fills(work)
     && oversizedFit.Place(work, outerFrame, visibleFrame) == new Rectangle(-1927, 39, 4111, 2312),
     "Oversize was capped, kept maximized, or lost the visible title bar on a negative-origin monitor");
+var hugeWork = new Rectangle(0, 0, 5120, 2160);
+foreach (bool oversize in new[] { false, true })
+{
+    foreach (var wide in new[] { new WindowFit(5120, 1600, oversize), new WindowFit(5120, 1080, oversize) })
+        Check(wide.Constrain(hugeWork) == wide, "Fit shrank a wide frame inside the pixel budget");
+    var budgeted = new WindowFit(5120, 2160, oversize).Constrain(hugeWork);
+    Check(budgeted == new WindowFit(4704, 1984, oversize) && !budgeted!.Value.Fills(hugeWork),
+        "Over-budget fit was not scaled proportionally");
+    Check(new WindowFit(5120, 1842, oversize).Constrain(hugeWork) == new WindowFit(5114, 1840, oversize),
+        "Fit budget ignored macroblock padding");
+}
+Check(new WindowFit(5120, 2304, Oversize: true).Constrain(work) == new WindowFit(4560, 2052, true),
+    "Oversize bypassed the pixel budget");
 Check(new WindowFit(2400, 720, Oversize: true).Place(work, new Rectangle(-800, 600, 800, 400),
     new Rectangle(-800, 600, 800, 400)) == new Rectangle(-1920, 360, 2400, 720),
     "Oversize width also pushed a reachable bottom edge off-screen");

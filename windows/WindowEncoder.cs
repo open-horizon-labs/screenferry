@@ -20,7 +20,7 @@ internal sealed unsafe class WindowEncoder : IDisposable
 
     public WindowEncoder(int width, int height)
     {
-        video = new WindowNv12(width, height, minimum: 64);
+        video = new WindowNv12(width, height, minimum: 64, maxWidth: WindowNv12.H264MaxWidth);
         Check(MFStartup(0x20070, 0));
         try
         {

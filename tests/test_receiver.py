@@ -31,6 +31,69 @@ class ReceiverTests(unittest.TestCase):
         self.mapping.write_text('[box]\none="guest"\n')
         return clipferry_windows.clipboard_guest('box', 'one')
 
+    def _actions_channel(self, actions):
+        with receiver._viewer_channel(None, actions=actions) as options:
+            channel = self.enterContext(socket.socket(fileno=os.dup(int(options['env']['SCREENFERRY_ACTIONS_FD']))))
+        channel.settimeout(2)
+        return channel
+
+    def test_fit_desktop_runs_only_on_the_pinned_guest_and_returns_only_a_bounded_size(self):
+        self._route()
+        channel = self._actions_channel(('box', 'one', False, True))
+        request = b'D' + struct.pack('>HH', 2560, 1440)
+        replies = [(0, b'DESKTOP 1920 1080\n'), (0, b'DESKTOP 5120 1600\r\n'), (1, b'DESKTOP 1920 1080\n'),
+                   (0, b'DESKTOP 1920 1080\nextra\n'), (0, b'warning\n'), (0, b'DESKTOP 1921 1080\n'),
+                   (0, b'DESKTOP 0 1080\n'), (0, b'DESKTOP 5122 1440\n'), (0, b'DESKTOP 1920 2306\n'),
+                   (0, b'DESKTOP 5120 2304\n')]
+        outcomes = [subprocess.CompletedProcess([], *reply) for reply in replies]
+        outcomes.append(subprocess.TimeoutExpired('ssh', 20))
+        with patch.object(subprocess, 'run', side_effect=outcomes) as run:
+            for expected in [b'D' + struct.pack('>HH', 1920, 1080), b'D' + struct.pack('>HH', 5120, 1600),
+                             *[b'-'] * 9]:
+                channel.sendall(request)
+                self.assertEqual(channel.recv(5), expected)
+        command = run.call_args_list[0].args[0]
+        self.assertEqual(command[-2:], ['guest', 'screenferry-accessibility.exe --fit-desktop 2560 1440'])
+        self.assertIn('-oBatchMode=yes', command)
+
+    def test_fit_desktop_refuses_bad_sizes_remaps_and_viewers_without_the_permission(self):
+        self._route()
+        channel = self._actions_channel(('box', 'one', False, True))
+        with patch.object(subprocess, 'run') as run:
+            for width, height in ((0, 1080), (1920, 0), (1921, 1080), (1920, 1081)):
+                channel.sendall(b'D' + struct.pack('>HH', width, height))
+                self.assertEqual(channel.recv(5), b'-')
+            # A truncated request is an error, not a shorter size.
+            channel.sendall(b'D\x07\x80')
+            channel.shutdown(socket.SHUT_WR)
+            self.assertEqual(channel.recv(5), b'-')
+            # 'CC' and 'MM' as sizes must not be replayed as clipboard or media requests.
+            for actions in (('box', 'one', True), ('box', 'one', True, False)):
+                denied = self._actions_channel(actions)
+                with patch.object(receiver, '_send_clipboard') as copy, \
+                        patch.object(receiver, '_open_mediaferry') as media:
+                    denied.sendall(b'DCCMM')
+                    self.assertEqual(denied.recv(5), b'-')
+                    denied.shutdown(socket.SHUT_WR)
+                    self.assertEqual(denied.recv(5), b'')
+                    copy.assert_not_called()
+                    media.assert_not_called()
+            channel = self._actions_channel(('box', 'one', False, True))
+            unmapped = self._actions_channel(('box', 'other', False, True))
+            for mapping, peer in (('[box]\none="replacement"\n', channel), ('', channel),
+                                  ('[box]\none="guest"\n', unmapped)):
+                self.mapping.write_text(mapping)
+                peer.sendall(b'D' + struct.pack('>HH', 1920, 1080))
+                self.assertEqual(peer.recv(5), b'u')
+            run.assert_not_called()
+
+    def test_fit_desktop_is_granted_only_to_the_primary_display_with_the_mouse(self):
+        for head, mouse, granted in ((0, True, True), (1, True, False), (0, False, False)):
+            with self.subTest(head=head, mouse=mouse), patch.object(receiver, '_ssh_view') as viewer:
+                receiver.connect('box', 'one', True, threading.Event(), None, head=head, mouse=mouse,
+                                 keyboard=False, clipboard=False)
+                self.assertEqual(viewer.call_args.kwargs['actions'], ('box', 'one', False, granted))
+
     def test_paste_requires_exact_vm_pair_and_safe_guest_name(self):
         self.assertIsNone(clipferry_windows.clipboard_guest('box', 'one'))
         self.assertEqual(list(clipferry_windows.routes()), [])

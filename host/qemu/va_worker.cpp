@@ -88,8 +88,7 @@ Mode parse(const uint8_t *header) {
     const uint32_t kbps = AV_RB32(header + 8);
     const int fps = header[12], matrix = header[13];
     if (memcmp(header, "SFV1", 4) || header[14] > 1 || header[15] ||
-        width < 2 || width > 4096 || height < 2 || height > 4096 ||
-        ((width | height) & 1) || width * height > 4096 * 2304 ||
+        !sf::supported_size(width, height, sf::sfv1_max_width) ||
         !sf::supported_rate(fps, kbps) ||
         (matrix != AVCOL_SPC_BT709 && matrix != AVCOL_SPC_SMPTE170M))
         throw std::runtime_error("invalid SFV1 request");

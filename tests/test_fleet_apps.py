@@ -12,7 +12,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_fleet_tailnet as tailnet
 import test_hevc
-from test_fleet_vm import HEADER, HELLO, SMALL, packet, record
+from test_fleet_vm import HEADER, HELLO, SMALL, packet, record, x264_picture
 from fleet_apps import guest_command, launch_command, parse_apps, parse_windows
 from fleet_client import Tailnet
 from fleet_config import Config
@@ -210,13 +210,32 @@ class ApplicationTests(unittest.IsolatedAsyncioTestCase):
                              mask, initial=initial)
         return view, keys
 
+    async def test_only_windows_app_frames_may_be_wider_than_4096(self):
+        picture = packet(await asyncio.to_thread(x264_picture, 5120, 1080))
+        path = self.root / 'wide'
+        path.write_bytes(struct.pack('>HHff', 5120, 1080, 1, 1) + picture)
+        self.code = (f'import sys\nsys.stdout.buffer.write(open({str(path)!r}, "rb").read())\n'
+                     'sys.stdout.flush()\nsys.stdin.buffer.read()')
+
+        view, keys = await self.send(PREFIX + f'windows {A} 0')
+        keys.write(HELLO)
+        await self.expect(view, b'DCS6' + struct.pack('>HHB', 5120, 1080, 100))
+        keys.write(b'Y')
+        await self.expect(view, picture)
+        keys.close()
+
+        view, keys = await self.send(PREFIX + f'macos {A} 0')
+        keys.write(HELLO)
+        self.assertEqual(await asyncio.wait_for(view.read(), 2), b'')
+
     async def test_window_fit_requires_explicit_valid_size_and_probes_once_per_attachment(self):
         probe = self.enterContext(patch('fleet_vm._supports', side_effect=[True, False]))
         view, keys = await self.app_window(A, tailnet.PAD, 1, 2)
         move = record(0, 120, 90, 0)
         keys.write(baton(1, 2) + record(19, 0, 0, 2) + record(5, 1920, 1080, 2)
                    + record(5, 1920, 0x8000 | 1080, 2) + record(5, 0x8000 | 1920, 1080, 3))
-        for w, h in ((318, 240), (320, 238), (4098, 2304), (4096, 2306), (321, 240), (320, 241)):
+        for w, h in ((318, 240), (320, 238), (5122, 240), (4096, 2306), (321, 240), (320, 241),
+                     (4098, 2304), (5120, 1844), (5120, 2160)):
             keys.write(record(5, 0x8000 | w, h, 2) + record(5, 0x8000 | w, 0x8000 | h, 2))
         keys.write(move)
         await self.expect(view, echoed(move))
@@ -224,8 +243,10 @@ class ApplicationTests(unittest.IsolatedAsyncioTestCase):
 
         minimum = record(5, 0x8000 | 320, 240, 2)
         maximum = record(5, 0x8000 | 4096, 2304, 2)
-        keys.write(minimum + maximum + OVERSIZE)
-        await self.expect(view, echoed(minimum) + echoed(maximum) + echoed(OVERSIZE))
+        wide = (record(5, 0x8000 | 5120, 1080, 2) + record(5, 0x8000 | 5120, 0x8000 | 1600, 2))
+        keys.write(minimum + maximum + wide + OVERSIZE)
+        await self.expect(view, echoed(minimum) + echoed(maximum)
+                          + echoed(wide[:7]) + echoed(wide[7:]) + echoed(OVERSIZE))
         self.assertEqual(probe.await_count, 1)
         command, expected = probe.await_args.args
         self.assertEqual(command[-2:], ['windows-guest-ssh', WIN + ' --window-fit'])

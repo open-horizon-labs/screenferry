@@ -109,14 +109,20 @@ internal readonly record struct WindowFit(int Width, int Height, bool Oversize =
             ? new WindowFit(width, height, (y & 0x8000) != 0) : null;
     }
 
-    public static bool Resizable(int style, int buttons)
+    public static bool Resizable(int style, int buttons, string application, out bool borderless)
     {
+        // Horizon's full-screen session has no sizing border. Its preflight
+        // restores the monitor dimensions, but WM_SIZE resizes the renderer.
+        // Match the session style, not fixed dialogs or the launcher.
+        const int session = 0x16020000; // VISIBLE | CLIPSIBLINGS | CLIPCHILDREN | MINIMIZEBOX
+        borderless = style == session && string.Equals(application, "horizon-client", StringComparison.OrdinalIgnoreCase);
         const int thickFrame = 0x40000, disabled = 0x08000000, child = 0x40000000;
-        return buttons == 0 && (style & (thickFrame | disabled | child)) == thickFrame;
+        return buttons == 0 && (borderless || (style & (thickFrame | disabled | child)) == thickFrame);
     }
 
-    // SendInput cannot reach off-screen WGC pixels. Unless explicitly
-    // requested, stay inside the work area, retaining aspect down to the minima.
+    // Stay within the app frame's pixel budget. SendInput cannot reach
+    // off-screen WGC pixels, so unless explicitly requested, also stay inside
+    // the work area. Both retain aspect down to the minima.
     public WindowFit? Constrain(Rectangle work, string? application = null)
     {
         // VDI renderers can stop at the monitor size while the outer HWND
@@ -124,11 +130,15 @@ internal readonly record struct WindowFit(int Width, int Height, bool Oversize =
         // its entire image then uses the same transform as pointer input.
         bool embeddedDesktop = string.Equals(application, "WorkSpacesPersonal", StringComparison.OrdinalIgnoreCase)
             || string.Equals(application, "horizon-client", StringComparison.OrdinalIgnoreCase);
-        if (Oversize && !embeddedDesktop) return work.Width > 0 && work.Height > 0 ? this : null;
+        double scale = WindowNv12.LimitScale(Width, Height);
+        var limited = scale < 1
+            ? this with { Width = (int)(Width * scale) & ~1, Height = (int)(Height * scale) & ~1 }
+            : this;
+        if (Oversize && !embeddedDesktop) return work.Width > 0 && work.Height > 0 ? limited : null;
         if (work.Width < MinWidth || work.Height < MinHeight) return null;
-        int width = Math.Min(Width, work.Width), height = Math.Min(Height, work.Height);
-        return new WindowFit(Math.Max(MinWidth, Math.Min(width, Width * height / Height) & ~1),
-            Math.Max(MinHeight, Math.Min(height, Height * width / Width) & ~1));
+        int width = Math.Min(limited.Width, work.Width), height = Math.Min(limited.Height, work.Height);
+        return new WindowFit(Math.Max(MinWidth, Math.Min(width, limited.Width * height / limited.Height) & ~1),
+            Math.Max(MinHeight, Math.Min(height, limited.Height * width / limited.Width) & ~1));
     }
 
     public bool Fills(Rectangle work) => Width == (work.Width & ~1) && Height == (work.Height & ~1);

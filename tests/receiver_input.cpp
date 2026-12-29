@@ -34,6 +34,119 @@ int main() {
         ssize_t n = read(channel[0], &byte, 1);
         assert(n < 0 && errno == EAGAIN);
     };
+    {
+        // Keep native ultrawide sizes that fit the pixel budget. Over-budget
+        // layouts must shrink on both axes, not just crop the height.
+        using sf::AppSize;
+        assert((sf::appFitSize({5120, 1600}) == AppSize{5120, 1600}));
+        assert((sf::appFitSize({5120, 1080}) == AppSize{5120, 1080}));
+        assert((sf::appFitSize({321, 241}) == AppSize{320, 240}));
+        assert(!sf::appFitSize({319, 240}).width && !sf::appFitSize({5120, 239}).height);
+        const auto capped = sf::appFitSize({5120, 2160});
+        assert(capped.width < 5120 && capped.height < 2160 && !((capped.width | capped.height) & 1));
+        assert(((capped.width + 15) & ~15) * ((capped.height + 15) & ~15) <= 4096 * 2304);
+        assert(std::abs(capped.width * 2160 - capped.height * 5120) < 2 * 5120);
+        const auto padded = sf::appFitSize({5118, 1842}); // Raw pixels fit, coded macroblocks do not.
+        assert((padded != AppSize{5118, 1842}));
+        assert(((padded.width + 15) & ~15) * ((padded.height + 15) & ~15) <= 4096 * 2304);
+
+        sf::AutoFit fit;
+        fit.observe({1001, 711}, 100);
+        fit.observe({1201, 791}, 490);
+        assert(!fit.pending(989));
+        const AppSize first{1200, 790};
+        assert(fit.pending(990) == first);
+        // Waiting for permission or held input must not discard the last tile.
+        assert(fit.pending(2000) == first);
+        fit.sent(first);
+        fit.observe({1200, 790}, 2100);
+        assert(!fit.pending(3000)); // Same bounded target, even if the app denied Fit.
+        fit.observe({1200, 834}, 3100); // Pinned strip removed.
+        fit.hide();
+        assert(!fit.pending(5000));
+        fit.observe({1200, 834}, 5000);
+        assert(!fit.pending(5499));
+        assert((fit.pending(5500) == AppSize{1200, 834}));
+        fit.observe({5120, 1080}, 5600);
+        const AppSize ultrawide{5120, 1080};
+        assert(fit.pending(6100) == ultrawide);
+        fit.sent(ultrawide);
+        fit.observe({10240, 2160}, 6200);
+        assert(!fit.pending(7000)); // A wider layout caps to the target already sent.
+    }
+    {
+        sf::Input viewer(-1, nullptr, 3);
+        const sf::AppSize size{5120, 1600};
+        assert(!viewer.fitWindow(size, false, true)); // SDL focus and role selection must agree.
+        assert(!viewer.canFitDesktop());
+        quiet();
+        assert(viewer.fitWindow(size, false, false));
+        expect({19, 0, 0, 0, 0, 0, 2});
+        expect({5, 0x94, 0, 0x06, 0x40, 0, 2});
+        expect({19, 0, 0, 0, 0, 0, 0});
+        assert(!viewer.canClick());
+        quiet();
+
+        viewer.focus(true);
+        expect({19, 0, 0, 0, 0, 0, 3});
+        assert(!viewer.fitWindow(size, false, false));
+        assert(viewer.canFitDesktop());
+        SDL_Event event{};
+        event.type = SDL_KEYDOWN;
+        event.key.keysym.scancode = SDL_SCANCODE_A;
+        viewer.handle(event, {});
+        expect({17, 0, 0, 0, 0, 0, 4});
+        assert(!viewer.fitWindow(size, false, true));
+        assert(!viewer.canFitDesktop());
+        quiet();
+        event.type = SDL_KEYUP;
+        viewer.handle(event, {});
+        expect({18, 0, 0, 0, 0, 0, 4});
+        event = {};
+        event.type = SDL_MOUSEBUTTONDOWN;
+        event.button.button = SDL_BUTTON_LEFT;
+        const SDL_Rect view{0, 0, 100, 100};
+        viewer.handle(event, view);
+        expect({1, 0, 0, 0, 0, 0, 0});
+        assert(!viewer.fitWindow(size, false, true));
+        assert(!viewer.canFitDesktop());
+        quiet();
+        event.type = SDL_MOUSEBUTTONUP;
+        viewer.handle(event, view);
+        expect({2, 0, 0, 0, 0, 0, 0});
+        assert(viewer.canFitDesktop());
+        assert(viewer.fitWindow(size, true, true));
+        expect({5, 0x94, 0, 0x86, 0x40, 0, 2});
+        quiet(); // Manual Oversize used the existing focus selection.
+        viewer.focus(false);
+        expect({19, 0, 0, 0, 0, 0, 0});
+        sf::Input keyboardOnly(-1, nullptr, 1);
+        assert(!keyboardOnly.fitWindow(size, false, false));
+        keyboardOnly.focus(true);
+        expect({19, 0, 0, 0, 0, 0, 1});
+        assert(!keyboardOnly.canFitDesktop());
+        keyboardOnly.focus(false);
+        expect({19, 0, 0, 0, 0, 0, 0});
+        quiet();
+    }
+    {
+        int clipboard[2];
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, clipboard) == 0);
+        sf::Input viewer(clipboard[0], readSample, 3);
+        viewer.focus(true);
+        expect({19, 0, 0, 0, 0, 0, 3});
+        viewer.videoAttached(true);
+        assert(!viewer.fitWindow({640, 480}, false, true));
+        assert(!viewer.canFitDesktop());
+        quiet(); // An active clipboard exchange must not be interrupted by Fit.
+        viewer.videoAttached(false);
+        assert(viewer.canFitDesktop());
+        assert(viewer.fitWindow({640, 480}, false, true));
+        expect({5, 0x82, 0x80, 1, 0xe0, 0, 2});
+        viewer.focus(false);
+        expect({19, 0, 0, 0, 0, 0, 0});
+        close(clipboard[1]);
+    }
     for (unsigned mask = 0; mask < 4; ++mask) {
         sf::Input app(-1, nullptr, {}, mask);
         SDL_Rect view{0, 0, 100, 100};

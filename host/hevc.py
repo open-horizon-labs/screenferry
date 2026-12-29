@@ -28,14 +28,16 @@ class _Bits:
         return (1 << zeros) - 1 + self.read(zeros)
 
 
-def _size(w, h, qemu):
-    if not (2 <= w <= (5120 if qemu else 4096) and 2 <= h <= 2304
+def size(w, h, *, wide=False):
+    """Bound every relayed picture. Windows desktops and app windows may use
+    the wider axis; nobody gets more pixels."""
+    if not (2 <= w <= (5120 if wide else 4096) and 2 <= h <= 2304
             and w * h <= 4096 * 2304) or (w | h) & 1:
-        raise ValueError('Unsupported HEVC display size')
+        raise ValueError('Unsupported VM display size')
     return w, h
 
 
-def _keyframe(vps, sps, pps, idr, qemu):
+def _keyframe(vps, sps, pps, idr, wide):
     if vps.read(4) != sps.read(4):
         raise ValueError('HEVC SPS references another VPS')
     vps.read(8)  # base layer flags and max_layers_minus1
@@ -64,7 +66,7 @@ def _keyframe(vps, sps, pps, idr, qemu):
     sps_id = sps.ue()
     if sps.ue() != 1:
         raise ValueError('Expected HEVC 4:2:0')
-    w, h = _size(sps.ue(), sps.ue(), qemu)
+    w, h = size(sps.ue(), sps.ue(), wide=wide)
     if sps.read(1):  # conformance window offsets in 4:2:0 samples
         w -= 2 * (sps.ue() + sps.ue())
         h -= 2 * (sps.ue() + sps.ue())
@@ -82,7 +84,7 @@ def _keyframe(vps, sps, pps, idr, qemu):
     idr.read(extra)
     if idr.ue() != 2:
         raise ValueError('Expected an HEVC intra slice')
-    return _size(w, h, qemu)
+    return size(w, h, wide=wide)
 
 
 def _type(frame, start):
@@ -98,7 +100,7 @@ def _type(frame, start):
     return kind
 
 
-def mode(frame: bytes, *, qemu: bool = False) -> tuple[int, int] | None:
+def mode(frame: bytes, *, wide: bool = False) -> tuple[int, int] | None:
     """Return the visible IDR size, or None for a delta. Never scan slice data."""
     start = 4 if frame.startswith(b'\0\0\0\1') else 3
     if not frame.startswith(_START, start - 3):
@@ -110,7 +112,7 @@ def mode(frame: bytes, *, qemu: bool = False) -> tuple[int, int] | None:
     sets = []
     for _ in range(32):  # bound both the number and total size of prefix NALs
         if kind in (19, 20) and len(sets) == 3:  # IDR_W_RADL or IDR_N_LP
-            return _keyframe(*sets, _Bits(frame[start + 2:start + 10]), qemu)
+            return _keyframe(*sets, _Bits(frame[start + 2:start + 10]), wide)
         end = frame.find(_START, start + 2, 64 * 1024)
         if end < start + 3:
             raise ValueError('Missing HEVC parameter sets or IDR')

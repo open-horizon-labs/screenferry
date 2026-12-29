@@ -10,6 +10,7 @@ import selectors
 import signal
 import socket
 import ssl
+import struct
 import subprocess as sp
 import sys
 import syslog
@@ -176,17 +177,43 @@ def _send_clipboard(host, workspace, route):
     return b'n'
 
 
-def _actions(channel, host, workspace, keyboard, route, allow_media):
+def _fit_desktop(host, workspace, route, size):
+    if len(size) != 4:
+        return b'-'
+    width, height = struct.unpack('>HH', size)
+    if not width or not height or width % 2 or height % 2:
+        return b'-'
+    if route is None or clipferry_windows.clipboard_guest(host, workspace) != route:
+        return b'u'
+    result = sp.run(ssh(route.alias, 'screenferry-accessibility.exe', '--fit-desktop', str(width), str(height)),
+                    stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.DEVNULL, timeout=20)
+    reply = re.fullmatch(rb'DESKTOP ([0-9]{1,4}) ([0-9]{1,4})\r?\n', result.stdout)
+    if result.returncode or not reply:
+        return b'-'
+    width, height = int(reply[1]), int(reply[2])
+    # Only a mode the video path can carry is a success.
+    if (not 0 < width <= 5120 or not 0 < height <= 2304 or width % 2 or height % 2
+            or (width + 15 & ~15) * (height + 15 & ~15) > 4096 * 2304):
+        return b'-'
+    return b'D' + struct.pack('>HH', width, height)
+
+
+def _actions(channel, host, workspace, keyboard, route, allow_media, desktop_fit=False):
     # Only the local viewer owns the peer. App viewers check live baton ownership before requesting C.
+    # The viewer sends D only while its mouse role is unpaused.
     with channel:
         try:
             while request := channel.recv(1):
                 result = b'-'
+                # Consume the size even when refusing, so it is never read as further requests.
+                size = channel.recv(4, socket.MSG_WAITALL) if request == b'D' else b''
                 try:
                     if request == b'M' and allow_media:
                         result = _open_mediaferry(host, workspace)
                     elif request == b'C' and keyboard:
                         result = _send_clipboard(host, workspace, route)
+                    elif request == b'D' and desktop_fit:
+                        result = _fit_desktop(host, workspace, route, size)
                 except (OSError, ValueError, RuntimeError, sp.SubprocessError):
                     pass  # Never log clipboard contents or return diagnostics over the socket.
                 channel.sendall(result)
@@ -216,10 +243,12 @@ def _viewer_channel(paste, control=None, viewer=None, actions=None, *, actions_m
         if paste:
             bridge('SCREENFERRY_PASTE_FD', _paste, paste)
         if actions:
-            host, workspace, keyboard = actions
+            # Only primary-desktop viewers add the fourth, mouse-granted Fit Desktop permission.
+            host, workspace, keyboard, desktop_fit = (*actions, False)[:4]
             # Pin the exact route on attachment even when automatic clipboard sharing is off.
-            route = (paste or _clipboard_route(host, workspace)) if keyboard else None
-            bridge('SCREENFERRY_ACTIONS_FD', _actions, host, workspace, keyboard, route, actions_media)
+            route = (paste or _clipboard_route(host, workspace)) if keyboard or desktop_fit else None
+            bridge('SCREENFERRY_ACTIONS_FD', _actions, host, workspace, keyboard, route, actions_media,
+                   desktop_fit)
         if viewer:
             import receiver_viewer
             try:
@@ -499,7 +528,7 @@ def connect(host, target, windows, cancel, ready, *, head=0, keyboard=True, mous
     paste = (_viewer_clipboard(local, host, target, ctrl_v, on_paste, paste_mode=paste_mode)
              if windows and clipboard else None)
     _ssh_view(remote, local, cancel, ready, paste, on_paste, low_bandwidth=low_bandwidth, text_clarity=text_clarity,
-              actions=(host, target, keyboard) if windows else None)
+              actions=(host, target, keyboard, mouse and head == 0) if windows else None)
 
 
 def _ssh_view(remote, local, cancel, ready, paste=None, on_paste=None, *, multiplex=True,
@@ -827,7 +856,7 @@ def connect_fleet(host, workspace, keyboard, mouse, cancel, ready, *, target='li
                                  if clipboard else None)
                         _fleet_view(control, data, view_command, cancel, presented_frame if reconnect else ready,
                                     paste, on_paste, retry_display=reconnect, viewer=(client, ticket),
-                                    actions=(host, workspace, keyboard) if target == 'windows' else None,
+                                    actions=(host, workspace, keyboard, mouse) if target == 'windows' else None,
                                     windows=target == 'windows', low_bandwidth=low_bandwidth, text_clarity=text_clarity)
                 return  # The owner closed the viewer; never open it again.
             except FleetDisplayLost as exc:

@@ -30,10 +30,11 @@ internal static partial class Program
         bool windows = args is ["--list-windows" or "--window-codecs" or "--window-fit" or "--list-apps"] ||
             args is ["--launch-app", var launchId] && WindowStream.ValidId(launchId) ||
             WindowStream.Valid(args);
-        if (!windows && args is not ([] or ["--broker"] or ["--clipboard"] or ["--clipboard-check"] or
+        bool desktopFit = DesktopFit.TryCommand(args, out byte operation, out var target);
+        if (!windows && !desktopFit && args is not ([] or ["--broker"] or ["--clipboard"] or ["--clipboard-check"] or
                 ["--clipboard-read"] or ["--clipboard-png"] or ["--clipboard-png-read"] or ["--media-demand"]))
         {
-            Console.Error.WriteLine("Usage: screenferry-accessibility [--broker | --media-demand | --clipboard | --clipboard-check | --clipboard-read | --clipboard-png | --clipboard-png-read | --list-apps | --launch-app ID | --list-windows | --window-codecs | --window-fit | --window ID MASK [--restore] | --window-nv12 ID MASK [--restore] | --window-bgra ID MASK [--restore]]");
+            Console.Error.WriteLine("Usage: screenferry-accessibility [--broker | --media-demand | --clipboard | --clipboard-check | --clipboard-read | --clipboard-png | --clipboard-png-read | --list-apps | --launch-app ID | --list-windows | --window-codecs | --window-fit | --fit-desktop WIDTH HEIGHT | --maximize-workspace WIDTH HEIGHT | --window ID MASK [--restore] | --window-nv12 ID MASK [--restore] | --window-bgra ID MASK [--restore]]");
             return 2;
         }
         try
@@ -49,11 +50,12 @@ internal static partial class Program
                 return ReadClipboard(name, user).GetAwaiter().GetResult();
             else if (args is ["--clipboard-png"] or ["--clipboard-png-read"])
                 return RelayClipboardPng(name, user, args[0] == "--clipboard-png-read").GetAwaiter().GetResult();
-            else if (windows || args is ["--media-demand"])
+            else if (windows || desktopFit || args is ["--media-demand"])
             {
                 using var pipe = new NamedPipeClientStream(".", name, PipeDirection.InOut, PipeOptions.Asynchronous,
                     TokenImpersonationLevel.Identification);
                 Connect(pipe, user);
+                if (desktopFit) return DesktopFit.Relay(pipe, operation, target);
                 if (windows) WindowStream.Relay(pipe, args);
                 else RelayMediaDemand(pipe);
             }
@@ -258,6 +260,9 @@ internal static partial class Program
         int mode = connection.ReadByte();
         switch (mode)
         {
+            case DesktopFit.Mode:
+                DesktopFit.Serve(connection, Desktop.RequireInteractive);
+                return;
             case MediaDemandMode:
                 try
                 {

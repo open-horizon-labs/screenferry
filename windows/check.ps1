@@ -71,7 +71,8 @@ function Read-Nv12Frame($relay) {
     $w = $bytes[4] * 256 + $bytes[5]
     $h = $bytes[6] * 256 + $bytes[7]
     if ([Text.Encoding]::ASCII.GetString($bytes, 0, 4) -cne 'SFNB' -or
-        $w -lt 2 -or $w -gt 4096 -or $h -lt 2 -or $h -gt 2304 -or $w % 2 -or $h % 2) {
+        $w -lt 2 -or $w -gt 5120 -or $h -lt 2 -or $h -gt 2304 -or $w % 2 -or $h % 2 -or
+        (($w + 15) -band -16) * (($h + 15) -band -16) -gt 4096 * 2304) {
         throw 'Bad NV12 frame header'
     }
     $length = $bytes[8] * 16777216 + $bytes[9] * 65536 + $bytes[10] * 256 + $bytes[11]

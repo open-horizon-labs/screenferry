@@ -73,6 +73,19 @@ class WindowFilterTests(unittest.TestCase):
         self.assertLess(gray[-w*h + w*100 + 100], 65)
         self.assertGreater(gray[-w*100 + 96], 190)
 
+    def test_ultrawide_coded_frame_budget(self):
+        env = {**os.environ, 'SCREENFERRY_ENCODER': ''}
+        for height in (1080, 1600, 1840, 1842, 2160):
+            with self.subTest(height=height):
+                wire = block(b'SFNB', 5120, height, bytes(5120 * height * 3 // 2))
+                result = sp.run([FILTER], input=wire, capture_output=True, env=env)
+                if height <= 1840:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(fleet_vm._mode(result.stdout[24:], wide=True), (5120, height))
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertFalse(result.stdout)
+
     def test_raw_modes_never_reinterpret_each_other(self):
         legacy = block(b'SFNB', 320, 240, bytes(320 * 240 * 3 // 2))
         bgra = block(b'SFBG', 320, 240, bytes(320 * 240 * 4))

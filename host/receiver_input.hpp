@@ -1,5 +1,6 @@
 #pragma once
 #include "ipad_input_state.hpp"
+#include "receiver_fit.hpp"
 #include "receiver_text.h"
 
 #include <SDL.h>
@@ -350,6 +351,8 @@ class Input {
     Clipboard clipboard;
     bool localV = false, sameTarget = false;
 
+    bool inputIdle() const { return !buttons && keys.none() && !pasting(); }
+
     // A physical computer has no clipboard channel. Send ordinary evdev
     // records on the viewer's existing keyboard lease, never a second SSH
     // session that could keep typing after this window loses focus.
@@ -675,8 +678,30 @@ public:
         auto point = view.point(e.button.x, e.button.y);
         return point && point->inside;
     }
-    bool canClick() const {
-        return focused && (allowed & input::mouse) && !buttons && keys.none() && !pasting();
+    bool canClick() const { return focused && (allowed & input::mouse) && inputIdle(); }
+    bool canFitDesktop() const { return canClick() && !composing; }
+    bool canFitWindow(bool localFocus) const {
+        return fleet && (allowed & input::mouse) && localFocus == focused && inputIdle();
+    }
+
+    bool fitWindow(AppSize size, bool oversize, bool localFocus) {
+        if (!canFitWindow(localFocus)) return false;
+        const uint16_t x = uint16_t(0x8000 | size.width);
+        const uint16_t y = uint16_t((oversize ? 0x8000 : 0) | size.height);
+        if (focused) {
+            send(5, x, y, 2);
+        } else {
+            // The relay requires mouse selection even for sizing. Scope it
+            // to one atomic pipe write; never change focus or select keys.
+            const uint8_t records[]{
+                19, 0, 0, 0, 0, 0, input::mouse,
+                5, uint8_t(x >> 8), uint8_t(x), uint8_t(y >> 8), uint8_t(y), 0, 2,
+                19, 0, 0, 0, 0, 0, 0,
+            };
+            if (!writeRecord(records, sizeof records))
+                throw std::runtime_error("Remote input disconnected");
+        }
+        return true;
     }
 
     bool click(int x, int y, int width, int height) {

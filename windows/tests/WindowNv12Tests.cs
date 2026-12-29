@@ -21,6 +21,23 @@ internal static class WindowNv12Tests
         check(retry > 0 && retry < 10 * ms && idle > retry && idle < 17 * ms,
             "A duplicate update cost a full frame interval, spun, or kept fast polling while idle");
 
+        foreach (var (w, h) in new[] { (5120, 1600), (5120, 1080), (4096, 2304) })
+        {
+            var native = new WindowNv12(w, h);
+            check(native.Width == w && native.Height == h && !native.Resample,
+                "A raw frame inside the budget was resampled");
+        }
+        var mft = new WindowNv12(5120, 1600, minimum: 64, maxWidth: WindowNv12.H264MaxWidth);
+        check(mft.Width == 4096 && mft.Height == 1280, "H.264 exceeded its narrower width");
+        static bool Fits(WindowNv12 frame) => frame.Width is >= 2 and <= 5120 && frame.Height is >= 2 and <= 2304
+            && ((frame.Width | frame.Height) & 1) == 0
+            && (long)((frame.Width + 15) / 16) * ((frame.Height + 15) / 16) <= 4096 * 2304 / 256;
+        for (int w = 4090; w <= 5200; w++)
+            for (int h = 1780; h <= 2310; h++)
+                if (!Fits(new WindowNv12(w, h))) check(false, $"Capture {w}x{h} left the wire limit");
+        foreach (var (w, h) in new[] { (16384, 1024), (1024, 16384), (16384, 2), (2, 16384), (4096, 4096) })
+            check(Fits(new WindowNv12(w, h)), $"Capture {w}x{h} left the wire limit");
+
         // A 5x3 BGRA texture with one padding pixel per row. Neither the odd
         // edges nor the padding may be copied into the 4x2 result.
         uint* pixels = stackalloc uint[12];

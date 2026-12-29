@@ -604,7 +604,7 @@ while True:
             source.feed_eof()
             sink = io.BytesIO()
             with self.subTest(length=len(record)), self.assertRaises(ValueError):
-                await vm._frame(source, sink, lambda: True, (320, 240), True, qemu=True)
+                await vm._frame(source, sink, lambda: True, (320, 240), True, wide=True)
             self.assertEqual(sink.getvalue(), b'')
 
     async def test_oversized_guest_change_is_not_forwarded(self):

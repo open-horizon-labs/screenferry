@@ -219,12 +219,13 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable, 
         if (SendKey(scan, true)) held[code] = scan;
     }
 
-    private bool ReadyToFit()
+    private bool ReadyToFit(VirtualDesktop location, out bool borderless)
     {
+        borderless = false;
         var gui = new GuiThreadInfo { Size = Marshal.SizeOf<GuiThreadInfo>() };
         return !Cancellation.IsCancellationRequested && GetGUIThreadInfo(target.ThreadId, ref gui)
             && gui.Move == 0 && gui.Capture == 0 && gui.Menu == 0
-            && target.CanFit(process!, active?.buttons ?? 0);
+            && target.CanFit(process!, active?.buttons ?? 0, location, out borderless);
     }
 
     private void Fit(WindowFit request)
@@ -244,10 +245,10 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable, 
             bool restore = IsZoomed(hwnd);
             if (restore)
             {
-                if (fit.Fills(work) || !target.FitSelected()) return;
+                if (fit.Fills(work) || !target.FitSelected(out var location)) return;
                 lock (Seat)
                 {
-                    if (!IsZoomed(hwnd) || !ReadyToFit() || !target.RestoreForFit()) return;
+                    if (!IsZoomed(hwnd) || !ReadyToFit(location, out _) || !target.RestoreForFit()) return;
                 }
             }
 
@@ -258,17 +259,16 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable, 
                     && DwmGetWindowAttribute(hwnd, 9, out var frame, Marshal.SizeOf<Rect>()) == 0
                     && fit.Place(work, outer.Bounds, frame.Bounds) is { } next)
                 {
-                    if (next == outer.Bounds || !target.FitSelected()) return;
+                    if (next == outer.Bounds || !target.FitSelected(out var location)) return;
                     lock (Seat)
                     {
-                        if (IsZoomed(hwnd) || !ReadyToFit()) return;
+                        if (IsZoomed(hwnd) || !ReadyToFit(location, out bool borderless)) return;
                         const int noZOrder = 4, noActivate = 0x10, noOwnerZOrder = 0x200, asyncWindowPos = 0x4000;
                         int flags = noZOrder | noActivate | noOwnerZOrder | asyncWindowPos;
-                        // DefWindowProc clamps WM_WINDOWPOSCHANGING to the desktop's
-                        // maximum tracking size. Skip only that preflight for an
-                        // explicit oversize; WM_SIZE still reaches the selected app.
+                        // Skip the tracking-size preflight, never WM_SIZE. The
+                        // borderless session is still constrained to the work area.
                         const int noSendChanging = 0x400;
-                        if (fit.Oversize && (fit.Width > work.Width || fit.Height > work.Height))
+                        if (borderless || (fit.Oversize && (fit.Width > work.Width || fit.Height > work.Height)))
                             flags |= noSendChanging;
                         SetWindowPos(hwnd, 0, next.X, next.Y, next.Width, next.Height, flags);
                     }

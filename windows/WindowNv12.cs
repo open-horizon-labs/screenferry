@@ -162,18 +162,37 @@ internal sealed class WindowDelta
 // 2x2 chroma box filter; only the inbox H.264 MFT needs limited range.
 internal readonly unsafe struct WindowNv12
 {
-    internal const int MaxWidth = 4096, MaxHeight = 2304;
+    // App frames on the wire. The pixel budget is below the product of the
+    // axes: wide or tall pictures may use an axis, but never both at once.
+    internal const int MaxWidth = 5120, MaxHeight = 2304, MaxPixels = 4096 * 2304;
+    // The inbox H.264 MFT keeps the narrower width; only raw streams go wider.
+    internal const int H264MaxWidth = 4096;
     private readonly int sourceWidth, sourceHeight;
     public bool Resample { get; }
     public int Width { get; }
     public int Height { get; }
     public int Bytes => Width * Height * 3 / 2;
 
-    public WindowNv12(int width, int height, int minimum = 2)
+    // AVC allocates whole macroblocks, so the budget covers the 16-aligned
+    // picture. Callers round the scaled axes down to even.
+    internal static double LimitScale(int width, int height, int maxWidth = MaxWidth)
+    {
+        double scale = Math.Min(Math.Min(1, Math.Sqrt(MaxPixels / ((double)width * height))),
+            Math.Min((double)maxWidth / width, (double)MaxHeight / height));
+        while (true)
+        {
+            int w = (int)(width * scale) & ~1, h = (int)(height * scale) & ~1;
+            if ((long)((w + 15) & ~15) * ((h + 15) & ~15) <= MaxPixels) return scale;
+            // Drop below one macroblock boundary, on whichever axis shrinks least.
+            scale = Math.Max(((w - 1) & ~15) / (double)width, ((h - 1) & ~15) / (double)height);
+        }
+    }
+
+    public WindowNv12(int width, int height, int minimum = 2, int maxWidth = MaxWidth)
     {
         sourceWidth = width;
         sourceHeight = height;
-        double scale = Math.Min(1, Math.Min((double)MaxWidth / width, (double)MaxHeight / height));
+        double scale = LimitScale(width, height, maxWidth);
         Width = Math.Max(minimum, (int)(width * scale) & ~1);
         Height = Math.Max(minimum, (int)(height * scale) & ~1);
         // Trim trailing odd pixels without blurring text. A window smaller

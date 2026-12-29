@@ -10,8 +10,8 @@
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Include="WindowPolicyTests.cs;ClipboardPolicyTests.cs;WindowNv12Tests.cs;WindowInputBatchTests.cs" />
-    <Compile Include="../WindowInputBatch.cs" />
+    <Compile Include="WindowPolicyTests.cs;ClipboardPolicyTests.cs;WindowNv12Tests.cs;WindowInputBatchTests.cs;DesktopFitTests.cs" />
+    <Compile Include="../WindowInputBatch.cs;../DesktopFit.cs" />
     <Compile Include="../WindowPolicy.cs;../ClipboardPolicy.cs;../RequestLine.cs;../WindowNv12.cs;../WindowCadence.cs" />
   </ItemGroup>
 </Project>

@@ -98,13 +98,19 @@ internal sealed class WindowTarget : IDisposable
         return match == WindowMatch.Verified;
     }
 
-    // A declined fit must neither activate another desktop nor poison the
-    // stream's input grant. Take one selection snapshot, without retries.
-    internal bool FitSelected() => Desktop.Unlocked() && Selected(out var location, out _) && !location.Inactive;
+    // A tile can be visible locally while its verified HWND belongs to an
+    // inactive Windows desktop. Only nonactivating placement uses this proof;
+    // keyboard and pointer dispatch still require LiveInput on the active one.
+    internal bool FitSelected(out VirtualDesktop location)
+    {
+        location = default;
+        return Desktop.Unlocked() && Selected(out location, out _);
+    }
 
-    internal bool CanFit(Microsoft.Win32.SafeHandles.SafeProcessHandle process, int buttons) =>
-        WindowFit.Resizable(GetWindowLongW(Handle, -16), buttons) && Desktop.InputReady()
-        && Desktop.Uncloaked(Handle) && Eligible(Handle) && Desktop.GetAncestor(Handle, 2) == Handle && Pinned(process);
+    internal bool CanFit(Microsoft.Win32.SafeHandles.SafeProcessHandle process, int buttons, VirtualDesktop location,
+        out bool borderless) =>
+        WindowFit.Resizable(GetWindowLongW(Handle, -16), buttons, Application, out borderless) && Desktop.InputReady()
+        && Desktop.VisibleOn(Handle, location) && Eligible(Handle) && Desktop.GetAncestor(Handle, 2) == Handle && Pinned(process);
 
     internal bool RestoreForFit() => ShowWindowAsync(Handle, SwShowNoActivate);
 

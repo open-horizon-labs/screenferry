@@ -155,9 +155,10 @@ If another device controls the apps, clicks and typing won’t take control away
 
 Drag the grip to the top or bottom edge, or click it to switch edges. **Unpin** hides the bar when you move away. Hover over the small handle to bring it back, or choose **Pin** to keep it visible.
 
-- **Fit Window** resizes the Windows app to the space available in your viewer, leaving room for a pinned strip. It requires mouse control. Click again after resizing the viewer. Some apps restrict their size.
+- **Fit Window** resizes the Windows app once to the viewer’s available pixels, leaving room for a pinned strip. It requires mouse control. Some apps restrict their size.
+- **Auto Fit** is off by default. Turn it on in each viewer you want to follow your layout. After you finish resizing, maximizing or moving between displays, each visible tile fits its own app, including unfocused tiles. This doesn’t take control, switch Windows desktops or change the Windows display resolution. Auto Fit always stays within the Windows work area.
 - **Oversize** is off by default. Check it, then click **Fit Window** to let the app extend past the Windows desktop without changing the display resolution. **You can see off-screen areas but can’t click them.** Uncheck it and click **Fit Window** again to fit within the Windows work area.
-- **Amazon WorkSpaces and Omnissa Horizon** keep the remote desktop inside the clickable Windows work area even with Oversize checked. The viewer scales the picture and pointer together to fill the available space. This doesn’t increase the remote desktop’s native resolution.
+- **Amazon WorkSpaces and Omnissa Horizon** stay inside the clickable Windows work area even with Oversize checked. If the viewer is larger, Screenferry scales the picture and pointer together. For more native pixels, increase the Windows display resolution first, then fit the app.
 - **Send clipboard** copies one text or PNG item to the mapped Windows clipboard. It requires keyboard control and a Clipferry mapping, but not automatic sync. Accept a PNG in Windows. Nothing is typed; paste in the intended field yourself.
 - **Mediaferry** opens device settings. Opening the panel doesn’t start sharing a microphone, speaker or camera.
 
@@ -213,7 +214,11 @@ This is a video encoder budget, not a cap on your data plan. Keyframes can burst
 
 The Windows desktop viewer shows the enabled inputs on a movable strip. **Pause input** releases held keys and buttons without disconnecting or giving another device control. **Resume input** restores only the inputs you selected. **Fullscreen** also works with **F11**. Move or unpin the strip just as you would for an app window.
 
-**Send clipboard** sends one item to a mapped Windows guest when keyboard input is enabled. On a fleet desktop, **Mediaferry** opens the device picker without starting a new share. Fit Window, Oversize and Take control are app-window actions.
+Click **Fit Desktop** in a window or in fullscreen to change the **Windows display resolution** once. Windows uses the closest supported mode for the viewer’s physical pixels, excluding the pinned strip. The strip reports the actual resolution. This can shrink the desktop and reflow open apps for everyone using the VM. Resizing the viewer alone never changes the display.
+
+Fit Desktop requires mouse control, a single active Windows display, the updated signed-in Windows broker and a Clipferry guest mapping for that VM. Clipboard sharing can stay off.
+
+**Send clipboard** sends one item to a mapped Windows guest when keyboard input is enabled. On a fleet desktop, **Mediaferry** opens the device picker without starting a new share. Fit Window, Auto Fit, Oversize and Take control are app-window actions.
 
 ### Receive a full desktop over SSH
 
@@ -287,6 +292,8 @@ Screenferry uses ScreenCaptureKit and VideoToolbox over SSH, not VNC. No changes
 Use the SSH account that owns the running VM in `qemu:///session`. The guest needs a VirtIO graphics adapter, a USB keyboard (`<input type='keyboard' bus='usb'/>`) and preferably an absolute USB tablet. Don’t rely on the default PS/2 keyboard: it shares a controller with the PS/2 mouse, and one unread mouse byte stops all typing. Configure its display as `<graphics type='dbus' p2p='yes'/>` in the libvirt domain XML. Changing graphics on an existing VM requires a cold start; keep a recovery console available until you’ve tested it.
 
 **Ultrawide desktops:** The Linux fleet viewer supports starting at 5120×1080 or 5120×1440 and switching resolutions while connected. Update both the viewer and the fleet host before switching. The VM stream accepts even dimensions up to 5120 pixels wide and 2304 high, within a 4096×2304 pixel budget. Above 4096 pixels wide, the sender uses software H.264 instead of GPU offload.
+
+**Ultrawide Windows apps:** Update the Linux viewer, fleet host and window filter **before** the Windows broker and relay. Older components may reject wide frames or ignore wide Fit requests. With Text clarity or the raw NV12 path, 5120×1600 fits the same budget, including codec padding; 5120×2160 scales down. Above 4096 pixels wide the filter uses software H.264. The built-in Windows H.264 encoder stays limited to 4096 pixels wide.
 
 **Two screens for one Windows session:** Give Windows two single-head VirtIO adapters named `ua-screenferry` and `ua-screenferry-aux`. Install the signed display drivers and choose **Extend these displays** in Windows. Pick one setup in the fleet host’s `[windows]` section:
 
