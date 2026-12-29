@@ -1253,19 +1253,18 @@ class FleetTests(unittest.TestCase):
                 sway('border none')
                 eventually(lambda: (n := title(caption))['rect']['y'] == 0 and n['border'] == 'none')
                 resize(901, 563, caption, 'lime', 1)
-                cursor(-481)  # No fit or guest events while another viewer controls.
-                self.assertEqual(record(include_reports=True)[0], 6, 'Disabled Fit must not claim control')
-                title(caption)
-                cursor(-82)  # The baton request is an ordering barrier.
+                cursor(-524)  # Scale alone must not take control.
+                self.assertEqual(record(include_reports=True)[0], 6)
+                cursor(-481)  # Explicit Fit requests control, not a guest click.
                 self.assertEqual(record(), (26, 1, 1))
                 peer.sendall(baton_state(2, 1))
                 self.assertEqual(record(), (26, 2, 2))
                 self.assertEqual(record(), (19, 0, 3))
                 title('You have control')
-                fit(901, 563, pinned=True)
-                cursor(-524)  # Scale is local until Fit; no remote pointer or resize.
-                guest_click(450, 303)
-                fit(901, 563, pinned=True, percent=75)
+                width = 0x8000 | ((901 * scale * 75 // 100) & ~1)
+                height = (519 * scale * 75 // 100) & ~1
+                self.assertEqual(record(), (5, (width << 16) | height, 2))
+                guest_click(450, 303)  # No duplicate Fit or leaked toolbar input.
                 cursor(-524)
                 fit(901, 563, pinned=True, percent=50)
                 cursor(-524)  # Return to native pixels.
@@ -1360,6 +1359,23 @@ class FleetTests(unittest.TestCase):
         eventually(lambda: not title('You have control')['fullscreen_mode'])
         for _ in range(2):
             self.assertEqual(record(include_reports=True)[0], 6, 'Disabling Auto Fit must cancel pending sizing')
+
+    @unittest.skipUnless(shutil.which('wayland-scanner') and shutil.which('cc'), 'Needs Wayland seat tools')
+    def test_baton_fit_cancels_on_focus_loss_before_grant(self):
+        peer, _, workspace, _, record, title, _, click = self.controlled_window('--baton', 2, pointer=True)
+        peer.sendall(baton_state(1, 0) + struct.pack('>IQ', 0, 0x5346490202))
+        title('Click or type')
+        click(-728)
+        self.assertEqual(record(), (26, 1, 1))
+        workspace(2)
+        workspace(1)
+        peer.sendall(baton_state(2, 1))
+        self.assertEqual(record(), (26, 2, 2))
+        self.assertEqual(record(), (19, 0, 2))
+        title('You have control')
+        click(-98)
+        self.assertEqual(record(), (19, 0, 0), 'Fit must not survive focus loss')
+        self.assertEqual(record(), (26, 2, 0))
 
     @unittest.skipUnless(shutil.which('wayland-scanner') and shutil.which('cc'), 'Needs Wayland seat tools')
     def test_baton_toolbar_fit_requires_mouse_role(self):
