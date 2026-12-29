@@ -3,24 +3,32 @@
 #include <SDL.h>
 #include <pango/pangocairo.h>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <memory>
 #include <stdexcept>
 #include <string>
 #include <tuple>
+#include <type_traits>
 
 namespace sf {
 
 enum class Control { Waiting, Watching, Yours, Paused, Busy, Taking, Returning };
-enum class BarAction { Idle, Move, Oversize, Fit, AutoFit, Clipboard, TypeClipboard, Media, Pin, Baton, Reveal, Pause, Fullscreen, FitDesktop };
+enum class BarAction { Idle, Move, Oversize, Fit, AutoFit, Clipboard, TypeClipboard, Media, Pin, Baton, Reveal, Pause, Fullscreen, FitDesktop, Password, CancelPassword };
 
 class ControlBar {
 public:
     static constexpr int height = 44, tabHeight = 14, minWidth = 872, appMinWidth = 320;
-    static int barHeight(int width) {
-        return height * (width >= minWidth ? 1 : width >= stackedWidth ? 2 : 3);
+    int layoutWidth(int width) const {
+        return passwordAvailable && width >= minWidth ? width - 104 : width;
+    }
+    int barHeight(int width) const {
+        return height * (layoutWidth(width) >= minWidth ? 1 : width >= stackedWidth ? 2 : 3);
     }
     const bool keyboard, mouse, desktop, mediaAvailable;
+    bool passwordAvailable = false;
+    bool passwordPrompt = false;
+    bool passwordError = false;
 
     ControlBar(bool keys = false, bool pointerRole = false, bool desktop = false, bool mediaAvailable = true)
         : keyboard(keys), mouse(pointerRole), desktop(desktop), mediaAvailable(mediaAvailable) {}
@@ -35,15 +43,14 @@ public:
 
     void reset() { texture.reset(); }
 
-    static BarAction hit(int width, int x, int y, bool collapsed, bool desktop = false,
-                         bool mediaAvailable = true) {
+    BarAction hit(int width, int x, int y, bool collapsed) const {
         if (x < 0 || x >= width) return BarAction::Idle;
         if (collapsed) {
             const int left = tabLeft(width);
             return y >= 0 && y < tabHeight && x >= left && x < left + tabWidth
                 ? BarAction::Reveal : BarAction::Idle;
         }
-        for (const auto &button : buttonsFor(width, desktop)) {
+        for (const auto &button : layout(width)) {
             const int left = button.left(width), top = button.top(width, desktop);
             if (x >= left && x < left + button.width && y >= top + inset && y < top + height - inset)
                 return button.actionFor(desktop, mediaAvailable);
@@ -213,6 +220,35 @@ private:
         return width < regularWidth ? appCompact : appRegular;
     }
 
+    // Drawing and hit testing use the same layout. Keep the pinned strip's
+    // height stable during authorization so the target field never moves.
+    using Layout = std::array<Button, std::extent_v<Buttons> + 1>;
+    Layout layout(int width) const {
+        Layout result{};
+        if (passwordPrompt) {
+            const int row = width < stackedWidth ? 1 : 0;
+            result[0] = {BarAction::CancelPassword, -56, 88, row};
+            return result;
+        }
+        const int available = layoutWidth(width);
+        const auto &base = buttonsFor(available, desktop);
+        std::copy_n(base, std::size(base), result.begin());
+        if (passwordAvailable) {
+            if (width < stackedWidth) {
+                result.back() = {BarAction::Password, 46, 88, 2};
+                for (auto &button : result) {
+                    if (button.action == BarAction::TypeClipboard) button = {button.action, -192, 72, 2};
+                    else if (button.action == BarAction::Clipboard) button = {button.action, -116, 72, 2};
+                    else if (button.action == BarAction::Media) button = {button.action, -40, 72, 2};
+                }
+            } else {
+                const int center = available < minWidth ? -233 : base[1].center - base[1].width / 2 - 54;
+                result.back() = {BarAction::Password, center, 100};
+            }
+        }
+        return result;
+    }
+
     std::unique_ptr<SDL_Texture, decltype(&SDL_DestroyTexture)> texture{nullptr, SDL_DestroyTexture};
     int textureWidth = 0, textureHeight = 0;
     std::tuple<int, Control, BarAction, BarAction, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool> cached{};
@@ -292,7 +328,7 @@ private:
             pango_cairo_show_layout(cr, layout);
         };
         color(warning ? 0xffc368 : 0xf3f7fc);
-        const auto &buttons = buttonsFor(width, desktop);
+        const auto buttons = this->layout(width);
         const int statusLeft = 64;
         int statusRight = width;
         for (const auto &button : buttons) {
@@ -326,9 +362,16 @@ private:
                         ? (state == Control::Paused ? "Resume" : "Pause")
                         : (state == Control::Paused ? "Resume input" : "Pause input");
                     break;
+                case BarAction::Password:
+                    text = hot ? "Password\nCtrl+Alt+P" : "Password";
+                    enabled = canType;
+                    break;
+                case BarAction::CancelPassword:
+                    text = passwordError ? "Dismiss" : hot ? "Cancel\nEsc" : "Cancel";
+                    break;
                 case BarAction::TypeClipboard: text = "Type clipboard"; enabled = canType; break;
                 case BarAction::Clipboard: text = "Send clipboard"; enabled = canSend; break;
-                case BarAction::Media: text = "Mediaferry"; enabled = canMedia; break;
+                case BarAction::Media: text = button.width < 80 ? "Media" : "Mediaferry"; enabled = canMedia; break;
                 case BarAction::Pin: text = pinned ? "Unpin" : "Pin"; break;
                 case BarAction::Baton:
                     enabled = batonEnabled(state);
@@ -363,8 +406,9 @@ private:
                     cairo_restore(cr);
                 }
                 const int indent = checkbox ? 24 : 0;
-                const bool clipboard = action == BarAction::TypeClipboard || action == BarAction::Clipboard;
-                label(text, left + indent, button.width - indent, PANGO_ALIGN_CENTER, clipboard ? 2 : 1);
+                const bool twoLines = action == BarAction::TypeClipboard || action == BarAction::Clipboard ||
+                                      action == BarAction::Password || action == BarAction::CancelPassword;
+                label(text, left + indent, button.width - indent, PANGO_ALIGN_CENTER, twoLines ? 2 : 1);
             } else {
                 color(hot || down ? 0xffffff : 0xb2c6da);
                 for (int x : {-3, 3}) {

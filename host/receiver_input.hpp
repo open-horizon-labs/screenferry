@@ -427,11 +427,10 @@ class Input {
             return {};
         }
 
-        void begin(bool chord) {
-            if (text) return;
+        void begin(bool chord, Clipboard::Text value) {
             fromChord = chord;
             due = now();
-            text = read();
+            text = std::move(value);
             size_t length = text ? strnlen(text.get(), 257) : 0;
             if (!length) result = PasteResult::NoText;
             else if (length > 256) result = PasteResult::TooLarge;
@@ -532,7 +531,7 @@ class Input {
                     auto other = keys;
                     for (auto k : {SDL_SCANCODE_LCTRL, SDL_SCANCODE_RCTRL, SDL_SCANCODE_LALT, SDL_SCANCODE_RALT})
                         other.reset(k);
-                    if (!buttons && other.none()) typing->begin(true);
+                    if (!buttons && other.none() && !typing->text) typing->begin(true, typing->read());
                     return true;
                 }
             } else if (pasteMode == PasteMode::CtrlAltV) {
@@ -665,9 +664,17 @@ public:
         return typing && (typing->text || typing->result != PasteResult::Idle);
     }
     bool pasting() const { return typingClipboard() || clipboard.pending(); }
+    bool canTypeText() const {
+        return typing && focused && !composing && !localV && textKeys.none() && inputIdle();
+    }
+    bool typePassword(Clipboard::Text value) {
+        if (!canTypeText() || clicks.pending() || clicks.warning()) return false;
+        typing->begin(false, std::move(value));
+        return true;
+    }
     bool typeClipboard() {
-        if (!typing || !focused || composing || localV || textKeys.any() || !inputIdle()) return false;
-        typing->begin(false);
+        if (!canTypeText()) return false;
+        typing->begin(false, typing->read());
         return true; // pollPaste reports rejection as well as completion.
     }
     void interruptPaste() {

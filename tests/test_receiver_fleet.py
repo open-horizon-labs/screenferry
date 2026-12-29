@@ -535,7 +535,8 @@ class FleetTests(unittest.TestCase):
 
         return env, center, frame, workspace
 
-    def controlled_window(self, mode, mask, *, text=False, pointer=False, logical=False, join=None, **channels):
+    def controlled_window(self, mode, mask, *, text=False, pointer=False, logical=False, join=None,
+                          password=None, **channels):
         env, center, _, switch = self.visibility_desktop(join)
         if logical:
             # Exercise a renderer whose pixels differ from its input units,
@@ -563,6 +564,8 @@ class FleetTests(unittest.TestCase):
             self.addCleanup(keyboard.terminate)
         peer, video = (self.enterContext(sock) for sock in socket.socketpair())
         command = [receiver.VIEWER, 'Demo', '--fleet', str(mask), mode]
+        if password:
+            command.extend(['--password-profile', *password])
         if text:
             command.append('--text-clarity')
         if mode == '--dynamic' and 'SCREENFERRY_ACTIONS_FD' in channels:
@@ -649,6 +652,112 @@ class FleetTests(unittest.TestCase):
         self.assertEqual(stream.read(1), b'R')
         eventually(lambda: center()[0] > 225)
         return peer, view, workspace, key, record, title, env, cursor
+
+    def password_view(self, *, pointer=False):
+        # A separate, synthetic provider next to the disposable viewer. No
+        # desktop SDK, personal account, real window, clipboard or login.
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        viewer = root / 'screenferry-view'
+        shutil.copy2(receiver.VIEWER, viewer)
+        provider = root / 'screenferry-password-test'
+        provider.write_text('''#!/usr/bin/python3 -I
+import os, select, socket, sys, time
+from pathlib import Path
+assert sys.argv[1:] == ["Test login"]
+s = socket.socket(fileno=3)
+assert s.type == socket.SOCK_SEQPACKET
+assert all(os.readlink("/proc/self/fd/" + str(i)) == "/dev/null" for i in range(3))
+root = Path(__file__).parent
+(root / "requested").touch()
+deadline = time.monotonic() + 5
+while (root / "await-approval").exists() and time.monotonic() < deadline:
+    if select.select([s], [], [], .01)[0]:
+        (root / "canceled").touch()
+        sys.exit()
+s.sendall(b"L" if (root / "missing").exists() else b"Pa!B")
+(root / "answered").touch()
+''')
+        provider.chmod(0o700)
+        with patch.object(receiver, 'VIEWER', viewer):
+            peer, _, workspace, key, record, title, env, click = self.controlled_window(
+                '--baton', 1, text=True, pointer=pointer, password=('test', 'Test login'))
+        peer.sendall(baton_state(1, 1) + struct.pack('>IQ', 0, 0x5346490201))
+        self.assertEqual(record(), (26, 1, 2))
+        self.assertEqual(record(), (19, 0, 1))
+        node = title('You have control')
+        return root, node, peer, workspace, key, record, env, click
+
+    @unittest.skipUnless(shutil.which('wayland-scanner') and shutil.which('cc') and receiver.VIEWER.is_file(),
+                         'Needs private pointer seat and built viewer')
+    def test_password_buttons_after_provider_takes_focus(self):
+        root, node, peer, workspace, _, record, env, click = self.password_view(pointer=True)
+        width = node['window_rect']['width']
+        button = -1001 if width >= 1224 else -774
+        gate = root / 'await-approval'
+        gate.touch()
+        click(button, hover=True)
+        click(button)
+        eventually((root / 'requested').exists)
+        self.assertEqual(record(include_reports=True)[0], 6)
+        click(-56)  # Cancel while approval is pending.
+        eventually((root / 'canceled').exists)
+        (root / 'requested').unlink()
+        click(button)
+        eventually((root / 'requested').exists)
+        workspace(2)  # The desktop approval prompt covers the viewer.
+        self.assertEqual(record(), (19, 0, 0))
+        gate.unlink()
+        eventually((root / 'answered').exists)
+        workspace(1)
+        self.assertEqual(record(), (19, 0, 1))
+        self.assert_password_typed_once(record)
+
+    def assert_password_typed_once(self, record):
+        for action, usage in [(17, 4), (18, 4), (17, 225), (17, 30), (18, 30), (17, 5), (18, 5), (18, 225)]:
+            self.assertEqual(record(), (action, 0, usage))
+        self.assertEqual(record(include_reports=True)[0], 6, 'No duplicate, guest click, Enter, or paste')
+
+    @unittest.skipUnless(shutil.which('wtype') and receiver.VIEWER.is_file(), 'Needs wtype and built viewer')
+    def test_password_shortcut_types_once_and_requires_control(self):
+        root, _, peer, _, key, record, env, _ = self.password_view()
+        gate = root / 'await-approval'
+        gate.touch()
+
+        def shortcut():
+            # Hold the modifiers across viewer polls, as a physical keyboard does.
+            subprocess.run(['wtype', '-P', 'Control_L', '-P', 'Alt_L', '-s', '130',
+                            '-k', 'p', '-s', '130', '-p', 'Alt_L', '-p', 'Control_L'],
+                           env=env, check=True, timeout=3)
+
+        def request():
+            marker = root / 'requested'
+            marker.unlink(missing_ok=True)
+            shortcut()
+            eventually(marker.exists)
+            # Nothing but the shortcut modifiers may reach the guest before approval.
+            while True:
+                event = record(include_reports=True)
+                if event[0] == 6:
+                    break
+                self.assertIn(event, [(a, 0, k) for a in (17, 18) for k in (224, 226)])
+
+        request()
+        key('Escape')
+        eventually((root / 'canceled').exists)
+        (root / 'canceled').unlink()
+        key('z')
+        self.assertEqual(record(), (17, 0, 29))
+        self.assertEqual(record(), (18, 0, 29))
+        request()
+        peer.sendall(baton_state(2, 0))
+        self.assertEqual(record(), (19, 0, 0))
+        peer.sendall(baton_state(3, 1))
+        self.assertEqual(record(), (26, 3, 2))
+        self.assertEqual(record(), (19, 0, 1))
+        eventually((root / 'canceled').exists)
+        request()
+        gate.unlink()
+        self.assert_password_typed_once(record)
 
     @unittest.skipUnless(shutil.which('wtype'), 'Needs wtype')
     def test_baton_legacy_grant_revocation_and_first_key_retake(self):
