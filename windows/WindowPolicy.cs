@@ -240,6 +240,11 @@ internal static class WindowPolicy
         connected && processAlive && thread != 0 && thread == owner.ThreadId && pid == owner.Pid
         && cookie != 0 && marker == cookie;
 
+    // Action 5, subcommand 3, exact ASCII ACTV marker. Ordinary size reports
+    // and capability probes must not activate a window.
+    public static bool ActivationRequest(int mask, int x, int y, int steps) =>
+        mask is 1 or 2 or 3 && x == 0x4143 && y == 0x5456 && steps == 3;
+
     public static bool TakesPointerFocus(int action, int steps) =>
         action is 1 or 8 || (action is 3 or 10 && steps != 0);
 

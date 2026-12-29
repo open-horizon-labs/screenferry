@@ -32,6 +32,7 @@ BACK = record(26, 0, 0, 0)
 SELECT = record(19, 0, 0, 3)
 FIT = record(5, 0x8000 | 1920, 1080, 2)
 OVERSIZE = record(5, 0x8000 | 4096, 0x8000 | 2304, 2)
+ACTIVATE = record(5, 0x4143, 0x5456, 3)
 
 
 def state(value):
@@ -279,6 +280,45 @@ class ApplicationTests(unittest.IsolatedAsyncioTestCase):
         await self.expect(view, echoed(FIT) + echoed(down) + echoed(up))
         self.assertEqual(probe.await_count, 1)
 
+    async def test_activate_needs_controlling_role_and_nothing_held(self):
+        probe = self.enterContext(patch('fleet_vm._supports', return_value=True))
+        view, keys = await self.app_window(A, tailnet.PAD, 1)
+        waiting, peer = await self.app_window(B, tailnet.PHONE, 3)
+        peer.write(baton(1, 2) + SELECT + ACTIVATE + baton(1, 0))
+        await self.expect(waiting, grant(2, 3))
+        # Not yet acknowledged, then acknowledged but with no selected role.
+        keys.write(SELECT + ACTIVATE + baton(1, 2) + record(19, 0, 0, 0) + ACTIVATE + SELECT)
+        for press, release in ((record(1, 120, 90, 0), record(2, 120, 90, 0)),
+                               (record(17, 0, 0, 4), record(18, 0, 0, 4))):
+            forwarded = press if press[0] == 1 else record(17, 30, 0, 0)
+            released = release if release[0] == 2 else record(18, 30, 0, 0)
+            keys.write(press + ACTIVATE + release)
+            await self.expect(view, echoed(forwarded) + echoed(released))
+        probe.assert_not_awaited()
+        # Either role alone suffices. Untagged probes never reach the guest.
+        move = record(0, 63, 14, 0)
+        untagged = record(5, 0, 0, 3) + record(5, 0x5456, 0x4143, 3)
+        keys.write(untagged + record(19, 0, 0, 1) + ACTIVATE
+                   + record(19, 0, 0, 2) + ACTIVATE + move)
+        await self.expect(view, echoed(ACTIVATE) * 2 + echoed(move))
+        self.assertEqual(probe.await_count, 1)
+        # Released control cannot activate, even with the role still selected.
+        keys.write(baton(1, 0))
+        await self.expect(view, grant(2, 0))
+        await self.expect(waiting, grant(3, 0))
+        keys.write(ACTIVATE)
+        peer.write(baton(3, 1))
+        await self.expect(waiting, grant(4, 1))
+        await self.expect(view, grant(3, 3))
+        # Another device holds the seat: a stale Activate stays on the host.
+        keys.write(SELECT + ACTIVATE)
+        peer.write(baton(4, 2) + SELECT + move)
+        await self.expect(waiting, echoed(move))
+        peer.write(baton(4, 0))
+        await self.expect(view, grant(4, 0))
+        keys.write(ACTIVATE + baton(4, 1))
+        await self.expect(view, grant(5, 1))
+
     async def test_window_fit_cannot_cross_a_baton_handoff_during_probe(self):
         started, resume = asyncio.Event(), asyncio.Event()
 
@@ -307,12 +347,12 @@ class ApplicationTests(unittest.IsolatedAsyncioTestCase):
         move = record(0, 120, 90, 0)
         view, keys = await self.send(PREFIX + f'windows {A} 3')
         await self.handshake(view, keys, 'windows-guest-ssh', f'{WIN} --window {A} 3', 3)
-        keys.write(SELECT + FIT + OVERSIZE + move)
+        keys.write(SELECT + FIT + OVERSIZE + ACTIVATE + move)
         await self.expect(view, echoed(move))
         keys.write(record(5, 0, 0, 0))
         self.assertEqual(await asyncio.wait_for(view.read(), 2), b'')
         view, keys = await self.show(B)
-        keys.write(TAKE + SELECT + FIT + OVERSIZE + move)
+        keys.write(TAKE + SELECT + FIT + OVERSIZE + ACTIVATE + move)
         await self.expect(view, state(1) + echoed(move))
         probe.assert_not_awaited()
 

@@ -43,7 +43,18 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable, 
             steps = BinaryPrimitives.ReadInt16BigEndian(record[5..]);
         if (action == 5)
         {
-            if (WindowFit.Decode(mask, x, y, steps) is { } request) Fit(request);
+            if (WindowPolicy.ActivationRequest(mask, x, y, steps))
+            {
+                lock (Seat)
+                {
+                    // Do not turn activation into a content click, or release
+                    // a held button or modifier from another tile mid-gesture.
+                    if (active is not null && (active.buttons != 0 || active.held.Count != 0)) return;
+                    route.Reset();
+                    route.Prepare(this, deliberate: true, keyboard: (mask & 1) != 0);
+                }
+            }
+            else if (WindowFit.Decode(mask, x, y, steps) is { } request) Fit(request);
             return;
         }
         using var seat = Seat.EnterScope();
@@ -136,10 +147,24 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable, 
         nint fg = GetForegroundWindow();
         if (OwnsWindow(fg)) return true;
         if (SetForegroundWindow(target.Handle) && OwnsWindow(GetForegroundWindow())) return true;
+        if (VirtualDesktopSwitch.TryActivate(target.Handle, this))
+        {
+            // A shell acknowledgement isn't input authority. The old window
+            // can own the queue for several frames during the transition.
+            long until = Environment.TickCount64 + 500;
+            do
+            {
+                if (Cancellation.IsCancellationRequested || !target.Pinned(process!)) return false;
+                if (OwnsWindow(GetForegroundWindow())) return true;
+                Thread.Sleep(10);
+            } while (Environment.TickCount64 < until);
+            return false;
+        }
         // The reader runs on a pool thread. AttachThreadInput requires a
         // message queue on both threads, even if this thread owns no windows.
         PeekMessageW(out _, 0, 0, 0, 0);
         uint me = GetCurrentThreadId();
+        fg = GetForegroundWindow();
         uint fgThread = fg != 0 ? GetWindowThreadProcessId(fg, out _) : 0;
         bool attached = fgThread != 0 && fgThread != me && AttachThreadInput(me, fgThread, true);
         try

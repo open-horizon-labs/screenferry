@@ -785,9 +785,14 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
     };
     auto chromeEvent = [&](const SDL_Event &e) {
         if (desktop && strip.enableDesktopFit(desktopFitEligible())) redraw = true;
+        if (!sf::Input::pointerEvent(e.type)) return false;
+        const bool focused = ready && announced && !fleetHidden && !minimized && SDL_GetKeyboardFocus() == window.get();
+        const bool activationReady = baton && focused &&
+            (e.type == SDL_MOUSEBUTTONDOWN || e.type == SDL_MOUSEBUTTONUP) && e.button.button == SDL_BUTTON_LEFT &&
+            canControl() && input.canActivateWindow();
         sf::BarAction action = sf::BarAction::Idle;
-        if (!strip.pointer(window.get(), e, action, redraw)) return false;
-        if (!ready || !announced || fleetHidden || minimized || SDL_GetKeyboardFocus() != window.get()) return true;
+        if (!strip.pointer(window.get(), e, action, redraw, activationReady)) return false;
+        if (!focused) return true;
         if (desktop && action == sf::BarAction::FitDesktop) {
             if (!desktopFitEligible() || strip.interacting() || SDL_GetMouseState(nullptr, nullptr)) return true;
             int reserved;
@@ -804,7 +809,10 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
             strip.control(desktopState());
             setStatus(status);
         } else if (baton && action == sf::BarAction::Baton) changeControl(owner != Control::Yours);
-        else if (baton && action == sf::BarAction::AutoFit) {
+        else if (action == sf::BarAction::Activate) {
+            if (!strip.interacting() && !SDL_GetMouseState(nullptr, nullptr) && canControl())
+                input.activateWindow();
+        } else if (baton && action == sf::BarAction::AutoFit) {
             strip.toggleAutoFit();
             autoFit = {};
             fitFrame.reset();
@@ -875,6 +883,7 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
                         case SDL_WINDOWEVENT_MINIMIZED:
                             viewer.invalidate();
                             input.interruptPaste();
+                            if (baton) strip.cancel();
                             minimized = true;
                             autoFit.hide();
                             fitFrame.reset();
@@ -919,6 +928,7 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
         fleetHidden = fleet && (minimized || hidden);
         if (fleetHidden && !wasHidden) {
             input.focus(false);
+            if (baton) strip.cancel();
             attachPaste(false);
         }
         const bool restored = wasHidden && !fleetHidden;

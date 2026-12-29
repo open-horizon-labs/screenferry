@@ -680,6 +680,16 @@ public:
     }
     bool canClick() const { return focused && (allowed & input::mouse) && inputIdle(); }
     bool canFitDesktop() const { return canClick() && !composing; }
+    bool canActivateWindow() const {
+        return fleet && focused && (allowed & (input::keyboard | input::mouse)) && inputIdle();
+    }
+
+    bool activateWindow() {
+        if (!canActivateWindow()) return false;
+        // The APPS3 ACTV marker is not a Fit request or a role selection.
+        send(5, 0x4143, 0x5456, 3);
+        return true;
+    }
     bool canFitWindow(bool localFocus) const {
         return fleet && (allowed & input::mouse) && localFocus == focused && inputIdle();
     }

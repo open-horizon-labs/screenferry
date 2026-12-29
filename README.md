@@ -149,6 +149,8 @@ On Windows, you can keep viewers open for apps on different virtual desktops. **
 
 Choose keyboard and mouse separately for each window. With the corresponding control enabled, pressing a key, clicking or scrolling switches to that app’s desktop if needed, without moving the app. Hovering or releasing a key or mouse button doesn’t switch desktops. Anyone viewing the full Windows desktop sees the switch. Windows still has only one foreground app at a time: Screenferry sends input only when Windows is unlocked and it can verify that the selected app is in the foreground.
 
+**Activate** brings the selected Windows app and its desktop to the foreground without clicking inside the app. Use it when you have control but another Windows window has focus. Switching local tiles or using Auto Fit alone won’t change Windows focus.
+
 **Passing control between devices.** Open a Windows fleet app with keyboard or mouse enabled. If nobody else has control, you get it automatically. Switch between your apps without a handoff. Each window keeps its own keyboard and mouse permissions. **Find windows** includes minimized windows; choosing one for interactive use restores it without switching desktops. Listing alone never restores a window.
 
 If another device controls the apps, clicks and typing won’t take control away. Use **Take control** (F8) on the floating strip at any time. The other device can keep watching and need not release first. **Release control** (F9) leaves the seat free until someone opens or uses a window. Full desktops and older viewers with input can’t be preempted; disconnect them or reconnect view-only first. Direct SSH connections don’t use this gateway.

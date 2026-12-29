@@ -245,6 +245,13 @@ Check(!WindowPolicy.PinnedOwner(owner, true, true, 42, 9, 17, 17), "Reparented t
 Check(!WindowPolicy.PinnedOwner(owner, true, true, 42, 8, 17, 0), "Lost HWND property accepted");
 Check(!WindowPolicy.PinnedOwner(owner, true, true, 42, 8, 17, 19), "New HWND property revived old input");
 
+foreach (int mask in new[] { 1, 2, 3 })
+    Check(WindowPolicy.ActivationRequest(mask, 0x4143, 0x5456, 3), "A permitted app panel could not activate");
+Check(!WindowPolicy.ActivationRequest(0, 0x4143, 0x5456, 3)
+    && !WindowPolicy.ActivationRequest(2, 0x4143, 0x5456, 2)
+    && !WindowPolicy.ActivationRequest(3, 0x4143, 0x5457, 3)
+    && !WindowPolicy.ActivationRequest(3, 1920, 1080, 3), "An ungranted app or unrelated probe could switch desktops");
+
 // Count expensive acquisitions, not wall-clock time on the host running the test.
 var seat = new PolicySeat();
 var route = new InputRoute();

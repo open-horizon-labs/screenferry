@@ -25,6 +25,8 @@ _BATON_STATE = 0x5346430300000000  # APPS3: 30-bit attachment epoch + two state 
 _STALL = 8
 _FRAME_TIMEOUT = 10
 _RELEASE = _RECORD.pack(4, 0, 0, 0)
+# An explicit Activate press on an app viewer: app probe tagged 'ACTV', not a Fit.
+_ACTIVATE = _RECORD.pack(5, 0x4143, 0x5456, 3)
 
 
 def _check(valid):
@@ -487,6 +489,10 @@ async def _session(peer, tablet, source, sink, valid, allowed, extra_input, adap
     def can_fit():
         return baton.armed and inputs.selected & BITS['mouse'] and not any(inputs.buttons.values())
 
+    def can_activate():
+        return (baton.armed and inputs.selected & (BITS['keyboard'] | BITS['mouse'])
+                and not any(inputs.buttons.values()) and not any(inputs.held.values()))
+
     async def controls():
         nonlocal flow
         fit_supported = None
@@ -522,16 +528,23 @@ async def _session(peer, tablet, source, sink, valid, allowed, extra_input, adap
                     _, epoch, action = _REPORT.unpack(record)
                     baton.command(epoch, action)
                     continue
-                if record[0] == 5 and fit_probe and _window_fit(record):
-                    if not can_fit():
+                allowed_now = None
+                if fit_probe:
+                    if record == _ACTIVATE:
+                        allowed_now = can_activate
+                    elif record[0] == 5 and _window_fit(record):
+                        allowed_now = can_fit
+                if allowed_now:
+                    if not allowed_now():
                         continue
                     if fit_supported is None:
                         # Another viewer can take the seat while SSH is running.
                         epoch = baton.epoch
                         fit_supported = await fit_probe()
                         _check(valid)
-                        if epoch != baton.epoch or not can_fit():
+                        if epoch != baton.epoch or not allowed_now():
                             continue
+                    # Brokers that fit windows but predate Activate ignore it.
                     if fit_supported:
                         sink.write(record)
                         await _drain(sink, 'application')

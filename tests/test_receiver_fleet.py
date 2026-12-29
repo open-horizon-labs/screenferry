@@ -797,6 +797,21 @@ class FleetTests(unittest.TestCase):
         self.assertEqual(record(), (26, 6, 0))
 
     @unittest.skipUnless(shutil.which('wayland-scanner') and shutil.which('cc'), 'Needs Wayland seat tools')
+    def test_activate_brings_forward_only_the_controlled_app_without_content_input(self):
+        for mask in (1, 2, 3):
+            with self.subTest(mask=mask):
+                peer, _, _, _, record, title, _, click = self.controlled_window('--baton', mask, pointer=True)
+                peer.sendall(baton_state(1, 1) + struct.pack('>IQ', 0, 0x5346490200 | mask))
+                self.assertEqual(record(), (26, 1, 2))
+                self.assertEqual(record(), (19, 0, mask))
+                title('You have control')
+                click(-146)
+                self.assertEqual(record(), (5, 0x41435456, 3))
+                click(-98)  # Release remains separate, and orders any leaked guest events.
+                self.assertEqual(record(), (19, 0, 0))
+                self.assertEqual(record(), (26, 1, 0))
+
+    @unittest.skipUnless(shutil.which('wayland-scanner') and shutil.which('cc'), 'Needs Wayland seat tools')
     def test_baton_first_click_after_focus_return_and_toolbar_retake(self):
         peer, _, workspace, _, record, title, _, click = self.controlled_window('--baton', 3, pointer=True)
         peer.sendall(baton_state(1, 1) + struct.pack('>IQ', 0, 0x5346490203))
