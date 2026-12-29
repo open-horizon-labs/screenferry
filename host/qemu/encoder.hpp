@@ -76,6 +76,7 @@ class QemuEncoder {
     x264_picture_t picture{};
     int applied_kbps = 0;
     int64_t refine_at = 0;
+    int64_t encoded_at = 0;
     std::vector<float> motion_offsets, still_offsets;
 
     void send_bytes(const uint8_t *data, size_t size);
@@ -106,6 +107,8 @@ public:
     int frame(const Image& image, const QemuRate& rate);
     // Monotonic microseconds, zero when there is no outstanding correction.
     int64_t refinement() const { return refine_at; }
+    // The display packet carries the low 48 bits of this monotonic time.
+    int64_t encodedAt() const { return encoded_at; }
     int refine(const QemuRate& rate);
     // SFNB already carries tightly packed NV12. Borrow it without conversion.
     int frame_nv12(int w, int h, uint8_t *pixels, const QemuRate& rate);

@@ -168,6 +168,10 @@ Drag the grip to the top or bottom edge, or click it to switch edges. **Unpin** 
 
 Automatic switching is enabled on Windows 11 builds 26200 and 26300. On other builds, or if Screenferry can’t verify the destination, switch desktops inside Windows before controlling the app. Uncheck both keyboard and mouse for view only. Protected apps may refuse capture. There’s no desktop fallback.
 
+**Diagnosing typing delay.** For a short Text Clarity test, create a private `screenferry-timing` directory under `$XDG_RUNTIME_DIR` on the viewer and fleet host (mode `0700`), and a `Screenferry\timing` directory under `%LOCALAPPDATA%` on Windows. Create an empty `arm` file in each directory immediately before opening the app viewer. Only new attachments participate. Use spaced taps in an empty field and avoid sensitive work: the logs contain key-down times, frame timing, sizes and identifiers, not key values, titles or images. Remove `arm` on all three machines to stop recording; it expires after five minutes. Delete the logs after analysis.
+
+Match the Windows and filter logs by delta sequence and compressed size, then match the filter’s encoding timestamp (low 48 bits) to the viewer’s presented frame tag. Calculate elapsed microseconds **within each machine**, not between their clocks. A blinking cursor or animation can change a frame without displaying a keystroke.
+
 **To start a Windows app**, choose **Find apps**, search the signed-in user’s Start menu, and choose **Start or open app**. No manual app list is needed. Screenferry reuses a matching window, restores a minimized one, or asks Windows to start the app. If several windows match, choose one. If the app takes a while to appear or replaces its sign-in window, choose **Find windows** again.
 
 For fleet access the host needs an explicit route to each signed-in guest with an updated Screenferry host. Use the guest’s SSH alias, **not** its hypervisor. Set only the routes you use in the tailnet listener configuration:

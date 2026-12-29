@@ -1,6 +1,8 @@
 // SSH broker or DCS6/DCS7 fleet display on stdin, reverse channel on stdout.
 #include "receiver_strip.hpp"
 #include "receiver_decoder.hpp"
+#include "receiver_timing.hpp"
+#include <array>
 #include "receiver_input.hpp"
 #include "receiver_texture.hpp"
 #include "receiver_visibility.hpp"
@@ -41,6 +43,7 @@ struct Feedback {
     int64_t tag = AV_NOPTS_VALUE;
     uint16_t decodeUS = 0;
     uint64_t mode = 0;
+    int64_t pts = AV_NOPTS_VALUE, receiveUS = 0, decodedUS = 0;
 };
 
 enum class ControlMode { Regular, Show, Baton };
@@ -64,6 +67,7 @@ const char *controlNotice(Control state, bool baton) {
 class Stream {
     const bool dynamic, nativeText;
     const ControlMode controlMode;
+    const sf::Timing *timing;
     std::atomic<uint32_t> batonEpoch{0};
     const sf::HevcOffer &offer;
     const std::optional<unsigned> fleet;
@@ -151,6 +155,11 @@ class Stream {
 
         if (fleet) reply("Y", 1);
         bool received = false, reports = false;
+        // Match by decoded PTS even when the decoder buffers or reorders.
+        // A missing match omits the sample rather than guessing its arrival.
+        struct Arrival { int64_t pts, time; };
+        std::array<Arrival, 64> arrivals;
+        size_t count = 0;
         while (!stopping) {
             // Each >IQ record contains one Annex B access unit. Present as
             // soon as decoded, without scheduling by the broker's timestamp.
@@ -228,9 +237,16 @@ class Stream {
             }
             // Carry the actual frame tag through decode/reordering. Only a
             // presented picture gets an ACK, not a superseded queued frame.
-            if (reports && !eof) packet->pts = AV_RB32(header + 8);
+            const bool tracing = timing && timing->enabled();
+            if (tracing && !eof) {
+                packet->pts = AV_RB64(header + 4);
+                arrivals[count++ % arrivals.size()] = {packet->pts, sf::Timing::now()};
+            } else if (reports && !eof) {
+                packet->pts = AV_RB32(header + 8);
+            }
             auto started = reports ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             decoder.decode(eof ? nullptr : packet, decoded, [&] {
+                const auto decodedUS = tracing ? sf::Timing::now() : 0;
                 if (decoded->width > 8192 || decoded->height > 8192 || decoded->decode_error_flags ||
                     ((!dynamic || fleet || !received) && (decoded->width != w || decoded->height != h)))
                     throw std::runtime_error("Invalid remote picture");
@@ -244,9 +260,21 @@ class Stream {
                 if (reports) {
                     auto elapsed = std::chrono::steady_clock::now() - started;
                     auto us = std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count();
-                    feedback = {latest->pts, uint16_t(std::min<int64_t>(us, 65535))};
+                    feedback.tag = latest->pts == AV_NOPTS_VALUE ? AV_NOPTS_VALUE : int64_t(uint32_t(latest->pts));
+                    feedback.decodeUS = uint16_t(std::min<int64_t>(us, 65535));
                 }
                 feedback.mode = mode;
+                feedback.pts = AV_NOPTS_VALUE;
+                if (tracing) {
+                    for (size_t i = 0; i < std::min(count, arrivals.size()); ++i) {
+                        const auto &arrival = arrivals[(count - 1 - i) % arrivals.size()];
+                        if (arrival.pts != latest->pts) continue;
+                        feedback.pts = arrival.pts;
+                        feedback.receiveUS = arrival.time;
+                        feedback.decodedUS = decodedUS;
+                        break;
+                    }
+                }
                 if (empty) wake();
             });
             av_packet_unref(packet);
@@ -255,8 +283,9 @@ class Stream {
     }
 
 public:
-    Stream(bool dynamic, const sf::HevcOffer &offer, std::optional<unsigned> roles, ControlMode controlMode, bool nativeText)
-        : dynamic(dynamic), nativeText(nativeText), controlMode(controlMode), offer(offer), fleet(roles) {}
+    Stream(bool dynamic, const sf::HevcOffer &offer, std::optional<unsigned> roles, ControlMode controlMode,
+           bool nativeText, const sf::Timing *timing = nullptr)
+        : dynamic(dynamic), nativeText(nativeText), controlMode(controlMode), timing(timing), offer(offer), fleet(roles) {}
 
     void presented() {
         rendered = true;
@@ -619,10 +648,13 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
         uint8_t hello[]{version, uint8_t(w >> 8), uint8_t(w), uint8_t(h >> 8), uint8_t(h)};
         reply(hello, sizeof hello);
     }
-    auto stream = std::make_unique<Stream>(dynamic, hevc, fleet, controlMode, nativeText);
+    sf::Timing timing;
+    if (baton) timing.open("viewer");
+    auto *trace = timing.enabled() ? &timing : nullptr;
+    auto stream = std::make_unique<Stream>(dynamic, hevc, fleet, controlMode, nativeText, trace);
     stream->start();
     sf::Input input(paste.value_or(-1), [] { return sf::Clipboard::Text(SDL_GetClipboardText(), SDL_free); },
-                    fleet, sshRoles, pasteMode, writeClipboard, sf::Clipboard::bootTime, nativeText);
+                    fleet, sshRoles, pasteMode, writeClipboard, sf::Clipboard::bootTime, nativeText, trace);
     bool ready = false, announced = false, reconnecting = false;
     bool minimized = false, fleetHidden = false;
     Control owner = Control::Waiting;
@@ -1060,6 +1092,8 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
         if (pollAutoFit()) redraw = true;
         if (updated) {
             picture.draw();
+            if (report.pts != AV_NOPTS_VALUE)
+                timing.record('P', {report.pts, report.receiveUS, report.decodedUS, sf::Timing::now()});
             if (was444 != picture.fullChroma()) setStatus(status);
             if (!ready) {
                 ready = true;

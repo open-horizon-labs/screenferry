@@ -2,6 +2,7 @@
 #include "ipad_input_state.hpp"
 #include "receiver_fit.hpp"
 #include "receiver_text.h"
+#include "receiver_timing.hpp"
 
 #include <SDL.h>
 #include <algorithm>
@@ -343,6 +344,7 @@ class Input {
     const unsigned allowed;
     const PasteMode pasteMode;
     const bool nativeText;
+    Timing *timing;
     bool composing = false;
     Uint16 textMods = 0;
     std::bitset<SDL_NUM_SCANCODES> keys;
@@ -601,9 +603,11 @@ public:
     explicit Input(int socket = -1, Clipboard::Reader reader = nullptr,
                    std::optional<unsigned> roles = {}, unsigned sshRoles = input::keyboard | input::mouse,
                    PasteMode mode = PasteMode::Standard, Clipboard::Writer writer = nullptr,
-                   Clipboard::Clock clock = Clipboard::bootTime, bool localText = false)
+                   Clipboard::Clock clock = Clipboard::bootTime, bool localText = false,
+                   Timing *viewerTiming = nullptr)
         : fleet(roles), allowed(roles.value_or(sshRoles)), pasteMode(mode),
           nativeText(localText && !fleet && (allowed & input::keyboard)),
+          timing(viewerTiming),
           clipboard(socket, (allowed & input::keyboard) ? reader : nullptr, writer, clock) {
         if (mode == PasteMode::Kvm && !fleet && (allowed & input::keyboard) && reader)
             typing.emplace(KvmTyping{reader, clock});
@@ -749,6 +753,7 @@ public:
             }
             if ((allowed & input::keyboard) && !e.key.repeat && unsigned(key) < keys.size() &&
                 keys[key] != down && sendKey(key, down)) {
+                if (down && timing && timing->enabled()) timing->record('K', {Timing::now()});
                 keys[key] = down;
                 auto mod = e.key.keysym.mod;
                 if (down && (mod & KMOD_CTRL) && !(mod & (KMOD_ALT | KMOD_GUI | KMOD_MODE)) &&

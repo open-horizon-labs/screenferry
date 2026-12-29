@@ -145,6 +145,8 @@ internal static class WindowStream
         using var timer = new FrameTimer();
         using var end = new CancellationTokenSource();
         input.Cancellation = end.Token;
+        using var timing = mode == BgraMode ? WindowTiming.Open() : null;
+        input.Timing = timing;
         byte[] packet = Array.Empty<byte>();
         bool first = true;
         long nextCheck = 0;
@@ -174,10 +176,11 @@ internal static class WindowStream
             Send(packet.AsMemory(0, length));
         }
 
-        void Send(ReadOnlyMemory<byte> frame)
+        void Send(ReadOnlyMemory<byte> frame, long packed = 0)
         {
             ValidateFrame(Stopwatch.GetElapsedTime(0).Ticks);
             end.CancelAfter(4000);
+            long validated = packed != 0 ? timing!.Stamp() : 0;
             pipe.WriteAsync(frame, end.Token).AsTask().GetAwaiter().GetResult();
             end.CancelAfter(Timeout.Infinite);
             if (first)
@@ -185,6 +188,7 @@ internal static class WindowStream
                 target.Presented();
                 Volatile.Write(ref first, false);
             }
+            if (validated != 0) timing!.Sent(frame.Length - 12, packed, validated);
         }
 
         Action<ReadOnlySpan<byte>>? write = mode == StreamMode ? WriteH264 : null;
@@ -214,9 +218,9 @@ internal static class WindowStream
                 if (write != null) capture.Encode(write);
                 else
                 {
-                    var data = capture.ReadDelta(mode == BgraMode);
+                    var data = capture.ReadDelta(mode == BgraMode, timing);
                     frame = !data.IsEmpty;
-                    if (frame) Send(data);
+                    if (frame) Send(data, timing?.Stamp() ?? 0);
                 }
                 // H.264 can emit zero or several packets. Only Send counts as
                 // a check, not a capture attempt or a cadence slot.

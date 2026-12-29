@@ -860,6 +860,38 @@ class FleetTests(unittest.TestCase):
         self.assertEqual(record(), (19, 0, 0), 'A click pending across focus loss must not replay')
         self.assertEqual(record(), (26, 2, 0))
 
+    @unittest.skipUnless(os.getuid() and receiver.VIEWER.is_file() and all(shutil.which(c) for c in
+                         ('sway', 'swaymsg', 'grim', 'ffmpeg', 'wtype')), 'Needs private Sway viewer')
+    def test_baton_timing_tracks_actual_display_tags_without_key_values(self):
+        env = private_desktop(self)
+        folder = Path(env['XDG_RUNTIME_DIR'], 'screenferry-timing')
+        folder.mkdir(mode=0o700)
+        (folder / 'arm').touch()
+        keyboard = self.enterContext(subprocess.Popen(['wtype', '-s', '30000'], env=env))
+        self.addCleanup(keyboard.terminate)
+        peer, view, _, key, record, title, _, _ = self.controlled_window('--baton', 1, join=env)
+        peer.sendall(baton_state(1, 0) + struct.pack('>IQ', 0, 0x5346490201))
+        title('Click or type')
+        key('z')
+        self.assertEqual(record(), (26, 1, 1))
+        peer.sendall(baton_state(2, 1))
+        self.assertEqual(record(), (26, 2, 2))
+        self.assertEqual(record(), (19, 0, 1))
+        self.assertEqual(record(), (17, 0, 29))
+        self.assertEqual(record(), (18, 0, 29))
+        tag = (1 << 47) + 77
+        peer.sendall(video_frame(env, 'lime', tag))
+        trace = folder / f'viewer-{view.pid}.log'
+        eventually(lambda: f'P {tag} ' in trace.read_text())
+        rows = [line.split() for line in trace.read_text().splitlines()]
+        self.assertEqual([row[0] for row in rows], ['P', 'K', 'P'])
+        self.assertEqual(len(rows[1]), 2)
+        sent = int(rows[1][1])
+        self.assertLessEqual(int(rows[0][-1]), sent)
+        timeline = [sent, *map(int, rows[2][2:])]
+        self.assertEqual(len(timeline), 4)
+        self.assertEqual(timeline, sorted(timeline))
+
     @unittest.skipUnless(shutil.which('wtype'), 'Needs wtype')
     def test_baton_first_chord_does_not_leave_shift_held(self):
         peer, _, _, _, record, title, env, _ = self.controlled_window('--baton', 1)

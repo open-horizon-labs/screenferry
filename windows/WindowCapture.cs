@@ -149,9 +149,9 @@ internal sealed unsafe class WindowCapture : IDisposable
         finally { Restore(mapped); }
     }
 
-    public ReadOnlyMemory<byte> ReadDelta(bool bgra)
+    public ReadOnlyMemory<byte> ReadDelta(bool bgra, WindowTiming? timing)
     {
-        if (!Poll()) return default;
+        if (!Poll(timing)) return default;
         delta ??= new WindowDelta();
         var video = new WindowNv12(size.Width, size.Height);
         var mapped = Map();
@@ -171,10 +171,13 @@ internal sealed unsafe class WindowCapture : IDisposable
         return frame;
     }
 
-    private bool Poll()
+    private bool Poll(WindowTiming? timing = null)
     {
         if (target.Minimized) throw new UnauthorizedAccessException();
-        bool fresh = PollSurface();
+        // A toolbar move or dismissal can change the composite without
+        // either pool returning a frame. Never reuse the previous stamp.
+        timing?.Selected(timing.Stamp(), 0);
+        bool fresh = PollSurface(timing);
         if (staging == 0) return false;
         // A static VDI surface may never repaint when its toolbar appears,
         // animates or closes. Poll the small owned surface independently.
@@ -189,7 +192,7 @@ internal sealed unsafe class WindowCapture : IDisposable
             if (toolbar != null)
             {
                 if (!toolbar.ToolbarPosition(out var bounds, out var bar)) return DropToolbar() || fresh;
-                bool updated = toolbar.PollSurface();
+                bool updated = toolbar.PollSurface(fresh ? null : timing);
                 var previous = overlay;
                 overlay = default;
                 if (writable && toolbar.staging != 0 && bounds.Width == size.Width && bounds.Height == size.Height &&
@@ -219,10 +222,11 @@ internal sealed unsafe class WindowCapture : IDisposable
         return visible;
     }
 
-    private bool PollSurface()
+    private bool PollSurface(WindowTiming? timing)
     {
         nint frame = NextFrame();
         if (frame == 0) return false;
+        long polled = timing?.Stamp() ?? 0;
         Size current;
         try
         {
@@ -231,12 +235,27 @@ internal sealed unsafe class WindowCapture : IDisposable
             nint newer = NextFrame();
             if (newer != 0)
             {
+                polled = timing?.Stamp() ?? 0;
                 Close(ref frame);
                 frame = newer;
             }
             Check(((delegate* unmanaged[Stdcall]<nint, Size*, int>)Method(frame, 8))(frame, &current));
             current.Validate();
-            if (current.Equals(size)) return TryCopy(frame);
+            if (current.Equals(size))
+            {
+                if (!TryCopy(frame)) return false;
+                if (polled != 0)
+                {
+                    // IDirect3D11CaptureFrame.SystemRelativeTime is QPC
+                    // in 100 ns ticks. Only attribute main-window captures.
+                    long ticks = 0;
+                    if (popup == 0 && ((delegate* unmanaged[Stdcall]<nint, long*, int>)Method(frame, 7))(
+                            frame, &ticks) < 0) ticks = 0;
+                    long wgc = ticks / 10;
+                    timing!.Selected(polled, wgc > 0 && wgc <= polled ? wgc : 0);
+                }
+                return true;
+            }
         }
         finally { Close(ref frame); }
         // Recreate can leave WARP with only a clipped, old-size surface

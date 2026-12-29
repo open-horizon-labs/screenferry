@@ -9,6 +9,8 @@ import socket
 import struct
 import subprocess as sp
 import sys
+import tempfile
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -26,6 +28,43 @@ def block(magic, w, h, data):
 @unittest.skipUnless(FILTER.exists() and shutil.which('brotli') and shutil.which('ffmpeg'),
                      'Requires window-filter, brotli and ffmpeg')
 class WindowFilterTests(unittest.TestCase):
+    def test_armed_timing_matches_source_blocks_and_actual_picture_tags(self):
+        blocks = [block(b'SFBG', 320, 240, color * (320 * 240))
+                  for color in (b'\0\0\xff\xff', b'\xff\0\xff\0')]
+        with tempfile.TemporaryDirectory() as runtime:
+            directory = Path(runtime, 'screenferry-timing')
+            directory.mkdir(mode=0o700)
+            arm = directory / 'arm'
+
+            def encode():
+                return io.BytesIO(sp.check_output([FILTER, '--text-clarity'], input=b''.join(blocks),
+                                                   env=dict(os.environ, XDG_RUNTIME_DIR=runtime), timeout=5))
+
+            encode()
+            arm.touch()
+            os.utime(arm, (time.time() - 360, time.time() - 360))
+            encode()
+            self.assertFalse(list(directory.glob('*.log')))
+            arm.touch()
+            wire = encode()
+            path, = directory.glob('filter-*.log')
+            self.assertEqual(path.stat().st_mode & 0o077, 0)
+            records = [line.split() for line in path.read_text().splitlines()]
+            blocks_seen = [list(map(int, fields)) for kind, *fields in records if kind == 'D']
+            self.assertEqual([fields[:2] for fields in blocks_seen],
+                             [[i, len(data) - 12] for i, data in enumerate(blocks, 1)])
+            wire.read(12)
+            for kind, *fields in records:
+                if kind == 'D':
+                    continue
+                sequence, start, encoded, sent, size = map(int, fields)
+                self.assertIn(kind, ('E', 'R'))
+                self.assertEqual(struct.unpack('>IQ', wire.read(12)), (size, encoded & ((1 << 48) - 1)))
+                self.assertEqual(len(wire.read(size)), size)
+                stamps = [*blocks_seen[sequence - 1][2:], start, encoded, sent]
+                self.assertEqual(stamps, sorted(stamps))
+            self.assertFalse(wire.read(1))
+
     def test_chroma_survives_guest_delta_and_resize(self):
         # One-pixel red and blue strokes, swapped by the second block. A
         # 4:2:0 conversion followed by 4:4:4 upsampling cannot reproduce these.

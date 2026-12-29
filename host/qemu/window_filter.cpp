@@ -1,4 +1,5 @@
 #include "encoder.hpp"
+#include "receiver_timing.hpp"
 #include <brotli/decode.h>
 #include <cerrno>
 #include <csignal>
@@ -41,6 +42,9 @@ int main(int argc, char **argv) {
         const std::atomic<bool> stopping{false};
         sf::QemuEncoder encoder(STDOUT_FILENO, stopping, options);
         const sf::QemuRate rate(options.low_bandwidth, 30);
+        sf::Timing timing;
+        if (options.text_clarity) timing.open("filter");
+        int64_t sequence = 0;
         std::unique_ptr<uint8_t[]> pixels, delta, block;
         size_t capacity = 0, block_capacity = 0;
         int width = 0, height = 0;
@@ -57,6 +61,11 @@ int main(int argc, char **argv) {
                 const int bytes = pending
                     ? encoder.frame({width, height, width * 4, DRM_FORMAT_XRGB8888, pixels.get()}, rate)
                     : encoder.refine(rate);
+                // Delta sequence joins the guest trace. The encoder timestamp
+                // joins the picture actually presented, even after coalescing.
+                if (bytes && timing.enabled())
+                    timing.record(pending ? 'E' : 'R',
+                                  {sequence, start, encoder.encodedAt(), av_gettime_relative(), bytes});
                 const auto cost = int64_t(bytes) * 8000 / rate.kbps();
                 if (cost > 1000000 / rate.fps) next = start + cost;
             } else
@@ -81,6 +90,7 @@ int main(int argc, char **argv) {
         };
         uint8_t header[12];
         while (read_exact(header, sizeof header, wait, true)) {
+            const auto header_at = timing.enabled() ? av_gettime_relative() : 0;
             const int w = AV_RB16(header + 4), h = AV_RB16(header + 6);
             if (std::memcmp(header, options.text_clarity ? "SFBG" : "SFNB", 4) ||
                 !sf::supported_size(w, h) ||
@@ -97,6 +107,7 @@ int main(int argc, char **argv) {
                 block.reset(new uint8_t[block_capacity]);
             }
             read_exact(block.get(), compressed, wait);
+            const auto received_at = header_at ? av_gettime_relative() : 0;
             if (bytes > capacity) {
                 // libswscale SIMD loads may extend beyond the last BGRA pixel.
                 pixels.reset(new uint8_t[bytes + (options.text_clarity ? 64 : 0)]);
@@ -112,6 +123,8 @@ int main(int argc, char **argv) {
                 for (size_t i = 0; i < bytes; ++i) pixels[i] ^= delta[i];
             width = w;
             height = h;
+            if (header_at)
+                timing.record('D', {++sequence, int64_t(compressed), header_at, received_at, av_gettime_relative()});
             if (options.low_bandwidth || options.text_clarity) pending = true;
             else emit();
         }

@@ -35,10 +35,12 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable, 
     private int rendererPid;
     private bool captured, activating;
     internal CancellationToken Cancellation { private get; set; }
+    internal WindowTiming? Timing { private get; set; }
 
     public void Consume(ReadOnlySpan<byte> record)
     {
         if (record.Length != 7) throw new InvalidDataException();
+        long arrival = Timing != null && record[0] == 17 && (mask & 1) != 0 ? Timing.Stamp() : 0;
         int action = record[0], x = BinaryPrimitives.ReadUInt16BigEndian(record[1..]),
             y = BinaryPrimitives.ReadUInt16BigEndian(record[3..]),
             steps = BinaryPrimitives.ReadInt16BigEndian(record[5..]);
@@ -69,7 +71,7 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable, 
                 Release();
                 break;
             case 17 or 18:
-                if ((mask & 1) != 0 && y == 0 && steps == 0) Keyboard(x, action == 17);
+                if ((mask & 1) != 0 && y == 0 && steps == 0) Keyboard(x, action == 17, arrival);
                 break;
             case 0 or 1 or 2 or 8 or 9 or 3 or 10:
                 if ((mask & 2) != 0 && (steps == 0 || action is 3 or 10)) Pointer(action, x, y, steps);
@@ -220,7 +222,7 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable, 
 
     private bool StillAttached() => !Cancellation.IsCancellationRequested && active == this && target.Pinned(process);
 
-    private void Keyboard(int code, bool down)
+    private void Keyboard(int code, bool down, long arrival)
     {
         if (!down)
         {
@@ -256,7 +258,12 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable, 
         else if (!route.Prepare(this, deliberate: true, keyboard: true)
                  || !route.CanDispatch(this, keyboard: true)) return;
         if (!StillAttached()) return;
-        if (SendKey(scan, true)) held[code] = scan;
+        if (SendKey(scan, true))
+        {
+            long injected = arrival != 0 ? Timing!.Stamp() : 0;
+            // The scan mapping is fixed per code. Repeats are still injected.
+            if (held.TryAdd(code, scan) && injected != 0) Timing!.Key(arrival, injected);
+        }
     }
 
     private bool ReadyToFit(VirtualDesktop location, out bool borderless)

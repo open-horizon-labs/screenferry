@@ -366,7 +366,8 @@ int QemuEncoder::encode(int w, int h, uint8_t *const planes[], const int strides
         send_bytes(header, sizeof header);
     }
     AV_WB32(header, size);
-    AV_WB64(header + 4, av_gettime_relative() & ((1LL << 48) - 1));
+    encoded_at = av_gettime_relative();
+    AV_WB64(header + 4, encoded_at & ((1LL << 48) - 1));
     send_bytes(header, sizeof header);
     send_bytes(payload, size);
     // Small changes (including the last cursor update) postpone an owed
