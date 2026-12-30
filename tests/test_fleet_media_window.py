@@ -191,7 +191,7 @@ def exercise():
     assert not any(call[0] == 'start' for call in controller.calls[-1:])
 
     # Selecting boost is not a grant. Only the confirmed speaker may turn
-    # it on, once, and no choice survives cancellation, loss or a rescan.
+    # it on, and only a confirmed boost preference restores on the next scan.
     for outcome in ('cancel', 'reject', 'accept'):
         assert boost.get_sensitive() and not boost.get_active()
         before = len(controller.calls)
@@ -217,6 +217,18 @@ def exercise():
         assert not boost.get_sensitive() and not boost.get_active()
         window.scan.clicked()
         controller.done(devices)
+        if outcome == 'accept':
+            assert boost.get_sensitive() and boost.get_active()
+            # Turning boost off while live clears the saved boost preference.
+            window.action.clicked()
+            controller.ready()
+            controller.boost_done(True)
+            boost.clicked()
+            controller.boost_done(True)
+            controller.ended()
+            window.scan.clicked()
+            controller.done(devices)
+            assert boost.get_sensitive() and not boost.get_active()
 
     for outcome in ('cancel', 'failure', 'unknown', 'loss', 'destroy'):
         window.scan.clicked()
@@ -706,9 +718,11 @@ def exercise():
             picker.scan.clicked()
             live_ctrl.done(dict(mic=[mic], speaker=[speaker], camera=[camera]))
             assert picker.selected() == dict(speaker=speaker, camera=camera)
-            assert not picker.voice_boost.get_active()
+            assert picker.voice_boost.get_active()
             picker.action.clicked()
             live_ctrl.ready()
+            assert live_ctrl.calls[-1] == ('boost', True)
+            live_ctrl.boost_done(True)
             picker.hide_button.clicked()
             assert not picker.get_visible()
             live_steps.append('stopping_sent')

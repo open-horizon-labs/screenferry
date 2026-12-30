@@ -271,8 +271,11 @@ def _load_prefs(client, remote):
     entry = data.get(_prefs_key(client, remote))
     if not isinstance(entry, dict):
         return {}
-    return {role: name for role, name in entry.items()
-            if role in ROLES and isinstance(name, str) and name}
+    prefs = {role: name for role, name in entry.items()
+             if role in ROLES and isinstance(name, str) and name}
+    if entry.get('voice_boost') is True:
+        prefs['voice_boost'] = True
+    return prefs
 
 
 def _preference(role, item):
@@ -287,7 +290,7 @@ def _preference(role, item):
     return item['name']
 
 
-def _save_prefs(client, remote, selected):
+def _save_prefs(client, remote, selected, *, voice_boost=False):
     file = _prefs_file()
     try:
         existing = json.loads(file.read_text())
@@ -295,9 +298,10 @@ def _save_prefs(client, remote, selected):
             existing = {}
     except (FileNotFoundError, OSError, ValueError):
         existing = {}
-    existing[_prefs_key(client, remote)] = {
-        role: _preference(role, item) for role, item in selected.items() if role in ROLES
-    }
+    entry = {role: _preference(role, item) for role, item in selected.items() if role in ROLES}
+    if voice_boost and 'speaker' in entry:
+        entry['voice_boost'] = True
+    existing[_prefs_key(client, remote)] = entry
     _write_json(file, existing)
 
 
@@ -317,6 +321,8 @@ class MediaWindow(Gtk.Window):
         self._requested_camera = None
         self._active_roles = ()
         self._active_devices = {}
+        self._active_remote = None
+        self._active_selected = {}
         self._hidden = False
         self._server = None
         # Receive owns its picker even while idle. A second launcher must
@@ -463,6 +469,7 @@ class MediaWindow(Gtk.Window):
             choice.set_tooltip_text(None)
             choice.set_sensitive(bool(items))
         self.devices = devices
+        self._boost_requested = bool(saved.get('voice_boost')) and self._can_boost()
         self._update_voice_boost()
 
     def scan_controls(self, enabled):
@@ -651,6 +658,8 @@ class MediaWindow(Gtk.Window):
             self._boost_pending = None
             if ok:
                 self._boost_enabled = enabled
+                if self._active_remote:
+                    _save_prefs(self.client, self._active_remote, self._active_selected, voice_boost=enabled)
             state = 'on' if self._boost_enabled else 'off'
             self._update_voice_boost(None if ok else
                                      f'Could not turn Voice Boost {"on" if enabled else "off"}. '
@@ -696,6 +705,8 @@ class MediaWindow(Gtk.Window):
         selected = self.selected()
         remote = self.remote.get_text().strip()
         self._active_roles = tuple(selected)
+        self._active_remote = remote
+        self._active_selected = dict(selected)
         self._set_phase('connecting')
         self._update_voice_boost()
         self._active_devices = {
@@ -744,6 +755,8 @@ class MediaWindow(Gtk.Window):
         self._requested_camera = None
         self._active_roles = ()
         self._active_devices = {}
+        self._active_remote = None
+        self._active_selected = {}
         self._hidden = False
         self._set_phase('idle')
         self._reset_voice_boost()
@@ -767,6 +780,8 @@ class MediaWindow(Gtk.Window):
         self._boost_pending = None
         self._active_roles = ()
         self._active_devices = {}
+        self._active_remote = None
+        self._active_selected = {}
         self._hidden = False
         self._set_phase('closed')
         if self.call_panel is not None:
