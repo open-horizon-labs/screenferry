@@ -66,13 +66,12 @@ func profile(label string) (account, reference string) {
 	return config.Account, "op://" + p.Vault + "/" + p.Item + "/password"
 }
 
-// Disable both ordinary core files and dumps piped to a system crash handler.
-// Discard even native SDK diagnostics before making any authorization request.
+// Disable ordinary core files and discard native SDK diagnostics before making
+// any authorization request. Keep PR_SET_DUMPABLE enabled until desktop IPC
+// finishes because 1Password Desktop reads /proc/<pid>/exe to identify the
+// caller and aborts with EACCES when dumpable is 0.
 func protect() error {
 	if err := unix.Setrlimit(unix.RLIMIT_CORE, &unix.Rlimit{}); err != nil {
-		return err
-	}
-	if err := unix.Prctl(unix.PR_SET_DUMPABLE, 0, 0, 0, 0); err != nil {
 		return err
 	}
 	null, err := unix.Open(os.DevNull, unix.O_WRONLY|unix.O_CLOEXEC, 0)
@@ -90,6 +89,11 @@ func protect() error {
 		}
 	}
 	return nil
+}
+
+// Disable crash-handler dumps once a resolved secret enters process memory.
+func hardenSecret() error {
+	return unix.Prctl(unix.PR_SET_DUMPABLE, 0, 0, 0, 0)
 }
 
 // Native desktop IPC can block in an approval prompt without honoring context
@@ -121,6 +125,9 @@ func desktopPassword(account, reference string) (string, error) {
 	password, err := client.Secrets().Resolve(ctx, reference)
 	runtime.KeepAlive(client) // The SDK finalizer releases the desktop client.
 	if err != nil {
+		return "", lookupFailed
+	}
+	if err := hardenSecret(); err != nil {
 		return "", lookupFailed
 	}
 	return password, nil

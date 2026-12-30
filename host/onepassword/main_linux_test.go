@@ -190,8 +190,14 @@ func TestProtect(t *testing.T) {
 		if protect() != nil || unix.Getrlimit(unix.RLIMIT_CORE, &limit) != nil || limit.Max != 0 {
 			os.Exit(2)
 		}
-		if dumpable, err := unix.PrctlRetInt(unix.PR_GET_DUMPABLE, 0, 0, 0, 0); err != nil || dumpable != 0 {
+		if dumpable, err := unix.PrctlRetInt(unix.PR_GET_DUMPABLE, 0, 0, 0, 0); err != nil || dumpable == 0 {
 			os.Exit(3)
+		}
+		if hardenSecret() != nil {
+			os.Exit(4)
+		}
+		if dumpable, err := unix.PrctlRetInt(unix.PR_GET_DUMPABLE, 0, 0, 0, 0); err != nil || dumpable != 0 {
+			os.Exit(5)
 		}
 		os.Stdout.WriteString("stdout probe")
 		os.Stderr.WriteString("stderr probe")
