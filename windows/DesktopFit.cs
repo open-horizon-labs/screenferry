@@ -190,7 +190,7 @@ internal static class DesktopFit
             modes.Add(offered.Size);
         }
         if (!maximize && target != current.Size && !modes.Contains(target)
-            && CanHint(display.Id, target) && ApplyHint(target, CheckUnchanged))
+            && CanHint(display.Id, target) && ApplyHint(display.Name, target, CheckUnchanged))
         {
             if (CheckDisplay().Size != target)
                 throw new InvalidOperationException("Windows did not apply the requested display size.");
@@ -227,7 +227,7 @@ internal static class DesktopFit
     // Read only VIOGPU_GET_CUSTOM_RESOLUTION: the driver's SET escape persists
     // a registry setting. Never ask for a mode other than the exact hint.
     // https://github.com/virtio-win/kvm-guest-drivers-windows/blob/a4d7a45f/viogpu/shared/viogpum.h#L32-L54
-    private static unsafe bool ApplyHint(Size size, Action checkUnchanged)
+    private static unsafe bool ApplyHint(string displayName, Size size, Action checkUnchanged)
     {
         const uint active = 2;
         if (GetDisplayConfigBufferSizes(active, out uint paths, out uint modes) != 0 || paths == 0 || modes == 0)
@@ -235,13 +235,16 @@ internal static class DesktopFit
         fixed (DisplayPath* path = new DisplayPath[paths])
         fixed (DisplayConfigMode* config = new DisplayConfigMode[modes])
         {
-            if (QueryDisplayConfig(active, ref paths, path, ref modes, config, 0) != 0 || paths != 1
-                || path->SourceIndex >= modes) return false;
-            DisplayConfigMode* source = config + path->SourceIndex;
-            if (source->Type != 1 || source->Adapter != path->Adapter || source->Id != path->SourceId)
+            if (QueryDisplayConfig(active, ref paths, path, ref modes, config, 0) != 0 || paths == 0)
+                return false;
+            int match = FindUniquePath(path, paths, displayName);
+            if (match < 0 || path[match].SourceIndex >= modes) return false;
+            DisplayPath* target = path + match;
+            DisplayConfigMode* source = config + target->SourceIndex;
+            if (source->Type != 1 || source->Adapter != target->Adapter || source->Id != target->SourceId)
                 return false;
             checkUnchanged();
-            var adapter = new Adapter { Luid = path->Adapter };
+            var adapter = new Adapter { Luid = target->Adapter };
             if (D3DKMTOpenAdapterFromLuid(ref adapter) != 0) return false;
             try
             {
@@ -261,7 +264,7 @@ internal static class DesktopFit
 
             source->Width = size.Width;
             source->Height = size.Height;
-            path->TargetIndex = uint.MaxValue; // let Windows select the corresponding timing
+            target->TargetIndex = uint.MaxValue; // let Windows select the corresponding timing
             const uint supplied = 0x20, validate = 0x40, apply = 0x80, allowChanges = 0x400;
             checkUnchanged();
             if (SetDisplayConfig(paths, path, modes, config, supplied | validate | allowChanges) != 0)
@@ -274,19 +277,40 @@ internal static class DesktopFit
 
     private static Device Primary(bool maximize)
     {
-        // Include cloned physical targets: a single logical desktop can drive several heads.
-        if (!maximize && !SingleActivePath())
-            throw new InvalidOperationException("Cannot identify a single active display.");
         for (int i = 0; ; i++)
         {
             var device = new Device { Bytes = Marshal.SizeOf<Device>() };
             if (!EnumDisplayDevicesW(null, i, ref device, 0))
                 throw new InvalidOperationException("Cannot identify the primary display.");
-            if ((device.State & 5) == 5) return device; // Attached to desktop and primary.
+            if ((device.State & 5) != 5) continue; // Attached to desktop and primary.
+            // Refuse cloned primary targets on Fit: a single logical desktop can drive several heads.
+            if (!maximize && !UniqueActivePath(device.Name))
+                throw new InvalidOperationException("Cannot identify a unique active primary display.");
+            return device;
         }
     }
 
-    private static unsafe bool SingleActivePath()
+    private static unsafe int FindUniquePath(DisplayPath* pathData, uint paths, string displayName)
+    {
+        int found = -1;
+        for (int i = 0; i < (int)paths; i++)
+        {
+            var info = new SourceDeviceName
+            {
+                Type = 1, // DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME
+                Size = Marshal.SizeOf<SourceDeviceName>(),
+                Adapter = pathData[i].Adapter,
+                Id = pathData[i].SourceId,
+            };
+            if (DisplayConfigGetDeviceInfo(ref info) != 0) continue;
+            if (!string.Equals(info.ViewGdiDeviceName, displayName, StringComparison.OrdinalIgnoreCase)) continue;
+            if (found >= 0) return -1;
+            found = i;
+        }
+        return found;
+    }
+
+    private static unsafe bool UniqueActivePath(string displayName)
     {
         const uint onlyActivePaths = 2;
         if (GetDisplayConfigBufferSizes(onlyActivePaths, out uint paths, out uint modes) != 0 || paths == 0 || modes == 0)
@@ -294,7 +318,18 @@ internal static class DesktopFit
         // The buffer-size API returns upper bounds, not the actual count.
         fixed (DisplayPath* pathData = new DisplayPath[paths])
         fixed (DisplayConfigMode* modeData = new DisplayConfigMode[modes])
-            return QueryDisplayConfig(onlyActivePaths, ref paths, pathData, ref modes, modeData, IntPtr.Zero) == 0 && paths == 1;
+            return QueryDisplayConfig(onlyActivePaths, ref paths, pathData, ref modes, modeData, IntPtr.Zero) == 0
+                && FindUniquePath(pathData, paths, displayName) >= 0;
+    }
+
+    [StructLayout(LayoutKind.Sequential, Pack = 4, CharSet = CharSet.Unicode)]
+    private struct SourceDeviceName
+    {
+        public int Type;
+        public int Size;
+        public long Adapter;
+        public uint Id;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string ViewGdiDeviceName;
     }
 
     // Non-virtual DISPLAYCONFIG_PATH_INFO and DISPLAYCONFIG_MODE_INFO. Preserve
@@ -370,6 +405,7 @@ internal static class DesktopFit
         DisplayPath* pathData, ref uint modes, DisplayConfigMode* modeData, IntPtr topology);
     [DllImport("user32.dll")] private static extern unsafe int SetDisplayConfig(uint paths, DisplayPath* pathData,
         uint modes, DisplayConfigMode* modeData, uint flags);
+    [DllImport("user32.dll")] private static extern int DisplayConfigGetDeviceInfo(ref SourceDeviceName request);
     [DllImport("gdi32.dll")] private static extern int D3DKMTOpenAdapterFromLuid(ref Adapter adapter);
     [DllImport("gdi32.dll")] private static extern int D3DKMTCloseAdapter(ref uint handle);
     [DllImport("gdi32.dll")] private static extern int D3DKMTEscape(ref Escape query);
