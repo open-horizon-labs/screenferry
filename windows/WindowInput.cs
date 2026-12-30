@@ -359,6 +359,10 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable, 
                         if (borderless || (fit.Oversize && (fit.Width > work.Width || fit.Height > work.Height)))
                             flags |= noSendChanging;
                         SetWindowPos(hwnd, 0, next.X, next.Y, next.Width, next.Height, flags);
+                        // Apps such as Amazon WorkSpaces (DCV WPF) defer remote display layout
+                        // updates until resize ends; SetWindowPos alone never sends WM_EXITSIZEMOVE.
+                        const uint wmExitSizeMove = 0x0232;
+                        if (!borderless) PostMessageW(hwnd, wmExitSizeMove, 0, 0);
                     }
                     return;
                 }
@@ -534,6 +538,7 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable, 
     [DllImport("user32.dll")] private static extern bool GetWindowRect(nint hwnd, out Rect rect);
     [DllImport("user32.dll")] private static extern bool IsZoomed(nint hwnd);
     [DllImport("user32.dll")] private static extern bool SetWindowPos(nint hwnd, nint after, int x, int y, int w, int h, int flags);
+    [DllImport("user32.dll")] private static extern bool PostMessageW(nint hwnd, uint msg, nuint wParam, nint lParam);
     [DllImport("user32.dll")] private static extern int GetSystemMetrics(int index);
     [DllImport("user32.dll")] private static extern uint SendInput(uint count, ref Input input, int size);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern nint SendMessageTimeout(nint hwnd, int msg, nint wParam, nint lParam, int flags, int timeout, out nint result);
