@@ -36,6 +36,8 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable, 
     private bool captured, activating;
     internal CancellationToken Cancellation { private get; set; }
     internal WindowTiming? Timing { private get; set; }
+    internal bool WakeCompositor { private get; set; }
+    private KeyboardCadence keyboardCadence;
 
     public WindowInputBatch Batch(AutoResetEvent wake) => new(Consume, mask, wake);
 
@@ -276,6 +278,8 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable, 
         else if (!route.Prepare(this, deliberate: true, keyboard: true)
                  || !route.CanDispatch(this, keyboard: true)) return;
         if (!StillAttached()) return;
+        if (WakeCompositor && keyboardCadence.AfterPause(Environment.TickCount64))
+            ThreadPool.UnsafeQueueUserWorkItem(static token => WakeAfterPause(token), Cancellation, preferLocal: false);
         if (SendKey(scan, true))
         {
             long injected = arrival != 0 ? Timing!.Stamp() : 0;
@@ -283,6 +287,17 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable, 
             if (held.TryAdd(code, scan) && injected != 0) Timing!.Key(arrival, injected);
         }
     }
+
+    // An idle software compositor can take an extra refresh to wake. Request
+    // only the next few ticks, never blocking input, capture or key releases.
+    private static void WakeAfterPause(CancellationToken stop)
+    {
+        for (int i = 0; i < 3 && !stop.IsCancellationRequested; i++)
+            if (DCompositionWaitForCompositorClock(0, 0, 50) != 0) break;
+    }
+
+    [DllImport("dcomp.dll")]
+    private static extern uint DCompositionWaitForCompositorClock(uint count, nint handles, uint timeout);
 
     private bool ReadyToFit(VirtualDesktop location, out bool borderless)
     {

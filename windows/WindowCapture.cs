@@ -19,6 +19,7 @@ internal sealed unsafe class WindowCapture : IDisposable
     private WindowDelta? delta;
     public int Width => encoder!.Width;
     public int Height => encoder!.Height;
+    internal bool SoftwareRendering { get; private set; }
 
     private readonly nint popup;
     private readonly string? marker;
@@ -113,8 +114,40 @@ internal sealed unsafe class WindowCapture : IDisposable
         if (D3D11CreateDevice(0, hardware, 0, bgraSupport, 0, 0, 7, out device, 0, out context) < 0)
             Check(D3D11CreateDevice(0, warp, 0, bgraSupport, 0, 0, 7, out device, 0, out context));
         nint dxgi = Query(device, new("54ec77fa-1377-44e6-8c32-88fd5f44c84c"));
-        try { Check(CreateDirect3D11DeviceFromDXGIDevice(dxgi, out winrtDevice)); }
+        try
+        {
+            Check(CreateDirect3D11DeviceFromDXGIDevice(dxgi, out winrtDevice));
+            // A display-only driver can satisfy D3D_DRIVER_TYPE_HARDWARE
+            // with Microsoft Basic Render Driver. Check the actual adapter.
+            if (popup == 0 && OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000))
+                SoftwareRendering = UsesBasicRenderer(dxgi);
+        }
         finally { Release(ref dxgi); }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct AdapterDesc
+    {
+        public fixed char Description[128];
+        public uint Vendor, Device, Subsystem, Revision;
+        public nuint VideoMemory, SystemMemory, SharedMemory;
+        public long Luid;
+    }
+
+    private static bool UsesBasicRenderer(nint dxgi)
+    {
+        nint adapter;
+        // IDXGIDevice.GetAdapter and IDXGIAdapter.GetDesc. This hint must
+        // never prevent streaming when the descriptor is unavailable.
+        if (((delegate* unmanaged[Stdcall]<nint, nint*, int>)Method(dxgi, 7))(dxgi, &adapter) < 0)
+            return false;
+        try
+        {
+            AdapterDesc desc;
+            return ((delegate* unmanaged[Stdcall]<nint, AdapterDesc*, int>)Method(adapter, 8))(adapter, &desc) >= 0
+                && desc.Vendor == 0x1414 && desc.Device == 0x008c;
+        }
+        finally { Release(ref adapter); }
     }
 
     private void StopSession()

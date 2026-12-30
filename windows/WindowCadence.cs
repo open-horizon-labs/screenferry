@@ -4,6 +4,20 @@ using System.Threading;
 
 namespace Screenferry;
 
+// Called under the input seat lock for each authorized key down, including
+// repeats. A steady burst should not keep requesting compositor ticks.
+internal struct KeyboardCadence
+{
+    private long? lastKey;
+
+    public bool AfterPause(long nowMilliseconds)
+    {
+        bool paused = !lastKey.HasValue || nowMilliseconds - lastKey.Value >= 200;
+        lastKey = nowMilliseconds;
+        return paused;
+    }
+}
+
 // All timestamps use Stopwatch elapsed TimeSpan ticks, not raw counter ticks.
 internal sealed class WindowCadence(AutoResetEvent arrived, CancellationToken stop)
 {
