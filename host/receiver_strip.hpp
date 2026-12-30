@@ -38,7 +38,7 @@ class ViewerStrip {
 
     bool canSend() const { return bar.keyboard && state == Control::Yours && actions >= 0 && !busy; }
     bool canMedia() const { return bar.mediaAvailable && actions >= 0 && !busy; }
-    bool canFit() const { return !bar.desktop && bar.mouse && state == Control::Yours; }
+    bool canFit() const { return !bar.desktop && bar.mouse && ControlBar::batonEnabled(state); }
     bool canFitDesktop() const {
         return bar.desktop && bar.mouse && state == Control::Yours && actions >= 0 && !busy && desktopFitReady;
     }
@@ -114,6 +114,7 @@ public:
     void fullscreen(bool active) { isFullscreen = active; }
     bool oversize() const { return allowOversize; }
     bool autoFit() const { return automaticFit; }
+    int fitPercent() const { return bar.fitPercent; }
     void toggleAutoFit() {
         automaticFit = !automaticFit;
         notice = nullptr;
@@ -313,6 +314,9 @@ public:
                 else if (hit == BarAction::Oversize && canFit()) {
                     allowOversize = !allowOversize;
                     notice = nullptr;
+                } else if (hit == BarAction::FitScale && bar.mouse) {
+                    bar.fitPercent = bar.fitPercent == 50 ? 100 : bar.fitPercent - 25;
+                    action = hit;
                 } else if (hit == BarAction::Fit && canFit()) action = hit;
                 else if (hit == BarAction::AutoFit && bar.mouse) action = hit;
                 else if (hit == BarAction::CancelPassword) action = hit;

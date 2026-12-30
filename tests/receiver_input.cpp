@@ -50,6 +50,11 @@ int main() {
         assert((sf::appFitSize({5120, 1600}) == AppSize{5120, 1600}));
         assert((sf::appFitSize({5120, 1080}) == AppSize{5120, 1080}));
         assert((sf::appFitSize({321, 241}) == AppSize{320, 240}));
+        const AppSize view{3816, 1510};
+        assert((sf::appFitSize(view.scaled(75)) == AppSize{2862, 1132}));
+        assert((sf::appFitSize(view.scaled(50)) == AppSize{1908, 754}));
+        assert(!sf::appFitSize(AppSize{640, 478}.scaled(50)).width);
+        assert((sf::appFitSize(AppSize{6400, 2400}.scaled(75)) == AppSize{4800, 1800}));
         assert(!sf::appFitSize({319, 240}).width && !sf::appFitSize({5120, 239}).height);
         const auto capped = sf::appFitSize({5120, 2160});
         assert(capped.width < 5120 && capped.height < 2160 && !((capped.width | capped.height) & 1));

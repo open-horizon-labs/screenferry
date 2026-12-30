@@ -161,7 +161,8 @@ Update the viewer, fleet listener and Windows broker together for per-window con
 
 Drag the grip to the top or bottom edge, or click it to switch edges. **Unpin** hides the bar when you move away. Hover over the small handle to bring it back, or choose **Pin** to keep it visible.
 
-- **Fit Window** resizes the Windows app once to the viewer’s available pixels, leaving room for a pinned strip. It requires mouse control. Some apps restrict their size.
+- **Fit Window** resizes the Windows app once to the viewer’s available pixels, leaving room for a pinned strip. With mouse input enabled, clicking **Fit Window** takes control if needed and resizes only after the grant. Some apps restrict their size.
+- Click the percentage beside **Fit Window** (**Fit** on narrow viewers) to cycle **100% → 75% → 50% → 100%**. Then click **Fit Window**, or let **Auto Fit** apply the change. Each viewer starts at 100%. Lower percentages reduce both dimensions in proportion, leaving the local viewer and Windows display unchanged. On supported GPUs, the viewer automatically uses a sharper filter when enlarging the app. Choose 100% for the most detail. If the result is below 320×240, increase the percentage or enlarge the viewer.
 - **Auto Fit** is off by default. Turn it on in each viewer you want to follow your layout. After you finish resizing, maximizing or moving between displays, each visible tile fits its own app, including unfocused tiles. This doesn’t take control, switch Windows desktops or change the Windows display resolution. Auto Fit always stays within the Windows work area.
 - **Oversize** is off by default. Check it, then click **Fit Window** to let the app extend past the Windows desktop without changing the display resolution. **You can see off-screen areas but can’t click them.** Uncheck it and click **Fit Window** again to fit within the Windows work area.
 - **Amazon WorkSpaces and Omnissa Horizon** stay inside the clickable Windows work area even with Oversize checked. If the viewer is larger, Screenferry scales the picture and pointer together. For more native pixels, increase the Windows display resolution first, then fit the app.
@@ -174,6 +175,8 @@ Automatic switching is enabled on Windows 11 builds 26200 and 26300. On other bu
 **Diagnosing typing delay.** For a short Text Clarity test, create a private `screenferry-timing` directory under `$XDG_RUNTIME_DIR` on the viewer and fleet host (mode `0700`), and a `Screenferry\timing` directory under `%LOCALAPPDATA%` on Windows. Create an empty `arm` file in each directory immediately before opening the app viewer. Only new attachments participate. Use spaced taps in an empty field and avoid sensitive work: the logs contain key-down times, frame timing, sizes and identifiers, not key values, titles or images. Remove `arm` on all three machines to stop recording; it expires after five minutes. Delete the logs after analysis.
 
 Match the Windows and filter logs by delta sequence and compressed size, then match the filter’s encoding timestamp (low 48 bits) to the viewer’s presented frame tag. Calculate elapsed microseconds **within each machine**, not between their clocks. A blinking cursor or animation can change a frame without displaying a keystroke.
+
+Test the first key after a pause separately from steady typing. On Windows 11 and later, the updated Windows broker requests a few compositor ticks after a pause when the shared window uses Microsoft Basic Render Driver for capture. No viewer update or VM setting is needed. Confirm the letter actually appeared: the first frame received after a key can still show the previous text.
 
 **To start a Windows app**, choose **Find apps**, search the signed-in user’s Start menu, and choose **Start or open app**. No manual app list is needed. Screenferry reuses a matching window, restores a minimized one, or asks Windows to start the app. If several windows match, choose one. If the app takes a while to appear or replaces its sign-in window, choose **Find windows** again.
 
@@ -265,7 +268,7 @@ For a direct SSH connection, use an alias or `user@host` that already works with
 
 Click the viewer to control it. **F11** toggles full screen. Minimize it to pause video without stopping the guest. On Wayland, moving to another workspace also pauses video when the compositor stops displaying the window. On return, the viewer stays blank with **Resuming…** in the title until a fresh picture arrives. Other screens and audio keep running.
 
-For a receiver-only laptop, use GTK 3, PyGObject and OpenSSH. Run `host/build-receiver` with SDL2, PangoCairo and FFmpeg development libraries. Include the Wayland client development library for automatic workspace pausing. Launch `host/control` from the checkout.
+For a receiver-only laptop, use GTK 3, PyGObject and OpenSSH. Run `host/build-receiver` with SDL2, PangoCairo and FFmpeg development libraries. Include the Wayland client development library for automatic workspace pausing and libepoxy for sharper app enlargement on OpenGL 3 or OpenGL ES 3. Other renderers use linear scaling. Launch `host/control` from the checkout.
 
 ### Reach a physical computer with KVMferry
 

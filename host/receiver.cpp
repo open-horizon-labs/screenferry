@@ -6,6 +6,9 @@
 #include "receiver_input.hpp"
 #include "receiver_password.hpp"
 #include "receiver_texture.hpp"
+#ifdef SF_UPSCALE
+#include "receiver_upscale.hpp"
+#endif
 #include "receiver_visibility.hpp"
 #include "receiver_viewer.hpp"
 #include <atomic>
@@ -395,6 +398,9 @@ class Picture {
     SDL_Window *window;
     const bool hasStrip, app;
     sf::VideoTexture texture;
+#ifdef SF_UPSCALE
+    sf::VideoUpscaler upscaler;
+#endif
     AVFrame *frame = av_frame_alloc();
     uint64_t mode = 0;
 
@@ -446,14 +452,22 @@ public:
         // Wayland can expose the last committed buffer as soon as the user
         // returns, before a replacement link has authenticated its selection.
         texture.reset();
+#ifdef SF_UPSCALE
+        upscaler.reset();
+#endif
         draw();
     }
 
     void draw() {
         auto view = bounds();
         check(SDL_RenderClear(renderer) == 0);
-        if (texture.get())
-            check(SDL_RenderCopy(renderer, texture.get(), nullptr, &view.image) == 0);
+        if (texture.get()) {
+            bool scaled = false;
+#ifdef SF_UPSCALE
+            scaled = app && upscaler.draw(renderer, texture, view.image, view.drawableHeight);
+#endif
+            if (!scaled) check(SDL_RenderCopy(renderer, texture.get(), nullptr, &view.image) == 0);
+        }
         if (hasStrip)
             strip.draw(renderer, view.drawableWidth, view.drawableHeight, view.windowWidth, view.windowHeight);
         SDL_RenderPresent(renderer);
@@ -744,7 +758,7 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
     auto usableAppSize = [&] {
         int reserved;
         const auto view = picture.bounds(&reserved);
-        return sf::AppSize{view.drawableWidth, view.drawableHeight - reserved};
+        return sf::AppSize{view.drawableWidth, view.drawableHeight - reserved}.scaled(strip.fitPercent());
     };
     auto requestFit = [&](sf::AppSize target, bool automatic, bool localFocus) {
         const bool oversize = !automatic && strip.oversize();
@@ -794,10 +808,12 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
     // A quick tap can finish before the grant comes back. Only hold input
     // for this focused window and the very next reply to this Take.
     std::vector<SDL_Event> pendingInput;
+    std::optional<sf::AppSize> pendingFit;
     std::bitset<8> heldModifiers;
     Uint64 claimDeadline = 0;
     auto cancelClaimInput = [&] {
         pendingInput.clear();
+        pendingFit.reset();
         heldModifiers.reset();
         claimDeadline = 0;
     };
@@ -834,6 +850,8 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
         const bool focused = ready && announced && !fleetHidden && !minimized && SDL_GetKeyboardFocus() == window.get();
         focus(focused);
         if (requested && focused && canControl() && SDL_GetTicks64() < claimDeadline) {
+            if (pendingFit && !requestFit(*pendingFit, false, true))
+                strip.message("Release keys and buttons first");
             for (const auto& event : pendingInput)
                 input.handle(event, sf::Input::pointerEvent(event.type) ? picture.bounds() : sf::PointerView{});
         }
@@ -955,10 +973,18 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
             strip.toggleAutoFit();
             autoFit = {};
             fitFrame.reset();
-        } else if (baton && action == sf::BarAction::Fit && canControl()) {
-            if (const auto target = sf::appFitSize(usableAppSize()); !target.width)
-                strip.message("Enlarge the viewer first");
-            else if (!requestFit(target, false, true))
+        } else if (baton && action == sf::BarAction::FitScale) {
+            if (!sf::appFitSize(usableAppSize()).width)
+                strip.message("Increase scale or viewer size");
+            else if (!strip.autoFit())
+                strip.message("Click Fit to apply");
+        } else if (baton && action == sf::BarAction::Fit) {
+            const auto target = sf::appFitSize(usableAppSize());
+            if (!target.width) strip.message("Increase scale or viewer size");
+            else if (owner == Control::Watching || owner == Control::Busy) {
+                changeControl(true);
+                if (owner == Control::Taking) pendingFit = target;
+            } else if (canControl() && !requestFit(target, false, true))
                 strip.message("Release keys and buttons first");
         } else if (action == sf::BarAction::Media || (action == sf::BarAction::Clipboard && canControl())) {
             input.interruptPaste();
@@ -1037,6 +1063,11 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
                     input.clicks.receive(e.user.code);
                     continue;
                 }
+                // A new gesture supersedes a Fit waiting for control. Do not
+                // resize underneath a click aimed at the old picture.
+                if (pendingFit && (e.type == SDL_MOUSEBUTTONDOWN || e.type == SDL_MOUSEWHEEL ||
+                                   e.type == SDL_KEYDOWN))
+                    pendingFit.reset();
                 if (provider && passwordEvent(e)) continue;
                 if (typingClipboard && (e.type == SDL_MOUSEBUTTONDOWN || e.type == SDL_MOUSEWHEEL))
                     input.interruptPaste();

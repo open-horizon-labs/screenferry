@@ -11,6 +11,9 @@ struct AppSize {
     int width = 0, height = 0;
     bool operator==(AppSize other) const { return width == other.width && height == other.height; }
     bool operator!=(AppSize other) const { return !(*this == other); }
+    AppSize scaled(int percent) const {
+        return {int(int64_t(width) * percent / 100), int(int64_t(height) * percent / 100)};
+    }
 };
 
 inline AppSize appFitSize(AppSize available) {

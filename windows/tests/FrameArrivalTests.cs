@@ -48,6 +48,12 @@ internal static unsafe class FrameArrivalTests
         using var main = new FrameArrival((nint)(&primary), wake);
         using var toolbar = new FrameArrival((nint)(&popup), wake);
         using var end = new CancellationTokenSource();
+        var keys = new KeyboardCadence();
+        check(keys.AfterPause(0), "First key didn't wake the compositor");
+        check(!keys.AfterPause(110) && !keys.AfterPause(220) && !keys.AfterPause(419),
+            "Sustained typing rearmed the compositor during a burst");
+        check(keys.AfterPause(619) && !keys.AfterPause(619), "Pause didn't wake exactly once");
+
         var cadence = new WindowCadence(wake, end.Token);
         check(cadence.Wait(0) && main.Take() == 0 && toolbar.Take() == 0,
             "Idle maintenance was skipped or tried to dequeue a frame");

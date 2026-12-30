@@ -156,6 +156,7 @@ internal static class WindowStream
         input.Cancellation = end.Token;
         using var timing = mode is BgraMode or RegionsMode ? WindowTiming.Open() : null;
         input.Timing = timing;
+        input.WakeCompositor = capture.SoftwareRendering;
         byte[] packet = Array.Empty<byte>();
         bool first = true;
         var cadence = new WindowCadence(capture.Arrived, end.Token);
