@@ -1545,6 +1545,33 @@ class DesktopInventoryTests(unittest.TestCase):
         with patch('subprocess.check_output', return_value=json.dumps(rows)):
             self.assertEqual(endpoint.inventory('pipewire-0')['camera'], [gray])
 
+    def test_camera_stable_id_survives_reconnect_and_distinguishes_sensors(self):
+        rows = self._sensors()
+        rows.append(dict(id=50, type='PipeWire:Interface:Device',
+                         info=dict(props={'device.serial': '046d_Logitech_BRIO_F741520E'})))
+        for idx in (1, 3):
+            rows[idx]['info']['props']['device.id'] = 50
+        with patch('subprocess.check_output', return_value=json.dumps(rows)):
+            before = endpoint.inventory('pipewire-0')['camera']
+        b_color, = [c for c in before if 'Color' in c['label']]
+        b_gray, = [c for c in before if 'Grayscale' in c['label']]
+        self.assertEqual(b_color['stable_id'], 'v4l2-serial:046d_Logitech_BRIO_F741520E:NV12')
+        self.assertEqual(b_gray['stable_id'], 'v4l2-serial:046d_Logitech_BRIO_F741520E:GRAY8')
+
+        # Simulate USB hub reconnect: new daemon cookie, new node/port serials, and renumbered node.name.
+        rows[0]['info']['cookie'] = 99
+        rows[1]['info']['props'].update({'object.serial': 510, 'node.name': 'usb.brio.3'})
+        rows[2]['info']['props']['object.serial'] = 511
+        rows[3]['info']['props']['object.serial'] = 520
+        rows[4]['info']['props']['object.serial'] = 521
+        with patch('subprocess.check_output', return_value=json.dumps(rows)):
+            after = endpoint.inventory('pipewire-0')['camera']
+        a_color, = [c for c in after if 'Color' in c['label']]
+        a_gray, = [c for c in after if 'Grayscale' in c['label']]
+        self.assertNotEqual(a_color['identity'], b_color['identity'])
+        self.assertEqual(a_color['stable_id'], b_color['stable_id'])
+        self.assertEqual(a_gray['stable_id'], b_gray['stable_id'])
+
     def test_unplugged_camera_is_omitted_and_previous_selection_refused_at_start(self):
         rows = self._sensors()
         rows[1]['info']['props'].update({'device.id': 50, 'card.profile.device': 3})

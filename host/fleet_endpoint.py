@@ -165,6 +165,7 @@ class _Graph:
         self.retiring_links = {}
         self.defaults = {}
         self.unavailable = set()
+        self.device_serials = {}
         self.camera_modes = {}
         self.changed = asyncio.Event()
 
@@ -222,6 +223,7 @@ class _Graph:
                 if key in self.pinned:
                     raise BrokenPipeError('Selected PipeWire node, port or link disappeared')
                 self.objects.pop(key, None)
+                self.device_serials.pop(key, None)
                 self.camera_modes.pop(key, None)
                 self.retiring_links.pop(key, None)
             elif row['type'] == 'PipeWire:Interface:Core' and key == 0:
@@ -240,6 +242,11 @@ class _Graph:
                         elif mkey == 'default.audio.source' and isinstance(value, dict) and isinstance(value.get('name'), str):
                             self.defaults['mic'] = value['name']
             elif row['type'] == 'PipeWire:Interface:Device':
+                dserial = (info.get('props') or {}).get('device.serial')
+                if isinstance(dserial, str) and dserial.strip():
+                    self.device_serials[key] = dserial.strip()
+                else:
+                    self.device_serials.pop(key, None)
                 routes = (info.get('params') or {}).get('EnumRoute') or ()
                 by_dev = {}
                 for route in routes:
@@ -333,10 +340,14 @@ def inventory(remote):
     return choices
 
 
+def _sensor_formats(info):
+    return sorted({fmt['format'] for fmt in (info.get('params') or {}).get('EnumFormat') or ()
+                   if isinstance(fmt.get('format'), str)})
+
+
 def _sensor_label(info):
     # Use advertised formats and paths for display only, never for routing.
-    formats = {fmt['format'] for fmt in (info.get('params') or {}).get('EnumFormat') or ()
-               if isinstance(fmt.get('format'), str)}
+    formats = set(_sensor_formats(info))
     prefix = ''
     if formats & {'NV12', 'YUY2', 'I420', 'UYVY', 'RGB', 'BGR'}:
         prefix = 'Color · '
@@ -347,6 +358,27 @@ def _sensor_label(info):
     if not isinstance(path, str) or not re.fullmatch(r'/dev/video[0-9]+', path):
         path = f"Node {props['object.serial']}"
     return prefix + path
+
+
+def _camera_stable_id(graph, info):
+    """Hardware sensor identifier for preference restore across replugs/reboots (never for routing)."""
+    formats = _sensor_formats(info)
+    if not formats:
+        return None
+    props = info.get('props') or {}
+    try:
+        dev_id = int(props.get('device.id'))
+    except (TypeError, ValueError):
+        dev_id = None
+    dserial = graph.device_serials.get(dev_id) if dev_id is not None else None
+    fmt_tag = ','.join(formats)
+    if dserial:
+        return f'v4l2-serial:{dserial}:{fmt_tag}'
+    bus = props.get('api.v4l2.cap.bus_info')
+    card = props.get('api.v4l2.cap.card')
+    if isinstance(bus, str) and bus.strip() and isinstance(card, str) and card.strip():
+        return f'v4l2-bus:{bus.strip()}:{card.strip()}:{fmt_tag}'
+    return None
 
 
 def _inventory(remote):
@@ -383,8 +415,13 @@ def _inventory(remote):
             display += ' — ' + _sensor_label(info)
         if unplugged:
             display += ' (unplugged)'
-        choices[role].append(dict(name=name, label=display, identity=identity,
-                                  _order=(unplugged, name != graph.defaults.get(role), display.lower(), name)))
+        entry = dict(name=name, label=display, identity=identity,
+                     _order=(unplugged, name != graph.defaults.get(role), display.lower(), name))
+        if role == 'camera':
+            stable = _camera_stable_id(graph, info)
+            if stable:
+                entry['stable_id'] = stable
+        choices[role].append(entry)
     for role in ('mic', 'speaker'):
         choices[role].sort(key=lambda item: item.pop('_order'))
     for item in choices['camera']:

@@ -276,9 +276,13 @@ def _load_prefs(client, remote):
 
 
 def _preference(role, item):
-    # Camera names can refer to several sensors or be reused on reconnect.
-    # '@' cannot occur in a node name, so old name-only saves stay Off.
+    # Camera names can refer to several sensors or be renumbered on reconnect.
+    # Prefer the hardware sensor key when PipeWire provides one; '@' cannot
+    # occur in a node name, so old name-only saves stay Off.
     if role == 'camera':
+        stable = item.get('stable_id')
+        if isinstance(stable, str) and stable:
+            return f'sensor@{stable}'
         return f"{item['name']}@{item['identity']}"
     return item['name']
 
@@ -444,6 +448,7 @@ class MediaWindow(Gtk.Window):
             else:
                 choice.append_text('Off' if devices is None or items else 'Off — none found')
             labels = Counter(item['label'] for item in items)
+            prefs = Counter(_preference(role, item) for item in items)
             active = 0
             wanted = saved.get(role)
             for index, item in enumerate(items, 1):
@@ -452,7 +457,7 @@ class MediaWindow(Gtk.Window):
                     detail = item['identity'] if role == 'camera' else item['name']
                     label = f'{label} — {detail}'
                 choice.append_text(label)
-                if wanted and _preference(role, item) == wanted:
+                if wanted and prefs[wanted] == 1 and _preference(role, item) == wanted:
                     active = index
             choice.set_active(active)
             choice.set_tooltip_text(None)
@@ -712,6 +717,7 @@ class MediaWindow(Gtk.Window):
             if self.phase != 'connecting':
                 return
             self._set_phase('live')
+            self._requested_camera = None
             requested = self._boost_requested
             self._boost_requested = False
             if requested and self._can_boost():
@@ -735,6 +741,7 @@ class MediaWindow(Gtk.Window):
             message += f': {reason}'
         else:
             message += '. Scan again to choose devices.'
+        self._requested_camera = None
         self._active_roles = ()
         self._active_devices = {}
         self._hidden = False

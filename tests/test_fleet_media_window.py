@@ -376,6 +376,27 @@ def exercise():
             GLib.timeout_add(10, inspect_scanned)
             mediaferry.main([client.host, 'saved-vdi', '--target', 'windows', '--scan'])
             assert scanned == [(selected, True, False, True)]
+        # A hardware camera with a stable_id restores across PipeWire serial
+        # and node-name changes, without letting a sibling sensor or ambiguous
+        # duplicate steal the selection.
+        brio_color = dict(label='Logitech BRIO (V4L2) — Color · /dev/video1', name='usb.brio',
+                          identity='graph:101', stable_id='v4l2-serial:BRIO1:NV12,YUY2')
+        brio_gray = dict(label='Logitech BRIO (V4L2) — Grayscale · /dev/video3', name='usb.brio.2',
+                         identity='graph:102', stable_id='v4l2-serial:BRIO1:GRAY8')
+        _save_prefs(saved_client, 'pipewire-0', dict(mic=other, speaker=speaker, camera=brio_color))
+        replugged_color = dict(brio_color, name='usb.brio.4', identity='graph2:901')
+        replugged_gray = dict(brio_gray, name='usb.brio.5', identity='graph2:902')
+        for choices, selected in (
+            ([replugged_gray, replugged_color], dict(mic=other, camera=replugged_color)),
+            ([replugged_gray], dict(mic=other)),
+            ([replugged_color, dict(replugged_color, identity='graph2:903')], dict(mic=other)),
+        ):
+            inventory.return_value = dict(devices, camera=choices)
+            scanned.clear()
+            GLib.timeout_add(10, inspect_scanned)
+            mediaferry.main([client.host, 'saved-vdi', '--target', 'windows', '--scan'])
+            assert scanned == [(selected, True, False, True)]
+        _save_prefs(saved_client, 'pipewire-0', dict(mic=other, speaker=speaker, camera=camera))
         # Fleet VDI passes only the pin, not the label or menu position. Even
         # a failed preference must never reactivate a saved mic or namesake.
         color = dict(camera, label='BRIO — Color')
