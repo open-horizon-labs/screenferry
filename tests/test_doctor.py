@@ -89,3 +89,41 @@ class SessionTests(unittest.TestCase):
                 mode="extend", encoder="software", fps=60, refresh=60, width=2240, height=1260)))
             levels = sorted(level for level, _ in doctor.check_sessions())
             self.assertEqual(levels, ["note", "ok"])
+
+
+class FleetWindowsSlowUpdateTests(unittest.TestCase):
+    def test_passt_flags_old_binary_and_high_rtt(self):
+        findings = list(doctor.passt_findings([("/usr/bin/passt", "passt unknown version")], 505.0))
+        self.assertEqual([lvl for lvl, _ in findings], ["problem", "problem"])
+        ok = list(doctor.passt_findings([("/usr/local/libexec/occ-vpn/passt", "passt 2026_01_20.386b5f5")], 0.4))
+        self.assertEqual([lvl for lvl, _ in ok], ["ok", "ok"])
+
+    def test_windows_app_flags_cross_adapter_gpu_override_and_slow_render(self):
+        bad = list(doctor.windows_app_findings(
+            {r"C:\Program Files\Amazon\WorkSpacesPersonal.exe": "GpuPreference=2;"},
+            ["Red Hat VirtIO GPU DOD controller"],
+            {"client_ms": 149.8, "staleness_ms": 198.0, "fallbacks": 2},
+            241.2,
+        ))
+        self.assertEqual([lvl for lvl, _ in bad], ["problem", "problem", "note", "note", "problem"])
+        good = list(doctor.windows_app_findings(
+            {}, ["Red Hat VirtIO GPU DOD controller"],
+            {"client_ms": 0.9, "staleness_ms": 40.0, "fallbacks": 0},
+            5.2,
+        ))
+        self.assertEqual([lvl for lvl, _ in good], ["ok", "ok", "ok"])
+
+    def test_timing_summarizes_three_stage_logs_and_flags_timer_quantization(self):
+        guest = [
+            "K 1000 1300",
+            "F 1 100 0 10000 12000 12100",
+            "F 2 100 0 56500 58500 58600",
+            "F 3 100 0 103000 105000 105100",
+        ]
+        flt = ["E 1 1000 4100 4110 1200"]
+        viewer = ["P 1 10000 11000 18500"]
+        findings = list(doctor.timing_findings(guest, flt, viewer))
+        levels = [lvl for lvl, _ in findings]
+        self.assertIn("note", levels)
+        self.assertTrue(any("46.5 ms" in text for _, text in findings))
+        self.assertTrue(any("SendInput median: 0.30 ms" in text for _, text in findings))

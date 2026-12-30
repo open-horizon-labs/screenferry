@@ -1,13 +1,19 @@
 #!/usr/bin/python3
 """Check this computer's Screenferry setup and its sessions.
 
-    doctor.py            what is broken, what costs performance, and what is fine
-    doctor.py --still    also count frames for five seconds; leave the desktop alone meanwhile
-    doctor.py --window   show the report in a window
+    doctor.py                    what is broken, what costs performance, and what is fine
+    doctor.py --still            also count frames for five seconds; leave the desktop alone meanwhile
+    doctor.py --fleet-windows    check Fleet Windows VDI passt RTT, GPU overrides, and app frame times
+    doctor.py --timing           summarize Screenferry timing logs in $XDG_RUNTIME_DIR/screenferry-timing
+    doctor.py --window           show the report in a window
 """
+import base64
 import json
+import os
 from pathlib import Path
+import re
 import shutil
+import statistics
 import subprocess as sp
 import sys
 import time
@@ -268,10 +274,224 @@ def check_still(seconds=5):
                 yield "ok", f"{rate:.0f} frames a second while the desktop was left alone."
 
 
-def report(still=False):
+def _passt_year(version_line):
+    match = re.search(r"\b(20\d{2})[_-]\d{2}[_-]\d{2}\b", version_line or "")
+    return int(match.group(1)) if match else None
+
+
+def passt_findings(binaries, rtt_ms):
+    """Evaluate running passt versions and per-packet SSH RTT into the Windows VM."""
+    for path, version in binaries:
+        year = _passt_year(version)
+        if year is None or year < 2025:
+            yield ("problem", f"Old passt binary {path} ({version or 'unknown version'}) can stall every TCP "
+                              "packet by ~500 ms. Switch to a 2025+ build (e.g. /usr/local/libexec/occ-vpn/passt).")
+        else:
+            yield ("ok", f"passt {path} ({version.splitlines()[0].strip()}) is current.")
+    if rtt_ms is None:
+        yield ("note", "Could not measure per-packet SSH RTT into the Windows VM.")
+    elif rtt_ms > 50:
+        yield ("problem", f"Windows VM SSH per-packet RTT is {rtt_ms:.1f} ms (expected < 5 ms). "
+                          "Check passt version and port-forward socket.")
+    elif rtt_ms > 15:
+        yield ("note", f"Windows VM SSH per-packet RTT is elevated ({rtt_ms:.1f} ms).")
+    else:
+        yield ("ok", f"Windows VM SSH per-packet RTT is {rtt_ms:.1f} ms.")
+
+
+def windows_app_findings(gpu_prefs, display_adapters, workspaces_metrics, horizon_rend_ms):
+    """Flag cross-adapter GPU stalls and slow remote VDI client frame times."""
+    virtio = any("virtio" in adapter.lower() for adapter in display_adapters)
+    vdi_apps = ("workspacespersonal.exe", "workspaces.exe", "horizon-client.exe", "horizon-protocol.exe")
+    bad_gpu = [name for name, val in gpu_prefs.items()
+               if any(app in name.lower() for app in vdi_apps) and "gpupreference=2" in val.lower()]
+    if virtio and bad_gpu:
+        yield ("problem", "Windows UserGpuPreferences forces GpuPreference=2 on "
+                          f"{', '.join(bad_gpu)} while VirtIO GPU DOD is the display adapter "
+                          "(causes 150–400 ms/frame cross-adapter stalls). Remove those overrides.")
+    elif bad_gpu:
+        yield ("note", f"UserGpuPreferences forces GpuPreference=2 on {', '.join(bad_gpu)}.")
+    else:
+        yield ("ok", "No conflicting UserGpuPreferences GpuPreference=2 overrides on VDI clients.")
+
+    client_ms = workspaces_metrics.get("client_ms")
+    staleness_ms = workspaces_metrics.get("staleness_ms")
+    fallbacks = workspaces_metrics.get("fallbacks", 0)
+    if client_ms is not None:
+        if client_ms > 30:
+            yield ("problem", f"WorkSpaces client render time is {client_ms:.1f} ms (expected < 5 ms).")
+        else:
+            yield ("ok", f"WorkSpaces client render time is {client_ms:.1f} ms.")
+    if staleness_ms is not None and staleness_ms > 120:
+        yield ("note", f"WorkSpaces CaptureStalenessTime is {staleness_ms:.0f} ms "
+                       "(remote WorkSpace capture/TCP pacing, not local Screenferry).")
+    if fallbacks:
+        yield ("note", f"WorkSpaces fell back from QUIC/UDP {fallbacks} time(s) during connect.")
+
+    if horizon_rend_ms is not None:
+        if horizon_rend_ms > 40:
+            yield ("problem", f"Horizon video render time is {horizon_rend_ms:.1f} ms (expected < 15 ms).")
+        else:
+            yield ("ok", f"Horizon video render time is {horizon_rend_ms:.1f} ms.")
+
+
+def timing_findings(guest_lines=(), filter_lines=(), viewer_lines=()):
+    """Summarize Screenferry 3-stage timing logs for slow-update diagnosis."""
+    inject_ms, pack_ms, poll_gaps_ms = [], [], []
+    last_poll = None
+    for line in guest_lines:
+        parts = line.split()
+        if len(parts) == 3 and parts[0] == "K":
+            inject_ms.append((int(parts[2]) - int(parts[1])) / 1000.0)
+        elif len(parts) == 7 and parts[0] == "F":
+            poll, packed = int(parts[4]), int(parts[5])
+            pack_ms.append((packed - poll) / 1000.0)
+            if last_poll is not None:
+                gap = (poll - last_poll) / 1000.0
+                if gap < 100:
+                    poll_gaps_ms.append(gap)
+            last_poll = poll
+    encode_ms = []
+    for line in filter_lines:
+        parts = line.split()
+        if len(parts) >= 5 and parts[0] == "E":
+            encode_ms.append((int(parts[3]) - int(parts[2])) / 1000.0)
+    present_ms = []
+    for line in viewer_lines:
+        parts = line.split()
+        if len(parts) == 5 and parts[0] == "P":
+            present_ms.append((int(parts[4]) - int(parts[2])) / 1000.0)
+
+    if not (inject_ms or pack_ms or encode_ms or present_ms):
+        yield ("note", "No timing samples found. Arm screenferry-timing/arm before starting a viewer to trace.")
+        return
+    if inject_ms:
+        med = statistics.median(inject_ms)
+        yield ("problem" if med > 25 else "ok", f"Guest SendInput median: {med:.2f} ms ({len(inject_ms)} keys).")
+    if pack_ms:
+        med = statistics.median(pack_ms)
+        yield ("note" if med > 15 else "ok", f"Guest capture+pack median: {med:.2f} ms ({len(pack_ms)} frames).")
+    if poll_gaps_ms:
+        med = statistics.median(poll_gaps_ms)
+        if med > 40:
+            yield ("note", f"Guest burst frame interval median is {med:.1f} ms (~{1000 / med:.1f} FPS; "
+                           "check high-resolution WindowCadence timer).")
+    if encode_ms:
+        med = statistics.median(encode_ms)
+        yield ("note" if med > 15 else "ok", f"Filter encode median: {med:.2f} ms ({len(encode_ms)} frames).")
+    if present_ms:
+        med = statistics.median(present_ms)
+        yield ("note" if med > 25 else "ok", f"Viewer decode+present median: {med:.2f} ms ({len(present_ms)} frames).")
+
+
+def check_timing():
+    base = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp") / "screenferry-timing"
+    logs = sorted(base.glob("viewer-*.log"), key=lambda p: p.stat().st_mtime, reverse=True) if base.is_dir() else []
+    viewer_lines = logs[0].read_text(errors="replace").splitlines() if logs else ()
+    yield from timing_findings(viewer_lines=viewer_lines)
+
+
+def check_fleet_windows(vdi_host="screenferry-vdi-admin", win_host="screenferry-win-vdi"):
+    """Live read-only slow-update probe of Fleet VDI passt + Windows guest VDI apps."""
+    # Run combined passt version + 3-packet SSH RTT probe on vdi_host
+    vdi_py = r"""
+import json, subprocess, time
+from pathlib import Path
+bins, seen = [], set()
+for line in subprocess.check_output(["ps", "-eo", "cmd"], text=True).splitlines():
+    parts = line.strip().split()
+    if parts and Path(parts[0]).name.startswith("passt") and parts[0] not in seen:
+        seen.add(parts[0])
+        try:
+            ver = subprocess.check_output([parts[0], "--version"], stderr=subprocess.STDOUT, text=True, timeout=3).splitlines()[0]
+        except Exception:
+            ver = ""
+        bins.append([parts[0], ver])
+rtt = None
+try:
+    p = subprocess.Popen(
+        ["sudo", "-n", "-u", "vdi", "ssh", "-o", "BatchMode=yes", "-T", "win-vdi-guest",
+         "cmd", "/C", "echo READY& for /L %i in (1,1,3) do @(set /p x=& echo OK)"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
+    if p.stdout.readline().strip() == b"READY":
+        samples = []
+        for i in range(3):
+            t0 = time.monotonic()
+            p.stdin.write(f"k{i}\r\n".encode())
+            p.stdin.flush()
+            if p.stdout.readline().strip() == b"OK":
+                samples.append((time.monotonic() - t0) * 1000.0)
+        if samples:
+            rtt = sorted(samples)[len(samples) // 2]
+    p.stdin.close()
+    p.wait(timeout=4)
+except Exception:
+    pass
+print(json.dumps({"bins": bins, "rtt_ms": rtt}))
+"""
+    vdi_b64 = base64.b64encode(vdi_py.encode("utf-8")).decode("ascii")
+    raw_vdi = out("ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", vdi_host,
+                  f"python3 -c \"import base64; exec(base64.b64decode('{vdi_b64}'))\"")
+    if not raw_vdi:
+        yield ("note", f"Could not reach {vdi_host} to check passt and VM SSH RTT.")
+    else:
+        data = json.loads(raw_vdi)
+        yield from passt_findings(data.get("bins", ()), data.get("rtt_ms"))
+
+    ps_script = r"""
+$prefs = @{}
+$p = Get-ItemProperty 'HKCU:\Software\Microsoft\DirectX\UserGpuPreferences' -ErrorAction SilentlyContinue
+if ($p) {
+  $p.PSObject.Properties | Where-Object { $_.Name -notlike 'PS*' } | ForEach-Object { $prefs[$_.Name] = [string]$_.Value }
+}
+$adapters = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | ForEach-Object { [string]$_.Name })
+$ws = @{}
+$wp = Get-ChildItem "$env:LOCALAPPDATA\Amazon Web Services\Amazon WorkSpaces\Logs\WorkSpacesPersonal_*.log" -ErrorAction SilentlyContinue |
+  Sort-Object LastWriteTime -Descending | Select-Object -First 1
+if ($wp) {
+  $c = Select-String -Path $wp.FullName -Pattern 'FrameResponsivenessClientProcessingTime=([0-9.]+)' | Select-Object -Last 1
+  if ($c) { $ws['client_ms'] = [double]$c.Matches[0].Groups[1].Value }
+  $s = Select-String -Path $wp.FullName -Pattern 'FrameResponsivenessCaptureStalenessTime=([0-9.]+)' | Select-Object -Last 1
+  if ($s) { $ws['staleness_ms'] = [double]$s.Matches[0].Groups[1].Value }
+  $f = Select-String -Path $wp.FullName -Pattern 'StreamingFallbackCount=([0-9]+)' | Select-Object -Last 1
+  if ($f) { $ws['fallbacks'] = [int]$f.Matches[0].Groups[1].Value }
+}
+$h_rend = $null
+$hl = Get-ChildItem "$env:LOCALAPPDATA\Omnissa\Omnissa Horizon Client\Logs\horizon-protocol-*.log" -ErrorAction SilentlyContinue |
+  Sort-Object LastWriteTime -Descending | Select-Object -First 1
+if ($hl) {
+  $r = Select-String -Path $hl.FullName -Pattern 'VNCDECODE \d+ video rend ([0-9.]+)ms' | Select-Object -Last 1
+  if ($r) { $h_rend = [double]$r.Matches[0].Groups[1].Value }
+}
+@{gpu_prefs=$prefs; adapters=$adapters; workspaces=$ws; horizon_rend_ms=$h_rend} | ConvertTo-Json -Compress
+"""
+    enc = base64.b64encode(ps_script.encode("utf-16le")).decode("ascii")
+    raw_win = out("ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", win_host,
+                  f"powershell -NoProfile -EncodedCommand {enc}")
+    if not raw_win:
+        yield ("note", f"Could not reach {win_host} to check Windows VDI app metrics.")
+    else:
+        line = next((ln for ln in reversed(raw_win.splitlines()) if ln.strip().startswith("{")), "")
+        if line:
+            wdata = json.loads(line)
+            yield from windows_app_findings(
+                wdata.get("gpu_prefs") or {},
+                wdata.get("adapters") or [],
+                wdata.get("workspaces") or {},
+                wdata.get("horizon_rend_ms"),
+            )
+
+
+def report(still=False, fleet_windows=False, timing=False):
     found = []
-    for check in (check_tools, check_encoder, check_usb, check_wifi, check_desktop, check_capture_privacy, check_sessions,
-                  *([check_still] if still else [])):
+    checks = [check_tools, check_encoder, check_usb, check_wifi, check_desktop, check_capture_privacy, check_sessions]
+    if still:
+        checks.append(check_still)
+    if fleet_windows:
+        checks.append(check_fleet_windows)
+    if timing:
+        checks.append(check_timing)
+    for check in checks:
         try:
             found += check()
         except (OSError, ValueError, KeyError) as exc:
@@ -301,11 +521,11 @@ def show(found):
 
 if __name__ == "__main__":
     options = set(sys.argv[1:])
-    if options - {"--still", "--window"}:
+    if options - {"--still", "--window", "--fleet-windows", "--timing"}:
         sys.exit(__doc__)
     if "--still" in options:
         print("Counting frames for five seconds. Leave the desktop alone.", flush=True)
-    found = report("--still" in options)
+    found = report("--still" in options, "--fleet-windows" in options, "--timing" in options)
     text = "\n".join(f"{level:<9}{detail}" for level, detail in found)
     if "--window" in options:
         show(found)
