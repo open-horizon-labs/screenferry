@@ -884,6 +884,7 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
     };
     bool typingClipboard = false;
     bool passwordChord = false;
+    bool passwordRefocusClick = false;
     auto requestPassword = [&](bool chord) {
         redraw = true;
         if (!ready || !announced || fleetHidden || minimized || !canControl() ||
@@ -934,6 +935,10 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
         sf::BarAction action = sf::BarAction::Idle;
         if (!strip.pointer(window.get(), e, action, redraw)) {
             if (!password.pending()) return false;
+            if (passwordRefocusClick && (e.type == SDL_MOUSEBUTTONDOWN || e.type == SDL_MOUSEBUTTONUP)) {
+                if (e.type == SDL_MOUSEBUTTONUP) passwordRefocusClick = false;
+                return true;
+            }
             if (e.type != SDL_MOUSEMOTION) password.cancel();
             return true;
         }
@@ -1124,6 +1129,7 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
                             focus(ready && announced && !fleetHidden && !minimized);
                             break;
                         case SDL_WINDOWEVENT_FOCUS_LOST:
+                            if (password.pending()) passwordRefocusClick = true;
                             cancelClaimInput();
                             viewer.invalidate();
                             input.focus(false);
@@ -1184,10 +1190,14 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
                 else {
                     // Authorization can temporarily cover or retile the viewer.
                     // Only begin typing when it is visible and focused again.
+                    const bool wasReady = password.readyToType();
                     const bool active = !fleetHidden && !minimized && SDL_GetKeyboardFocus() == window.get();
                     password.poll(input, active, typingClipboard);
+                    if (!wasReady && password.readyToType() && !active) SDL_RaiseWindow(window.get());
                 }
                 if (typingClipboard) strip.typingClipboard(true);
+            } else {
+                passwordRefocusClick = false;
             }
             if (strip.passwordMessage(password.message(), password.failed())) redraw = true;
         }

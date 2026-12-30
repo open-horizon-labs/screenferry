@@ -78,6 +78,7 @@ public:
                });
     }
     bool pending() const { return fd >= 0; }
+    bool readyToType() const { return phase == Phase::Ready; }
     bool failed() const { return phase == Phase::Error; }
     const char *message() const { return pending() || failed() ? prompt.c_str() : nullptr; }
     void cancel() {
@@ -107,10 +108,10 @@ public:
             if (n == 1 && status == 'L') return fail("Password lookup failed. Check the vault, item ID and password field.");
             if (n == 1 && status == 'U') return fail("Password must be 1–256 printable US ASCII characters.");
             if (n < 2 || n > 257 || status != 'P') return fail("Password provider returned no usable result.");
-            // Give the provider dialog time to release focus, but never leave
-            // a password armed until an unrelated visit to this viewer.
+            // Give the provider dialog time to release focus (and the user time
+            // to refocus the viewer), without leaving a password armed forever.
             phase = Phase::Ready;
-            deadline = std::min(deadline, now + std::chrono::seconds(3));
+            deadline = std::min(deadline, now + std::chrono::seconds(10));
         }
         if (!focused) {
             prompt = "Waiting for focus to return…";
