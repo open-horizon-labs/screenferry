@@ -1277,6 +1277,13 @@ s.sendall(b"L" if (root / "missing").exists() else b"Pa!B")
         click(-222)
         request(1280, 720)
         actions.sendall(b'-')
+        click(-945)  # Cycle desktop Fit scale to 75%.
+        request((1280 * 75 // 100) & ~1, (720 * 75 // 100) & ~1)
+        actions.sendall(b'-')
+        click(-945)  # 50%
+        click(-945)  # Back to 100%
+        request(1280, 720)
+        actions.sendall(b'-')
         click(-98)
         self.assertEqual(record(), (19, 0, 0))  # No Windows input or app Fit record.
         click(-864)

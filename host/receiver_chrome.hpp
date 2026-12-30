@@ -140,6 +140,7 @@ private:
     static const Buttons &buttonsFor(int width, bool desktop) {
         static constexpr Buttons desktopRegular = {
             {BarAction::Move, 20, 32},
+            {BarAction::FitScale, -945, 50},
             {BarAction::FitDesktop, -864, 104},
             {BarAction::Fit, -748, 112},
             {BarAction::TypeClipboard, -620, 136},
@@ -151,6 +152,7 @@ private:
         // Trim padding before the two-line status loses room to wrap.
         static constexpr Buttons desktopCompact = {
             {BarAction::Move, 20, 32},
+            {BarAction::FitScale, -716, 48},
             {BarAction::FitDesktop, -636, 104},
             {BarAction::Fit, -524, 104},
             {BarAction::TypeClipboard, -424, 76},
@@ -161,19 +163,21 @@ private:
         };
         static constexpr Buttons desktopStacked = {
             {BarAction::Move, 20, 32},
-            {BarAction::FitDesktop, 62, 108, 1},
-            {BarAction::Fit, 178, 108, 1},
-            {BarAction::TypeClipboard, 284, 92, 1},
-            {BarAction::Clipboard, 382, 92, 1},
-            {BarAction::Media, 484, 100, 1},
+            {BarAction::FitScale, 30, 48, 1},
+            {BarAction::FitDesktop, 106, 96, 1},
+            {BarAction::Fit, 206, 96, 1},
+            {BarAction::TypeClipboard, 302, 88, 1},
+            {BarAction::Clipboard, 394, 88, 1},
+            {BarAction::Media, 488, 92, 1},
             {BarAction::Pin, -188, 56},
             {BarAction::Baton, -82, 144},
         };
         static constexpr Buttons desktopNarrow = {
             {BarAction::Move, 20, 32},
-            {BarAction::FitDesktop, 58, 104, 1},
-            {BarAction::Fit, 166, 100, 1},
-            {BarAction::Pin, 249, 54, 1},
+            {BarAction::FitScale, 27, 46, 1},
+            {BarAction::FitDesktop, 101, 94, 1},
+            {BarAction::Fit, 198, 92, 1},
+            {BarAction::Pin, 275, 54, 1},
             {BarAction::TypeClipboard, 56, 98, 2},
             {BarAction::Clipboard, 160, 98, 2},
             {BarAction::Media, 264, 98, 2},

@@ -464,7 +464,7 @@ public:
         if (texture.get()) {
             bool scaled = false;
 #ifdef SF_UPSCALE
-            scaled = app && upscaler.draw(renderer, texture, view.image, view.drawableHeight);
+            scaled = hasStrip && upscaler.draw(renderer, texture, view.image, view.drawableHeight);
 #endif
             if (!scaled) check(SDL_RenderCopy(renderer, texture.get(), nullptr, &view.image) == 0);
         }
@@ -760,6 +760,10 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
         const auto view = picture.bounds(&reserved);
         return sf::AppSize{view.drawableWidth, view.drawableHeight - reserved}.scaled(strip.fitPercent());
     };
+    auto usableDesktopSize = [&] {
+        const auto scaled = usableAppSize();
+        return SDL_Point{scaled.width & ~1, scaled.height & ~1};
+    };
     auto requestFit = [&](sf::AppSize target, bool automatic, bool localFocus) {
         const bool oversize = !automatic && strip.oversize();
         if (!input.fitWindow(target, oversize, localFocus)) return false;
@@ -946,11 +950,15 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
                 typingClipboard = true;
                 strip.typingClipboard(true);
             }
+        } else if (desktop && action == sf::BarAction::FitScale) {
+            const auto size = usableDesktopSize();
+            if (size.x < 640 || size.y < 480)
+                strip.message("Increase scale or viewer size");
+            else
+                strip.message("Click Fit Desktop to apply");
         } else if (desktop && action == sf::BarAction::FitDesktop) {
             if (!desktopFitEligible() || strip.interacting() || SDL_GetMouseState(nullptr, nullptr)) return true;
-            int reserved;
-            const auto view = picture.bounds(&reserved);
-            const SDL_Point size{view.drawableWidth & ~1, (view.drawableHeight - reserved) & ~1};
+            const SDL_Point size = usableDesktopSize();
             // Advertise one temporary VirtIO mode over the existing console.
             // Only the mapped Windows broker can validate and apply it. Older
             // bridges ignore this tagged probe, retaining preset-mode Fit.
