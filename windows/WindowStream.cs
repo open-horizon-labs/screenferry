@@ -159,7 +159,7 @@ internal static class WindowStream
         input.WakeCompositor = capture.SoftwareRendering;
         byte[] packet = Array.Empty<byte>();
         bool first = true;
-        var cadence = new WindowCadence(capture.Arrived, end.Token);
+        using var cadence = new WindowCadence(capture.Arrived, end.Token);
         long started = Stopwatch.GetElapsedTime(0).Ticks;
         const long checkInterval = TimeSpan.TicksPerSecond / 10;
         long nextCheck = started + checkInterval;

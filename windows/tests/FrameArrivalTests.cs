@@ -54,7 +54,7 @@ internal static unsafe class FrameArrivalTests
             "Sustained typing rearmed the compositor during a burst");
         check(keys.AfterPause(619) && !keys.AfterPause(619), "Pause didn't wake exactly once");
 
-        var cadence = new WindowCadence(wake, end.Token);
+        using var cadence = new WindowCadence(wake, end.Token);
         check(cadence.Wait(0) && main.Take() == 0 && toolbar.Take() == 0,
             "Idle maintenance was skipped or tried to dequeue a frame");
         Invoke(primary.Handler);
