@@ -1530,6 +1530,21 @@ class DesktopInventoryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             endpoint._Nodes(graph).resolve('usb.brio', 'camera')
 
+    def test_numbered_camera_nodes_with_same_description_keep_sensor_details(self):
+        rows = self._sensors()
+        rows[1]['info']['props']['node.name'] = 'usb.brio.2'
+        with patch('subprocess.check_output', return_value=json.dumps(rows)):
+            cameras = endpoint.inventory('pipewire-0')['camera']
+        color, = [c for c in cameras if 'Color' in c['label']]
+        self.assertEqual(color['label'], 'Logitech BRIO (V4L2) — Color · /dev/video1')
+        gray, = [c for c in cameras if 'Grayscale' in c['label']]
+        self.assertEqual(gray['label'], 'Logitech BRIO (V4L2) — Grayscale · /dev/video3')
+
+        rows.append(dict(id=30, type='PipeWire:Interface:Link',
+                         info={'output-node-id': 20, 'input-node-id': 40}))
+        with patch('subprocess.check_output', return_value=json.dumps(rows)):
+            self.assertEqual(endpoint.inventory('pipewire-0')['camera'], [gray])
+
     def test_unplugged_camera_is_omitted_and_previous_selection_refused_at_start(self):
         rows = self._sensors()
         rows[1]['info']['props'].update({'device.id': 50, 'card.profile.device': 3})

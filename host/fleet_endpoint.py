@@ -356,7 +356,15 @@ def _inventory(remote):
         raise BrokenPipeError('Missing PipeWire daemon identity')
     choices = {role: [] for role in _CLASSES}
     nodes = _Nodes(graph)
-    for name, key, pin in nodes.devices():
+    devices = list(nodes.devices())
+    camera_labels = {}
+    for name, key, _ in devices:
+        props = graph.objects[key][1]['props']
+        if _ROLES.get(props.get('media.class')) == 'camera':
+            label = props.get('node.description')
+            display = (label.strip() if isinstance(label, str) else '') or name
+            camera_labels[display] = camera_labels.get(display, 0) + 1
+    for name, key, pin in devices:
         info = graph.objects[key][1]
         props = info['props']
         role = _ROLES.get(props.get('media.class'))
@@ -371,7 +379,7 @@ def _inventory(remote):
         label = label.strip() if isinstance(label, str) else ''
         unplugged = role != 'camera' and graph.unplugged(props, role)
         display = label or name
-        if role == 'camera' and nodes.named[name] is None:
+        if role == 'camera' and (nodes.named[name] is None or camera_labels.get(display, 0) > 1):
             display += ' — ' + _sensor_label(info)
         if unplugged:
             display += ' (unplugged)'
