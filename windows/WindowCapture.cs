@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
+using Rectangle = System.Drawing.Rectangle;
 using static Screenferry.VideoCom;
 
 namespace Screenferry;
@@ -29,6 +30,11 @@ internal sealed unsafe class WindowCapture : IDisposable
     private bool writable;
     private FrameArrival? arrival;
     internal AutoResetEvent Arrived { get; }
+    // The staging texture and the encoded composite have different damage:
+    // toolbar movement affects both its old and new position, never the clean base.
+    private readonly Rectangle[] damage = new Rectangle[66];
+    private int changed;
+    private bool needFullCopy;
 
     public WindowCapture(WindowTarget target) : this(target, 0, null) { }
 
@@ -192,13 +198,23 @@ internal sealed unsafe class WindowCapture : IDisposable
 
     public ReadOnlyMemory<byte> ReadDelta(bool bgra, WindowTiming? timing, bool regions)
     {
-        if (!Poll(timing)) return default;
+        var before = overlay;
+        changed = 0;
+        if (!Poll(timing, regions)) return default;
         delta ??= new WindowDelta();
         var video = new WindowNv12(size.Width, size.Height);
         var mapped = Map();
         try
         {
-            if (regions) return delta.RegionFrame(video, mapped.Data, mapped.Pitch, default);
+            if (regions)
+            {
+                if (changed >= 0)
+                {
+                    if (!before.IsEmpty && before != overlay) damage[changed++] = before;
+                    if (!overlay.IsEmpty) damage[changed++] = overlay;
+                }
+                return delta.RegionFrame(video, mapped.Data, mapped.Pitch, damage.AsSpan(0, Math.Max(0, changed)));
+            }
             return bgra
                 ? delta.BgraFrame(video, mapped.Data, mapped.Pitch)
                 : delta.Frame(video, mapped.Data, mapped.Pitch);
@@ -213,13 +229,13 @@ internal sealed unsafe class WindowCapture : IDisposable
         return frame;
     }
 
-    private bool Poll(WindowTiming? timing = null)
+    private bool Poll(WindowTiming? timing = null, bool regions = false)
     {
         if (target.Minimized) throw new UnauthorizedAccessException();
         // A toolbar move or dismissal can change the composite without
         // either pool returning a frame. Never reuse the previous stamp.
         timing?.Selected(timing.Stamp(), 0);
-        bool fresh = PollSurface(timing);
+        bool fresh = PollSurface(timing, regions);
         if (staging == 0) return false;
         // A static VDI surface may never repaint when its toolbar appears,
         // animates or closes. Poll the small owned surface independently.
@@ -264,9 +280,10 @@ internal sealed unsafe class WindowCapture : IDisposable
         return visible;
     }
 
-    private bool PollSurface(WindowTiming? timing)
+    private bool PollSurface(WindowTiming? timing, bool regions = false)
     {
-        if (arrival!.Take() == 0) return false;
+        int pending = arrival!.Take();
+        if (pending == 0) return false;
         nint frame = NextFrame();
         if (frame == 0) return false;
         long polled = timing?.Stamp() ?? 0;
@@ -286,9 +303,17 @@ internal sealed unsafe class WindowCapture : IDisposable
             current.Validate();
             if (current.Equals(size))
             {
-                // Always copy the full WGC surface instead of trusting ReportOnly
-                // DirtyRegions, which can under-report D3D/WARP child redraws.
-                if (!TryCopy(frame)) return false;
+                // The report only describes this frame. Dropping even one
+                // surface invalidates it; rebuild from the complete texture.
+                changed = regions && pending == 1 && newer == 0 && staging != 0 && !needFullCopy
+                    ? WindowDamage.Read(frame, size.Width, size.Height, damage.AsSpan(0, damage.Length - 2))
+                    : -1;
+                needFullCopy = !TryCopy(frame);
+                if (needFullCopy)
+                {
+                    changed = 0;
+                    return false;
+                }
                 if (polled != 0)
                 {
                     // IDirect3D11CaptureFrame.SystemRelativeTime is QPC
@@ -395,11 +420,24 @@ internal sealed unsafe class WindowCapture : IDisposable
                 Check(((delegate* unmanaged[Stdcall]<nint, Texture*, nint, nint*, int>)Method(device, 5))(device, &desc, 0, &copy));
                 staging = copy;
             }
-            ((delegate* unmanaged[Stdcall]<nint, nint, nint, void>)Method(context, 47))(context, staging, texture);
+            if (changed > 0)
+            {
+                foreach (var rect in damage.AsSpan(0, changed))
+                {
+                    Box box = new(rect.Left, rect.Top, 0, rect.Right, rect.Bottom, 1);
+                    // ID3D11DeviceContext.CopySubresourceRegion
+                    ((delegate* unmanaged[Stdcall]<nint, nint, int, int, int, int, nint, int, Box*, void>)
+                        Method(context, 46))(context, staging, 0, rect.X, rect.Y, 0, texture, 0, &box);
+                }
+            }
+            else ((delegate* unmanaged[Stdcall]<nint, nint, nint, void>)Method(context, 47))(context, staging, texture);
             return true;
         }
         finally { Release(ref texture); Release(ref access); Release(ref surface); }
     }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private readonly record struct Box(int Left, int Top, int Front, int Right, int Bottom, int Back);
 
     private readonly record struct Size(int Width, int Height)
     {
