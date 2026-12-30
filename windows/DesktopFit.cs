@@ -82,7 +82,8 @@ internal static class DesktopFit
         try
         {
             using var process = Process.GetCurrentProcess();
-            var actual = Resize(target, operation == Maximize, (uint)process.SessionId, pipe.SafePipeHandle, started,
+            var actual = Resize(target, operation == Maximize, (uint)process.SessionId, started,
+                () => !PeekNamedPipe(pipe.SafePipeHandle, IntPtr.Zero, 0, IntPtr.Zero, out var pending, IntPtr.Zero) || pending != 0,
                 requireInteractive);
             Span<byte> response = stackalloc byte[5];
             response[0] = Mode;
@@ -97,6 +98,25 @@ internal static class DesktopFit
     }
 
     private static readonly object ResizeLock = new();
+
+    internal static bool TryExpandForFit(int width, int height, CancellationToken stop, Action requireInteractive)
+    {
+        var target = new Size(Math.Clamp(width, 2, 5120), Math.Clamp(height, 2, 2304));
+        if (!target.ValidTarget || !Monitor.TryEnter(ResizeLock)) return false;
+        try
+        {
+            long started = Environment.TickCount64;
+            using var process = Process.GetCurrentProcess();
+            Resize(target, maximize: true, (uint)process.SessionId, started,
+                () => stop.IsCancellationRequested, requireInteractive);
+            return true;
+        }
+        catch (Exception e) when (e is InvalidOperationException or UnauthorizedAccessException or OperationCanceledException)
+        {
+            return false;
+        }
+        finally { Monitor.Exit(ResizeLock); }
+    }
 
     private static Size Decode(ReadOnlySpan<byte> data) =>
         new(BinaryPrimitives.ReadUInt16BigEndian(data), BinaryPrimitives.ReadUInt16BigEndian(data[2..]));
@@ -140,7 +160,7 @@ internal static class DesktopFit
         return Math.Min(Covered(mode, target), readable) * ((double)Math.Min(wide, tall) / Math.Max(wide, tall));
     }
 
-    private static Size Resize(Size target, bool maximize, uint session, SafePipeHandle pipe, long started,
+    private static Size Resize(Size target, bool maximize, uint session, long started, Func<bool> cancelled,
         Action requireInteractive)
     {
         void CheckSession()
@@ -148,8 +168,7 @@ internal static class DesktopFit
             requireInteractive();
             if (session != WTSGetActiveConsoleSessionId())
                 throw new UnauthorizedAccessException();
-            if (Environment.TickCount64 - started >= RequestTimeout ||
-                !PeekNamedPipe(pipe, IntPtr.Zero, 0, IntPtr.Zero, out var pending, IntPtr.Zero) || pending != 0)
+            if (Environment.TickCount64 - started >= RequestTimeout || cancelled())
                 throw new OperationCanceledException();
         }
 

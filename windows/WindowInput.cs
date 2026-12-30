@@ -318,6 +318,13 @@ internal sealed class WindowInput(WindowTarget target, int mask) : IDisposable, 
             var monitor = new MonitorInfo { Size = Marshal.SizeOf<MonitorInfo>() };
             if (!GetMonitorInfoW(MonitorFromWindow(hwnd, 2), ref monitor)) return; // MONITOR_DEFAULTTONEAREST
             var work = monitor.Work.Bounds;
+            if (!request.Oversize && (request.Width > work.Width || request.Height > work.Height))
+            {
+                int chromeHeight = Math.Max(0, monitor.Monitor.Bounds.Height - work.Height);
+                if (DesktopFit.TryExpandForFit(request.Width, request.Height + chromeHeight, Cancellation, Desktop.RequireInteractive)
+                    && GetMonitorInfoW(MonitorFromWindow(hwnd, 2), ref monitor))
+                    work = monitor.Work.Bounds;
+            }
             if (request.Constrain(work, target.Application) is not { } fit) return;
 
             // No foreground acquisition or synchronous message to the app.
