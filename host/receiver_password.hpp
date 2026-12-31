@@ -118,9 +118,9 @@ public:
             return;
         }
         const auto mods = SDL_GetModState();
-        if (mods & (KMOD_SHIFT | KMOD_GUI | KMOD_CAPS | KMOD_MODE))
+        if (mods & (KMOD_CTRL | KMOD_GUI | KMOD_CAPS | KMOD_MODE))
             return fail("Password canceled: check keys and Caps Lock.");
-        if (!input.canTypeText() || (mods & (KMOD_CTRL | KMOD_ALT)) ||
+        if (!input.canTypeText() || (mods & (KMOD_SHIFT | KMOD_ALT)) ||
             SDL_GetKeyboardState(nullptr)[SDL_SCANCODE_P] || SDL_GetMouseState(nullptr, nullptr)) {
             prompt = "Waiting for keyboard control and key release…";
             return;

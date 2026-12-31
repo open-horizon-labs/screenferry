@@ -374,7 +374,7 @@ private:
                         : (state == Control::Paused ? "Resume input" : "Pause input");
                     break;
                 case BarAction::Password:
-                    text = hot ? "Password\nCtrl+Alt+P" : "Password";
+                    text = hot ? "Password\nAlt+Shift+P" : "Password";
                     enabled = canType;
                     break;
                 case BarAction::CancelPassword:

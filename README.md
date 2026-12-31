@@ -228,9 +228,9 @@ This is a video encoder budget, not a cap on your data plan. Keyframes can burst
 
 ### Type a password from a local provider
 
-In a mapped Windows fleet app on Linux, take keyboard control and focus the password field. Click **Password** or press **Ctrl+Alt+P** once. Approve the provider if asked. Screenferry types automatically when the viewer has focus and you release the shortcut. **Cancel** or **Esc** stops a pending request.
+In a mapped Windows fleet app on Linux, take keyboard control and focus the password field. Click **Password** or press **Alt+Shift+P** once. Approve the provider if asked. Screenferry types automatically when the viewer has focus and you release the shortcut. **Cancel** or **Esc** stops a pending request.
 
-Screenferry cannot verify which field is active inside another remote desktop. Use this only with a trusted guest and a visible password prompt. After the provider responds, the viewer waits up to three seconds for focus and key release. Losing control cancels the request. Losing focus during typing stops it. The viewer uses the same 30 ms gap, US keyboard and 256-character printable ASCII limit as **Type clipboard**, without using either clipboard or pressing Enter.
+Screenferry cannot verify which field is active inside another remote desktop. Use this only with a trusted guest and a visible password prompt. After the provider responds, the viewer waits up to ten seconds for focus and key release. Losing control cancels the request. Losing focus during typing stops it. The viewer uses the same 30 ms gap, US keyboard and 256-character printable ASCII limit as **Type clipboard**, without using either clipboard or pressing Enter.
 
 Set up local files in `~/.config/screenferry/` (or `$XDG_CONFIG_HOME/screenferry/`), owned by you with mode `0600`. Never put passwords in these files. Reopen the viewer after changing a mapping.
 

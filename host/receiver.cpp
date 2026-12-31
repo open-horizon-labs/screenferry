@@ -891,8 +891,8 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
             SDL_GetKeyboardFocus() != window.get()) strip.message("Take control first");
         else if (input.clicks.pending() || input.clicks.warning()) strip.message("Check click first");
         else if (input.pasting() || strip.interacting() || SDL_GetMouseState(nullptr, nullptr) ||
-                 (SDL_GetModState() & (KMOD_SHIFT | KMOD_GUI | KMOD_MODE | KMOD_CAPS)) ||
-                 (!chord && (!input.canTypeText() || (SDL_GetModState() & (KMOD_CTRL | KMOD_ALT)))))
+                 (SDL_GetModState() & (KMOD_CTRL | KMOD_GUI | KMOD_MODE | KMOD_CAPS)) ||
+                 (!chord && (!input.canTypeText() || (SDL_GetModState() & (KMOD_SHIFT | KMOD_ALT)))))
             strip.message("Check keys & Caps Lock");
         else password.start();
     };
@@ -907,7 +907,7 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
                 return true;
             }
             if (key == SDL_SCANCODE_P && e.type == SDL_KEYDOWN &&
-                (mod & KMOD_CTRL) && (mod & KMOD_ALT) && !(mod & (KMOD_SHIFT | KMOD_GUI | KMOD_MODE))) {
+                (mod & KMOD_ALT) && (mod & KMOD_SHIFT) && !(mod & (KMOD_CTRL | KMOD_GUI | KMOD_MODE))) {
                 if (e.key.repeat) return true;
                 passwordChord = true;
                 if (!password.pending()) requestPassword(true);
@@ -920,7 +920,7 @@ void view(const char *title, bool windowMode, bool vm, int control, std::optiona
             if (password.pending()) {
                 // Release any modifiers already sent before the shortcut.
                 if (e.type == SDL_KEYUP) return false;
-                if (key == SDL_SCANCODE_LCTRL || key == SDL_SCANCODE_RCTRL ||
+                if (key == SDL_SCANCODE_LSHIFT || key == SDL_SCANCODE_RSHIFT ||
                     key == SDL_SCANCODE_LALT || key == SDL_SCANCODE_RALT) return true;
                 password.cancel();
                 return true;

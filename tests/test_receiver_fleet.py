@@ -790,8 +790,8 @@ s.sendall(b"L" if (root / "missing").exists() else b"Pa!B")
 
         def shortcut():
             # Hold the modifiers across viewer polls, as a physical keyboard does.
-            subprocess.run(['wtype', '-P', 'Control_L', '-P', 'Alt_L', '-s', '130',
-                            '-k', 'p', '-s', '130', '-p', 'Alt_L', '-p', 'Control_L'],
+            subprocess.run(['wtype', '-P', 'Alt_L', '-P', 'Shift_L', '-s', '130',
+                            '-k', 'p', '-s', '130', '-p', 'Shift_L', '-p', 'Alt_L'],
                            env=env, check=True, timeout=3)
 
         def request():
@@ -804,7 +804,7 @@ s.sendall(b"L" if (root / "missing").exists() else b"Pa!B")
                 event = record(include_reports=True)
                 if event[0] == 6:
                     break
-                self.assertIn(event, [(a, 0, k) for a in (17, 18) for k in (224, 226)])
+                self.assertIn(event, [(a, 0, k) for a in (17, 18) for k in (225, 226)])
 
         request()
         key('Escape')
